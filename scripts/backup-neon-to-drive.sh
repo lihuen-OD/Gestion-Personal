@@ -13,6 +13,11 @@
 #   PG_DUMP_DOCKER_IMAGE       Opcional. Si está definida, pg_dump corre en esa
 #                              imagen oficial (por ejemplo postgres:18-bookworm).
 #                              Si no, se usa el pg_dump del PATH.
+#   BACKUP_FILE_PREFIX         Opcional. Prefijo del archivo generado; por defecto
+#                              gestion-personal-production. El workflow usa
+#                              gestion-personal-development para el environment de
+#                              prueba, así un dump de prueba no se confunde con uno
+#                              de Production.
 #
 # Nunca imprime la URL de la base ni el JSON de la cuenta de servicio.
 
@@ -58,6 +63,10 @@ case "$BACKUP_TIER" in
   *) fail "BACKUP_TIER debe ser daily, weekly, monthly o pre-migration" ;;
 esac
 
+readonly BACKUP_FILE_PREFIX="${BACKUP_FILE_PREFIX:-gestion-personal-production}"
+[[ "$BACKUP_FILE_PREFIX" =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+  fail "BACKUP_FILE_PREFIX sólo admite minúsculas, números y guiones"
+
 [[ "$BACKUP_DATABASE_URL" =~ ^postgres(ql)?:// ]] ||
   fail "BACKUP_DATABASE_URL debe ser una URL de PostgreSQL"
 [[ "$BACKUP_DATABASE_URL" != *"-pooler."* ]] ||
@@ -77,7 +86,7 @@ else
 fi
 
 readonly TIMESTAMP="$(date -u '+%Y-%m-%dT%H-%M-%SZ')"
-readonly BACKUP_FILENAME="gestion-personal-production_${TIMESTAMP}.sql.gz"
+readonly BACKUP_FILENAME="${BACKUP_FILE_PREFIX}_${TIMESTAMP}.sql.gz"
 readonly CHECKSUM_FILENAME="${BACKUP_FILENAME}.sha256"
 readonly TEMPORARY_DIRECTORY="$(mktemp -d)"
 readonly BACKUP_PATH="${TEMPORARY_DIRECTORY}/${BACKUP_FILENAME}"
