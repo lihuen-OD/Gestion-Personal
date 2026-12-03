@@ -17,12 +17,6 @@ export const MAINTENANCE_EXPIRY_WARNING = "El acceso vence en menos de un minuto
 /** Por qué se sale del panel: "expired" = el servidor dio la sesión por vencida o venció su plazo. */
 export type MaintenanceExitReason = "expired";
 
-const connectivityLabel: Record<NonNullable<ClockMaintenanceDevice["connectivity"]>, string> = {
-  ONLINE: "En línea",
-  OFFLINE: "Sin conexión",
-  NEVER_SEEN: "Sin conexión registrada",
-};
-
 function locationLabel(device: ClockMaintenanceDevice) {
   const establishment = device.establishment;
   if (!establishment) return "Sin establecimiento";
@@ -35,12 +29,6 @@ function formatCountdown(seconds: number) {
 
 /** Señal de estado junto al texto (nunca sola: el texto dice lo mismo). */
 type Tone = "ok" | "warn" | "neutral";
-
-const connectivityTone: Record<NonNullable<ClockMaintenanceDevice["connectivity"]>, Tone> = {
-  ONLINE: "ok",
-  OFFLINE: "warn",
-  NEVER_SEEN: "neutral",
-};
 
 function Detail({ label, value, tone }: { label: string; value: string; tone?: Tone }) {
   return (
@@ -208,7 +196,6 @@ export function MaintenancePanel({ access, onExit, onReconfigure, reloadApp = ()
   }, [reconfigureError]);
 
   const confirmed = confirmation.trim().toUpperCase() === RECONFIGURE_CONFIRMATION_WORD;
-  const connectivity = device.connectivity;
 
   return (
     <main className="maintenance" aria-labelledby="maintenance-title">
@@ -242,10 +229,10 @@ export function MaintenancePanel({ access, onExit, onReconfigure, reloadApp = ()
             <h2 id="maintenance-device"><MonitorSmartphone aria-hidden="true" />Dispositivo</h2>
             <dl>
               <Detail label="Nombre" value={device.name || "Sin nombre"} />
-              <Detail label="Estado" value="Activo" tone="ok" />
+              <Detail label="Autorización" value="Autorizado" tone="ok" />
               <Detail label="Establecimiento" value={locationLabel(device)} />
-              <Detail label="Conexión" value={connectivity ? connectivityLabel[connectivity] : "Sin dato"} tone={connectivity ? connectivityTone[connectivity] : undefined} />
-              <Detail label="Última conexión registrada" value={device.lastSeenAt ? formatDateTime(device.lastSeenAt) : "Sin registro"} />
+              {/* La conexión actual se ve en "Internet" (Aplicación): ésta es la última operación autenticada. */}
+              <Detail label="Última actividad autenticada" value={device.lastSeenAt ? formatDateTime(device.lastSeenAt) : "Sin registro"} />
               <Detail label="Versión informada" value={device.lastAppVersion || "No informada"} />
               <Detail label="Aprobado el" value={device.activatedAt ? formatDateTime(device.activatedAt) : "Sin dato"} />
             </dl>

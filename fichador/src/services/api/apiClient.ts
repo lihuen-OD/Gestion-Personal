@@ -46,6 +46,20 @@ export class NetworkError extends Error {
   }
 }
 
+/**
+ * Una lectura idempotente del fichador (búsqueda, verificación del equipo) no
+ * respondió dentro de su plazo, p. ej. con el servidor todavía despertando
+ * (docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md §2). No es NetworkError ni
+ * ApiError: nunca cierra la sesión ni borra la identidad, y no se reintenta
+ * solo (ver coldStartRead.ts).
+ */
+export class RequestTimeoutError extends Error {
+  constructor() {
+    super("El servicio tardó demasiado en responder. Intentá nuevamente en unos segundos.");
+    this.name = "RequestTimeoutError";
+  }
+}
+
 type ApiErrorPayload = { error?: { code?: string; message?: string; retryAfterSeconds?: unknown; clockGuidance?: unknown } };
 
 // Los mensajes CLOCK_* del backend ya están escritos para la persona que
@@ -112,7 +126,7 @@ export function apiErrorFromStored(error: { code: string; message: string; httpS
 
 /** Mensaje para la persona que ficha: nunca un stack trace ni un error técnico. */
 export function getUserErrorMessage(error: unknown, fallback: string) {
-  if (error instanceof ApiError || error instanceof NetworkError) return error.message;
+  if (error instanceof ApiError || error instanceof NetworkError || error instanceof RequestTimeoutError) return error.message;
   return fallback;
 }
 

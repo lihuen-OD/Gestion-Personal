@@ -249,8 +249,10 @@ cd fichador && npm run dev    # http://localhost:5175 -> API localhost
 2. Ingresar el código mostrado desde el admin local:
    **Configuración → Dispositivos de fichada** (`/configuracion/dispositivos-fichada`),
    asignar nombre/sector y aprobar.
-3. La PWA consulta estado cada 7,5 segundos y muestra el fichador al quedar
-   `ACTIVE`.
+3. La PWA consulta estado cada 7,5 segundos durante 10 minutos desde que se
+   generó el código y muestra el fichador al quedar `ACTIVE`. Pasada esa
+   ventana, o después de recargar, usar **Consultar aprobación** o **Generar
+   código nuevo** (abre otra ventana).
 
 La identidad `{id, secret}` queda en IndexedDB del origin 5175. El código claro
 no se persiste: si se recarga una solicitud pendiente, usar **Generar código
@@ -293,18 +295,18 @@ CLOCK_IT_DATABASE_URL="postgresql://<usuario>@localhost:5432/clock_it" npx vites
 
 Sin `CLOCK_IT_DATABASE_URL` el test se saltea (CI no lo corre).
 
-### Heartbeat, conectividad y dispositivos (F9)
+### Presencia y dispositivos (F9, redefinida en 2026-12)
 
-**Heartbeat.** Con el equipo `ACTIVE`, la PWA manda `POST /api/clock/heartbeat`
-al abrir, cada 60 s y al volver a primer plano. En **Configuración →
-Dispositivos de fichada** el equipo figura así:
+**Sin heartbeat.** Con el equipo `ACTIVE` y ocioso, la PWA no manda ninguna
+solicitud: en la pestaña Network del fichador no aparece tráfico a la API hasta
+buscar, fichar o abrir el modo mantenimiento. `POST /api/clock/heartbeat`
+sigue en el backend sólo por compatibilidad (`docs/decisions/DEVICE_IDLE_PRESENCE.md`).
 
-- "En línea", si el último contacto fue hace 150 s o menos;
-- "Sin conexión", si fue antes;
-- "Sin conexión registrada", si nunca hubo contacto.
-
-El listado se refresca solo cada 30 s mientras la pestaña está visible. Para
-ver el paso a "sin conexión", cerrar el fichador y esperar unos 2,5 minutos.
+En **Configuración → Dispositivos de fichada** cada equipo muestra
+"Autorización" y "Última actividad autenticada" (la última búsqueda, fichada,
+consulta de estado o sesión de mantenimiento). No hay estado "En línea". El
+listado carga al abrir, al volver a la pestaña, con **Actualizar** y después de
+cada acción; no se refresca solo.
 
 **Editar.** Desde el mismo listado se edita el nombre y el establecimiento:
 
@@ -328,7 +330,7 @@ CLOCK_DEVICES_IT_DATABASE_URL="postgresql://<usuario>@localhost:5432/clock_it_de
 
 **Tests unitarios del fichador.** Ya no pueden salir a la red: un `fetch` que
 el test no stubbea falla como "sin conexión" (`src/test/setupTests.ts`). Así
-el heartbeat del Gate nunca llega a un backend real en `localhost`.
+ninguna consulta del Gate llega a un backend real en `localhost`.
 
 ### Hardening del fichador (F11)
 

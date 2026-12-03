@@ -4,7 +4,7 @@ Para quién: RRHH con acceso Nivel 1 a Gestión Personal. Para qué: revisar o r
 
 ## 1. Generar el código
 
-1. En **Admin → Configuración → Dispositivos de fichada**, buscar el equipo. Tiene que estar **Activo**.
+1. En **Admin → Configuración → Dispositivos de fichada**, buscar el equipo. Tiene que estar **Autorizado**.
 2. En la columna Acciones, tocar el ícono de llave, **"Generar acceso de mantenimiento"**.
 3. Se muestra un código de 6 dígitos y su cuenta regresiva.
    - Vale **5 minutos**, sirve **una sola vez** y **sólo en ese equipo**.
@@ -31,7 +31,7 @@ Mientras está abierto **no se puede fichar**. Se cierra solo a los **10 minutos
 
 | Sección | Datos |
 |---|---|
-| Dispositivo | Nombre, estado, establecimiento, conexión, última conexión registrada, versión informada y fecha de aprobación |
+| Dispositivo | Nombre, autorización, establecimiento, última actividad autenticada, versión informada y fecha de aprobación |
 | Aplicación | Versión, Internet, modo de uso (instalada o en el navegador) y última verificación con el servidor |
 
 **Acciones:**
@@ -52,11 +52,11 @@ Sirve para volver a vincular un equipo, por ejemplo después de un problema con 
    - **No se revoca** nada en el servidor.
 5. En Admin:
    - aprobar el equipo nuevo con su código de vinculación (botón "Aprobar dispositivo");
-   - **revocar el registro anterior**, que va a seguir como "Activo · Sin conexión" hasta que RRHH lo revoque.
+   - **revocar el registro anterior**, que va a seguir como "Autorizado" (con su última actividad vieja) hasta que RRHH lo revoque.
 
 ## 5. Revocar un equipo
 
-Sólo desde Admin (ícono de escudo, "Revocar"). El equipo queda bloqueado en su próxima comunicación, también si está en modo mantenimiento, y se corta cualquier acceso de mantenimiento pendiente. Revocar es definitivo: para volver a usar el equipo hay que configurarlo como nuevo.
+Sólo desde Admin (ícono de escudo, "Revocar"). El equipo queda bloqueado en su próxima comunicación (la próxima búsqueda o fichada: un equipo sin uso no se comunica y puede seguir mostrando el fichador hasta entonces, pero no puede usarlo), también si está en modo mantenimiento, y se corta cualquier acceso de mantenimiento pendiente. Revocar es definitivo: para volver a usar el equipo hay que configurarlo como nuevo.
 
 ## 6. Lo que el modo mantenimiento no hace
 

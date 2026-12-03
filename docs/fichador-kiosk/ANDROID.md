@@ -4,7 +4,7 @@ Estado: **sin validar en un dispositivo físico.** Esta guía dice qué opciones
 
 ## Lo que ya resuelve la aplicación
 
-Pairing, identidad del dispositivo, heartbeat y modo mantenimiento con código de RRHH (ver [README.md](README.md)). Nada de esto depende de la plataforma.
+Pairing, identidad del dispositivo, presencia por actividad autenticada y modo mantenimiento con código de RRHH (ver [README.md](README.md)). Nada de esto depende de la plataforma.
 
 ## Opciones del sistema para no salir del fichador
 

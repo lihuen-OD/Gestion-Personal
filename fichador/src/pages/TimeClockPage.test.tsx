@@ -229,7 +229,7 @@ describe("TimeClockPage standalone (F1) — flujo, errores e idempotencia", () =
     expect(timeClockApiService.searchEmployees).not.toHaveBeenCalled();
 
     await user.type(input, "o");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Go"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Go", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     expect(await screen.findByText("DNI 30123456")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Gomez, Ana/ })).toHaveTextContent("Gomez, AnaDNI 30123456");
     expect(document.body).not.toHaveTextContent(/Legajo|DNI terminado en/i);
@@ -243,7 +243,7 @@ describe("TimeClockPage standalone (F1) — flujo, errores e idempotencia", () =
     expect(input).toHaveAttribute("placeholder", "Nombre, apellido o DNI");
 
     await user.type(input, "30123456");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("30123456"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("30123456", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     const row = await screen.findByRole("button", { name: /Gomez, Ana/ });
     expect(row).toHaveTextContent("DNI 30123456");
     expect(row.querySelector(".kiosk-row-meta mark")).toHaveTextContent("30123456");
@@ -874,7 +874,7 @@ describe("TimeClockPage — Etapa 2: hora, búsqueda y orientación", () => {
 
     await user.type(input, "z");
     expect(screen.getByRole("img", { name: "Buscando" })).toBeInTheDocument();
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Zz"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Zz", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     await act(async () => resolveSearch([]));
 
     expect(await screen.findByText("No encontramos coincidencias para “Zz”")).toBeInTheDocument();
@@ -894,7 +894,7 @@ describe("TimeClockPage — Etapa 2: hora, búsqueda y orientación", () => {
     expect(timeClockApiService.searchEmployees).not.toHaveBeenCalled();
 
     await user.type(input, "0");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("30"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("30", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     expect(await screen.findByRole("button", { name: /Gomez, Ana/ })).toHaveTextContent("DNI 30123456");
 
     // §33: "30" volvió completo (menos de 12), así que "301" se resuelve con
@@ -917,7 +917,7 @@ describe("TimeClockPage — Etapa 2: hora, búsqueda y orientación", () => {
     const input = screen.getByLabelText("Buscar por nombre, apellido o DNI");
 
     await user.type(input, "324");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("324"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("324", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     const row = await screen.findByRole("button", { name: /Gomez, Ana/ });
     expect(row).toHaveTextContent("DNI 32.401.118");
     expect(row.querySelector(".kiosk-row-meta mark")).toHaveTextContent(/^32\.4$/);
@@ -927,11 +927,11 @@ describe("TimeClockPage — Etapa 2: hora, búsqueda y orientación", () => {
     await user.clear(input);
     await user.type(input, "32.401.118");
     await waitFor(() => expect(screen.getByRole("button", { name: /Gomez, Ana/ }).querySelector(".kiosk-row-meta mark")).toHaveTextContent(/^32\.401\.118$/));
-    expect(timeClockApiService.searchEmployees).not.toHaveBeenCalledWith("32.401.118");
+    expect(timeClockApiService.searchEmployees).not.toHaveBeenCalledWith("32.401.118", expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     await user.clear(input);
     await user.type(input, "Gomez");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gomez"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gomez", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     await waitFor(() => expect(screen.getByRole("button", { name: /Gomez, Ana/ }).querySelector(".kiosk-row-meta mark")).toBeNull());
   });
 
@@ -943,10 +943,10 @@ describe("TimeClockPage — Etapa 2: hora, búsqueda y orientación", () => {
     const input = screen.getByLabelText("Buscar por nombre, apellido o DNI");
 
     await user.type(input, "Go");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Go"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Go", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     // 12 = el máximo: pudo quedar gente afuera, se consulta "Gom".
     await user.type(input, "m");
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gom"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gom", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     expect(await screen.findByRole("button", { name: /Gomez, Ana/ })).toBeInTheDocument();
     // "Gom" volvió completo: el resto del apellido se resuelve en memoria.
     await user.type(input, "ez");

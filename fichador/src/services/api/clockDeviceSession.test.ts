@@ -65,8 +65,8 @@ describe("clockDeviceSession — credencial individual del fichador (F6)", () =>
     unsubscribe();
   });
 
-  // F9: el heartbeat sale apenas el Gate abre la sesión, y el Gate puede
-  // reabrirla con otra copia de la misma identidad mientras el request vuela.
+  // El Gate puede reabrir la sesión con otra copia de la misma identidad
+  // mientras un request operativo (p. ej. una búsqueda) vuela.
   it("si la sesión se reabrió con la MISMA credencial (otro objeto) mientras el request volaba, el rechazo igual la cierra y avisa", async () => {
     clockDeviceSession.start(IDENTITY);
     const listener = vi.fn();
@@ -76,7 +76,7 @@ describe("clockDeviceSession — credencial individual del fichador (F6)", () =>
       return jsonResponse(403, { error: { code: "CLOCK_DEVICE_REVOKED", message: "rechazado" } });
     }));
 
-    await expect(clockDeviceRequest("/clock/heartbeat", { method: "POST" })).rejects.toMatchObject({ code: "CLOCK_DEVICE_REVOKED" });
+    await expect(clockDeviceRequest("/clock/employees?search=ana")).rejects.toMatchObject({ code: "CLOCK_DEVICE_REVOKED" });
 
     expect(clockDeviceSession.isActive()).toBe(false);
     expect(listener).toHaveBeenCalledWith("CLOCK_DEVICE_REVOKED");
@@ -92,7 +92,7 @@ describe("clockDeviceSession — credencial individual del fichador (F6)", () =>
       return jsonResponse(401, { error: { code: "CLOCK_DEVICE_INVALID_CREDENTIAL", message: "rechazado" } });
     }));
 
-    await expect(clockDeviceRequest("/clock/heartbeat", { method: "POST" })).rejects.toMatchObject({ code: "CLOCK_DEVICE_INVALID_CREDENTIAL" });
+    await expect(clockDeviceRequest("/clock/employees?search=ana")).rejects.toMatchObject({ code: "CLOCK_DEVICE_INVALID_CREDENTIAL" });
 
     expect(clockDeviceSession.isActive()).toBe(true);
     expect(listener).not.toHaveBeenCalled();

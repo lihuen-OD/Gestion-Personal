@@ -101,7 +101,8 @@ describe("clockDevicesService — edición RRHH (F9)", () => {
     const result = await clockDevicesService.update("d1", { name: "Pañol principal" }, { userId: "rrhh-1" });
 
     expect(repository.updateEditable).toHaveBeenCalledWith("d1", { name: "Pañol principal" });
-    expect(result).toMatchObject({ name: "Pañol principal", connectivity: "ONLINE" });
+    expect(result).toMatchObject({ name: "Pañol principal" });
+    expect(result).not.toHaveProperty("connectivity");
     const audit = vi.mocked(auditService.register).mock.calls[0]![0];
     expect(audit).toMatchObject({
       action: "UPDATE", entity: "ClockDevice", entityId: "d1", userId: "rrhh-1",
@@ -146,7 +147,7 @@ describe("clockDevicesService — edición RRHH (F9)", () => {
     vi.mocked(repository.findSafeById).mockResolvedValue({ ...active, name: null, status: "PENDING", establishmentId: null, establishment: null } as never);
     vi.mocked(repository.updateEditable).mockResolvedValue({ ...active, name: "iPad Recepción", status: "PENDING", establishmentId: null, establishment: null } as never);
     const result = await clockDevicesService.update("d1", { name: "iPad Recepción" });
-    expect(result).toMatchObject({ status: "PENDING", connectivity: null });
+    expect(result).toMatchObject({ status: "PENDING" });
     expect(vi.mocked(auditService.register).mock.calls[0]![0].description).toContain("nombre “sin nombre” → “iPad Recepción”");
   });
 
@@ -180,8 +181,10 @@ describe("clockDevicesService — limpieza de PENDING abandonados (F9)", () => {
   });
 });
 
-describe("clockDevicesService — conectividad en el listado RRHH (F9)", () => {
-  it("cada dispositivo trae su conectividad derivada; PENDING y REVOKED no", async () => {
+// DEVICE_IDLE_PRESENCE_PLAN: sin heartbeat periódico, `lastSeenAt` es la última
+// operación autenticada; el backend ya no deriva "en línea / sin conexión".
+describe("clockDevicesService — última actividad autenticada en el listado RRHH", () => {
+  it("devuelve lastSeenAt tal cual y ningún estado de conectividad derivado", async () => {
     vi.mocked(repository.list).mockResolvedValue([[
       { id: "a", status: "ACTIVE", lastSeenAt: new Date() },
       { id: "b", status: "ACTIVE", lastSeenAt: new Date(Date.now() - 10 * 60_000) },
@@ -192,6 +195,8 @@ describe("clockDevicesService — conectividad en el listado RRHH (F9)", () => {
 
     const result = await clockDevicesService.list({ page: 1, take: 25 });
 
-    expect(result.items.map((item) => [item.id, item.connectivity])).toEqual([["a", "ONLINE"], ["b", "OFFLINE"], ["c", "NEVER_SEEN"], ["d", null], ["e", null]]);
+    expect(result.items.map((item) => item.id)).toEqual(["a", "b", "c", "d", "e"]);
+    for (const item of result.items) expect(item).not.toHaveProperty("connectivity");
+    expect(result.items[2]).toMatchObject({ status: "ACTIVE", lastSeenAt: null });
   });
 });

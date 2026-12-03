@@ -6,7 +6,7 @@ type ScreenWakeLock = { request: (type: "screen") => Promise<ScreenWakeLockSenti
 /**
  * F10 (docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md §29): mantiene la
  * pantalla encendida mientras el fichador opera. Lo monta ClockDeviceGate con
- * la misma condición que el heartbeat (ACTIVE y sesión abierta); no tiene UI.
+ * el equipo ACTIVE y la sesión operativa abierta; no tiene UI.
  *
  * Best-effort:
  * - Sin la API (navegadores viejos): no hace nada.

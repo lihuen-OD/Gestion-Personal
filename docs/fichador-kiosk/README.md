@@ -12,11 +12,13 @@ El fichador es la misma PWA en todos los equipos: tablet Android, iPad/iPhone o 
 |---|---|---|
 | Pairing | Fichador + Admin | El equipo muestra un código de vinculación y RRHH lo aprueba en **Admin → Configuración → Dispositivos de fichada** |
 | Identidad del dispositivo | Fichador | Credencial individual `ClockDevice` en el IndexedDB del equipo. No hay token compartido |
-| Heartbeat | Fichador → backend | Cada 60 s y al volver a primer plano. Admin muestra "En línea" o "Sin conexión" |
+| Presencia | Fichador → backend | Sin señales periódicas: un equipo ocioso no se comunica. Admin muestra la **última actividad autenticada** (búsqueda, fichada o mantenimiento), que no confirma conexión actual |
 | Modo mantenimiento | Fichador | Se abre presionando 5 s el título "Fichador de personal" y pide un código temporal de RRHH. Muestra diagnóstico y permite volver, recargar o reconfigurar |
 | Código temporal | Admin → backend | 6 dígitos, 5 minutos, un solo uso, sólo para ese dispositivo. Abre una sesión de mantenimiento de 10 minutos |
 | Reconfiguración | Fichador (modo mantenimiento) | Con confirmación escrita, borra **sólo** la vinculación guardada en el equipo. No toca fichadas, historial ni el backend |
-| Revocación | Admin | Bloquea el equipo en la próxima comunicación, también si está en modo mantenimiento |
+| Revocación | Admin | Bloquea el equipo en su próxima solicitud (la próxima búsqueda o fichada), también si está en modo mantenimiento. Hasta entonces un equipo ocioso puede seguir mostrando el fichador, sin poder usarlo |
+| Vinculación | Fichador | El equipo se habilita solo si RRHH lo aprueba dentro de los 10 minutos del código. Después, "Consultar aprobación" o "Generar código nuevo" |
+| Actualización | Fichador | La PWA aplica una versión nueva sólo con el kiosco ocioso. Runbook por equipo e inventario: [DEVICE_IDLE_PRESENCE.md](../decisions/DEVICE_IDLE_PRESENCE.md) §8 |
 
 ## Lo que hace el sistema operativo
 

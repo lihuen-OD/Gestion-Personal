@@ -19,7 +19,7 @@ vi.mock("../../services/api/clockDeviceApiService", () => ({ clockDeviceApiServi
 
 const IDENTITY = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", secret: "s".repeat(43) };
 const TOKEN = "t".repeat(43);
-const DEVICE = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", connectivity: "ONLINE", establishment: null };
+const DEVICE = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", establishment: null };
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -61,7 +61,6 @@ beforeEach(() => {
   vi.mocked(clockDeviceStorage.clear).mockResolvedValue(undefined);
   vi.mocked(clockDeviceApiService.status).mockResolvedValue({ id: IDENTITY.id, name: "Pañol 01", status: "ACTIVE" });
   routes = {
-    "POST /clock/heartbeat": () => jsonResponse(200, { data: { device: { id: IDENTITY.id, name: "Pañol 01", status: "ACTIVE", establishment: null }, serverTime: new Date().toISOString() } }),
     "POST /clock/maintenance/session": () => {
       serverDeadline = Date.now() + 600_000;
       return jsonResponse(201, { data: { token: TOKEN, expiresAt: "x", expiresInSeconds: 600, device: DEVICE } });
@@ -147,7 +146,6 @@ describe("Modo mantenimiento sobre el fichador real", () => {
     await enterMaintenance();
     const revoked = () => jsonResponse(403, { error: { code: "CLOCK_DEVICE_REVOKED", message: "Este dispositivo fue deshabilitado por RRHH." } });
     routes["GET /clock/maintenance/session"] = revoked;
-    routes["POST /clock/heartbeat"] = revoked;
     await advance(60_000);
 
     expect(screen.getByRole("heading", { name: "Dispositivo deshabilitado" })).toBeInTheDocument();

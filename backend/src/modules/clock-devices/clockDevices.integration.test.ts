@@ -157,23 +157,24 @@ describe.skipIf(!url)("F9 — dispositivos de fichada contra PostgreSQL local", 
     }
   });
 
-  it("listado RRHH: conectividad derivada (en línea / sin conexión / nunca) sólo para ACTIVE; un heartbeat lo vuelve a 'en línea'", async () => {
-    const online = await device("TEST F9 en línea", "ACTIVE", { lastSeenAt: new Date(Date.now() - 30_000) });
-    const offline = await device("TEST F9 sin conexión", "ACTIVE", { lastSeenAt: new Date(Date.now() - 10 * 60_000) });
+  it("listado RRHH: última actividad autenticada (lastSeenAt) sin conectividad derivada; el heartbeat legado la sigue actualizando", async () => {
+    const recent = await device("TEST F9 reciente", "ACTIVE", { lastSeenAt: new Date(Date.now() - 30_000) });
+    const idle = await device("TEST F9 ocioso", "ACTIVE", { lastSeenAt: new Date(Date.now() - 10 * 60_000) });
     const never = await device("TEST F9 nunca", "ACTIVE", { lastSeenAt: null });
-    const revoked = await device("TEST F9 revocado reciente", "REVOKED", { lastSeenAt: new Date() });
-    const pending = await device(null, "PENDING", { lastSeenAt: new Date() });
 
     const list = async () => {
       const result = await call("GET", "/clock-devices?take=100", { bearer: true });
       expect(result.status).toBe(200);
-      return new Map((result.data as Json[]).map((item) => [item.id, item.connectivity]));
+      return new Map((result.data as Json[]).map((item) => [item.id, item]));
     };
     const first = await list();
-    expect([first.get(online.id), first.get(offline.id), first.get(never.id), first.get(revoked.id), first.get(pending.id)]).toEqual(["ONLINE", "OFFLINE", "NEVER_SEEN", null, null]);
+    for (const entry of [recent, idle, never]) expect(first.get(entry.id)).not.toHaveProperty("connectivity");
+    expect(first.get(never.id)!.lastSeenAt).toBeNull();
+    const idleSeen = Date.parse(String(first.get(idle.id)!.lastSeenAt));
 
-    expect((await call("POST", "/clock/heartbeat", { device: offline })).status).toBe(200);
-    expect((await list()).get(offline.id)).toBe("ONLINE");
+    // POST /api/clock/heartbeat sigue operativo (kioscos anteriores y rollback).
+    expect((await call("POST", "/clock/heartbeat", { device: idle })).status).toBe(200);
+    expect(Date.parse(String((await list()).get(idle.id)!.lastSeenAt))).toBeGreaterThan(idleSeen);
   });
 
   it("PATCH: renombra y reubica (trim), audita antes/después con el usuario RRHH; rechaza establecimiento inactivo, campos no editables y REVOKED", async () => {
