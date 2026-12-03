@@ -3,7 +3,7 @@ import { AlertCircle, Clock3, KeyRound, RefreshCw, ShieldAlert, Tablet, WifiOff,
 import { Brand } from "../../components/ui/Brand";
 import { ApiError, getUserErrorMessage } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
-import { clockDeviceSession, type ClockDeviceAuthFailure } from "../../services/api/clockDeviceSession";
+import { clockDeviceSession, isClockDeviceAuthFailure, type ClockDeviceAuthFailure } from "../../services/api/clockDeviceSession";
 import { ClockMaintenanceMode } from "../maintenance/ClockMaintenanceMode";
 import { clockDeviceStorage, type StoredClockDeviceIdentity } from "./clockDeviceStorage";
 import { DeviceInstallHint, DeviceSetupChecklist } from "./DeviceSetupGuide";
@@ -47,7 +47,8 @@ async function registerWithCrossTabLock() {
   return locks ? locks.request("fichador-device-registration", registerOnce) : registerOnce();
 }
 
-const isInvalidCredential = (error: unknown) => error instanceof ApiError && error.code === "CLOCK_DEVICE_INVALID_CREDENTIAL";
+/** Sólo el 401 explícito del backend: un timeout, un 5xx o la red nunca dan por perdida la identidad. */
+const isInvalidCredential = (error: unknown) => isClockDeviceAuthFailure(error) && error.code === "CLOCK_DEVICE_INVALID_CREDENTIAL";
 /** Una respuesta sólo vale para la identidad que la pidió (p. ej. no después de reconfigurar). */
 const sameIdentity = (a: StoredClockDeviceIdentity | null, b: StoredClockDeviceIdentity) => a !== null && a.id === b.id && a.secret === b.secret;
 /** 429 con espera informada por el backend: hasta cuándo no consultar. */

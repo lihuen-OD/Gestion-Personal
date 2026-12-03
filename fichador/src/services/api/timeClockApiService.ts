@@ -1,4 +1,5 @@
 import { clockDeviceRequest } from "./clockDeviceSession";
+import { coldStartRead, TRANSIENT_RETRY_DELAYS_MS } from "./coldStartRead";
 
 // Los endpoints operativos del fichador (más el heartbeat de F9). El fichador no tiene sesión
 // de usuario: cada request va autenticado como el ClockDevice ACTIVE de este
@@ -124,9 +125,16 @@ function body(employeeId: string) {
 }
 
 export const timeClockApiService = {
-  async searchEmployees(search: string) {
+  // Primera lectura después del reposo: puede pagar el arranque en frío del
+  // backend. Plazo de 90 s, reintentos transitorios acotados y cancelable por
+  // la página cuando la búsqueda cambia (services/api/coldStartRead.ts).
+  async searchEmployees(search: string, options: { signal?: AbortSignal } = {}) {
     const params = new URLSearchParams({ search: search.trim() });
-    const response = await clockDeviceRequest<ClockSearchResponse>(`${clockEndpoints.employees}?${params.toString()}`);
+    const url = `${clockEndpoints.employees}?${params.toString()}`;
+    const response = await coldStartRead((signal) => clockDeviceRequest<ClockSearchResponse>(url, { signal }), {
+      signal: options.signal,
+      retryDelaysMs: TRANSIENT_RETRY_DELAYS_MS,
+    });
     return response.data;
   },
 

@@ -8,6 +8,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getUserErrorMessage, type ApiError } from "../services/api/apiClient";
 import { isClockDeviceAuthFailure } from "../services/api/clockDeviceSession";
+import { isAbortError } from "../services/api/coldStartRead";
 import { timeClockApiService, type ClockEmployee, type ClockPunchResult } from "../services/api/timeClockApiService";
 import { submitPunch, type PunchOutcome } from "../features/punch/punchSubmission";
 import { LoadingState } from "../components/ui/LoadingState";
@@ -47,6 +48,12 @@ export const KIOSK_IDLE_MS = 45_000;
  * por eso el plazo es mayor. Nunca corre con la fichada enviándose.
  */
 export const CAPTURE_IDLE_MS = 60_000;
+/**
+ * Búsqueda en curso desde hace este tiempo: se avisa que el servicio puede
+ * estar iniciando (arranque en frío, docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md
+ * §2). Es informativo: no afirma un error ni habilita nada.
+ */
+export const SLOW_SEARCH_NOTICE_MS = 4_000;
 /** A partir de cuándo el envío avisa que puede demorar (la foto puede tardar ~10 s). */
 const SLOW_SUBMIT_MS = 4_000;
 /**
@@ -145,6 +152,11 @@ export function TimeClockPage() {
   // P3 (sólo vista): texto para el que ya llegó la respuesta de la búsqueda.
   // Distingue "buscando" de "sin resultados" sin cambiar la consulta.
   const [searchedFor, setSearchedFor] = useState("");
+  // La búsqueda en vuelo lleva más de SLOW_SEARCH_NOTICE_MS (sólo presentación).
+  const [searchSlow, setSearchSlow] = useState(false);
+  // Única búsqueda en vuelo: una consulta nueva aborta la anterior, y la misma
+  // consulta (otro render, un espacio al final) reusa el request existente.
+  const searchFlight = useRef<{ query: string; controller: AbortController; promise: Promise<ClockEmployee[]> } | null>(null);
   const online = useOnlineStatus();
   // Guardas síncronas: un doble tap llega antes del re-render.
   const intentLock = useRef(false);
@@ -171,10 +183,27 @@ export function TimeClockPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Al desmontar no queda ninguna búsqueda en vuelo.
+  useEffect(() => () => {
+    searchFlight.current?.controller.abort();
+    searchFlight.current = null;
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
+    let slowTimer = 0;
     const query = search.trim();
+    // Cancela la búsqueda en vuelo si es de otra consulta: su respuesta ya no
+    // se mostraría y, en un arranque en frío, sólo competiría con la nueva.
+    const abortOtherSearch = () => {
+      const flight = searchFlight.current;
+      if (flight && flight.query !== query) {
+        flight.controller.abort();
+        searchFlight.current = null;
+      }
+    };
     if (query.length < MIN_SEARCH_LENGTH || selected) {
+      abortOtherSearch();
       setMatches([]);
       // Una búsqueda que quedó en vuelo (cancelada) no deja "buscando" colgado.
       setLoading(false);
@@ -192,6 +221,7 @@ export function TimeClockPage() {
     };
     const known = cache.lookup(query);
     if (known) {
+      abortOtherSearch();
       showKnown(known);
       return undefined;
     }
@@ -200,31 +230,57 @@ export function TimeClockPage() {
       // anterior que alcanza para ésta.
       const arrived = cache.lookup(query);
       if (arrived) {
+        abortOtherSearch();
         showKnown(arrived);
         return;
       }
-      setLoading(true);
-      setError("");
-      const generation = cache.generation();
-      try {
-        const items = await timeClockApiService.searchEmployees(query);
+      abortOtherSearch();
+      let flight = searchFlight.current;
+      if (!flight) {
+        const controller = new AbortController();
+        const generation = cache.generation();
         // Se guarda aunque la búsqueda ya haya cambiado: sigue siendo la
         // respuesta cierta de ESA consulta (salvo que el kiosco se haya
         // reiniciado mientras tanto, ver generation).
-        cache.store(query, items, generation);
+        const promise = timeClockApiService.searchEmployees(query, { signal: controller.signal }).then((items) => {
+          cache.store(query, items, generation);
+          return items;
+        });
+        const started = { query, controller, promise };
+        const settle = () => {
+          if (searchFlight.current === started) searchFlight.current = null;
+        };
+        promise.then(settle, settle);
+        searchFlight.current = started;
+        flight = started;
+      }
+      setLoading(true);
+      setError("");
+      slowTimer = window.setTimeout(() => {
+        if (!cancelled) setSearchSlow(true);
+      }, SLOW_SEARCH_NOTICE_MS);
+      try {
+        const items = await flight.promise;
         if (!cancelled) {
           setMatches(items);
           setSearchedFor(query);
         }
       } catch (searchError) {
-        if (!cancelled) setError(getUserErrorMessage(searchError, "No se pudo buscar empleados."));
+        // Una búsqueda cancelada nunca muestra su error (la reemplazó otra).
+        if (!cancelled && !isAbortError(searchError)) setError(getUserErrorMessage(searchError, "No se pudo buscar empleados."));
       } finally {
-        if (!cancelled) setLoading(false);
+        window.clearTimeout(slowTimer);
+        if (!cancelled) {
+          setLoading(false);
+          setSearchSlow(false);
+        }
       }
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(slowTimer);
+      setSearchSlow(false);
     };
   }, [search, selected, searchCache]);
 
@@ -260,7 +316,9 @@ export function TimeClockPage() {
   // propio retorno. Al vencer, el kiosco vuelve al inicio: la intención y su
   // requestId se descartan sin enviar nada, la cámara se apaga al desmontarse
   // y las consultas pendientes quedan sin efecto (statusQuery = null).
-  const kioskIdle = !punch && !decision && view?.kind !== "success" && Boolean(search.trim() || selected || view);
+  // Una búsqueda en vuelo (acotada a 90 s) tampoco cuenta como abandono: el
+  // arranque en frío puede superar el plazo y reiniciar la cancelaría.
+  const kioskIdle = !punch && !decision && !loading && view?.kind !== "success" && Boolean(search.trim() || selected || view);
   useIdleTimeout(kioskIdle, KIOSK_IDLE_MS, () => {
     if (!punch && !submitLock.current) resetKiosk();
   });
@@ -653,6 +711,7 @@ export function TimeClockPage() {
               state={searchState}
               matches={matches}
               errorMessage={error}
+              slow={searchSlow && searchState === "pending"}
               onChange={onSearchChange}
               onClear={() => onSearchChange("")}
               onSelect={(match) => void selectEmployee(match)}
