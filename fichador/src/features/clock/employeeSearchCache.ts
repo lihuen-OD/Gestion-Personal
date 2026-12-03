@@ -74,6 +74,15 @@ function exactKey(query: Query) {
   return query.localSafe ? `name:${query.folded}` : `raw:${query.text}`;
 }
 
+/**
+ * Clave de la consulta efectiva que recibe el backend: dos textos con la misma
+ * clave ("30.123" y "30123", "Ana" y "ana ") devuelven lo mismo. La usa también
+ * TimeClockPage para no duplicar ni cancelar una búsqueda en vuelo equivalente.
+ */
+export function searchQueryKey(search: string) {
+  return exactKey(parseQuery(search));
+}
+
 function parseQuery(search: string): Query {
   const text = search.trim();
   const digits = dniSearchDigits(text);

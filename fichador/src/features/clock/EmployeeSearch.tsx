@@ -6,6 +6,8 @@ import { useKeyboardInset } from "./useKeyboardInset";
 
 /** Mínimo de caracteres para consultar al backend (TimeClockPage). */
 export const MIN_SEARCH_LENGTH = 2;
+/** Arranque en frío del backend: la primera búsqueda después del reposo puede tardar hasta un minuto. */
+export const SLOW_SEARCH_MESSAGE = "Estamos iniciando el servicio… Puede demorar hasta un minuto.";
 
 export type SearchState = "idle" | "hint" | "pending" | "results" | "empty" | "error";
 
@@ -54,11 +56,13 @@ function DniHighlighted({ dni, query }: { dni: string; query: string }) {
  * Paso 1: buscar a la persona. Sólo presentación: la consulta, su debounce y
  * la selección siguen en TimeClockPage.
  */
-export function EmployeeSearch({ value, state, matches, errorMessage, onChange, onClear, onSelect }: {
+export function EmployeeSearch({ value, state, matches, errorMessage, slow = false, onChange, onClear, onSelect }: {
   value: string;
   state: SearchState;
   matches: ClockEmployee[];
   errorMessage: string;
+  /** La búsqueda tarda: el servicio puede estar iniciando (informativo, no es un error). */
+  slow?: boolean;
   onChange: (value: string) => void;
   onClear: () => void;
   onSelect: (employee: ClockEmployee) => void;
@@ -151,6 +155,10 @@ export function EmployeeSearch({ value, state, matches, errorMessage, onChange, 
             </ul>
             <span className="sr-only">Buscando…</span>
           </>
+        ) : null}
+
+        {state === "pending" && slow ? (
+          <p className="kiosk-helper" role="status">{SLOW_SEARCH_MESSAGE}</p>
         ) : null}
 
         {showList ? (

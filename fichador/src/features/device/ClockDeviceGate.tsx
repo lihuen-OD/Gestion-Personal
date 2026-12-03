@@ -1,28 +1,44 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, Clock3, KeyRound, RefreshCw, ShieldAlert, Tablet, WifiOff, type LucideIcon } from "lucide-react";
 import { Brand } from "../../components/ui/Brand";
-import { ApiError, getUserErrorMessage } from "../../services/api/apiClient";
+import { ApiError, RequestTimeoutError, getUserErrorMessage } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
-import { clockDeviceSession, type ClockDeviceAuthFailure } from "../../services/api/clockDeviceSession";
+import { clockDeviceSession, isClockDeviceAuthFailure, type ClockDeviceAuthFailure } from "../../services/api/clockDeviceSession";
 import { ClockMaintenanceMode } from "../maintenance/ClockMaintenanceMode";
 import { clockDeviceStorage, type StoredClockDeviceIdentity } from "./clockDeviceStorage";
 import { DeviceInstallHint, DeviceSetupChecklist } from "./DeviceSetupGuide";
-import { useClockDeviceHeartbeat } from "./useClockDeviceHeartbeat";
 import { useClockWakeLock } from "./useClockWakeLock";
 import { formatTime } from "../../utils/date";
 
 const POLL_MS = 7_500;
 /**
- * Etapa 6B-4 (F6-06): esperas entre reintentos automáticos de la verificación
- * cuando el servidor no respondió (la última se repite). Siempre es la misma
- * consulta real al servidor que el botón "Reintentar"; volver a tener red sólo
- * adelanta el próximo intento.
+ * docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md (Etapa 3): la consulta automática de
+ * aprobación sólo corre durante la vinculación activa, con el código en
+ * memoria, y como mucho diez minutos desde que se generó o renovó (la misma
+ * vigencia del código en el backend). Es una duración local: no afirma que el
+ * código haya vencido (el reloj del equipo no es autoridad, F6-08). Un equipo
+ * PENDING abandonado, recargado o sin red nunca consulta indefinidamente.
+ */
+export const PAIRING_WINDOW_MS = 10 * 60_000;
+/**
+ * Etapa 6B-4 (F6-06) acotada en DEVICE_IDLE_PRESENCE_PLAN: esperas entre los
+ * reintentos automáticos de la verificación cuando el servidor no respondió.
+ * Una sola secuencia; después, sólo el botón "Reintentar". Siempre es la misma
+ * consulta real al servidor; volver a tener red sólo adelanta el próximo
+ * intento mientras la secuencia sigue en curso.
  */
 export const VERIFY_RETRY_DELAYS_MS: readonly number[] = [5_000, 10_000, 20_000, 30_000, 60_000];
 /** F6-07: fallas seguidas de la consulta de aprobación antes de avisarlo (un corte breve no parpadea). */
 export const POLL_FAILURES_BEFORE_NOTICE = 2;
 export const POLL_INTERRUPTED_MESSAGE = "No pudimos consultar la aprobación. Seguimos intentando.";
 export const AUTO_RETRY_MESSAGE = "Volvemos a intentar automáticamente.";
+export const MANUAL_RETRY_MESSAGE = "Tocá «Reintentar» cuando vuelva la conexión.";
+/** Fuera de la ventana automática (o recargado sin código): la aprobación se consulta a pedido. */
+/** 429 en la consulta de aprobación: cuánto falta para poder volver a consultar (espera del servidor). */
+export const approvalWaitMessage = (seconds: number) => `Hubo demasiadas consultas seguidas. Podés volver a consultar en ${seconds} s.`;
+/** 429 en la verificación inicial: cuánto falta para poder reintentar (espera del servidor). */
+export const verifyWaitMessage = (seconds: number) => `Hubo demasiadas consultas seguidas. Podés reintentar en ${seconds} s.`;
+export const MANUAL_APPROVAL_HINT = "Si RRHH ya lo aprobó, tocá «Consultar aprobación».";
 /**
  * Etapa 6B-5 (F6-08): la hora de vencimiento la da el servidor; el equipo no
  * decide si ya pasó (su reloj puede estar desajustado). Se explica qué hacer
@@ -47,7 +63,8 @@ async function registerWithCrossTabLock() {
   return locks ? locks.request("fichador-device-registration", registerOnce) : registerOnce();
 }
 
-const isInvalidCredential = (error: unknown) => error instanceof ApiError && error.code === "CLOCK_DEVICE_INVALID_CREDENTIAL";
+/** Sólo el 401 explícito del backend: un timeout, un 5xx o la red nunca dan por perdida la identidad. */
+const isInvalidCredential = (error: unknown) => isClockDeviceAuthFailure(error) && error.code === "CLOCK_DEVICE_INVALID_CREDENTIAL";
 /** Una respuesta sólo vale para la identidad que la pidió (p. ej. no después de reconfigurar). */
 const sameIdentity = (a: StoredClockDeviceIdentity | null, b: StoredClockDeviceIdentity) => a !== null && a.id === b.id && a.secret === b.secret;
 /** 429 con espera informada por el backend: hasta cuándo no consultar. */
@@ -67,6 +84,11 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   const [device, setDevice] = useState<ClockDeviceState | null>(null);
   const [credentialLost, setCredentialLost] = useState(false);
   const [pairing, setPairing] = useState<{ code: string; expiresAt: string } | null>(null);
+  // Fin de la consulta automática de aprobación (Date.now() + PAIRING_WINDOW_MS); null = sin consulta automática.
+  const [pairingWindowUntil, setPairingWindowUntil] = useState<number | null>(null);
+  // Consulta de aprobación en curso (automática o manual): nunca dos a la vez.
+  const approvalInFlight = useRef(false);
+  const [checkingApproval, setCheckingApproval] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
@@ -77,6 +99,19 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   const [pollFailures, setPollFailures] = useState(0);
   // F6-06/F6-07: no consultar antes de lo que pidió el backend con un 429.
   const quietUntil = useRef(0);
+  // Espejo visible de quietUntil: mientras dura, «Consultar aprobación» queda
+  // deshabilitado con su cuenta regresiva (se limpia solo al terminar).
+  const [quietDeadline, setQuietDeadline] = useState(0);
+  const [, setQuietTick] = useState(0);
+  const holdQuiet = useCallback((error: unknown) => {
+    const deadline = retryAfterDeadline(error);
+    quietUntil.current = deadline;
+    setQuietDeadline(deadline);
+  }, []);
+  // Hallazgo Codex (2.ª revisión, P2): un timeout de 90 s ya fue una espera
+  // larga contra un servidor que no respondió; no se programan más intentos
+  // automáticos hasta una respuesta del servidor. Queda "Reintentar".
+  const [autoRetryHalted, setAutoRetryHalted] = useState(false);
   // F6-06: fallas seguidas de la verificación. Cada falla cambia el valor (y
   // reprograma el próximo intento) aunque el error repita el mismo texto.
   const [verifyFailures, setVerifyFailures] = useState(0);
@@ -87,11 +122,14 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   const applyDevice = useCallback((owner: StoredClockDeviceIdentity, next: ClockDeviceState) => {
     if (next.status === "ACTIVE") clockDeviceSession.start(owner);
     else clockDeviceSession.end();
+    // Aprobado o revocado: la vinculación terminó y no queda consulta automática.
+    if (next.status !== "PENDING") setPairingWindowUntil(null);
     setDevice(next);
     setCredentialLost(false);
     setError("");
     setPollFailures(0);
     setVerifyFailures(0);
+    setAutoRetryHalted(false);
   }, []);
 
   const verify = useCallback(async (owner: StoredClockDeviceIdentity) => {
@@ -101,14 +139,15 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
     } catch (statusError) {
       if (!alive.current || !sameIdentity(identityRef.current, owner)) return;
       clockDeviceSession.end();
-      quietUntil.current = retryAfterDeadline(statusError);
+      holdQuiet(statusError);
       if (isInvalidCredential(statusError)) { setDevice(null); setCredentialLost(true); }
       else {
+        if (statusError instanceof RequestTimeoutError) setAutoRetryHalted(true);
         setError(getUserErrorMessage(statusError, "No pudimos verificar este dispositivo."));
         setVerifyFailures((failures) => failures + 1);
       }
     }
-  }, [applyDevice]);
+  }, [applyDevice, holdQuiet]);
 
   useEffect(() => {
     alive.current = true;
@@ -136,39 +175,78 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   // cuando el servidor responde ACTIVE. F6-07: de a una por vez, respeta el
   // 429, cuenta las fallas (para avisarlas) y, al volver la red, consulta en
   // el acto. Una respuesta de otra identidad (reconfigurado) no se aplica.
+  // Etapa 3: sólo dentro de la ventana de vinculación; al vencer se cortan el
+  // intervalo y el listener de red (iOS puede dormir el JS: el primer tick o el
+  // plazo que llegan tarde al volver a primer plano ven la ventana cerrada).
+  const pairingWindowOpen = pairingWindowUntil !== null;
   useEffect(() => {
-    if (!identity || device?.status !== "PENDING") return undefined;
-    let inFlight = false;
+    if (!identity || device?.status !== "PENDING" || pairingWindowUntil === null) return undefined;
+    const closeWindow = () => setPairingWindowUntil(null);
+    const remaining = pairingWindowUntil - Date.now();
+    if (remaining <= 0) { closeWindow(); return undefined; }
     const poll = async () => {
-      if (inFlight || Date.now() < quietUntil.current) return;
-      inFlight = true;
+      if (Date.now() >= pairingWindowUntil) { closeWindow(); return; }
+      if (approvalInFlight.current || Date.now() < quietUntil.current) return;
+      approvalInFlight.current = true;
       try {
         const next = await clockDeviceApiService.status(identity);
         if (alive.current && sameIdentity(identityRef.current, identity)) applyDevice(identity, next);
       } catch (pollError) {
         if (!alive.current || !sameIdentity(identityRef.current, identity)) return;
         if (isInvalidCredential(pollError)) { setDevice(null); setCredentialLost(true); return; }
-        quietUntil.current = retryAfterDeadline(pollError);
+        holdQuiet(pollError);
         setPollFailures((failures) => failures + 1);
       } finally {
-        inFlight = false;
+        approvalInFlight.current = false;
       }
     };
     const timer = window.setInterval(() => void poll(), POLL_MS);
+    const deadline = window.setTimeout(closeWindow, remaining);
     const onOnline = () => void poll();
     window.addEventListener("online", onOnline);
     return () => {
       window.clearInterval(timer);
+      window.clearTimeout(deadline);
       window.removeEventListener("online", onOnline);
     };
-  }, [identity, device?.status, applyDevice]);
+  }, [identity, device?.status, pairingWindowUntil, applyDevice, holdQuiet]);
 
-  // F9: con la sesión operativa abierta (ACTIVE) el equipo avisa que sigue
-  // conectado. F10: mientras tanto también mantiene la pantalla encendida.
-  // PENDING, REVOKED o credencial perdida: ni heartbeat ni bloqueo de pantalla
-  // (al revocarse se liberan los dos).
+  /** Una ventana nueva (código recién generado o renovado). */
+  const openPairingWindow = (code: string, expiresAt: string) => {
+    setPairing({ code, expiresAt });
+    setPollFailures(0);
+    setPairingWindowUntil(Date.now() + PAIRING_WINDOW_MS);
+  };
+
+  // "Consultar aprobación": la misma consulta real, una vez, a pedido (dentro o
+  // fuera de la ventana). No abre una ventana nueva ni genera un código.
+  const checkApproval = async () => {
+    // Hallazgo Codex (2.ª revisión, P3): respeta la espera pedida por el servidor (429).
+    if (!identity || approvalInFlight.current || Date.now() < quietUntil.current) return;
+    const owner = identity;
+    approvalInFlight.current = true;
+    setCheckingApproval(true); setError("");
+    try {
+      const next = await clockDeviceApiService.status(owner);
+      if (alive.current && sameIdentity(identityRef.current, owner)) applyDevice(owner, next);
+    } catch (checkError) {
+      if (!alive.current || !sameIdentity(identityRef.current, owner)) return;
+      if (isInvalidCredential(checkError)) { setDevice(null); setCredentialLost(true); return; }
+      holdQuiet(checkError);
+      setError(getUserErrorMessage(checkError, "No pudimos consultar la aprobación."));
+    } finally {
+      approvalInFlight.current = false;
+      if (alive.current) setCheckingApproval(false);
+    }
+  };
+
+  // F10: con la sesión operativa abierta (ACTIVE) la pantalla queda encendida;
+  // PENDING, REVOKED o credencial perdida la liberan. Ocioso, el equipo no
+  // manda nada al backend: la presencia sale de la actividad real (búsqueda,
+  // jornada, fichada, mantenimiento), cada una autenticada en el servidor
+  // (docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md). Una revocación se aplica en la
+  // primera de esas solicitudes.
   const operational = device?.status === "ACTIVE" && !credentialLost;
-  useClockDeviceHeartbeat(operational);
   useClockWakeLock(operational);
 
   const configure = async () => {
@@ -178,7 +256,7 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
       identityRef.current = result.identity;
       setIdentity(result.identity);
       applyDevice(result.identity, result.device);
-      if (result.device.pairingCode && result.device.pairingExpiresAt) setPairing({ code: result.device.pairingCode, expiresAt: result.device.pairingExpiresAt });
+      if (result.device.status === "PENDING" && result.device.pairingCode && result.device.pairingExpiresAt) openPairingWindow(result.device.pairingCode, result.device.pairingExpiresAt);
     } catch (registerError) { setError(getUserErrorMessage(registerError, "No pudimos configurar el dispositivo.")); }
     finally { setBusy(false); }
   };
@@ -186,13 +264,14 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   const refreshPairing = async () => {
     if (!identity) return;
     setBusy(true); setError("");
-    try { const result = await clockDeviceApiService.refreshPairing(identity); setPairing({ code: result.pairingCode, expiresAt: result.pairingExpiresAt }); }
+    try { const result = await clockDeviceApiService.refreshPairing(identity); openPairingWindow(result.pairingCode, result.pairingExpiresAt); }
     catch (refreshError) { setError(getUserErrorMessage(refreshError, "No pudimos generar un código nuevo.")); }
     finally { setBusy(false); }
   };
 
   const retry = async () => {
-    if (!identity || verifyInFlight.current) return;
+    // Respeta la espera pedida por el servidor (429 con Retry-After), también a mano.
+    if (!identity || verifyInFlight.current || Date.now() < quietUntil.current) return;
     verifyInFlight.current = true;
     setBusy(true); setError("");
     try { await verify(identity); } finally { verifyInFlight.current = false; if (alive.current) setBusy(false); }
@@ -205,9 +284,11 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   const retryRef = useRef(retry);
   retryRef.current = retry;
   const awaitingRetry = Boolean(identity && !device && !credentialLost && !loading && error && !busy);
+  // Una sola secuencia automática (una espera por falla); agotada, sólo el botón.
+  const autoRetryLeft = !autoRetryHalted && verifyFailures >= 1 && verifyFailures <= VERIFY_RETRY_DELAYS_MS.length;
   useEffect(() => {
-    if (!awaitingRetry) return undefined;
-    const backoff = VERIFY_RETRY_DELAYS_MS[Math.min(Math.max(verifyFailures - 1, 0), VERIFY_RETRY_DELAYS_MS.length - 1)]!;
+    if (!awaitingRetry || !autoRetryLeft) return undefined;
+    const backoff = VERIFY_RETRY_DELAYS_MS[verifyFailures - 1]!;
     const timer = window.setTimeout(() => void retryRef.current(), Math.max(backoff, quietUntil.current - Date.now()));
     const onOnline = () => {
       if (Date.now() >= quietUntil.current) void retryRef.current();
@@ -217,7 +298,20 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
       window.clearTimeout(timer);
       window.removeEventListener("online", onOnline);
     };
-  }, [awaitingRetry, verifyFailures]);
+  }, [awaitingRetry, autoRetryLeft, verifyFailures]);
+
+  // Cuenta regresiva local de la espera del 429: un tick por segundo, sólo
+  // mientras dura (acotada por Retry-After); no consulta al servidor.
+  const quietSecondsLeft = quietDeadline ? Math.ceil((quietDeadline - Date.now()) / 1_000) : 0;
+  const serverWaitActive = quietSecondsLeft > 0;
+  useEffect(() => {
+    if (!quietDeadline) return undefined;
+    const timer = window.setInterval(() => {
+      if (Date.now() >= quietDeadline) setQuietDeadline(0);
+      else setQuietTick((tick) => tick + 1);
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [quietDeadline]);
 
   // Borra SÓLO la identidad local (IndexedDB) y cierra la sesión en memoria; el
   // backend no se toca. true = borrada (lo usa también el modo mantenimiento).
@@ -227,7 +321,7 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
       await clockDeviceStorage.clear();
       clockDeviceSession.end();
       identityRef.current = null;
-      setIdentity(null); setDevice(null); setPairing(null); setCredentialLost(false); setConfirmingReset(false); setError("");
+      setIdentity(null); setDevice(null); setPairing(null); setPairingWindowUntil(null); setCredentialLost(false); setConfirmingReset(false); setError("");
       return true;
     } catch {
       setError("No pudimos borrar la configuración local. Intentá nuevamente.");
@@ -291,11 +385,13 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
         </section> : null}
         {pending && !pairing ? <div className="device-gate-note" role="note"><KeyRound size={20} strokeWidth={1.75} aria-hidden="true" /><p>La identidad está guardada. Generá un código nuevo para continuar la aprobación.</p></div> : null}
         {/* La aprobación llega por la consulta periódica que ya hace el Gate. */}
-        {pending && pollFailures < POLL_FAILURES_BEFORE_NOTICE ? <p className="device-gate-waiting" role="status"><span className="device-gate-waiting-dot" aria-hidden="true" />Se habilita sola cuando RRHH lo apruebe</p> : null}
+        {pending && pairingWindowOpen && pollFailures < POLL_FAILURES_BEFORE_NOTICE ? <p className="device-gate-waiting" role="status"><span className="device-gate-waiting-dot" aria-hidden="true" />Se habilita sola cuando RRHH lo apruebe</p> : null}
         {/* F6-07: la consulta falló varias veces seguidas; el código y la espera se conservan. */}
-        {pending && pollFailures >= POLL_FAILURES_BEFORE_NOTICE ? <p className="device-gate-waiting is-interrupted" role="status"><WifiOff size={16} strokeWidth={2} aria-hidden="true" />{POLL_INTERRUPTED_MESSAGE}</p> : null}
+        {pending && pairingWindowOpen && pollFailures >= POLL_FAILURES_BEFORE_NOTICE ? <p className="device-gate-waiting is-interrupted" role="status"><WifiOff size={16} strokeWidth={2} aria-hidden="true" />{POLL_INTERRUPTED_MESSAGE}</p> : null}
         {/* F6-06: el reintento automático corre solo; el botón queda para adelantarlo. */}
-        {transientError ? <p className="device-gate-waiting" role="status"><span className="device-gate-waiting-dot" aria-hidden="true" />{AUTO_RETRY_MESSAGE}</p> : null}
+        {/* Etapa 3: fuera de la ventana no se consulta sola; se ofrece la consulta manual. */}
+        {pending && !pairingWindowOpen ? <p className="device-gate-waiting" role="status">{MANUAL_APPROVAL_HINT}</p> : null}
+        {transientError ? <p className="device-gate-waiting" role="status">{autoRetryLeft ? <span className="device-gate-waiting-dot" aria-hidden="true" /> : null}{autoRetryLeft ? AUTO_RETRY_MESSAGE : MANUAL_RETRY_MESSAGE}</p> : null}
 
         <div className="device-gate-stack">
           {/* F10: instalar antes de configurar (la configuración del navegador no pasa al ícono en iOS). */}
@@ -304,8 +400,11 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
           {setup ? <button className="button primary device-gate-action" disabled={busy} aria-busy={busy || undefined} onClick={() => void configure()}>{busy ? busyLabel("Configurando…") : "Configurar dispositivo"}</button> : null}
           {setup ? <DeviceSetupChecklist /> : null}
           {pending ? <button className={`button ${pairing ? "subtle" : "primary"} device-gate-action`} disabled={busy} aria-busy={busy || undefined} onClick={() => void refreshPairing()}>{busy ? busyLabel("Generando…") : <><RefreshCw aria-hidden="true" />Generar código nuevo</>}</button> : null}
+          {pending ? <button className="button subtle device-gate-action" disabled={busy || checkingApproval || serverWaitActive} aria-busy={checkingApproval || undefined} onClick={() => void checkApproval()}>{checkingApproval ? busyLabel("Consultando…") : "Consultar aprobación"}</button> : null}
+          {pending && serverWaitActive ? <p className="device-gate-waiting" role="status">{approvalWaitMessage(quietSecondsLeft)}</p> : null}
           {pending ? <DeviceInstallHint stage="pending" /> : null}
-          {transientError ? <button className="button primary device-gate-action" disabled={busy} aria-busy={busy || undefined} onClick={() => void retry()}>{busy ? busyLabel("Verificando…") : "Reintentar"}</button> : null}
+          {transientError ? <button className="button primary device-gate-action" disabled={busy || serverWaitActive} aria-busy={busy || undefined} onClick={() => void retry()}>{busy ? busyLabel("Verificando…") : "Reintentar"}</button> : null}
+          {transientError && serverWaitActive ? <p className="device-gate-waiting" role="status">{verifyWaitMessage(quietSecondsLeft)}</p> : null}
           {danger && !confirmingReset ? <button ref={resetTriggerRef} className="button subtle device-gate-action" onClick={() => setConfirmingReset(true)}>{revoked ? "Configurar como nuevo dispositivo" : "Reconfigurar dispositivo"}</button> : null}
           {danger && confirmingReset ? <div className="device-confirm" role="alertdialog" aria-label="Confirmar reconfiguración" aria-describedby="device-confirm-text">
             <p id="device-confirm-text"><strong>¿Borrar la configuración de este equipo?</strong> Se elimina la identidad guardada y vas a tener que generar un código nuevo para que RRHH lo apruebe otra vez.</p>

@@ -12,7 +12,7 @@ import { MAINTENANCE_REFRESH_MS, MaintenancePanel } from "./MaintenancePanel";
  */
 const IDENTITY = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", secret: "s".repeat(43) };
 const TOKEN = "t".repeat(43);
-const DEVICE: ClockMaintenanceDevice = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", connectivity: "ONLINE", establishment: null };
+const DEVICE: ClockMaintenanceDevice = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", establishment: null };
 const VALID_FOR_MS = 10_500;
 
 let fetchMock: ReturnType<typeof vi.fn>;

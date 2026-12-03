@@ -4,7 +4,7 @@ Estado: **sin validar en un dispositivo físico.** La infraestructura para proba
 
 ## Lo que ya resuelve la aplicación
 
-Pairing, identidad del dispositivo, heartbeat y modo mantenimiento con código de RRHH (ver [README.md](README.md)). La guía de puesta en marcha del propio fichador ya recomienda instalarlo en la pantalla de inicio y menciona Acceso guiado.
+Pairing, identidad del dispositivo, presencia por actividad autenticada y modo mantenimiento con código de RRHH (ver [README.md](README.md)). La guía de puesta en marcha del propio fichador ya recomienda instalarlo en la pantalla de inicio y menciona Acceso guiado.
 
 ## Opciones del sistema para no salir del fichador
 
@@ -23,7 +23,9 @@ Pairing, identidad del dispositivo, heartbeat y modo mantenimiento con código d
 - [ ] **Pantalla encendida:** Wake Lock con la sesión activa (iPadOS 16.4+) y el bloqueo automático del sistema configurado para el uso de kiosco.
 - [ ] **Modo mantenimiento con Acceso guiado:** presionar 5 s el título abre el acceso, aunque la configuración de Acceso guiado restrinja áreas de la pantalla. **El título no puede quedar dentro de un área deshabilitada.**
 - [ ] **Revocación** desde Admin con Acceso guiado activo: muestra "Dispositivo deshabilitado".
-- [ ] **Segundo plano:** iOS suspende el JavaScript en segundo plano. Con Acceso guiado no debería pasar; confirmar que el heartbeat sigue y que Admin lo muestra "En línea".
+- [ ] **Segundo plano:** iOS suspende el JavaScript en segundo plano. El fichador ya no envía señales periódicas, así que no hay heartbeat que confirmar. Comprobar que, al volver a primer plano o salir de la pantalla bloqueada, la primera búsqueda funciona (puede tardar hasta un minuto si el servidor estaba dormido) y que Admin actualiza la "Última actividad autenticada".
+- [ ] **Vinculación con pérdida de Internet:** aprobar un equipo `PENDING` dentro de los 10 minutos con el wifi cortado y restablecido, y otro después de los 10 minutos con "Consultar aprobación".
+- [ ] **Actualización de la PWA:** seguir el runbook de [DEVICE_IDLE_PRESENCE.md](../decisions/DEVICE_IDLE_PRESENCE.md) §8 y confirmar la versión en el equipo y en Admin.
 
 ## Salida del kiosco
 

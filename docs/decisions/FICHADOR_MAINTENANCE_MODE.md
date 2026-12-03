@@ -78,7 +78,7 @@ Rutas del dispositivo, bajo `/api/clock`. Todas exigen `Authorization: ClockDevi
 | GET | `/maintenance/session` | IP → `requireClockDevice()` → 30/5 min por dispositivo; header `X-Clock-Maintenance-Session` | `200 { expiresAt, expiresInSeconds, device, serverTime }`. Sesión inválida o vencida → `401 CLOCK_MAINTENANCE_SESSION_INVALID` |
 | DELETE | `/maintenance/session` | Igual que GET | `204` siempre (idempotente). Borra la sesión sólo si el token coincide |
 
-`device` es la vista de diagnóstico del propio equipo: `name`, `status`, `establishment { name, zone { name } }`, `activatedAt`, `lastSeenAt`, `lastAppVersion` y `connectivity`. No incluye id, IP, user-agent ni hashes.
+`device` es la vista de diagnóstico del propio equipo: `name`, `status`, `establishment { name, zone { name } }`, `activatedAt`, `lastSeenAt` y `lastAppVersion`. No incluye id, IP, user-agent ni hashes. Desde 2026-12 no trae `connectivity` y estas rutas registran presencia como cualquier operación autenticada (`docs/decisions/DEVICE_IDLE_PRESENCE.md`).
 
 Ruta RRHH (`Bearer` + Nivel 1):
 
@@ -125,7 +125,7 @@ Así el dispositivo no puede llenar la auditoría con reintentos. Es el mismo cr
   - "Volver al fichador": sale y cierra la sesión en el servidor (best-effort; si no hay red, vence sola);
   - "Recargar aplicación";
   - "Reconfigurar dispositivo", con confirmación fuerte (§8).
-- **Revocación en caliente:** el heartbeat (cada 60 s) o el refresco del diagnóstico (cada 30 s) recibe `403 CLOCK_DEVICE_REVOKED`. `clockDeviceSession` cierra la sesión y el Gate muestra "Dispositivo deshabilitado". El modo mantenimiento se desmonta y el token en memoria se descarta. El backend ya había limpiado la sesión al revocar.
+- **Revocación en caliente:** el refresco del diagnóstico (cada 30 s) o cualquier otra solicitud del equipo recibe `403 CLOCK_DEVICE_REVOKED` (desde 2026-12 no hay heartbeat; fuera del modo mantenimiento, la revocación se aplica en la próxima solicitud del kiosco). `clockDeviceSession` cierra la sesión y el Gate muestra "Dispositivo deshabilitado". El modo mantenimiento se desmonta y el token en memoria se descarta. El backend ya había limpiado la sesión al revocar.
 - **Actualizaciones de la app:** mientras el acceso o el modo mantenimiento están abiertos, el kiosco cuenta como ocupado (`kioskActivity.hold`). Una versión nueva no recarga en medio de la revisión.
 
 ## 8. "Reconfigurar dispositivo"

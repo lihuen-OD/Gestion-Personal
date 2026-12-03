@@ -108,7 +108,7 @@ describe("openSession — el fichador canjea el código", () => {
     expect(session.hash).not.toContain(result.token);
     expect(session.expiresAt.getTime() - now.getTime()).toBe(MAINTENANCE_SESSION_TTL_MS);
     expect(result.expiresInSeconds).toBe(MAINTENANCE_SESSION_TTL_MS / 1000);
-    expect(result.device).toEqual({ ...diagnostics, connectivity: "ONLINE" });
+    expect(result.device).toEqual(diagnostics);
     expect(result.device).not.toHaveProperty("id");
   });
 
@@ -172,7 +172,7 @@ describe("getSession / endSession — sesión de mantenimiento", () => {
     expect(repository.findMaintenanceSession).toHaveBeenCalledWith(DEVICE_A.id, hashClockDeviceSecret(TOKEN), expect.any(Date));
     expect(result.expiresInSeconds).toBeGreaterThan(235);
     expect(result.expiresInSeconds).toBeLessThanOrEqual(240);
-    expect(result.device).toEqual({ ...diagnostics, connectivity: "ONLINE" });
+    expect(result.device).toEqual(diagnostics);
     expect(result).not.toHaveProperty("device.maintenanceSessionExpiresAt");
   });
 
