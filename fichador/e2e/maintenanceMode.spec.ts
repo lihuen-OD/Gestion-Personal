@@ -28,7 +28,6 @@ async function mockApi(page: Page) {
     const headers = request.headers();
     calls.push({ call, authorization: headers.authorization, maintenance: headers["x-clock-maintenance-session"], body: request.postData() });
     if (path === "/clock/device/status") return route.fulfill({ json: { data: { id: DEVICE_ID, name: "TEST E2E", status: "ACTIVE" } } });
-    if (path === "/clock/heartbeat") return route.fulfill({ json: { data: { device: { id: DEVICE_ID, name: "TEST E2E", status: "ACTIVE", establishment: null }, serverTime: new Date().toISOString() } } });
     if (call === "POST /clock/maintenance/session") {
       return JSON.parse(request.postData() || "{}").code === "482731"
         ? route.fulfill({ status: 201, json: { data: { token: TOKEN, expiresAt: "x", expiresInSeconds: 600, device: DIAGNOSTICS } } })

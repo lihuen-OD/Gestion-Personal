@@ -7,7 +7,6 @@ import { clockDeviceSession, isClockDeviceAuthFailure, type ClockDeviceAuthFailu
 import { ClockMaintenanceMode } from "../maintenance/ClockMaintenanceMode";
 import { clockDeviceStorage, type StoredClockDeviceIdentity } from "./clockDeviceStorage";
 import { DeviceInstallHint, DeviceSetupChecklist } from "./DeviceSetupGuide";
-import { useClockDeviceHeartbeat } from "./useClockDeviceHeartbeat";
 import { useClockWakeLock } from "./useClockWakeLock";
 import { formatTime } from "../../utils/date";
 
@@ -164,12 +163,13 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
     };
   }, [identity, device?.status, applyDevice]);
 
-  // F9: con la sesión operativa abierta (ACTIVE) el equipo avisa que sigue
-  // conectado. F10: mientras tanto también mantiene la pantalla encendida.
-  // PENDING, REVOKED o credencial perdida: ni heartbeat ni bloqueo de pantalla
-  // (al revocarse se liberan los dos).
+  // F10: con la sesión operativa abierta (ACTIVE) la pantalla queda encendida;
+  // PENDING, REVOKED o credencial perdida la liberan. Ocioso, el equipo no
+  // manda nada al backend: la presencia sale de la actividad real (búsqueda,
+  // jornada, fichada, mantenimiento), cada una autenticada en el servidor
+  // (docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md). Una revocación se aplica en la
+  // primera de esas solicitudes.
   const operational = device?.status === "ACTIVE" && !credentialLost;
-  useClockDeviceHeartbeat(operational);
   useClockWakeLock(operational);
 
   const configure = async () => {

@@ -54,9 +54,12 @@ const retiredCredentialMarkers = ["x-clock-device-token", "VITE_CLOCK_DEVICE_TOK
 // llamarlo (ni como fallback).
 const legacyNamespaceMarkers = ["/time-entries/clock", "time-entries"];
 // Prueba de vida: si el build no contiene el fichador, sus rutas de
-// /api/clock y su autenticación por dispositivo, el chequeo no vale. F9:
-// también el heartbeat.
-const requiredMarkers = ["/clock/photo-punch", "/clock/attempts/", "/clock/employees", "/clock/status", "/clock/heartbeat", "ClockDevice "];
+// /api/clock y su autenticación por dispositivo, el chequeo no vale.
+const requiredMarkers = ["/clock/photo-punch", "/clock/attempts/", "/clock/employees", "/clock/status", "ClockDevice "];
+// docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md (Commit 2): el equipo ACTIVE ocioso
+// no manda heartbeat. El endpoint sigue en el backend (compatibilidad y
+// rollback), pero el cliente no lo vuelve a llamar.
+const retiredHeartbeatMarkers = ["/clock/heartbeat"];
 
 const assets = walk(join(root, "dist")).filter((path) => /\.(js|css|html)$/.test(path));
 const bundle = assets.map((path) => ({ path, text: readFileSync(path, "utf8") }));
@@ -74,6 +77,11 @@ for (const marker of retiredCredentialMarkers) {
 for (const marker of legacyNamespaceMarkers) {
   for (const { path, text } of bundle) {
     if (text.includes(marker)) failures.push(`${relative(root, path)} usa el namespace legacy del fichador: ${marker}`);
+  }
+}
+for (const marker of retiredHeartbeatMarkers) {
+  for (const { path, text } of bundle) {
+    if (text.includes(marker)) failures.push(`${relative(root, path)} vuelve a llamar al heartbeat retirado: ${marker}`);
   }
 }
 // F8: el detector falso de los E2E (e2e/support/fakeTasksVision.ts) nunca

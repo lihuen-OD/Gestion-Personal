@@ -6,6 +6,7 @@ import { clockDeviceApiService } from "../../services/api/clockDeviceApiService"
 import { clockDeviceSession } from "../../services/api/clockDeviceSession";
 import { kioskActivity } from "../../pwa/kioskActivity";
 import { TimeClockPage } from "../../pages/TimeClockPage";
+import { timeClockApiService } from "../../services/api/timeClockApiService";
 import { MAINTENANCE_LONG_PRESS_MS } from "./maintenanceTrigger";
 import { MAINTENANCE_EXPIRED_NOTICE_MS, MAINTENANCE_EXPIRED_TITLE } from "./ClockMaintenanceMode";
 import { MAINTENANCE_EXPIRY_WARNING, MAINTENANCE_REFRESH_MS } from "./MaintenancePanel";
@@ -66,7 +67,6 @@ beforeEach(() => {
   vi.mocked(clockDeviceStorage.clear).mockResolvedValue(undefined);
   vi.mocked(clockDeviceApiService.status).mockResolvedValue({ id: IDENTITY.id, name: "Pañol 01", status: "ACTIVE" });
   routes = {
-    "POST /clock/heartbeat": () => jsonResponse(200, { data: { device: { id: IDENTITY.id, name: "Pañol 01", status: "ACTIVE", establishment: null }, serverTime: new Date().toISOString() } }),
     "POST /clock/maintenance/session": () => {
       serverDeadline = Date.now() + 600_000;
       return jsonResponse(201, { data: { token: TOKEN, expiresAt: "x", expiresInSeconds: 600, device: DEVICE } });
@@ -185,8 +185,10 @@ describe("F6-05 — vencimiento del modo mantenimiento", () => {
     await enterMaintenance();
     await advance(600_000);
     expect(notice()).toBeInTheDocument();
-    routes["POST /clock/heartbeat"] = () => jsonResponse(403, { error: { code: "CLOCK_DEVICE_REVOKED", message: "Este dispositivo fue deshabilitado por RRHH." } });
-    await advance(60_000);
+    // Sin heartbeat (DEVICE_IDLE_PRESENCE_PLAN): la revocación llega con la
+    // siguiente solicitud autenticada, que acá responde mientras se lee el aviso.
+    routes["GET /clock/employees"] = () => jsonResponse(403, { error: { code: "CLOCK_DEVICE_REVOKED", message: "Este dispositivo fue deshabilitado por RRHH." } });
+    await act(async () => { await timeClockApiService.searchEmployees("ana").catch(() => undefined); });
     expect(screen.getByRole("heading", { name: "Dispositivo deshabilitado" })).toBeInTheDocument();
     expect(notice()).not.toBeInTheDocument();
   });

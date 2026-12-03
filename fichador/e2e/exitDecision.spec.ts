@@ -34,7 +34,6 @@ async function openKiosk(page: Page, onPunch: (route: Route, body: Body, count: 
     const request = route.request();
     const path = new URL(request.url()).pathname.replace(/^\/api/, "");
     if (path === "/clock/device/status") return json(route, 200, { data: { id: "00000000-0000-4000-8000-000000000001", name: "TEST R4.4", status: "ACTIVE" } });
-    if (path === "/clock/heartbeat") return json(route, 200, { data: { device: { id: "00000000-0000-4000-8000-000000000001", name: "TEST R4.4", status: "ACTIVE", establishment: null }, serverTime: new Date().toISOString() } });
     if (path === "/clock/employees") return json(route, 200, { data: [employee] });
     if (path === "/clock/status") return json(route, 200, { data: { employee, openShift: { id: OPEN.id, startAt: new Date(Date.now() - 12 * 3600_000).toISOString() } } });
     if (path === "/clock/photo-punch") {
