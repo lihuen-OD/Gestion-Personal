@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { AUTO_RETRY_MESSAGE, ClockDeviceGate, POLL_INTERRUPTED_MESSAGE, VERIFY_RETRY_DELAYS_MS } from "./ClockDeviceGate";
+import { AUTO_RETRY_MESSAGE, ClockDeviceGate, MANUAL_RETRY_MESSAGE, POLL_INTERRUPTED_MESSAGE, VERIFY_RETRY_DELAYS_MS } from "./ClockDeviceGate";
 import { clockDeviceStorage } from "./clockDeviceStorage";
 import { ApiError, NetworkError } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
@@ -94,7 +94,7 @@ describe("F6-06 — recuperación automática de la verificación", () => {
     expect(statusCalls()).toBe(calls);
   });
 
-  it("403/5xx siguen siendo transitorios: espera creciente, nunca alta frecuencia", async () => {
+  it("403/5xx siguen siendo transitorios: espera creciente, una sola secuencia y después sólo manual", async () => {
     vi.mocked(clockDeviceApiService.status).mockRejectedValue(new ApiError("x", "INTERNAL_ERROR", 503));
     await renderGate();
     const start = statusCalls();
@@ -105,8 +105,21 @@ describe("F6-06 — recuperación automática de la verificación", () => {
     await advance(20_000);
     expect(statusCalls()).toBe(start + 3);
     // Avance en pasos: cada reintento se reprograma después de que React renderiza la falla anterior.
-    for (let elapsed = 0; elapsed < 30_000 + 60_000 * 3; elapsed += 5_000) await advance(5_000);
-    expect(statusCalls()).toBe(start + 7); // a los 5, 15, 35, 65 s y luego cada 60 s (125, 185, 245)
+    for (let elapsed = 0; elapsed < 30_000 + 60_000; elapsed += 5_000) await advance(5_000);
+    expect(statusCalls()).toBe(start + 5); // a los 5, 15, 35, 65 y 125 s; nada más
+    expect(screen.getByRole("status")).toHaveTextContent(MANUAL_RETRY_MESSAGE);
+    expect(screen.getByRole("status")).not.toHaveTextContent(AUTO_RETRY_MESSAGE);
+    // Agotada la secuencia: ni el tiempo ni la red vuelven a consultar solos.
+    for (let elapsed = 0; elapsed < 60 * 60_000; elapsed += 60_000) await advance(60_000);
+    goOnline();
+    await advance(0);
+    expect(statusCalls()).toBe(start + 5);
+    // "Reintentar" sigue siendo la misma consulta real.
+    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    await advance(0);
+    expect(statusCalls()).toBe(start + 6);
+    expect(fichador()).toBeInTheDocument();
   });
 
   it("429: respeta la espera del backend aunque vuelva la red", async () => {
