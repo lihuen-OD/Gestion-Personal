@@ -2264,21 +2264,23 @@ Capa compartida de archivos (documentos, evidencia fotográfica del fichador). T
 ### Dispositivos de fichada (`clock-devices`, F5)
 
 DTO seguro de dispositivo: `id`, `name`, `status`, `establishmentId`, `establishment` (con `zone`),
-timestamps de activación/revocación/última conexión/creación, última IP,
-user-agent y versión. Nunca incluye `tokenHash`, `pairingCodeHash` ni secreto.
-Desde F9 las rutas RRHH agregan `connectivity`: `ONLINE`, `OFFLINE`,
-`NEVER_SEEN`, o `null` para `PENDING`/`REVOKED`. Se deriva al leer de
-`lastSeenAt`, con una ventana de 150 s (`clockDeviceConnectivity.ts`), y no se
-persiste.
+timestamps de activación/revocación/última actividad autenticada
+(`lastSeenAt`)/creación, última IP, user-agent y versión. Nunca incluye
+`tokenHash`, `pairingCodeHash` ni secreto. **Cambio de contrato
+(`DEVICE_IDLE_PRESENCE`, 2026-12):** se retiró el campo `connectivity`
+(`ONLINE`/`OFFLINE`/`NEVER_SEEN`) que F9 agregaba en las rutas RRHH y en el
+diagnóstico de mantenimiento. El backend ya no deriva conexión: `lastSeenAt` es
+la última operación autenticada, no una conexión actual (ver
+`docs/decisions/DEVICE_IDLE_PRESENCE.md`).
 
 Rutas públicas, con rate limit independiente:
 
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
 | POST | `/api/clock/device/register` | IP/rate limit | Crea `PENDING`; devuelve una vez `{ device, secret }`, con código claro y vencimiento dentro de `device` |
-| GET | `/api/clock/device/status` | `Authorization: ClockDevice <id>.<secret>`, cualquier estado | Estado seguro y actualización de metadata de última conexión; un `REVOKED` recibe `200` con su estado para poder mostrarlo |
+| GET | `/api/clock/device/status` | `Authorization: ClockDevice <id>.<secret>`, cualquier estado | Estado seguro y actualización de la metadata de última actividad; un `REVOKED` recibe `200` con su estado para poder mostrarlo. La PWA lo llama al abrir y, en `PENDING`, cada 7,5 s sólo durante la ventana de vinculación de 10 minutos |
 | POST | `/api/clock/device/pairing-code/refresh` | idem | Sólo `PENDING`; invalida el código anterior y devuelve código/vencimiento nuevos |
-| POST | `/api/clock/heartbeat` | `Authorization: ClockDevice …`, sólo `ACTIVE` | F9. Sin body. Actualiza `lastSeenAt`, `lastIp` y `lastUserAgent` de la request, y `lastAppVersion` del header `X-Clock-App-Version`; el body nunca se lee. Responde `{ device: { id, name, status, establishment }, serverTime }`. No audita. Si el equipo fue revocado entre la autenticación y la escritura → `403 CLOCK_DEVICE_REVOKED`. No existe en el alias legacy |
+| POST | `/api/clock/heartbeat` | `Authorization: ClockDevice …`, sólo `ACTIVE` | F9. Sin body. Actualiza `lastSeenAt`, `lastIp` y `lastUserAgent` de la request, y `lastAppVersion` del header `X-Clock-App-Version`; el body nunca se lee. Responde `{ device: { id, name, status, establishment }, serverTime }`. No audita. Si el equipo fue revocado entre la autenticación y la escritura → `403 CLOCK_DEVICE_REVOKED`. No existe en el alias legacy. **Compatibilidad:** la PWA ya no lo llama (`DEVICE_IDLE_PRESENCE`); se conserva para kioscos con versiones anteriores y su retiro está bloqueado hasta verificar toda la flota (ADR §10) |
 | POST | `/api/clock/maintenance/session` | `Authorization: ClockDevice …`, sólo `ACTIVE` | Modo mantenimiento. Body `.strict()` `{ code }` (6 dígitos). Canjea el código de RRHH de **este** dispositivo, que es de un solo uso, y responde `201 { token, expiresAt, expiresInSeconds, device }` (`Cache-Control: no-store`). Código inexistente, vencido, anulado, usado o de otro equipo → siempre `401 CLOCK_MAINTENANCE_CODE_INVALID` |
 | GET | `/api/clock/maintenance/session` | idem + `X-Clock-Maintenance-Session: <token>` | Diagnóstico del equipo y segundos restantes: `{ expiresAt, expiresInSeconds, device, serverTime }`. Sesión inválida o vencida → `401 CLOCK_MAINTENANCE_SESSION_INVALID` |
 | DELETE | `/api/clock/maintenance/session` | idem | Cierra la sesión de ese token. Siempre `204` (idempotente) |
@@ -2312,8 +2314,8 @@ Rutas RRHH (`Bearer` JWT + Nivel 1):
 
 - El `device` de las rutas de sesión es el diagnóstico del propio equipo:
   `name`, `status`, `establishment { name, zone { name } }`, `activatedAt`,
-  `lastSeenAt`, `lastAppVersion` y `connectivity`. Sin id, IP, user-agent ni
-  hashes.
+  `lastSeenAt` y `lastAppVersion`. Sin id, IP, user-agent ni hashes. Estas
+  rutas también registran presencia (`recordPresence`).
 - La auditoría usa la entidad `ClockDeviceMaintenance`:
   - `CREATE`: código generado (usuario RRHH);
   - `LOGIN`: ingreso desde el fichador (`userId = NULL`, `after.actorClockDeviceId`);
@@ -2336,14 +2338,18 @@ en F11) (sólo `ACTIVE`; ver "Fichador (`clock`, F7)"). Desde F7 el
 router de enrolamiento se monta dentro de `clockRouter` (módulo `clock`), con
 las mismas rutas y límites.
 
-**Presencia (F9):** `lastSeenAt` es el último contacto válido:
+**Presencia (F9, redefinida en `DEVICE_IDLE_PRESENCE`):** `lastSeenAt` es la
+última actividad autenticada del dispositivo:
 
-- el heartbeat de la PWA, cada 60 s;
-- `status`;
-- las rutas operativas, con throttle de 1 minuto.
+- `status`, en cada llamada;
+- las rutas operativas y las de modo mantenimiento, con throttle de 1 minuto;
+- el heartbeat, sólo si lo envía un kiosco con una versión anterior.
 
-La conectividad del panel se deriva de ese dato. La ubicación del dispositivo
-es física y no restringe a quién se puede fichar.
+Un kiosco `ACTIVE` ocioso no envía nada, así que `lastSeenAt` no indica si el
+equipo está conectado ahora y ninguna respuesta lo afirma. El panel lo muestra
+como "Última actividad autenticada", separado de la autorización, y carga sin
+polling. La ubicación del dispositivo es física y no restringe a quién se puede
+fichar.
 
 **Limpieza automática (F9).** El tick de mantenimiento (con
 `AUTOMATIC_JOBS_ENABLED`) borra hasta 50 `PENDING` por pasada que cumplan
