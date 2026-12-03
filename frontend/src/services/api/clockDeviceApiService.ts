@@ -2,22 +2,20 @@ import { apiRequest } from "./apiClient";
 import { invalidateCacheFamily } from "../cache";
 
 export type ClockDeviceStatus = "PENDING" | "ACTIVE" | "REVOKED";
-/**
- * F9: la deriva el backend del último contacto válido (heartbeat u operación)
- * al leer; null para PENDING y REVOKED. El frontend sólo la traduce: el umbral
- * vive en un único lugar (backend, clockDeviceConnectivity.ts).
- */
-export type ClockDeviceConnectivity = "ONLINE" | "OFFLINE" | "NEVER_SEEN";
 
 export type ClockDevice = {
   id: string;
   name: string | null;
   status: ClockDeviceStatus;
-  connectivity: ClockDeviceConnectivity | null;
   establishmentId: string | null;
   establishment: { id: string; name: string; zone: { id: string; name: string; province?: { id: string; name: string } | null } | null } | null;
   activatedAt: string | null;
   revokedAt: string | null;
+  /**
+   * Última operación autenticada del equipo (búsqueda, jornada, fichada,
+   * mantenimiento). No es una conexión actual: un equipo ocioso no manda nada
+   * (docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md).
+   */
   lastSeenAt: string | null;
   lastIp: string | null;
   lastUserAgent: string | null;

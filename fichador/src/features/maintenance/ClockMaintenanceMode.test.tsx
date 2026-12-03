@@ -19,7 +19,7 @@ vi.mock("../../services/api/clockDeviceApiService", () => ({ clockDeviceApiServi
 
 const IDENTITY = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", secret: "s".repeat(43) };
 const TOKEN = "t".repeat(43);
-const DEVICE = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", connectivity: "ONLINE", establishment: null };
+const DEVICE = { name: "Pañol 01", status: "ACTIVE", activatedAt: null, lastSeenAt: null, lastAppVersion: "1.4.0", establishment: null };
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

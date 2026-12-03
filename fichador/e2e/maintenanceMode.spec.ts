@@ -13,7 +13,6 @@ const DIAGNOSTICS = {
   activatedAt: "2026-10-20T12:00:00.000Z",
   lastSeenAt: new Date().toISOString(),
   lastAppVersion: "0.1.0",
-  connectivity: "ONLINE",
   establishment: { name: "Planta Norte", zone: { name: "Zona Centro" } },
 };
 

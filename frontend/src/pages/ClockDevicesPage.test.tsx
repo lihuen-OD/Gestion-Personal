@@ -11,12 +11,12 @@ vi.mock("../services/appDialog", () => ({ confirmAction: vi.fn().mockResolvedVal
 import { ApiError } from "../services/api/apiClient";
 import { clockDeviceApiService, type ClockDevice } from "../services/api/clockDeviceApiService";
 import { orgStructureApiService } from "../services/api/orgStructureApiService";
-import { CLOCK_DEVICES_REFRESH_ERROR, CLOCK_DEVICES_REFRESH_MS, ClockDevicesPage } from "./ClockDevicesPage";
+import { CLOCK_DEVICES_ACTIVITY_NOTE, CLOCK_DEVICES_REFRESH_ERROR, ClockDevicesPage } from "./ClockDevicesPage";
 
-const pending: ClockDevice = { id: "device-1", name: null, status: "PENDING", connectivity: null, establishmentId: null, establishment: null, activatedAt: null, revokedAt: null, lastSeenAt: "2026-10-06T12:00:00Z", lastIp: null, lastUserAgent: null, lastAppVersion: "0.1.0", createdAt: "2026-10-06T11:00:00Z", updatedAt: "2026-10-06T11:00:00Z" };
+const pending: ClockDevice = { id: "device-1", name: null, status: "PENDING", establishmentId: null, establishment: null, activatedAt: null, revokedAt: null, lastSeenAt: "2026-10-06T12:00:00Z", lastIp: null, lastUserAgent: null, lastAppVersion: "0.1.0", createdAt: "2026-10-06T11:00:00Z", updatedAt: "2026-10-06T11:00:00Z" };
 const zone = { id: "zone-1", name: "Norte" };
 const active = (overrides: Partial<ClockDevice> = {}): ClockDevice => ({
-  ...pending, id: "device-2", name: "Pañol principal", status: "ACTIVE", connectivity: "ONLINE", activatedAt: "2026-10-07T13:00:00Z",
+  ...pending, id: "device-2", name: "Pañol principal", status: "ACTIVE", activatedAt: "2026-10-07T13:00:00Z",
   establishmentId: "est-1", establishment: { id: "est-1", name: "Recepción", zone }, lastSeenAt: "2026-10-14T14:58:00Z", lastIp: "10.0.0.5", lastUserAgent: "Mozilla/5.0 (iPad)", lastAppVersion: "1.4.0",
   ...overrides,
 });
@@ -61,31 +61,33 @@ describe("ClockDevicesPage", () => {
     expect(screen.queryByText("device-1")).not.toBeInTheDocument();
   });
 
-  // F9 (docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md §28)
-  it("F9: distingue estado administrativo y conectividad; REVOKED nunca aparece 'en línea'", async () => {
+  // docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md (Etapa 2): autorización y última
+  // actividad autenticada son conceptos separados; nunca se afirma "en línea".
+  it("separa autorización de la última actividad autenticada y nunca afirma conexión", async () => {
     vi.mocked(clockDeviceApiService.list).mockResolvedValue(listOf([
       active(),
-      active({ id: "d3", name: "Portería", connectivity: "OFFLINE", lastSeenAt: "2026-10-14T09:05:00Z" }),
-      active({ id: "d4", name: "Taller", connectivity: "NEVER_SEEN", lastSeenAt: null, establishmentId: null, establishment: null }),
-      active({ id: "d5", name: "Oficina vieja", status: "REVOKED", connectivity: null, revokedAt: "2026-10-10T15:00:00Z", lastSeenAt: "2026-10-14T14:59:00Z" }),
+      active({ id: "d3", name: "Portería", lastSeenAt: "2026-10-14T09:05:00Z" }),
+      active({ id: "d4", name: "Taller", lastSeenAt: null, establishmentId: null, establishment: null }),
+      active({ id: "d5", name: "Oficina vieja", status: "REVOKED", revokedAt: "2026-10-10T15:00:00Z", lastSeenAt: "2026-10-14T14:59:00Z" }),
       pending,
     ]));
     render(<ClockDevicesPage />);
     await screen.findByText("Pañol principal");
 
-    expect(within(rowOf("Pañol principal")).getByText("En línea")).toBeInTheDocument();
-    expect(within(rowOf("Pañol principal")).getByText("Activo")).toBeInTheDocument();
+    const headers = screen.getAllByRole("columnheader").map((cell) => cell.textContent);
+    expect(headers).toEqual(["Dispositivo", "Autorización", "Establecimiento", "Última actividad autenticada", "Versión", "Acciones"]);
+    expect(screen.getByText(CLOCK_DEVICES_ACTIVITY_NOTE)).toBeInTheDocument();
+    expect(within(rowOf("Pañol principal")).getByText("Autorizado")).toBeInTheDocument();
     expect(within(rowOf("Pañol principal")).getByText("Norte · Recepción")).toBeInTheDocument();
     expect(within(rowOf("Pañol principal")).getByText("14/10/2026 · 11:58")).toBeInTheDocument();
     expect(within(rowOf("Pañol principal")).getByText("Aprobado el 07/10/2026")).toBeInTheDocument();
-    expect(within(rowOf("Portería")).getByText("Sin conexión")).toBeInTheDocument();
-    expect(within(rowOf("Taller")).getByText("Sin conexión registrada")).toBeInTheDocument();
-    expect(within(rowOf("Taller")).getByText("Sin registro")).toBeInTheDocument();
+    expect(within(rowOf("Portería")).getByText("14/10/2026 · 06:05")).toBeInTheDocument();
+    expect(within(rowOf("Taller")).getByText("Sin actividad registrada")).toBeInTheDocument();
     expect(within(rowOf("Taller")).getByText("Sin establecimiento")).toBeInTheDocument();
     expect(within(rowOf("Oficina vieja")).getByText("Revocado")).toBeInTheDocument();
-    expect(within(rowOf("Oficina vieja")).queryByText(/En línea|Sin conexión/)).not.toBeInTheDocument();
     expect(within(rowOf("Oficina vieja")).queryByRole("button", { name: /Editar/ })).not.toBeInTheDocument();
-    expect(screen.getAllByText("En línea")).toHaveLength(1);
+    // Ni el más reciente se muestra como conectado.
+    expect(document.body.textContent).not.toMatch(/En línea|Sin conexión|Conexión/);
     // Nada técnico en pantalla: ni enums, ni ISO, ni IP, ni user-agent.
     expect(document.body.textContent).not.toMatch(/ONLINE|OFFLINE|NEVER_SEEN|2026-10-14T|10\.0\.0\.5|Mozilla/);
   });
@@ -134,15 +136,21 @@ describe("ClockDevicesPage", () => {
   });
 });
 
-describe("ClockDevicesPage — refresco silencioso de la conectividad (F9)", () => {
+describe("ClockDevicesPage — consultas sin polling (DEVICE_IDLE_PRESENCE_PLAN)", () => {
   const flush = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
   let hidden = false;
+  const setHidden = async (next: boolean) => {
+    hidden = next;
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
     hidden = false;
     vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    vi.mocked(clockDeviceApiService.list).mockResolvedValue(listOf([active()]));
   });
 
   afterEach(() => {
@@ -150,42 +158,64 @@ describe("ClockDevicesPage — refresco silencioso de la conectividad (F9)", () 
     vi.restoreAllMocks();
   });
 
-  it("refresca cada 30 s sin skeleton; si falla conserva la lista y avisa; el siguiente refresco limpia el aviso", async () => {
+  it("consulta al abrir y nunca más sola: 30 minutos con la pantalla abierta no generan consultas", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(1);
+    await flush(30 * 60_000);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("una consulta por cada vez que la pestaña vuelve a estar visible; ninguna al ocultarse", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await setHidden(true);
+    await flush(10 * 60_000);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(1);
+    await setHidden(false);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(2);
+    await flush(10 * 60_000);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("'Actualizar' consulta sin skeleton; si falla conserva la lista y avisa; la siguiente consulta limpia el aviso", async () => {
     vi.mocked(clockDeviceApiService.list)
       .mockResolvedValueOnce(listOf([active()]))
       .mockRejectedValueOnce(new Error("network"))
-      .mockResolvedValueOnce(listOf([active({ connectivity: "OFFLINE" })]));
+      .mockResolvedValueOnce(listOf([active({ lastSeenAt: "2026-10-14T15:30:00Z" })]));
     render(<ClockDevicesPage />);
     await flush(250);
-    expect(screen.getByText("En línea")).toBeInTheDocument();
+    expect(screen.getByText("14/10/2026 · 11:58")).toBeInTheDocument();
 
-    await flush(CLOCK_DEVICES_REFRESH_MS);
+    fireEvent.click(screen.getByRole("button", { name: "Actualizar" }));
+    await flush();
     expect(clockDeviceApiService.list).toHaveBeenCalledTimes(2);
     expect(screen.getByText(CLOCK_DEVICES_REFRESH_ERROR)).toBeInTheDocument();
-    expect(screen.getByText("Pañol principal")).toBeInTheDocument();
-    expect(screen.getByText("En línea")).toBeInTheDocument(); // no la convierte a "sin conexión" por un fallo propio
+    expect(screen.getByText("14/10/2026 · 11:58")).toBeInTheDocument();
 
-    await flush(CLOCK_DEVICES_REFRESH_MS);
+    fireEvent.click(screen.getByRole("button", { name: "Actualizar" }));
+    await flush();
     expect(screen.queryByText(CLOCK_DEVICES_REFRESH_ERROR)).not.toBeInTheDocument();
-    expect(screen.getByText("Sin conexión")).toBeInTheDocument();
+    expect(screen.getByText("14/10/2026 · 12:30")).toBeInTheDocument();
   });
 
-  it("no refresca con la pestaña oculta y no cierra ni resetea un modal abierto", async () => {
-    vi.mocked(clockDeviceApiService.list).mockResolvedValue(listOf([active()]));
+  it("vuelve a consultar después de revocar, y la consulta por visibilidad no cierra ni resetea un modal abierto", async () => {
+    vi.mocked(clockDeviceApiService.revoke).mockResolvedValue(active({ status: "REVOKED" }));
     vi.mocked(orgStructureApiService.getCatalog).mockResolvedValue({ sectors: [], companies: [], businessUnits: [], establishments: [], areas: [], zones: [], costCenters: [] });
     render(<ClockDevicesPage />);
     await flush(250);
 
-    hidden = true;
-    await flush(3 * CLOCK_DEVICES_REFRESH_MS);
-    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Revocar Pañol principal" }));
+    await flush();
+    expect(clockDeviceApiService.revoke).toHaveBeenCalledWith("device-2");
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(2);
 
-    hidden = false;
     fireEvent.click(screen.getByRole("button", { name: "Editar Pañol principal" }));
     await flush();
     fireEvent.change(screen.getByLabelText("Nombre del dispositivo *"), { target: { value: "Nombre a medio escribir" } });
-    await flush(CLOCK_DEVICES_REFRESH_MS);
-    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(2);
+    await setHidden(true);
+    await setHidden(false);
+    expect(clockDeviceApiService.list).toHaveBeenCalledTimes(3);
     expect(editModal()).not.toBeNull();
     expect(screen.getByLabelText("Nombre del dispositivo *")).toHaveValue("Nombre a medio escribir");
   });
@@ -199,7 +229,7 @@ describe("ClockDevicesPage — acceso de mantenimiento", () => {
     vi.clearAllMocks();
     vi.mocked(clockDeviceApiService.list).mockResolvedValue(listOf([
       active(),
-      active({ id: "d5", name: "Oficina vieja", status: "REVOKED", connectivity: null, revokedAt: "2026-10-10T15:00:00Z" }),
+      active({ id: "d5", name: "Oficina vieja", status: "REVOKED", revokedAt: "2026-10-10T15:00:00Z" }),
       pending,
     ]));
   });

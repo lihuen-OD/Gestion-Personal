@@ -3,7 +3,6 @@ import { AppError } from "../../shared/errors/AppError";
 import { generateClockDeviceSecret, generatePairingCode, hashClockDeviceSecret, pairingCodeHash } from "../../shared/security/clockDeviceCredentials";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
-import { withConnectivity } from "./clockDeviceConnectivity";
 import { clockDevicesRepository } from "./clockDevices.repository";
 import type { ActivateClockDeviceInput, ListClockDevicesQuery, RegisterClockDeviceInput, ResolvePairingInput, UpdateClockDeviceInput } from "./clockDevices.schemas";
 
@@ -80,7 +79,8 @@ export const clockDevicesService = {
    * F9: señal operativa explícita del fichador. Actualiza la presencia con la
    * IP y el user-agent de la request y la versión del header (nunca del body)
    * y devuelve la hora del servidor. No audita: es presencia técnica, no un
-   * evento de negocio.
+   * evento de negocio. Se conserva para kioscos con versiones anteriores y
+   * para rollback: la PWA actual ya no lo llama (DEVICE_IDLE_PRESENCE_PLAN).
    */
   async heartbeat(deviceId: string, metadata: DeviceMetadata) {
     const device = await clockDevicesRepository.recordHeartbeat(deviceId, metadata);
@@ -100,27 +100,28 @@ export const clockDevicesService = {
 
   async list(query: ListClockDevicesQuery) {
     const [items, total] = await clockDevicesRepository.list(query);
-    const now = new Date();
-    return { items: items.map((item) => withConnectivity(item, now)), meta: { total, page: query.page, pageSize: query.take, hasMore: query.page * query.take < total } };
+    // `lastSeenAt` es la última operación autenticada, no una conexión actual:
+    // un equipo ACTIVE ocioso no manda nada (docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md).
+    return { items, meta: { total, page: query.page, pageSize: query.take, hasMore: query.page * query.take < total } };
   },
 
   async getById(id: string) {
     const device = await clockDevicesRepository.findSafeById(id);
     if (!device) throw new AppError("Device not found", 404, "CLOCK_DEVICE_NOT_FOUND");
-    return withConnectivity(device);
+    return device;
   },
 
   async resolvePairing(input: ResolvePairingInput) {
     const device = await clockDevicesRepository.findPendingByPairingHash(pairingCodeHash(input.pairingCode));
     if (!device) throw new AppError("Pairing code is invalid or expired", 404, "CLOCK_DEVICE_PAIRING_NOT_FOUND");
-    return withConnectivity(device);
+    return device;
   },
 
   async activate(id: string, input: ActivateClockDeviceInput, userId: string, audit?: AuditContext) {
     const device = await clockDevicesRepository.activate(id, pairingCodeHash(input.pairingCode), input, userId);
     if (!device) throw new AppError("Device is not pending or pairing code expired", 409, "CLOCK_DEVICE_ACTIVATION_CONFLICT");
     await auditService.register({ ...audit, action: "ACTIVATE", entity: "ClockDevice", entityId: device.id, description: `Se aprobó el dispositivo de fichada ${device.name}.`, after: device as unknown as Prisma.InputJsonValue });
-    return withConnectivity(device);
+    return device;
   },
 
   /**
@@ -139,7 +140,7 @@ export const clockDevicesService = {
     const changes: { name?: string; establishmentId?: string | null } = {};
     if (input.name !== undefined && input.name !== before.name) changes.name = input.name;
     if (input.establishmentId !== undefined && input.establishmentId !== before.establishmentId) changes.establishmentId = input.establishmentId;
-    if (!Object.keys(changes).length) return withConnectivity(before);
+    if (!Object.keys(changes).length) return before;
 
     const after = await clockDevicesRepository.updateEditable(id, changes);
     if (!after) throw notEditable();
@@ -157,7 +158,7 @@ export const clockDevicesService = {
       before: editableView(before) as Prisma.InputJsonValue,
       after: editableView(after) as Prisma.InputJsonValue,
     });
-    return withConnectivity(after);
+    return after;
   },
 
   async revoke(id: string, userId: string, audit?: AuditContext) {
@@ -165,7 +166,7 @@ export const clockDevicesService = {
     const device = await clockDevicesRepository.revoke(id, userId);
     if (!device) throw new AppError("Only active devices can be revoked", 409, "CLOCK_DEVICE_NOT_ACTIVE");
     await auditService.register({ ...audit, action: "DEACTIVATE", entity: "ClockDevice", entityId: device.id, description: `Se revocó el dispositivo de fichada ${device.name || "sin nombre"}.`, before: before as unknown as Prisma.InputJsonValue, after: device as unknown as Prisma.InputJsonValue });
-    return withConnectivity(device);
+    return device;
   },
 
   async deletePending(id: string, audit?: AuditContext) {
