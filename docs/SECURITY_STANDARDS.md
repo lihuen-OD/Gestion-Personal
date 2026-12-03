@@ -80,7 +80,7 @@ Credential, the only accepted format: `Authorization: ClockDevice <uuid>.<base64
 
 `requireClockDevice()` (`backend/src/modules/clock-devices/clockDeviceAuthentication.ts`) is the single middleware for every device route under `/api/clock/*`:
 - malformed header, unknown id and wrong secret answer the same `401 CLOCK_DEVICE_INVALID_CREDENTIAL`; a well-formed id always performs the primary-key lookup and the hash comparison (against a dummy hash when the id does not exist), so the response never says which part failed
-- valid credential in a non-allowed state: `403 CLOCK_DEVICE_REVOKED` or `403 CLOCK_DEVICE_NOT_ACTIVE`. Operational routes allow only `ACTIVE`; the enrollment routes (`/clock/device/status`, `/clock/device/pairing-code/refresh`) explicitly allow every state so a `PENDING` device can poll and a `REVOKED` one can learn it was revoked
+- valid credential in a non-allowed state: `403 CLOCK_DEVICE_REVOKED` or `403 CLOCK_DEVICE_NOT_ACTIVE`. Operational routes allow only `ACTIVE`; the enrollment routes (`/clock/device/status`, `/clock/device/pairing-code/refresh`) explicitly allow every state so a `PENDING` device can check its approval (automatically only during the bounded 10-minute pairing window) and a `REVOKED` one can learn it was revoked
 - it attaches `req.clockDevice = { id, status, name }` and never `tokenHash`, `pairingCodeHash` or `req.user`. A JWT never opens a device route and a device credential never opens an admin route (both directions covered by `app.clockDeviceIsolation.test.ts`)
 - cost: one indexed lookup by primary key plus a SHA-256 (~2 µs); no cache, so a revocation is effective on the very next request
 - **A device's location (`ClockDevice.establishmentId`, Locations tree) is metadata, not authorization.** An `ACTIVE` device can search and punch any active employee, including employees outside its establishment; `ClockDevice.sectorId` was dropped by M2 of the org reorganization (`docs/decisions/ORG_LOCATION_REORGANIZATION.md`). Restricting a device to its location is an open business decision (plan §25.2); never assume location = permission.
@@ -92,9 +92,9 @@ Technical actor in the audit trail (F7): a device is never turned into a `User`.
 
 Audit durability (F11): the punch `AuditLog` is written **inside the same transaction** that writes the punch and its shift (`auditService.registerWithin`), for entry, exit and the new entry after a missed exit. A confirmed punch therefore always has its audit row. If the audit insert fails, the punch is rolled back: the evidence is compensated and the attempt ends `FAILED` with `503 CLOCK_TEMPORARY_FAILURE`. A retry of the same `requestId` replays that result, and a new `requestId` punches from scratch, so there is never a duplicate punch or audit. Before F11 it was a deferred, unawaited write (500 ms `setTimeout`) that a crash could lose.
 
-Presence: on operational routes the middleware refreshes `lastSeenAt`, `lastIp`, `lastUserAgent` and `lastAppVersion` at most once per minute per device, conditionally and without blocking the response. `X-Clock-App-Version` is informative only and validated as a short version string; it never takes part in authentication.
+Presence: on operational and maintenance routes the middleware refreshes `lastSeenAt`, `lastIp`, `lastUserAgent` and `lastAppVersion` at most once per minute per device, conditionally and without blocking the response. `X-Clock-App-Version` is informative only and validated as a short version string; it never takes part in authentication.
 
-Heartbeat (F9): `POST /api/clock/heartbeat`.
+Heartbeat (F9): `POST /api/clock/heartbeat`. Since `DEVICE_IDLE_PRESENCE` (`docs/decisions/DEVICE_IDLE_PRESENCE.md`) the PWA no longer sends it; the endpoint stays, unchanged, for kiosks still on an older version, and removing it is blocked until the whole fleet is verified (ADR §10).
 
 - **Guards:** a per-IP limiter before authentication, `requireClockDevice()`
   (`ACTIVE` only; no JWT, no body identity), then a per-device limiter keyed
@@ -108,8 +108,21 @@ Heartbeat (F9): `POST /api/clock/heartbeat`.
 - **No audit:** each ping is technical presence and writes no `AuditLog` row.
 - **Not cached:** the service worker never caches it, like every other `/api`
   call.
-- **Admin connectivity:** derived from `lastSeenAt` and never persisted. A
-  `REVOKED` device is never shown online.
+- **No connectivity claim:** the derived `connectivity` field was removed.
+  `lastSeenAt` is only the last authenticated activity; no screen states that
+  a device is online.
+
+Revocation without heartbeat (`DEVICE_IDLE_PRESENCE` §6): an idle `ACTIVE`
+kiosk sends no requests, so a revocation takes effect on the device's **next
+request**, not within a minute. Until then the revoked kiosk may keep showing
+the clock, but it cannot search, read a shift, open or renew maintenance, or
+record or recover a punch: every such request gets `403 CLOCK_DEVICE_REVOKED`
+before any business logic (and, in `photo-punch`, before the photo is parsed),
+and the PWA closes its session and blocks. Authorization is still checked
+against PostgreSQL on every request; there is no authorization cache.
+Transient failures (network, `502/503/504` without a `CLOCK_*` code, timeouts)
+never close the session or clear the stored identity; only an explicit
+`401/403` `CLOCK_DEVICE_*` does.
 
 RRHH device management (F9): `PATCH /api/clock-devices/:id`.
 

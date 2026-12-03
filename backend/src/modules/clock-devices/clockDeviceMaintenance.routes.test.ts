@@ -139,7 +139,8 @@ describe("POST /api/clock/maintenance/session — canje del código", () => {
     expect(opened.cacheControl).toBe("no-store");
     expect(opened.data!.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(opened.data!.expiresInSeconds).toBe(600);
-    expect(opened.data!.device).toMatchObject({ name: "Pañol 01", status: "ACTIVE", connectivity: "ONLINE", establishment: { name: "Planta Norte" } });
+    expect(opened.data!.device).toMatchObject({ name: "Pañol 01", status: "ACTIVE", establishment: { name: "Planta Norte" } });
+    expect(opened.data!.device).not.toHaveProperty("connectivity");
     expect(opened.raw).not.toMatch(/"id"|tokenHash|maintenanceCodeHash|maintenanceSessionHash|lastIp|lastUserAgent/);
     // Sólo hashes en la "fila".
     expect(row(A.id).sessionHash).toBe(hashClockDeviceSecret(opened.data!.token));
@@ -207,7 +208,8 @@ describe("GET / DELETE /api/clock/maintenance/session — sesión", () => {
     const current = await call("GET", "/clock/maintenance/session", { authorization: credential(A), session: token });
     expect(current.status).toBe(200);
     expect(current.cacheControl).toBe("no-store");
-    expect(current.data).toMatchObject({ expiresInSeconds: expect.any(Number), device: { name: "Pañol 01", connectivity: "ONLINE" }, serverTime: expect.any(String) });
+    expect(current.data).toMatchObject({ expiresInSeconds: expect.any(Number), device: { name: "Pañol 01" }, serverTime: expect.any(String) });
+    expect(current.data!.device).not.toHaveProperty("connectivity");
     expect(current.data!.expiresInSeconds).toBeGreaterThan(590);
 
     expect(await call("GET", "/clock/maintenance/session", { authorization: credential(A) })).toMatchObject({ status: 401, error: { code: "CLOCK_MAINTENANCE_SESSION_INVALID" } });
@@ -266,6 +268,51 @@ describe("Mantenimiento — autenticación y aislamiento", () => {
 
   it("no existe bajo /time-entries/clock (alias legacy retirado)", async () => {
     expect((await call("POST", "/time-entries/clock/maintenance/session", { authorization: credential(A), body: { code: "123456" } })).status).toBe(404);
+  });
+});
+
+// DEVICE_IDLE_PRESENCE_PLAN (Etapa 2): abrir, renovar y cerrar el
+// mantenimiento es actividad real del equipo y registra presencia, con el mismo
+// tope de una escritura por minuto que las rutas operativas.
+describe("Mantenimiento — registra la actividad autenticada del equipo", () => {
+  const repo = () => vi.mocked(clockDevicesRepository);
+  const withLastSeen = (lastSeenAt: Date | null) => {
+    const base = repo().findCredentialById.getMockImplementation()!;
+    repo().findCredentialById.mockImplementation((async (id: string) => {
+      const found = await (base as (id: string) => Promise<Record<string, unknown> | null>)(id);
+      return found ? { ...found, lastSeenAt } : null;
+    }) as never);
+  };
+
+  it("canje, consulta y cierre de la sesión actualizan lastSeenAt de un ACTIVE sin presencia reciente", async () => {
+    const kiosk = fresh("Presencia");
+    withLastSeen(new Date(Date.now() - 2 * 60 * 60_000));
+    repo().touchIfStale.mockResolvedValue(null as never);
+
+    const token = (await open(kiosk, await issue(kiosk))).data!.token as string;
+    expect((await call("GET", "/clock/maintenance/session", { authorization: credential(kiosk), session: token })).status).toBe(200);
+    expect((await call("DELETE", "/clock/maintenance/session", { authorization: credential(kiosk), session: token })).status).toBe(204);
+
+    const touched = repo().touchIfStale.mock.calls;
+    expect(touched).toHaveLength(3);
+    for (const [id, staleBefore] of touched) {
+      expect(id).toBe(kiosk.id);
+      expect(staleBefore).toBeInstanceOf(Date);
+    }
+  });
+
+  it("con presencia del último minuto no vuelve a escribir (mismo tope que las rutas operativas)", async () => {
+    const kiosk = fresh("Presencia reciente");
+    repo().touchIfStale.mockResolvedValue(null as never);
+    expect((await open(kiosk, await issue(kiosk))).status).toBe(201);
+    expect(repo().touchIfStale).not.toHaveBeenCalled();
+  });
+
+  it("un REVOKED no registra presencia: 403 antes de escribir", async () => {
+    withLastSeen(null);
+    repo().touchIfStale.mockResolvedValue(null as never);
+    expect((await call("POST", "/clock/maintenance/session", { authorization: credential(REVOKED), body: { code: "123456" } })).status).toBe(403);
+    expect(repo().touchIfStale).not.toHaveBeenCalled();
   });
 });
 

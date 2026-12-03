@@ -3,7 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ClockDeviceGate } from "./ClockDeviceGate";
 import { clockDeviceStorage } from "./clockDeviceStorage";
-import { ApiError, NetworkError } from "../../services/api/apiClient";
+import { ApiError, NetworkError, RequestTimeoutError } from "../../services/api/apiClient";
 import { clockDeviceApiService } from "../../services/api/clockDeviceApiService";
 import { clockDeviceSession } from "../../services/api/clockDeviceSession";
 import { timeClockApiService } from "../../services/api/timeClockApiService";
@@ -225,60 +225,39 @@ describe("ClockDeviceGate — presentación (Etapa 4)", () => {
   });
 });
 
-// F9 (docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md §28): el Gate es el único
-// que manda heartbeats, y sólo con la sesión operativa abierta.
-describe("ClockDeviceGate — heartbeat (F9)", () => {
-  const heartbeatCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/clock/heartbeat"));
-
-  it("ACTIVE: manda el heartbeat al abrir, con la credencial del equipo", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(200, { data: { device: device("ACTIVE"), serverTime: new Date().toISOString() } })));
-    vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
-    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
-    renderGate();
-    await screen.findByText("Fichador de personal");
-
-    await waitFor(() => expect(heartbeatCalls()).toHaveLength(1));
-    const [, init] = heartbeatCalls()[0]!;
-    expect((init as RequestInit).method).toBe("POST");
-    expect(new Headers((init as RequestInit).headers).get("authorization")).toBe(`ClockDevice ${IDENTITY.id}.${IDENTITY.secret}`);
-    expect((init as RequestInit).body).toBeUndefined();
-  });
-
-  it.each(["PENDING", "REVOKED"] as const)("%s: no manda heartbeat", async (status) => {
+// docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md (Commit 2): un equipo ACTIVE ocioso
+// no manda heartbeat. La revocación se aplica en la primera solicitud
+// autenticada (mecanismo F6 de clockDeviceRequest).
+describe("ClockDeviceGate — sin heartbeat periódico", () => {
+  it.each(["ACTIVE", "PENDING", "REVOKED"] as const)("%s: no manda heartbeat al abrir", async (status) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(200, {})));
     vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
     vi.mocked(clockDeviceApiService.status).mockResolvedValue(device(status));
     renderGate();
-    await screen.findByRole("heading", { name: status === "PENDING" ? "Esperando aprobación" : "Dispositivo deshabilitado" });
+    if (status === "ACTIVE") await screen.findByText("Fichador de personal");
+    else await screen.findByRole("heading", { name: status === "PENDING" ? "Esperando aprobación" : "Dispositivo deshabilitado" });
 
-    expect(heartbeatCalls()).toHaveLength(0);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/clock/heartbeat"))).toHaveLength(0);
+    if (status !== "PENDING") expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("un heartbeat rechazado porque RRHH revocó el equipo cierra el fichador sin reintentos (mecanismo F6)", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(403, { error: { code: "CLOCK_DEVICE_REVOKED", message: "Este dispositivo fue deshabilitado por RRHH." } })));
-    vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
-    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
-    renderGate();
-
-    expect(await screen.findByRole("heading", { name: "Dispositivo deshabilitado" })).toBeInTheDocument();
-    expect(screen.queryByText("Fichador de personal")).not.toBeInTheDocument();
-    expect(clockDeviceSession.isActive()).toBe(false);
-    expect(heartbeatCalls()).toHaveLength(1);
-    expect(clockDeviceStorage.clear).not.toHaveBeenCalled();
-  });
-
-  it("sin red el heartbeat falla en silencio: el fichador sigue abierto y la sesión intacta", async () => {
+  it("revocado mientras está ocioso: sigue abierto hasta la próxima solicitud, que lo bloquea sin reintentos", async () => {
     vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
     vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
     renderGate();
     await screen.findByText("Fichador de personal");
-
-    await waitFor(() => expect(heartbeatCalls()).toHaveLength(1));
-    expect(screen.getByText("Fichador de personal")).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(clockDeviceSession.isActive()).toBe(true);
+
+    await nextOperationalRequest(403, "CLOCK_DEVICE_REVOKED");
+    expect(await screen.findByRole("heading", { name: "Dispositivo deshabilitado" })).toBeInTheDocument();
+    expect(screen.queryByText("Fichador de personal")).not.toBeInTheDocument();
+    expect(clockDeviceSession.isActive()).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(clockDeviceStorage.clear).not.toHaveBeenCalled();
   });
 });
+
 
 // F10 (docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md §29): la pantalla se
 // mantiene encendida sólo con la sesión operativa abierta.
@@ -354,5 +333,49 @@ describe("ClockDeviceGate — guía de puesta en marcha (F10)", () => {
     renderGate();
     expect(await screen.findByText("Fichador instalado en este equipo")).toBeInTheDocument();
     expect(screen.queryByText("Instalá el fichador en este equipo")).not.toBeInTheDocument();
+  });
+});
+
+// docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md §2: un servidor que despierta nunca
+// cuesta la identidad del equipo ni abre una sesión sin estado confirmado.
+describe("ClockDeviceGate — arranque en frío", () => {
+  it("una verificación que vence el plazo conserva la identidad y queda en reintento", async () => {
+    vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new RequestTimeoutError());
+    renderGate();
+
+    expect(await screen.findByRole("heading", { name: "No pudimos verificar el dispositivo" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("El servicio tardó demasiado en responder");
+    expect(screen.getByRole("button", { name: "Reintentar" })).toBeInTheDocument();
+    expect(screen.queryByText("Fichador de personal")).not.toBeInTheDocument();
+    expect(clockDeviceSession.isActive()).toBe(false);
+    expect(clockDeviceStorage.clear).not.toHaveBeenCalled();
+  });
+
+  it("un 503 con un código de credencial no da la autorización por perdida", async () => {
+    vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new ApiError("caído", "CLOCK_DEVICE_INVALID_CREDENTIAL", 503));
+    renderGate();
+
+    expect(await screen.findByRole("heading", { name: "No pudimos verificar el dispositivo" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Autorización perdida" })).not.toBeInTheDocument();
+    expect(clockDeviceStorage.clear).not.toHaveBeenCalled();
+  });
+
+  it("con la sesión abierta, un 503 en una búsqueda no bloquea el fichador", async () => {
+    vi.mocked(clockDeviceStorage.get).mockResolvedValue(IDENTITY);
+    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
+    renderGate();
+    expect(await screen.findByText("Fichador de personal")).toBeInTheDocument();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(503, { error: { code: "CLOCK_DEVICE_REVOKED", message: "caído" } })));
+      await act(async () => { await timeClockApiService.searchEmployees("ana").catch(() => undefined); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByText("Fichador de personal")).toBeInTheDocument();
+    expect(clockDeviceSession.isActive()).toBe(true);
   });
 });

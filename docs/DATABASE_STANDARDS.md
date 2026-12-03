@@ -265,11 +265,16 @@ El único hard delete permitido es un `PENDING` sin `AttendancePunch` ni
 
 ### Operación de dispositivos (F9, sin migración)
 
-- **Heartbeat.** Escribe `lastSeenAt`, `lastIp`, `lastUserAgent` y
-  `lastAppVersion`, columnas que ya existían. Es un `UPDATE` por minuto por
-  equipo, condicionado a `status = 'ACTIVE'` en el mismo `WHERE`.
-- **Conectividad.** No hay columna `online`: se deriva al leer de
-  `lastSeenAt`. El índice `(status, lastSeenAt)` ya cubre el listado.
+- **Presencia.** `lastSeenAt`, `lastIp`, `lastUserAgent` y `lastAppVersion`
+  (columnas que ya existían) se escriben con la actividad autenticada: un
+  `UPDATE` condicional como máximo por minuto por equipo en rutas operativas y
+  de mantenimiento (`touchIfStale`), y en cada `status`. Desde 2026-12 la PWA
+  no envía heartbeat, así que un kiosco ocioso no escribe nada
+  (`docs/decisions/DEVICE_IDLE_PRESENCE.md`). El heartbeat, conservado por compatibilidad, sigue
+  condicionado a `status = 'ACTIVE'` en el mismo `WHERE`.
+- **Sin conectividad.** No hay columna `online` ni conexión derivada:
+  `lastSeenAt` es la última actividad autenticada. El índice
+  `(status, lastSeenAt)` cubre el listado.
 - **Edición.** Sólo toca `name` y `establishmentId` de un `PENDING` o
   `ACTIVE`. `REVOKED` sigue terminal y conserva su nombre, que Asistencia
   muestra como nombre actual del equipo (no hay snapshot por fichada).

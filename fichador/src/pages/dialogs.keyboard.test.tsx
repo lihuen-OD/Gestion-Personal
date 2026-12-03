@@ -23,7 +23,7 @@ vi.mock("../services/api/clockDeviceApiService", () => ({ clockDeviceApiService:
 
 const IDENTITY = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", secret: "s".repeat(43) };
 const ANA = { id: "employee-1", dni: "30123456", firstName: "Ana", lastName: "Gomez", name: "Gomez, Ana" };
-const DEVICE = { name: "Recepción", status: "ACTIVE" as const, activatedAt: null, lastSeenAt: null, lastAppVersion: "0.1.0", connectivity: "ONLINE" as const, establishment: null };
+const DEVICE = { name: "Recepción", status: "ACTIVE" as const, activatedAt: null, lastSeenAt: null, lastAppVersion: "0.1.0", establishment: null };
 const originalMediaDevices = navigator.mediaDevices;
 
 function jsonResponse(status: number, body: unknown) {

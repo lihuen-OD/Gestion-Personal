@@ -2571,6 +2571,13 @@ Hardening del cliente (2026-10-14). Backend y semántica normal sin cambios.
 
 ## 28. F9 — Heartbeat y gestión operativa de dispositivos
 
+> **Reemplazado en parte (2026-12):** la PWA ya no envía heartbeat, el backend
+> ya no deriva `connectivity` y el panel no consulta cada 30 s. El endpoint
+> `POST /api/clock/heartbeat` se conserva por compatibilidad. Lo vigente está en
+> `docs/decisions/DEVICE_IDLE_PRESENCE.md`; esta sección queda como registro
+> histórico de F9 (la edición RRHH, la limpieza de `PENDING` y Asistencia de
+> §28.5–§28.7 siguen vigentes).
+
 Implementada el 2026-10-14 sobre `main` (a partir de `49895de`) y validada en
 staging (§28.11). Sin migración ni cambios de schema: `ClockDevice` ya tenía
 `name`, `establishmentId`, `lastSeenAt`, `lastIp`, `lastUserAgent` y

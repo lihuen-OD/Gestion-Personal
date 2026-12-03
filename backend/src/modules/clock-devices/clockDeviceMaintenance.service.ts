@@ -3,7 +3,6 @@ import { generateMaintenanceCode, generateMaintenanceSessionToken, hashClockDevi
 import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import type { ClockDeviceContext } from "./clockDeviceAuthentication";
-import { withConnectivity } from "./clockDeviceConnectivity";
 import { clockDevicesRepository } from "./clockDevices.repository";
 
 /**
@@ -113,7 +112,7 @@ export const clockDeviceMaintenanceService = {
     });
     const diagnostics = await clockDevicesRepository.findMaintenanceDiagnostics(device.id);
     if (!diagnostics) throw invalidSession();
-    return { token, expiresAt: expiresAt.toISOString(), expiresInSeconds: secondsUntil(expiresAt, now), device: withConnectivity(diagnostics, now) };
+    return { token, expiresAt: expiresAt.toISOString(), expiresInSeconds: secondsUntil(expiresAt, now), device: diagnostics };
   },
 
   /** Fichador: la sesión sigue vigente → diagnóstico actualizado y segundos restantes. */
@@ -124,7 +123,7 @@ export const clockDeviceMaintenanceService = {
     const found = await clockDevicesRepository.findMaintenanceSession(device.id, hash, now);
     if (!found?.maintenanceSessionExpiresAt) throw invalidSession();
     const { maintenanceSessionExpiresAt: expiresAt, ...diagnostics } = found;
-    return { expiresAt: expiresAt.toISOString(), expiresInSeconds: secondsUntil(expiresAt, now), device: withConnectivity(diagnostics, now), serverTime: now.toISOString() };
+    return { expiresAt: expiresAt.toISOString(), expiresInSeconds: secondsUntil(expiresAt, now), device: diagnostics, serverTime: now.toISOString() };
   },
 
   /** Fichador: salida manual. Idempotente; un token ajeno o viejo no cierra nada. */

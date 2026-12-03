@@ -271,7 +271,7 @@ describe("F6-01 — cámara y envío con una sola identidad", () => {
     const anaRow = await screen.findByRole("button", { name: new RegExp(ANA.name) });
     vi.mocked(timeClockApiService.searchEmployees).mockImplementationOnce(() => new Promise((resolve) => { finishSearch = resolve; }));
     fireEvent.change(searchInput(), { target: { value: "Gome" } });
-    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gome"));
+    await waitFor(() => expect(timeClockApiService.searchEmployees).toHaveBeenCalledWith("Gome", expect.objectContaining({ signal: expect.any(AbortSignal) })));
     fireEvent.click(anaRow);
     await waitFor(() => expect(personShown()).toBe("Gomez Ana"));
     await act(async () => { finishSearch([ANA]); });

@@ -12,8 +12,14 @@ export type ClockDeviceAuthFailure = "CLOCK_DEVICE_INVALID_CREDENTIAL" | "CLOCK_
 
 const AUTH_FAILURES = new Set<string>(["CLOCK_DEVICE_INVALID_CREDENTIAL", "CLOCK_DEVICE_NOT_ACTIVE", "CLOCK_DEVICE_REVOKED"]);
 
+/**
+ * Sólo un rechazo explícito de la credencial: código de dispositivo Y status
+ * 401/403 (los únicos con que el backend los emite, clockDeviceAuthentication.ts).
+ * Un 5xx, un timeout o un error de red nunca cierran la sesión aunque el
+ * cuerpo traiga uno de esos códigos (p. ej. una respuesta de infraestructura).
+ */
 export function isClockDeviceAuthFailure(error: unknown): error is ApiError & { code: ClockDeviceAuthFailure } {
-  return error instanceof ApiError && AUTH_FAILURES.has(error.code);
+  return error instanceof ApiError && (error.status === 401 || error.status === 403) && AUTH_FAILURES.has(error.code);
 }
 
 export function clockDeviceHeaders(identity: StoredClockDeviceIdentity): Record<string, string> {

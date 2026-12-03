@@ -55,7 +55,7 @@ describe("Mantenimiento — rutas", () => {
   it("canje del código: IP antes de autenticar, sólo ACTIVE, cupo propio por dispositivo y body validado, en ese orden", () => {
     const post = segment('"/maintenance/session",', "clockDevicesController.openMaintenanceSession");
     const ip = post.indexOf("...clockPreAuthLimiters");
-    const auth = post.indexOf("requireClockDevice()");
+    const auth = post.indexOf("authenticateMaintenanceDevice");
     const perDevice = post.indexOf("...clockDeviceLimiters.maintenanceCode");
     const body = post.indexOf("validateBody(openMaintenanceSessionSchema)");
     expect(ip).toBeGreaterThan(-1);
@@ -66,9 +66,13 @@ describe("Mantenimiento — rutas", () => {
     expect(rateLimits).toContain('perDevice("maintenance-code", MAINTENANCE_CODE_WINDOW_MS, MAINTENANCE_CODE_MAX_PER_DEVICE');
   });
 
+  it("autenticación del mantenimiento: sólo ACTIVE (sin `allow`) y registra la actividad real (DEVICE_IDLE_PRESENCE_PLAN)", () => {
+    expect(routes).toContain("const authenticateMaintenanceDevice = requireClockDevice({ recordPresence: true });");
+  });
+
   it("lectura y cierre de sesión: sólo ACTIVE con su propio cupo por dispositivo", () => {
     const guards = segment("const maintenanceSessionGuards", "];");
-    expect(guards.indexOf("requireClockDevice()")).toBeGreaterThan(guards.indexOf("...clockPreAuthLimiters"));
+    expect(guards.indexOf("authenticateMaintenanceDevice")).toBeGreaterThan(guards.indexOf("...clockPreAuthLimiters"));
     expect(guards).toContain("...clockDeviceLimiters.maintenanceSession");
     expect(routes).toContain('clockDevicePublicRouter.get("/maintenance/session", ...maintenanceSessionGuards');
     expect(routes).toContain('clockDevicePublicRouter.delete("/maintenance/session", ...maintenanceSessionGuards');

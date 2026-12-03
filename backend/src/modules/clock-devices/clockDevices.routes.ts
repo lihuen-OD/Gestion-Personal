@@ -43,11 +43,15 @@ clockDevicePublicRouter.post(
 // Modo mantenimiento (docs/decisions/FICHADOR_MAINTENANCE_MODE.md), sólo
 // ACTIVE. Mismo esquema de capas, con cupos propios por dispositivo: canjear
 // un código tiene el más chico (10 cada 15 min).
-const maintenanceSessionGuards = [...clockPreAuthLimiters, requireClockDevice(), ...clockDeviceLimiters.maintenanceSession];
+// Abrir, renovar o cerrar el mantenimiento es actividad real del equipo:
+// registra presencia (lastSeenAt/IP/UA/versión, como máximo una vez por minuto)
+// igual que las rutas operativas. No agrega solicitudes nuevas.
+const authenticateMaintenanceDevice = requireClockDevice({ recordPresence: true });
+const maintenanceSessionGuards = [...clockPreAuthLimiters, authenticateMaintenanceDevice, ...clockDeviceLimiters.maintenanceSession];
 clockDevicePublicRouter.post(
   "/maintenance/session",
   ...clockPreAuthLimiters,
-  requireClockDevice(),
+  authenticateMaintenanceDevice,
   ...clockDeviceLimiters.maintenanceCode,
   validateBody(openMaintenanceSessionSchema),
   asyncHandler(clockDevicesController.openMaintenanceSession),

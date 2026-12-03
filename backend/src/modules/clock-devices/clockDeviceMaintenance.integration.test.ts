@@ -18,7 +18,7 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import jwt from "jsonwebtoken";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const url = process.env.CLOCK_MAINTENANCE_IT_DATABASE_URL;
 
@@ -137,8 +137,12 @@ describe.skipIf(!url)("Mantenimiento del fichador contra PostgreSQL local", () =
     expect(await open(kiosk, code)).toMatchObject({ status: 401, error: { code: "CLOCK_MAINTENANCE_CODE_INVALID" } });
     const session = await call("GET", "/clock/maintenance/session", { device: kiosk, session: opened.data!.token });
     expect(session.status).toBe(200);
-    expect(session.data!.device).toMatchObject({ status: "ACTIVE", connectivity: expect.any(String) });
+    expect(session.data!.device).toMatchObject({ status: "ACTIVE" });
+    expect(session.data!.device).not.toHaveProperty("connectivity");
     expect(session.data!.device).not.toHaveProperty("id");
+    // DEVICE_IDLE_PRESENCE_PLAN: el mantenimiento real registra presencia
+    // (escritura en segundo plano, como en las rutas operativas).
+    await vi.waitFor(async () => expect((await rowOf(kiosk)).lastSeenAt).not.toBeNull());
   });
 
   it("un solo uso bajo concurrencia: 5 canjes simultáneos del mismo código → exactamente un 201", async () => {

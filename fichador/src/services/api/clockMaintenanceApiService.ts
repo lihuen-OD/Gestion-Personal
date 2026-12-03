@@ -14,9 +14,9 @@ export type ClockMaintenanceDevice = {
   name: string | null;
   status: "ACTIVE";
   activatedAt: string | null;
+  /** Última operación autenticada del equipo; no es una conexión actual (DEVICE_IDLE_PRESENCE_PLAN). */
   lastSeenAt: string | null;
   lastAppVersion: string | null;
-  connectivity: "ONLINE" | "OFFLINE" | "NEVER_SEEN" | null;
   establishment: { name: string; zone: { name: string } | null } | null;
 };
 

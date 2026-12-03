@@ -13,7 +13,6 @@ const DEVICE: ClockMaintenanceDevice = {
   activatedAt: "2026-10-20T12:00:00.000Z",
   lastSeenAt: "2026-10-26T14:58:00.000Z",
   lastAppVersion: "1.4.0",
-  connectivity: "ONLINE",
   establishment: { name: "Planta Norte", zone: { name: "Zona Centro" } },
 };
 
@@ -59,10 +58,12 @@ describe("MaintenancePanel — información para RRHH", () => {
     expect(screen.getByRole("heading", { name: "Modo mantenimiento" })).toBeInTheDocument();
     const device = screen.getByRole("region", { name: "Dispositivo" });
     expect(within(device).getByText("Pañol 01")).toBeInTheDocument();
-    expect(within(device).getByText("Activo")).toBeInTheDocument();
+    expect(within(device).getByText("Autorizado")).toBeInTheDocument();
     expect(within(device).getByText("Zona Centro · Planta Norte")).toBeInTheDocument();
-    expect(within(device).getByText("En línea")).toBeInTheDocument();
+    // DEVICE_IDLE_PRESENCE_PLAN: la última actividad autenticada, nunca una "conexión" derivada.
+    expect(within(device).getByText("Última actividad autenticada")).toBeInTheDocument();
     expect(within(device).getByText("26/10/2026 · 11:58")).toBeInTheDocument();
+    expect(within(device).queryByText(/En línea|Sin conexión|Conexión/)).not.toBeInTheDocument();
     expect(within(device).getByText("1.4.0")).toBeInTheDocument();
     const app = screen.getByRole("region", { name: "Aplicación" });
     expect(within(app).getByText("Con conexión")).toBeInTheDocument();
@@ -225,7 +226,7 @@ describe("MaintenancePanel — presentación y foco (Etapa 5)", () => {
     renderPanel();
     const device = screen.getByRole("region", { name: "Dispositivo" });
     const app = screen.getByRole("region", { name: "Aplicación" });
-    for (const [region, text] of [[device, "Activo"], [device, "En línea"], [app, "Con conexión"]] as const) {
+    for (const [region, text] of [[device, "Autorizado"], [app, "Con conexión"]] as const) {
       const value = within(region).getByText(text);
       const dot = value.querySelector(".maintenance-dot");
       expect(dot).toHaveAttribute("aria-hidden", "true");

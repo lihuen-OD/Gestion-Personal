@@ -4,7 +4,7 @@ Estado: **sin validar en un dispositivo físico.** Esta guía dice qué opción 
 
 ## Lo que ya resuelve la aplicación
 
-Pairing, identidad del dispositivo, heartbeat y modo mantenimiento con código de RRHH (ver [README.md](README.md)).
+Pairing, identidad del dispositivo, presencia por actividad autenticada y modo mantenimiento con código de RRHH (ver [README.md](README.md)).
 
 ## Opción del sistema
 
