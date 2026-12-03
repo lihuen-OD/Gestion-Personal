@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { ClockDeviceGate, MANUAL_APPROVAL_HINT, PAIRING_WINDOW_MS, POLL_INTERRUPTED_MESSAGE } from "./ClockDeviceGate";
+import { ClockDeviceGate, MANUAL_APPROVAL_HINT, PAIRING_WINDOW_MS, POLL_INTERRUPTED_MESSAGE, approvalWaitMessage } from "./ClockDeviceGate";
 import { clockDeviceStorage } from "./clockDeviceStorage";
 import { ApiError, NetworkError } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
@@ -295,5 +295,65 @@ describe("Consulta manual y automática no se superponen", () => {
     vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("PENDING"));
     await advance(POLL_MS);
     expect(statusCalls()).toBe(2);
+  });
+});
+
+describe("«Consultar aprobación» respeta la espera del servidor (429)", () => {
+  const rateLimited = (seconds: number) => new ApiError("Hay demasiadas solicitudes.", "RATE_LIMITED", 429, seconds);
+
+  it("durante el Retry-After no sale ninguna consulta aunque se toque repetidamente; muestra cuánto falta y al terminar vuelve a consultar", async () => {
+    await reloadPendingDevice();
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(rateLimited(30));
+    fireEvent.click(checkButton());
+    await advance(0);
+    expect(statusCalls()).toBe(2);
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.getByText(approvalWaitMessage(30))).toBeInTheDocument();
+    expect(checkButton()).toBeDisabled();
+
+    for (let tap = 0; tap < 5; tap += 1) fireEvent.click(checkButton());
+    await advance(10_000);
+    for (let tap = 0; tap < 5; tap += 1) fireEvent.click(checkButton());
+    await advance(0);
+    expect(statusCalls()).toBe(2);
+    expect(screen.getByText(approvalWaitMessage(20))).toBeInTheDocument();
+
+    await advance(19_000);
+    expect(checkButton()).toBeDisabled();
+    expect(statusCalls()).toBe(2);
+    await advance(1_000);
+    expect(checkButton()).toBeEnabled();
+    expect(screen.queryByText(/Podés volver a consultar/)).not.toBeInTheDocument();
+
+    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
+    fireEvent.click(checkButton());
+    await advance(0);
+    expect(statusCalls()).toBe(3);
+    expect(fichador()).toBeInTheDocument();
+  });
+
+  it("un 429 de la consulta automática también bloquea la manual hasta el fin de la espera", async () => {
+    await pairNewDevice();
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(rateLimited(60));
+    await advance(POLL_MS);
+    expect(statusCalls()).toBe(1);
+    expect(checkButton()).toBeDisabled();
+    expect(screen.getByText(approvalWaitMessage(60))).toBeInTheDocument();
+    fireEvent.click(checkButton());
+    await advanceInTicks(52_500); // ticks automáticos dentro de la espera tampoco salen
+    expect(statusCalls()).toBe(1);
+    await advance(POLL_MS);
+    expect(checkButton()).toBeEnabled();
+    expect(statusCalls()).toBe(2);
+  });
+
+  it("un 429 sin Retry-After no deja el botón bloqueado", async () => {
+    await reloadPendingDevice();
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new ApiError("Hay demasiadas solicitudes.", "RATE_LIMITED", 429));
+    fireEvent.click(checkButton());
+    await advance(0);
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(checkButton()).toBeEnabled();
+    expect(screen.queryByText(/Podés volver a consultar/)).not.toBeInTheDocument();
   });
 });

@@ -222,6 +222,137 @@ describe("ClockDevicesPage — consultas sin polling (DEVICE_IDLE_PRESENCE_PLAN)
 });
 
 // Modo mantenimiento (docs/decisions/FICHADOR_MAINTENANCE_MODE.md)
+describe("ClockDevicesPage — coordinación de cargas (2.ª revisión Codex, P2)", () => {
+  const flush = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  let hidden = false;
+  const becomeVisible = async () => {
+    hidden = true;
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    hidden = false;
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+  };
+  type Pending = { resolve: (value: ReturnType<typeof listOf>) => void; reject: (error: unknown) => void };
+  let requests: Pending[];
+  const loading = () => document.querySelector(".loading-table");
+  const settle = (run: () => void) => act(async () => { run(); await vi.advanceTimersByTimeAsync(0); });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    hidden = false;
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    requests = [];
+    vi.mocked(clockDeviceApiService.list).mockImplementation(() => new Promise((resolve, reject) => { requests.push({ resolve, reject }); }));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("carga inicial: volver a la pestaña mientras carga no la invalida ni lanza otra consulta; la tabla termina de cargar", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    expect(requests).toHaveLength(1);
+    await becomeVisible();
+    await becomeVisible();
+    expect(requests).toHaveLength(1);
+    expect(loading()).not.toBeNull();
+
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    expect(loading()).toBeNull();
+    expect(screen.getByText("Pañol principal")).toBeInTheDocument();
+  });
+
+  it("visibilidad durante la espera de la carga inicial (antes de que salga) tampoco consulta en paralelo", async () => {
+    render(<ClockDevicesPage />);
+    await flush(50);
+    await becomeVisible();
+    expect(requests).toHaveLength(0);
+    await flush(200);
+    expect(requests).toHaveLength(1);
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    expect(screen.getByText("Pañol principal")).toBeInTheDocument();
+  });
+
+  it("cambio de filtros: un refresco silencioso que empezó antes no pisa la carga nueva, y la nueva no queda colgada", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    await becomeVisible();
+    expect(requests).toHaveLength(2); // silencioso con el filtro viejo, en vuelo
+
+    fireEvent.change(screen.getByLabelText("Autorización"), { target: { value: "REVOKED" } });
+    await flush(250);
+    expect(requests).toHaveLength(3);
+    expect(clockDeviceApiService.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: "REVOKED" }));
+    expect(loading()).not.toBeNull();
+
+    // La respuesta vieja (y hasta su error) llega tarde: se descarta.
+    await settle(() => requests[1]!.reject(new Error("network")));
+    expect(screen.queryByText(CLOCK_DEVICES_REFRESH_ERROR)).not.toBeInTheDocument();
+    expect(loading()).not.toBeNull();
+
+    await settle(() => requests[2]!.resolve(listOf([active({ id: "d9", name: "Oficina vieja", status: "REVOKED" })])));
+    expect(loading()).toBeNull();
+    expect(screen.getByText("Oficina vieja")).toBeInTheDocument();
+    expect(screen.queryByText("Pañol principal")).not.toBeInTheDocument();
+  });
+
+  it("cambio de filtros con un refresco silencioso exitoso en vuelo: gana la carga del filtro nuevo", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    await becomeVisible();
+    fireEvent.change(screen.getByLabelText("Autorización"), { target: { value: "REVOKED" } });
+    await flush(250);
+    await settle(() => requests[1]!.resolve(listOf([active({ name: "Respuesta vieja" })])));
+    expect(screen.queryByText("Respuesta vieja")).not.toBeInTheDocument();
+    expect(loading()).not.toBeNull();
+    await settle(() => requests[2]!.resolve(listOf([])));
+    expect(screen.getByText("No hay dispositivos con estos filtros.")).toBeInTheDocument();
+  });
+
+  it("error del refresco silencioso: conserva la lista, lo avisa, y la próxima visibilidad lo recupera", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    await becomeVisible();
+    await settle(() => requests[1]!.reject(new Error("network")));
+    expect(screen.getByText(CLOCK_DEVICES_REFRESH_ERROR)).toBeInTheDocument();
+    expect(screen.getByText("Pañol principal")).toBeInTheDocument();
+    expect(loading()).toBeNull();
+
+    await becomeVisible();
+    await settle(() => requests[2]!.resolve(listOf([active({ name: "Pañol renombrado" })])));
+    expect(screen.queryByText(CLOCK_DEVICES_REFRESH_ERROR)).not.toBeInTheDocument();
+    expect(screen.getByText("Pañol renombrado")).toBeInTheDocument();
+  });
+
+  it("error de la carga principal: se ve con «Reintentar» y volver a la pestaña la reintenta (con skeleton), sin quedar colgada", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await settle(() => requests[0]!.reject(new Error("network")));
+    expect(screen.getByText("No se pudieron cargar los dispositivos.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reintentar" })).toBeInTheDocument();
+
+    await becomeVisible();
+    expect(requests).toHaveLength(2);
+    expect(loading()).not.toBeNull();
+    await settle(() => requests[1]!.resolve(listOf([active()])));
+    expect(screen.getByText("Pañol principal")).toBeInTheDocument();
+  });
+
+  it("sin polling: después de todo esto, el tiempo solo no genera consultas", async () => {
+    render(<ClockDevicesPage />);
+    await flush(250);
+    await settle(() => requests[0]!.resolve(listOf([active()])));
+    await flush(30 * 60_000);
+    expect(requests).toHaveLength(1);
+  });
+});
+
 describe("ClockDevicesPage — acceso de mantenimiento", () => {
   const maintenanceModal = () => (screen.queryByRole("heading", { name: "Acceso de mantenimiento" })?.closest(".modal") ?? null) as HTMLElement | null;
 

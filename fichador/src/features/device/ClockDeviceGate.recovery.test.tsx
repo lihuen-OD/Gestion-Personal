@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AUTO_RETRY_MESSAGE, ClockDeviceGate, MANUAL_RETRY_MESSAGE, POLL_INTERRUPTED_MESSAGE, VERIFY_RETRY_DELAYS_MS } from "./ClockDeviceGate";
 import { clockDeviceStorage } from "./clockDeviceStorage";
-import { ApiError, NetworkError } from "../../services/api/apiClient";
+import { ApiError, NetworkError, RequestTimeoutError } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
 import { clockDeviceSession } from "../../services/api/clockDeviceSession";
 
@@ -120,6 +120,43 @@ describe("F6-06 — recuperación automática de la verificación", () => {
     await advance(0);
     expect(statusCalls()).toBe(start + 6);
     expect(fichador()).toBeInTheDocument();
+  });
+
+  it("timeout de 90 s en la verificación: ningún reintento automático, ni con el tiempo ni con la red; conserva identidad y «Reintentar»", async () => {
+    vi.mocked(clockDeviceApiService.status).mockRejectedValue(new RequestTimeoutError());
+    await renderGate();
+    expect(statusCalls()).toBe(1);
+    expect(transient()).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(MANUAL_RETRY_MESSAGE);
+    for (let elapsed = 0; elapsed < 30 * 60_000; elapsed += 5_000) await advance(5_000);
+    goOnline();
+    await advance(0);
+    expect(statusCalls()).toBe(1);
+    // No es revocación ni pérdida de autorización: la identidad sigue guardada.
+    expect(screen.queryByRole("heading", { name: "Autorización perdida" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Dispositivo deshabilitado" })).not.toBeInTheDocument();
+    expect(clockDeviceStorage.clear).not.toHaveBeenCalled();
+    expect(clockDeviceApiService.register).not.toHaveBeenCalled();
+
+    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    await advance(0);
+    expect(statusCalls()).toBe(2);
+    expect(fichador()).toBeInTheDocument();
+  });
+
+  it("un timeout en medio de la secuencia automática la corta: no salen los intentos que faltaban", async () => {
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new NetworkError()).mockRejectedValue(new RequestTimeoutError());
+    await renderGate();
+    expect(screen.getByRole("status")).toHaveTextContent(AUTO_RETRY_MESSAGE);
+    await advance(VERIFY_RETRY_DELAYS_MS[0]!);
+    expect(statusCalls()).toBe(2);
+    expect(screen.getByRole("status")).toHaveTextContent(MANUAL_RETRY_MESSAGE);
+    for (let elapsed = 0; elapsed < 10 * 60_000; elapsed += 5_000) await advance(5_000);
+    goOnline();
+    await advance(0);
+    expect(statusCalls()).toBe(2);
+    expect(screen.getByRole("button", { name: "Reintentar" })).toBeEnabled();
   });
 
   it("429: respeta la espera del backend aunque vuelva la red", async () => {

@@ -73,41 +73,73 @@ export function ClockDevicesPage() {
   const [editError, setEditError] = useState("");
   const [notice, setNotice] = useState("");
   const [maintenance, setMaintenance] = useState<{ device: ClockDevice; state: MaintenanceCodeState } | null>(null);
-  // Sólo la respuesta del último pedido se aplica: un refresco viejo nunca pisa
-  // un filtro nuevo.
-  const requestSeq = useRef(0);
+  // Dos clases de consulta, coordinadas para que ninguna quede colgada:
+  // - principal (al abrir, filtros, página, aprobar): muestra la carga y manda;
+  //   sólo la última principal se aplica.
+  // - silenciosa (visibilidad, "Actualizar", después de una acción): nunca
+  //   invalida una principal pendiente (con una en curso no sale: la principal
+  //   ya trae datos nuevos); empezada antes de una principal, se descarta.
+  // Nada es periódico (docs/decisions/DEVICE_IDLE_PRESENCE.md §3).
+  const primarySeq = useRef(0);
+  const primaryPending = useRef(true); // la primera principal se programa al montar
+  const silentSeq = useRef(0);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const query = useCallback(() => clockDeviceApiService.list({ status: filter || undefined, search: search.trim() || undefined, page, take: 25 }), [filter, search, page]);
 
-  const load = useCallback(async (mode: "initial" | "silent") => {
-    const seq = ++requestSeq.current;
-    if (mode === "initial") setStatus("loading");
+  const loadSilent = useCallback(async () => {
+    if (primaryPending.current) return;
+    const seq = ++silentSeq.current;
     try {
-      const response = await clockDeviceApiService.list({ status: filter || undefined, search: search.trim() || undefined, page, take: 25 });
-      if (seq !== requestSeq.current) return;
+      const response = await query();
+      if (seq !== silentSeq.current || primaryPending.current) return;
+      setItems(response.data); setMeta(response.meta); setRefreshError("");
+    } catch {
+      if (seq !== silentSeq.current || primaryPending.current) return;
+      setRefreshError(CLOCK_DEVICES_REFRESH_ERROR);
+    }
+  }, [query]);
+
+  const loadPrimary = useCallback(async () => {
+    const seq = ++primarySeq.current;
+    silentSeq.current += 1;
+    primaryPending.current = true;
+    setStatus("loading");
+    try {
+      const response = await query();
+      if (seq !== primarySeq.current) return;
       setItems(response.data); setMeta(response.meta); setStatus("ready"); setRefreshError("");
     } catch {
-      if (seq !== requestSeq.current) return;
-      if (mode === "initial") setStatus("error");
-      else setRefreshError(CLOCK_DEVICES_REFRESH_ERROR);
+      if (seq !== primarySeq.current) return;
+      setStatus("error");
+    } finally {
+      if (seq === primarySeq.current) primaryPending.current = false;
     }
-  }, [filter, search, page]);
+  }, [query]);
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => void load("initial"), 200);
-    return () => { window.clearTimeout(timeout); requestSeq.current += 1; };
-  }, [load, refresh]);
+    primaryPending.current = true;
+    silentSeq.current += 1;
+    const timeout = window.setTimeout(() => void loadPrimary(), 200);
+    return () => { window.clearTimeout(timeout); primarySeq.current += 1; };
+  }, [loadPrimary, refresh]);
 
-  // Una consulta por cada vez que la pestaña vuelve a estar visible (nunca con
-  // la pestaña oculta ni de forma periódica).
+  // Al volver a estar visible: una consulta silenciosa (nunca con la pestaña
+  // oculta ni de forma periódica). Si la carga había fallado, se reintenta la
+  // principal; si hay una en curso, no se pisa.
   useEffect(() => {
-    const onVisibilityChange = () => { if (!document.hidden) void load("silent"); };
+    const onVisibilityChange = () => {
+      if (document.hidden || primaryPending.current) return;
+      void (statusRef.current === "error" ? loadPrimary() : loadSilent());
+    };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [load]);
+  }, [loadPrimary, loadSilent]);
 
   const refreshNow = async () => {
     if (refreshing) return;
     setRefreshing(true);
-    try { await load(status === "ready" ? "silent" : "initial"); } finally { setRefreshing(false); }
+    try { await (statusRef.current === "ready" ? loadSilent() : loadPrimary()); } finally { setRefreshing(false); }
   };
 
   useEffect(() => {
@@ -178,14 +210,14 @@ export function ClockDevicesPage() {
       await clockDeviceApiService.update(editing.id, changes);
       closeEdit();
       setNotice("Dispositivo actualizado");
-      void load("silent");
+      void loadSilent();
     } catch (saveError) { setEditError(getUserErrorMessage(saveError, "No pudimos guardar los cambios.")); }
     finally { setEditBusy(false); }
   };
 
   const revoke = async (device: ClockDevice) => {
     if (!await confirmAction(`¿Querés revocar “${device.name}”? El fichador quedará bloqueado.`, { title: "Revocar dispositivo", confirmLabel: "Revocar", tone: "danger" })) return;
-    await clockDeviceApiService.revoke(device.id); void load("silent");
+    await clockDeviceApiService.revoke(device.id); void loadSilent();
   };
 
   // Modo mantenimiento: cada pedido genera un código nuevo (el anterior deja de
@@ -201,7 +233,7 @@ export function ClockDevicesPage() {
 
   const remove = async (device: ClockDevice) => {
     if (!await confirmAction("¿Querés eliminar esta solicitud pendiente? El dispositivo deberá configurarse nuevamente.", { title: "Eliminar solicitud", confirmLabel: "Eliminar", tone: "danger" })) return;
-    await clockDeviceApiService.deletePending(device.id); void load("silent");
+    await clockDeviceApiService.deletePending(device.id); void loadSilent();
   };
 
   // Si el establecimiento actual ya no está activo, igual se muestra como
