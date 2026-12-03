@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { AUTO_RETRY_MESSAGE, ClockDeviceGate, MANUAL_RETRY_MESSAGE, POLL_INTERRUPTED_MESSAGE, VERIFY_RETRY_DELAYS_MS } from "./ClockDeviceGate";
+import { AUTO_RETRY_MESSAGE, ClockDeviceGate, MANUAL_RETRY_MESSAGE, verifyWaitMessage, POLL_INTERRUPTED_MESSAGE, VERIFY_RETRY_DELAYS_MS } from "./ClockDeviceGate";
 import { clockDeviceStorage } from "./clockDeviceStorage";
 import { ApiError, NetworkError, RequestTimeoutError } from "../../services/api/apiClient";
 import { clockDeviceApiService, type ClockDeviceState } from "../../services/api/clockDeviceApiService";
@@ -157,6 +157,52 @@ describe("F6-06 — recuperación automática de la verificación", () => {
     await advance(0);
     expect(statusCalls()).toBe(2);
     expect(screen.getByRole("button", { name: "Reintentar" })).toBeEnabled();
+  });
+
+  it("429 con Retry-After: «Reintentar» queda deshabilitado con la cuenta regresiva y ninguna pulsación consulta antes de tiempo", async () => {
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new ApiError("x", "RATE_LIMITED", 429, 120)).mockResolvedValue(device("ACTIVE"));
+    await renderGate();
+    expect(statusCalls()).toBe(1);
+    const retryButton = () => screen.getByRole("button", { name: "Reintentar" });
+    expect(retryButton()).toBeDisabled();
+    expect(screen.getByText(verifyWaitMessage(120))).toBeInTheDocument();
+
+    for (let tap = 0; tap < 5; tap += 1) fireEvent.click(retryButton());
+    await advance(60_000);
+    for (let tap = 0; tap < 5; tap += 1) fireEvent.click(retryButton());
+    goOnline();
+    await advance(0);
+    expect(statusCalls()).toBe(1);
+    expect(screen.getByText(verifyWaitMessage(60))).toBeInTheDocument();
+
+    await advance(59_000);
+    expect(statusCalls()).toBe(1);
+    await advance(1_000); // termina la espera: sale el reintento pendiente, uno solo
+    expect(statusCalls()).toBe(2);
+    expect(fichador()).toBeInTheDocument();
+  });
+
+  it("con la secuencia agotada, un 429 al reintentar a mano también bloquea «Reintentar» hasta el fin de la espera", async () => {
+    vi.mocked(clockDeviceApiService.status).mockRejectedValue(new RequestTimeoutError());
+    await renderGate();
+    vi.mocked(clockDeviceApiService.status).mockRejectedValueOnce(new ApiError("x", "RATE_LIMITED", 429, 30));
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+    await advance(0);
+    expect(statusCalls()).toBe(2);
+    const retryButton = () => screen.getByRole("button", { name: "Reintentar" });
+    expect(retryButton()).toBeDisabled();
+    for (let tap = 0; tap < 10; tap += 1) fireEvent.click(retryButton());
+    await advance(29_000);
+    expect(statusCalls()).toBe(2);
+    await advance(1_000);
+    expect(retryButton()).toBeEnabled();
+    expect(screen.queryByText(/Podés reintentar en/)).not.toBeInTheDocument();
+    expect(statusCalls()).toBe(2); // sin secuencia automática: espera la persona
+    vi.mocked(clockDeviceApiService.status).mockResolvedValue(device("ACTIVE"));
+    fireEvent.click(retryButton());
+    await advance(0);
+    expect(statusCalls()).toBe(3);
+    expect(fichador()).toBeInTheDocument();
   });
 
   it("429: respeta la espera del backend aunque vuelva la red", async () => {

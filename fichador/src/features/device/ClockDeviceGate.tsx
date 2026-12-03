@@ -36,6 +36,8 @@ export const MANUAL_RETRY_MESSAGE = "Tocá «Reintentar» cuando vuelva la conex
 /** Fuera de la ventana automática (o recargado sin código): la aprobación se consulta a pedido. */
 /** 429 en la consulta de aprobación: cuánto falta para poder volver a consultar (espera del servidor). */
 export const approvalWaitMessage = (seconds: number) => `Hubo demasiadas consultas seguidas. Podés volver a consultar en ${seconds} s.`;
+/** 429 en la verificación inicial: cuánto falta para poder reintentar (espera del servidor). */
+export const verifyWaitMessage = (seconds: number) => `Hubo demasiadas consultas seguidas. Podés reintentar en ${seconds} s.`;
 export const MANUAL_APPROVAL_HINT = "Si RRHH ya lo aprobó, tocá «Consultar aprobación».";
 /**
  * Etapa 6B-5 (F6-08): la hora de vencimiento la da el servidor; el equipo no
@@ -268,7 +270,8 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   };
 
   const retry = async () => {
-    if (!identity || verifyInFlight.current) return;
+    // Respeta la espera pedida por el servidor (429 con Retry-After), también a mano.
+    if (!identity || verifyInFlight.current || Date.now() < quietUntil.current) return;
     verifyInFlight.current = true;
     setBusy(true); setError("");
     try { await verify(identity); } finally { verifyInFlight.current = false; if (alive.current) setBusy(false); }
@@ -300,7 +303,7 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
   // Cuenta regresiva local de la espera del 429: un tick por segundo, sólo
   // mientras dura (acotada por Retry-After); no consulta al servidor.
   const quietSecondsLeft = quietDeadline ? Math.ceil((quietDeadline - Date.now()) / 1_000) : 0;
-  const approvalQuiet = quietSecondsLeft > 0;
+  const serverWaitActive = quietSecondsLeft > 0;
   useEffect(() => {
     if (!quietDeadline) return undefined;
     const timer = window.setInterval(() => {
@@ -397,10 +400,11 @@ export function ClockDeviceGate({ children }: { children: ReactNode }) {
           {setup ? <button className="button primary device-gate-action" disabled={busy} aria-busy={busy || undefined} onClick={() => void configure()}>{busy ? busyLabel("Configurando…") : "Configurar dispositivo"}</button> : null}
           {setup ? <DeviceSetupChecklist /> : null}
           {pending ? <button className={`button ${pairing ? "subtle" : "primary"} device-gate-action`} disabled={busy} aria-busy={busy || undefined} onClick={() => void refreshPairing()}>{busy ? busyLabel("Generando…") : <><RefreshCw aria-hidden="true" />Generar código nuevo</>}</button> : null}
-          {pending ? <button className="button subtle device-gate-action" disabled={busy || checkingApproval || approvalQuiet} aria-busy={checkingApproval || undefined} onClick={() => void checkApproval()}>{checkingApproval ? busyLabel("Consultando…") : "Consultar aprobación"}</button> : null}
-          {pending && approvalQuiet ? <p className="device-gate-waiting" role="status">{approvalWaitMessage(quietSecondsLeft)}</p> : null}
+          {pending ? <button className="button subtle device-gate-action" disabled={busy || checkingApproval || serverWaitActive} aria-busy={checkingApproval || undefined} onClick={() => void checkApproval()}>{checkingApproval ? busyLabel("Consultando…") : "Consultar aprobación"}</button> : null}
+          {pending && serverWaitActive ? <p className="device-gate-waiting" role="status">{approvalWaitMessage(quietSecondsLeft)}</p> : null}
           {pending ? <DeviceInstallHint stage="pending" /> : null}
-          {transientError ? <button className="button primary device-gate-action" disabled={busy} aria-busy={busy || undefined} onClick={() => void retry()}>{busy ? busyLabel("Verificando…") : "Reintentar"}</button> : null}
+          {transientError ? <button className="button primary device-gate-action" disabled={busy || serverWaitActive} aria-busy={busy || undefined} onClick={() => void retry()}>{busy ? busyLabel("Verificando…") : "Reintentar"}</button> : null}
+          {transientError && serverWaitActive ? <p className="device-gate-waiting" role="status">{verifyWaitMessage(quietSecondsLeft)}</p> : null}
           {danger && !confirmingReset ? <button ref={resetTriggerRef} className="button subtle device-gate-action" onClick={() => setConfirmingReset(true)}>{revoked ? "Configurar como nuevo dispositivo" : "Reconfigurar dispositivo"}</button> : null}
           {danger && confirmingReset ? <div className="device-confirm" role="alertdialog" aria-label="Confirmar reconfiguración" aria-describedby="device-confirm-text">
             <p id="device-confirm-text"><strong>¿Borrar la configuración de este equipo?</strong> Se elimina la identidad guardada y vas a tener que generar un código nuevo para que RRHH lo apruebe otra vez.</p>
