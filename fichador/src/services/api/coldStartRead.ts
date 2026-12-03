@@ -72,15 +72,22 @@ export async function coldStartRead<T>(attempt: (signal: AbortSignal) => Promise
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  // Lo que pasó primero manda: el plazo o la cancelación, nunca el error
-  // derivado del abort (que apiRequest podría ver como falla de red).
+  // Lo que pasó primero manda: el plazo o la cancelación, nunca el error ni
+  // el resultado derivados del abort (apiRequest podría verlo como falla de
+  // red, o un cuerpo cortado como respuesta vacía).
   const interruption = () => (timedOut ? new RequestTimeoutError() : outer?.aborted ? abortError() : null);
 
   try {
     for (let index = 0; ; index += 1) {
       let failure: unknown;
       try {
-        return await attempt(controller.signal);
+        const value = await attempt(controller.signal);
+        // El plazo o la cancelación pudieron llegar con las cabeceras ya
+        // recibidas, cortando la lectura del cuerpo: apiRequest no lo
+        // distingue de un cuerpo vacío. Lo que se devuelve nunca es eso.
+        const late = interruption();
+        if (late) throw late;
+        return value;
       } catch (error) {
         failure = error;
       }

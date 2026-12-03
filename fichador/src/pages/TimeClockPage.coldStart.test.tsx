@@ -88,6 +88,46 @@ describe("Búsqueda durante el arranque en frío", () => {
     expect(screen.getByRole("button", { name: /Gomez, Ana/ })).toBeInTheDocument();
   });
 
+  it.each([
+    ["puntos y espacios de un DNI", ["30.123.456", "30123456", "30 123 456", "30-123-456"]],
+    ["mayúsculas y bordes de un nombre ASCII", ["Gomez", "GOMEZ", "gomez ", " GoMeZ"]],
+  ])("%s: la búsqueda efectiva no cambia, no se cancela ni se duplica", async (_label, texts) => {
+    render(<TimeClockPage />);
+    for (const text of texts) await type(text);
+    expect(timeClockApiService.searchEmployees).toHaveBeenCalledTimes(1);
+    expect(pending[0]!.signal.aborted).toBe(false);
+
+    await settle(pending[0]!, () => pending[0]!.resolve([ANA]));
+    expect(screen.getByRole("button", { name: /Gomez, Ana/ })).toBeInTheDocument();
+  });
+
+  it("un nombre fuera de ASCII distingue mayúsculas (como la caché): consulta otra vez", async () => {
+    render(<TimeClockPage />);
+    await type("Muñoz");
+    await type("muñoz");
+    expect(timeClockApiService.searchEmployees).toHaveBeenCalledTimes(2);
+    expect(pending[0]!.signal.aborted).toBe(true);
+  });
+
+  it("elegir a alguien cancela la búsqueda pendiente aunque el texto visible coincida con ella", async () => {
+    vi.mocked(timeClockApiService.status).mockResolvedValue({ employee: ANA, openShift: null });
+    // 12 resultados (el máximo): la respuesta no es completa y la caché no
+    // puede responder "Gomez, Ana" sola, así que esa búsqueda sale al backend.
+    const page = [ANA, ...Array.from({ length: 11 }, (_, index) => ({ ...BETO, id: `employee-x${index}`, firstName: `Beto${index}` }))];
+    render(<TimeClockPage />);
+    await type("Gom");
+    await settle(pending[0]!, () => pending[0]!.resolve(page));
+    await type("Gomez, Ana");
+    expect(pending).toHaveLength(2);
+    expect(pending[1]!.signal.aborted).toBe(false);
+
+    // La lista anterior sigue visible mientras se busca; se elige a Ana.
+    fireEvent.click(screen.getByRole("button", { name: /Gomez, Ana/ }));
+    await flush();
+    expect(timeClockApiService.status).toHaveBeenCalledWith("employee-1");
+    expect(pending[1]!.signal.aborted).toBe(true);
+  });
+
   it("borrar la búsqueda o desmontar aborta la búsqueda en vuelo", async () => {
     const { unmount } = render(<TimeClockPage />);
     await type("Gomez");

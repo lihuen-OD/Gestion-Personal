@@ -24,7 +24,7 @@ import { PunchResult } from "../features/clock/PunchResult";
 import { employeeDisplayName, employeeIdentity } from "../features/clock/employeeLabels";
 import { useOnlineStatus } from "../features/clock/useOnlineStatus";
 import { useIdleTimeout } from "../features/clock/useIdleTimeout";
-import { createEmployeeSearchCache } from "../features/clock/employeeSearchCache";
+import { createEmployeeSearchCache, searchQueryKey } from "../features/clock/employeeSearchCache";
 import { ExitDecisionDialog, type ExitDecisionAction } from "../features/clock/ExitDecisionDialog";
 import type { ClockGuidance } from "../services/api/clockGuidance";
 
@@ -154,9 +154,11 @@ export function TimeClockPage() {
   const [searchedFor, setSearchedFor] = useState("");
   // La búsqueda en vuelo lleva más de SLOW_SEARCH_NOTICE_MS (sólo presentación).
   const [searchSlow, setSearchSlow] = useState(false);
-  // Única búsqueda en vuelo: una consulta nueva aborta la anterior, y la misma
-  // consulta (otro render, un espacio al final) reusa el request existente.
-  const searchFlight = useRef<{ query: string; controller: AbortController; promise: Promise<ClockEmployee[]> } | null>(null);
+  // Única búsqueda en vuelo: una consulta nueva aborta la anterior, y una
+  // equivalente para el backend (misma clave que la caché: espacios en los
+  // bordes, mayúsculas de un nombre ASCII, separadores de un DNI) reusa el
+  // request existente.
+  const searchFlight = useRef<{ key: string; controller: AbortController; promise: Promise<ClockEmployee[]> } | null>(null);
   const online = useOnlineStatus();
   // Guardas síncronas: un doble tap llega antes del re-render.
   const intentLock = useRef(false);
@@ -193,17 +195,19 @@ export function TimeClockPage() {
     let cancelled = false;
     let slowTimer = 0;
     const query = search.trim();
+    const abortSearch = () => {
+      searchFlight.current?.controller.abort();
+      searchFlight.current = null;
+    };
     // Cancela la búsqueda en vuelo si es de otra consulta: su respuesta ya no
     // se mostraría y, en un arranque en frío, sólo competiría con la nueva.
     const abortOtherSearch = () => {
-      const flight = searchFlight.current;
-      if (flight && flight.query !== query) {
-        flight.controller.abort();
-        searchFlight.current = null;
-      }
+      if (searchFlight.current && searchFlight.current.key !== searchQueryKey(query)) abortSearch();
     };
     if (query.length < MIN_SEARCH_LENGTH || selected) {
-      abortOtherSearch();
+      // Sin búsqueda vigente (texto corto o persona elegida) no queda ninguna
+      // en vuelo, aunque el texto visible coincida con la que estaba pendiente.
+      abortSearch();
       setMatches([]);
       // Una búsqueda que quedó en vuelo (cancelada) no deja "buscando" colgado.
       setLoading(false);
@@ -246,7 +250,7 @@ export function TimeClockPage() {
           cache.store(query, items, generation);
           return items;
         });
-        const started = { query, controller, promise };
+        const started = { key: searchQueryKey(query), controller, promise };
         const settle = () => {
           if (searchFlight.current === started) searchFlight.current = null;
         };

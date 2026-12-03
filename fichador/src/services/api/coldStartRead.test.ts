@@ -147,6 +147,31 @@ describe("coldStartRead", () => {
     expect(attempt).toHaveBeenCalledTimes(1);
   });
 
+  it("un intento que igual resuelve después del plazo (cuerpo cortado) es timeout, no éxito", async () => {
+    // apiRequest convierte un cuerpo abortado en `null`: no debe llegar como respuesta.
+    const attempt = vi.fn((signal: AbortSignal) => new Promise<null>((resolve) => {
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+    }));
+    const read = coldStartRead(attempt, { retryDelaysMs: TRANSIENT_RETRY_DELAYS_MS });
+    const outcome = expect(read).rejects.toBeInstanceOf(RequestTimeoutError);
+
+    await vi.advanceTimersByTimeAsync(COLD_START_READ_TIMEOUT_MS);
+    await outcome;
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("un intento que igual resuelve después de la cancelación es AbortError, no éxito", async () => {
+    const controller = new AbortController();
+    const attempt = vi.fn((signal: AbortSignal) => new Promise<null>((resolve) => {
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+    }));
+    const read = coldStartRead(attempt, { signal: controller.signal });
+    const outcome = expect(read).rejects.toMatchObject({ name: "AbortError" });
+
+    controller.abort();
+    await outcome;
+  });
+
   it("con la señal ya abortada no sale ningún request", async () => {
     const controller = new AbortController();
     controller.abort();
