@@ -1,8 +1,8 @@
 # Presencia ociosa, arranque en frío y rollout de los dispositivos de fichada
 
-Fecha: 2026-12-03. Estado: **implementado en la rama `feature/fichador-cold-start-reads`** (commits `f0769a3`, `ff53a72`, `b173770`, `726bc4d`, `b6eae5e` y este documento). Sin publicar: no se promovió a `pre-development`, `development` ni `main`, ni se desplegó. Sin migraciones ni cambios de datos, Render, Neon o infraestructura.
+Fecha: 2026-12-03. Estado: **implementado en la rama `feature/fichador-cold-start-reads`** (commits `f0769a3`, `ff53a72`, `b173770`, `726bc4d`, `b6eae5e`, `ceebbe9`, y las correcciones de la segunda revisión `7ac7ad3` y `00e76dc`). Sin publicar: no se promovió a `pre-development`, `development` ni `main`, ni se desplegó. Sin migraciones ni cambios de datos, Render, Neon o infraestructura.
 
-Origen: plan de trabajo "Presencia ociosa, cold start y rollout controlado" (`docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md`, documento de trabajo sin versionar). Este ADR es la fuente versionada de esas decisiones; si difieren, rige este documento.
+Origen: plan de trabajo "Presencia ociosa, cold start y rollout controlado" (`docs/plans/DEVICE_IDLE_PRESENCE_PLAN.md`, registro original). Este ADR es la fuente vigente de esas decisiones; si difieren, rige este documento.
 
 Reemplaza en lo que corresponde a `docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md` §28 (heartbeat cada 60 s y conectividad derivada), que queda como registro histórico.
 
@@ -39,6 +39,7 @@ Backend:
 Admin (**Configuración → Dispositivos de fichada**):
 
 - Carga al abrir, una vez al volver a estar visible, con el botón "Actualizar" y después de aprobar, editar, revocar o eliminar. No hay intervalo.
+- La carga principal (al abrir, filtros, página, aprobar) y el refresco silencioso (visibilidad, "Actualizar", después de una acción) se coordinan: el silencioso no sale con una principal pendiente y se descarta si empezó antes de ella, así que la tabla nunca queda cargando. Un error de la principal se ve con "Reintentar" y la próxima visibilidad la reintenta; un error del silencioso conserva la lista y avisa.
 - Columnas: "Autorización" ("Pendiente", "Autorizado" o "Revocado") separada de "Última actividad autenticada". No existe la columna "Conexión".
 - Nota visible: la última actividad autenticada no confirma que el equipo esté conectado ahora; un equipo sin uso no envía señales.
 
@@ -52,10 +53,12 @@ Modo mantenimiento (fichador): "Internet" sigue siendo el estado local del naveg
 - **Aprobación:** con `ACTIVE` se corta la ventana y se habilita el fichador.
 - **Recarga de un `PENDING`** (el código nunca se persiste): una sola verificación inicial y ninguna consulta periódica.
 - **Fuera de la ventana** (o después de recargar): nada automático, ni con el tiempo ni al volver la red. Se muestra "Si RRHH ya lo aprobó, tocá «Consultar aprobación»".
-- **«Consultar aprobación»:** una consulta real a pedido, nunca simultánea con la automática. Un `401` lleva a "Autorización perdida" sin borrar la identidad; un error transitorio se muestra y no programa reintentos.
+- **«Consultar aprobación»:** una consulta real a pedido, nunca simultánea con la automática. Tras un `429` con `Retry-After` (de la consulta manual o la automática) queda deshabilitado con una cuenta regresiva local y no envía nada hasta que termine la espera. Un `401` lleva a "Autorización perdida" sin borrar la identidad; un error transitorio se muestra y no programa reintentos.
 - **«Generar código nuevo»** abre una ventana nueva de 10 minutos.
 - **Vencimiento:** la ventana es una duración local. La pantalla sigue sin afirmar que el código venció (F6-08): muestra la hora de vencimiento del servidor y cómo renovarlo.
 - **Verificación inicial fallida** (cualquier estado): una sola secuencia automática de 5, 10, 20, 30 y 60 s. El evento `online` adelanta el intento sólo mientras la secuencia sigue. Después sólo "Reintentar".
+- **Timeout de 90 s en la verificación inicial:** corta la secuencia automática; no hay más intentos solos (ni por tiempo ni por red) hasta una respuesta del servidor. Se conservan identidad, credencial y "Reintentar"; nunca se trata como revocación ni pérdida de autorización.
+- **`429` con `Retry-After` en la verificación inicial:** el reintento automático espera lo pedido y "Reintentar" queda deshabilitado con una cuenta regresiva local; ninguna pulsación consulta antes de tiempo.
 - La limpieza durable de `PENDING` abandonados (tick de mantenimiento, > 24 h sin contacto) no cambia.
 
 Pruebas: `ClockDeviceGate.pairingWindow.test.tsx` y `ClockDeviceGate.recovery.test.tsx`.
@@ -162,10 +165,10 @@ Pendiente de validar en equipos físicos: iPadOS con la PWA instalada y Acceso g
 
 | Problema | Acción |
 |---|---|
-| Arranque en frío | Revertir `f0769a3` + `ff53a72` |
+| Arranque en frío | Revertir `f0769a3` + `ff53a72` (y `7ac7ad3`/`00e76dc` si se revierte también el Gate) |
 | Fichador, o necesidad de que el kiosco detecte la revocación sin actividad | Republicar la versión anterior de la PWA; el heartbeat vuelve en el acto porque el endpoint sigue vivo |
-| Vinculación `PENDING` | Revertir `b6eae5e` |
-| Panel o contrato de Dispositivos | Revertir `726bc4d` coordinadamente (backend, admin y fichador) |
+| Vinculación `PENDING` | Revertir `b6eae5e` (con `7ac7ad3` y `00e76dc`, que tocan el mismo Gate) |
+| Panel o contrato de Dispositivos | Revertir `726bc4d` coordinadamente (backend, admin y fichador), y la parte de `ClockDevicesPage` de `7ac7ad3` |
 
 Este documento se revierte junto con los commits cuyo estado describe.
 
