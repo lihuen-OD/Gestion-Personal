@@ -136,8 +136,8 @@ Tres apps desplegadas por separado (`docs/decisions/FICHADOR_STANDALONE_PWA_PLAN
 | Admin | `VITE_DEMO_*_EMAIL` / `_PASSWORD` | sólo `.env.local` | no definir | no definir | ídem |
 | Fichador | `VITE_API_URL` | `http://localhost:4002/api` | `https://<backend-test>/api` | `https://<api>/api` | en el hosting el build exige `https://` |
 | Fichador | `VITE_APP_VERSION` | opcional | opcional | opcional | versión informativa que ve el panel de RRHH; nunca autentica |
-| Fichador | `NODE_VERSION` | — | `22` (en `fichador/netlify.toml`) | `22` | misma mayor que CI |
-| Admin | `NODE_VERSION` | — | `22` (build variable del Worker de Cloudflare) | `22` (en `frontend/netlify.toml`) | misma mayor que CI; `wrangler` exige ≥ 22.12 |
+| Fichador | `NODE_VERSION` | — | `22` (build variable del Worker `fichador-dev` de Cloudflare) | `22` (en `fichador/netlify.toml`) | misma mayor que CI; `wrangler` exige ≥ 22.12 |
+| Admin | `NODE_VERSION` | — | `22` (build variable del Worker `gestion-personal-dev` de Cloudflare) | `22` (en `frontend/netlify.toml`) | misma mayor que CI; `wrangler` exige ≥ 22.12 |
 | Backend | `NODE_VERSION` | — | `22` (panel del hosting) | `22` | sin ella Render usa su default (24.x) |
 | Backend | `CORS_ORIGIN` | `http://localhost:5174,http://localhost:5175` | `https://<admin-test>,https://<fichador-test>` | `https://gestion.<dominio>,https://fichador.<dominio>` | lista explícita, sin `*` ni comodines de subdominio |
 | Backend | `CLOCK_RATE_LIMIT_WINDOW_MS` / `CLOCK_IP_RATE_LIMIT_MAX` / `CLOCK_SEARCH_RATE_LIMIT_MAX` / `CLOCK_SEARCH_HOURLY_RATE_LIMIT_MAX` / `CLOCK_STATUS_RATE_LIMIT_MAX` / `CLOCK_PUNCH_RATE_LIMIT_MAX` / `CLOCK_ATTEMPT_RATE_LIMIT_MAX` / `CLOCK_AUTH_FAILURE_RATE_LIMIT_MAX` | sin definir (defaults: `300000` / `300` / `450` / `1800` / `100` / `60` / `120` / `10`) | ídem salvo medición | ídem salvo medición | cupos de `/api/clock/*` (plan del fichador §33): por IP antes de autenticar sólo para tráfico sin credencial verificada, por dispositivo y por operación, y credenciales rechazadas por IP y credencial. `CLOCK_RATE_LIMIT_MAX` ya no existe: si el hosting la define, se ignora; si define `CLOCK_IP_RATE_LIMIT_MAX`, revisar que no quede un valor viejo |
@@ -159,13 +159,23 @@ Tres apps desplegadas por separado (`docs/decisions/FICHADOR_STANDALONE_PWA_PLAN
 
 ## Frontend deploy
 
-Two independent static sites (F2 of `docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md`): the admin (base directory `frontend`; SPA fallback, basic security headers, previews and branch deploys off; its CSP is deferred) and the fichador (base directory `fichador`, versioned config in `fichador/netlify.toml`, headers generated into `dist/_headers`). Never build both in one site nor serve the fichador under an admin path.
+Two independent static apps (F2 of `docs/decisions/FICHADOR_STANDALONE_PWA_PLAN.md`): the admin (`frontend/`; SPA fallback, basic security headers, previews off; its CSP is deferred) and the fichador (`fichador/`; headers generated into `dist/_headers`). Never build both in one site nor serve the fichador under an admin path. Build only on the hosting — never publish a locally built `dist/`.
 
-The admin has two hostings:
-- **development → Cloudflare Workers Static Assets.** Worker `gestion-personal-dev` (`https://gestion-personal-dev.lihuen.workers.dev`), Workers Builds connected only to `development`, root directory `frontend`, build `npm run build:cloudflare` (validates the effective `VITE_*` before `vite build`: HTTPS non-loopback `VITE_API_URL`, explicit `VITE_DEMO_MODE=false`), deploy `npx wrangler deploy`. Two independent preview controls, both required: `preview_urls: false` (no preview URLs) and *Builds for non-production branches* off in the panel (no builds of other branches); verify the latter before every deploy. Versioned config: `frontend/wrangler.jsonc` (assets-only Worker, no `main`; SPA fallback via `not_found_handling`), `frontend/cloudflare/_headers` (same values as `netlify.toml`; keep both in sync) and `frontend/scripts/cloudflare-assets.mjs` (wrangler `build.command`, second barrier even without build variables: rejects a bundle with the local API fallback or `VITE_DEMO_*`, then copies `_headers` into `dist/`). `wrangler` is pinned as an exact devDependency. Details: `docs/decisions/PUBLIC_STAGING_PLAN.md` §6.
-- **production → Netlify**, `frontend/netlify.toml`, unchanged. Build the admin only on the hosting with `VITE_API_URL` and `VITE_DEMO_MODE=false` — never publish a locally built `dist/` (see `docs/decisions/PUBLIC_STAGING_PLAN.md` §6).
+| Environment | Hosting | Admin | Fichador |
+|---|---|---|---|
+| development | Cloudflare Workers Static Assets (Workers Builds, only branch `development`) | Worker `gestion-personal-dev`, root `frontend`, `frontend/wrangler.jsonc` | Worker `fichador-dev`, root `fichador`, include paths `fichador/**`, `fichador/wrangler.jsonc` |
+| production | Netlify | `frontend/netlify.toml` | `fichador/netlify.toml` |
 
-Fichador deploy previews and branch deploys stay **off** (`ignore = "exit 0"` per context in `fichador/netlify.toml`). The original reason — the temporary shared token embedded in every published bundle — no longer exists: F6 removed it and the build fails if `VITE_CLOCK_DEVICE_TOKEN` is defined. The current reasons are:
+The development Netlify sites were deleted and are not recreated. Panel configuration is not deployment: the current configured vs. effectively deployed state is tracked in `docs/decisions/PUBLIC_STAGING_PLAN.md` §6.
+
+Cloudflare (development), both Workers: assets-only (no `main`), SPA fallback via `not_found_handling`, `wrangler` pinned as an exact devDependency, build `npm run build:cloudflare` (validates the effective `VITE_*` before `vite build`; `npm run build` is unchanged and remains the Netlify build), deploy `npx wrangler deploy` (its `build.command` is a second barrier on the built artifact, even without build variables). Two independent preview controls, both required: `preview_urls: false` and *Builds for non-production branches* off in the panel; verify the latter before every deploy.
+- **Fichador specifics:** the same generated `dist/_headers` as Netlify; `scripts/cloudflare-assets.mjs` checks the required PWA files, `_headers` identical to `hosting-headers.mjs`, and the client's effective API URL (taken only from chunks loaded by `index.html`, normalized) against the CSP `connect-src` and, when available, the full `VITE_API_URL` prefix. The Cloudflare origin requires re-enrolling every kiosk (IndexedDB is per origin) and revoking the `ClockDevice`s of the deleted Netlify DEV origin.
+- **Admin specifics:** `frontend/cloudflare/_headers` mirrors `frontend/netlify.toml` (keep both in sync); the build requires an HTTPS non-loopback `VITE_API_URL` and an explicit `VITE_DEMO_MODE=false`; `frontend/scripts/cloudflare-assets.mjs` rejects a bundle with the local API fallback or `VITE_DEMO_*`, then copies `_headers` into `dist/`.
+- **Admin production (Netlify):** build only on the hosting with `VITE_API_URL` and `VITE_DEMO_MODE=false`.
+
+Details: `docs/decisions/PUBLIC_STAGING_PLAN.md` §6.
+
+Fichador deploy previews and branch deploys stay **off** on both hostings (Netlify: `ignore = "exit 0"` per context in `fichador/netlify.toml`; Cloudflare: the two controls above). The original reason — the temporary shared token embedded in every published bundle — no longer exists: F6 removed it and the build fails if `VITE_CLOCK_DEVICE_TOKEN` is defined. The current reasons are:
 - `CORS_ORIGIN` is an exact allowlist with no wildcards, so a preview URL (a new origin per build) cannot reach the backend unless it is added explicitly;
 - there is no separate preview backend, and pointing previews at the shared testing backend would expose unreviewed code to its data;
 - each origin needs its own `ClockDevice` enrollment (IndexedDB is per origin), so a preview kiosk is never the enrolled kiosk.

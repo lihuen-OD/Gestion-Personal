@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/check-bundle-isolation.mjs",
+    "build:cloudflare": "node scripts/cloudflare-build.mjs && npm run build",
     "preview": "vite preview",
     "icons": "node scripts/generate-icons.mjs",
     "test": "vitest run",
@@ -33,6 +34,7 @@
     "typescript": "5.9.3",
     "vite": "6.4.3",
     "vite-plugin-pwa": "2.0.0",
-    "vitest": "4.1.10"
+    "vitest": "4.1.10",
+    "wrangler": "4.165.0"
   }
 }
