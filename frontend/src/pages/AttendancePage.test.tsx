@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { ATTENDANCE_REFRESH_INTERVAL_MS, AttendancePage } from "./AttendancePage";
 import { attendanceApiService, type AttendanceInactivityIncident, type AttendanceObservation, type AttendanceShift, type AttendanceSummary } from "../services/api/attendanceApiService";
 import { employeeApiService } from "../services/api/employeeApiService";
@@ -126,13 +126,21 @@ function buildGenericActiveType(): NoveltyType {
   };
 }
 
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname + location.search}</output>;
+}
+
 function renderPage(url = "/asistencia") {
   return render(
     <MemoryRouter initialEntries={[url]}>
       <AttendancePage />
+      <LocationProbe />
     </MemoryRouter>,
   );
 }
+
+const currentUrl = () => screen.getByTestId("location").textContent;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -611,5 +619,114 @@ describe("AttendancePage — «Cargar horas» en problemas FALTA_SALIDA", () => 
     await screen.findByRole("link", { name: "Cargar horas" });
     expect(attendanceApiService.getObservations).toHaveBeenCalledWith(expect.objectContaining({ type: "ALL", reviewStatus: "PENDIENTE", date: undefined }));
     expect(document.querySelector("tr.is-focus-row")).toBeNull();
+  });
+});
+
+describe("AttendancePage — E2 (pestañas con contadores, filtros unificados, estados)", () => {
+  const observation = (id: string): AttendanceObservation => ({
+    kind: "SHIFT",
+    occurredAt: "2026-08-27T12:00:00.000Z",
+    shift: buildShift({ id, status: "FALTA_SALIDA", reviewStatus: "PENDIENTE" }),
+  });
+
+  beforeEach(() => {
+    vi.mocked(attendanceApiService.getSummary).mockResolvedValue(buildSummary({
+      totals: { open: 1, closed: 2, observed: 9, workedHours: 4 },
+      openShifts: [buildShift()],
+      closedShifts: [
+        buildShift({ id: "closed-1", status: "CERRADO", endAt: "2026-08-27T16:00:00.000Z", employee: { id: "employee-2", legajo: "200", dni: "1", firstName: "Bruno", lastName: "Diaz", status: "ACTIVO" } }),
+        buildShift({ id: "closed-2", status: "CERRADO", endAt: "2026-08-27T16:00:00.000Z", employee: { id: "employee-3", legajo: "300", dni: "2", firstName: "Carla", lastName: "Ruiz", status: "ACTIVO" } }),
+      ],
+    }));
+    vi.mocked(attendanceApiService.getObservations).mockResolvedValue({ data: [observation("p-1"), observation("p-2")], meta: { total: 14, pageSize: 10, hasMore: true, nextBefore: "cursor-1" } });
+  });
+
+  it("abre en «Problemas de fichada» y cada pestaña muestra el total de la misma respuesta que llena su tabla", async () => {
+    renderPage();
+    expect(await screen.findByRole("tab", { name: "Problemas de fichada (14)" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("tab", { name: "Jornadas abiertas (1)" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Jornadas cerradas (2)" })).toBeInTheDocument();
+    expect(screen.getByText(/problemas pendientes · mostrando 2/)).toBeInTheDocument();
+  });
+
+  it("al cambiar un filtro, el contador y las filas se actualizan juntos con la nueva respuesta", async () => {
+    renderPage();
+    await screen.findByRole("tab", { name: "Problemas de fichada (14)" });
+    vi.mocked(attendanceApiService.getObservations).mockResolvedValue({ data: [observation("p-3")], meta: { total: 1, pageSize: 10, hasMore: false, nextBefore: null } });
+    fireEvent.change(screen.getByLabelText("Estado"), { target: { value: "RESUELTA" } });
+    expect(await screen.findByRole("tab", { name: "Problemas de fichada (1)" })).toBeInTheDocument();
+    expect(screen.getByText(/problemas resueltos · mostrando 1/)).toBeInTheDocument();
+    expect(attendanceApiService.getObservations).toHaveBeenLastCalledWith(expect.objectContaining({ reviewStatus: "RESUELTA" }));
+  });
+
+  it("cambiar de pestaña no vuelve a pedir datos y queda reflejado en la URL (?tab)", async () => {
+    renderPage();
+    await screen.findByRole("tab", { name: "Jornadas abiertas (1)" });
+    const summaryCalls = vi.mocked(attendanceApiService.getSummary).mock.calls.length;
+    const observationCalls = vi.mocked(attendanceApiService.getObservations).mock.calls.length;
+    await userEvent.click(screen.getByRole("tab", { name: "Jornadas cerradas (2)" }));
+    expect(screen.getByRole("tab", { name: "Jornadas cerradas (2)" })).toHaveAttribute("aria-selected", "true");
+    expect(currentUrl()).toBe("/asistencia?tab=cerradas");
+    await userEvent.click(screen.getByRole("tab", { name: "Jornadas abiertas (1)" }));
+    expect(currentUrl()).toBe("/asistencia?tab=abiertas");
+    await userEvent.click(screen.getByRole("tab", { name: "Problemas de fichada (14)" }));
+    expect(currentUrl()).toBe("/asistencia");
+    expect(attendanceApiService.getSummary).toHaveBeenCalledTimes(summaryCalls);
+    expect(attendanceApiService.getObservations).toHaveBeenCalledTimes(observationCalls);
+  });
+
+  it("sólo el panel activo es visible; los inactivos quedan ocultos", async () => {
+    renderPage("/asistencia?tab=cerradas");
+    expect(await screen.findByRole("tab", { name: "Jornadas cerradas (2)" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("Diaz, Bruno");
+    expect(screen.queryByRole("tabpanel", { name: /Problemas/ })).not.toBeInTheDocument();
+  });
+
+  it("los filtros de Problemas quedan en la URL sin entradas por defecto", async () => {
+    renderPage();
+    await screen.findByRole("tab", { name: "Problemas de fichada (14)" });
+    fireEvent.change(screen.getByLabelText("Mostrar"), { target: { value: "PUNCH" } });
+    fireEvent.change(screen.getByLabelText("Estado"), { target: { value: "RESUELTA" } });
+    await waitFor(() => expect(currentUrl()).toBe("/asistencia?type=PUNCH&status=RESUELTA"));
+    await userEvent.click(screen.getByRole("button", { name: "Limpiar" }));
+    await waitFor(() => expect(currentUrl()).toBe("/asistencia"));
+  });
+
+  it("llegar con ?date= (Cierres mensuales, jornada abierta) abre «Jornadas abiertas» de esa fecha", async () => {
+    renderPage("/asistencia?date=2026-08-20");
+    expect(await screen.findByRole("tab", { name: /Jornadas abiertas/ })).toHaveAttribute("aria-selected", "true");
+    expect(attendanceApiService.getSummary).toHaveBeenCalledWith("2026-08-20", expect.anything());
+  });
+
+  it("con ?date= y ?observationDate= (problema de un día) abre «Problemas de fichada»", async () => {
+    renderPage("/asistencia?date=2026-08-20&observationDate=2026-08-20");
+    expect(await screen.findByRole("tab", { name: /Problemas de fichada/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("si falla Problemas de fichada muestra el error con reintento, sin contador ni vacío falso", async () => {
+    vi.mocked(attendanceApiService.getObservations).mockRejectedValueOnce(new Error("network"));
+    renderPage();
+    expect(await screen.findByText("No se pudieron cargar los problemas de fichada.")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Problemas de fichada" })).toBeInTheDocument();
+    expect(screen.queryByText("No hay problemas de fichada para los filtros seleccionados.")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Reintentar/ }));
+    expect(await screen.findByRole("tab", { name: "Problemas de fichada (14)" })).toBeInTheDocument();
+  });
+
+  it("si falla el resumen de jornadas muestra el error con reintento, no «No hay jornadas»", async () => {
+    vi.mocked(attendanceApiService.getSummary).mockRejectedValue(new Error("network"));
+    renderPage("/asistencia?tab=abiertas");
+    expect(await screen.findAllByText("No pudimos cargar las jornadas de esta fecha.")).not.toHaveLength(0);
+    expect(screen.queryByText("No hay jornadas abiertas para esta fecha.")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Jornadas abiertas" })).toBeInTheDocument();
+  });
+
+  it("«Cargar 10 más» agrega la página siguiente; si falla, avisa sin perder lo cargado", async () => {
+    renderPage();
+    await screen.findByRole("tab", { name: "Problemas de fichada (14)" });
+    vi.mocked(attendanceApiService.getObservations).mockRejectedValueOnce(new Error("network"));
+    await userEvent.click(screen.getByRole("button", { name: "Cargar 10 más" }));
+    expect(await screen.findByText("No se pudieron cargar más problemas de fichada.")).toBeInTheDocument();
+    expect(screen.getByText(/mostrando 2/)).toBeInTheDocument();
   });
 });
