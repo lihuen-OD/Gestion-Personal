@@ -104,6 +104,16 @@ ${security}
  */
 export function assertDeployEnv(env) {
   if (env.NETLIFY !== "true") return;
+  const problems = deployEnvProblems(env);
+  if (problems.length) throw new Error(`Variables del fichador inválidas para deploy:\n  - ${problems.join("\n  - ")}`);
+}
+
+/**
+ * Reglas de assertDeployEnv sin condición de proveedor: las usan también el
+ * build de Cloudflare (scripts/cloudflare-build.mjs) y su validación previa al
+ * deploy (scripts/cloudflare-assets.mjs).
+ */
+export function deployEnvProblems(env) {
   const problems = [];
   let api;
   try { api = new URL(env.VITE_API_URL); } catch { /* Rechazo abajo, sin imprimir el valor. */ }
@@ -114,5 +124,5 @@ export function assertDeployEnv(env) {
     problems.push("VITE_API_URL debe ser una URL https válida del backend del entorno, sin localhost ni credenciales");
   }
   if (env.VITE_CLOCK_DEVICE_TOKEN) problems.push("VITE_CLOCK_DEVICE_TOKEN fue retirado en F6: borrarlo del sitio (el fichador ya no usa un token compartido)");
-  if (problems.length) throw new Error(`Variables del fichador inválidas para deploy:\n  - ${problems.join("\n  - ")}`);
+  return problems;
 }

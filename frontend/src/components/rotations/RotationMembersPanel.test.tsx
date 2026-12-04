@@ -4,7 +4,7 @@
  * permisos).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RotationMembersPanel } from "./RotationMembersPanel";
 import { shiftRotationApiService, type ShiftRotationMember } from "../../services/api/shiftRotationApiService";
@@ -45,6 +45,16 @@ const CURRENT = [
 const HISTORY = [...CURRENT, member({ id: "m0", effectiveFrom: "2026-10-01", effectiveTo: "2026-11-01", crewId: "crew-b", crew: "B - Equipo B" })];
 
 const row = (name: RegExp) => screen.getAllByRole("row").find((tr) => name.test(tr.textContent ?? ""))!;
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((promiseResolve, promiseReject) => {
+    resolve = promiseResolve;
+    reject = promiseReject;
+  });
+  return { promise, resolve, reject };
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -250,14 +260,67 @@ describe("baja, cambio de equipo y cancelación", () => {
     expect(await screen.findByText("Pérez, Ana · Legajo 19 pasa a Equipo B desde el 25/11/2026.")).toBeInTheDocument();
   });
 
-  it("cancelar un alta futura pide confirmación", async () => {
-    vi.mocked(shiftRotationApiService.cancelMember).mockResolvedValue({});
-    const user = userEvent.setup();
-    render(<RotationMembersPanel rotation={ROTATION} canEdit onChanged={vi.fn()} />);
+  it("cancelar un alta futura muestra espera, bloquea la fila, evita doble DELETE y la quita al confirmar", async () => {
+    const cancellation = deferred<unknown>();
+    const onChanged = vi.fn();
+    vi.mocked(shiftRotationApiService.members)
+      .mockResolvedValueOnce(CURRENT)
+      .mockResolvedValueOnce(CURRENT.filter((item) => item.id !== "m3"));
+    vi.mocked(shiftRotationApiService.cancelMember).mockReturnValue(cancellation.promise);
+    render(<RotationMembersPanel rotation={ROTATION} canEdit onChanged={onChanged} />);
     await screen.findAllByRole("row");
-    await user.click(within(row(/Fernández González/)).getByRole("button", { name: /Cancelar el alta/ }));
+
+    const cancelButton = within(row(/Fernández González/)).getByRole("button", { name: /Cancelar el alta/ });
+    fireEvent.click(cancelButton);
+    fireEvent.click(cancelButton);
+
     expect(confirmAction).toHaveBeenCalledWith(expect.stringContaining("Todavía no rigió"), expect.objectContaining({ tone: "danger" }));
+    expect(confirmAction).toHaveBeenCalledTimes(1);
+    const pendingButton = await screen.findByRole("button", { name: /Cancelando el alta/ });
+    expect(pendingButton).toHaveTextContent("Cancelando…");
+    expect(pendingButton).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelando…");
+    expect(within(row(/Fernández González/)).getByRole("button", { name: /Cambiar de equipo/ })).toBeDisabled();
+    expect(shiftRotationApiService.cancelMember).toHaveBeenCalledTimes(1);
     expect(shiftRotationApiService.cancelMember).toHaveBeenCalledWith("rot-1", "m3");
+    expect(shiftRotationApiService.members).toHaveBeenCalledTimes(1);
+
+    await act(async () => cancellation.resolve({}));
     expect(await screen.findByText("Alta cancelada.")).toBeInTheDocument();
+    expect(screen.queryByText(/Fernández González/)).not.toBeInTheDocument();
+    await waitFor(() => expect(shiftRotationApiService.members).toHaveBeenCalledTimes(2));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("un rechazo confirmado recupera la acción sin éxito ni refrescos innecesarios", async () => {
+    const onChanged = vi.fn();
+    vi.mocked(shiftRotationApiService.cancelMember).mockRejectedValue(new ApiError("El alta ya no se puede cancelar.", "ROTATION_MEMBER_ALREADY_STARTED", 409));
+    const user = userEvent.setup();
+    render(<RotationMembersPanel rotation={ROTATION} canEdit onChanged={onChanged} />);
+    await user.click(await screen.findByRole("button", { name: /Cancelar el alta de Fernández González/ }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("El alta ya no se puede cancelar.");
+    expect(screen.queryByText("Alta cancelada.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Cancelar el alta de Fernández González/ })).toBeEnabled();
+    expect(screen.getByText(/Fernández González/)).toBeInTheDocument();
+    expect(shiftRotationApiService.members).toHaveBeenCalledTimes(1);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it("ante un resultado incierto vuelve a consultar miembros y detalle sin anunciar éxito", async () => {
+    const onChanged = vi.fn();
+    vi.mocked(shiftRotationApiService.members)
+      .mockResolvedValueOnce(CURRENT)
+      .mockResolvedValueOnce(CURRENT.filter((item) => item.id !== "m3"));
+    vi.mocked(shiftRotationApiService.cancelMember).mockRejectedValue(new Error("network"));
+    const user = userEvent.setup();
+    render(<RotationMembersPanel rotation={ROTATION} canEdit onChanged={onChanged} />);
+    await user.click(await screen.findByRole("button", { name: /Cancelar el alta de Fernández González/ }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("No pudimos confirmar si el alta se canceló.");
+    expect(screen.queryByText("Alta cancelada.")).not.toBeInTheDocument();
+    await waitFor(() => expect(shiftRotationApiService.members).toHaveBeenCalledTimes(2));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByText(/Fernández González/)).not.toBeInTheDocument());
   });
 });

@@ -161,9 +161,9 @@ function buildNormalOnlyGrid(): EmployeeTimeGrid {
   return { ...grid, rows: grid.rows.filter((row) => row.role === "NORMAL_BASE") };
 }
 
-function renderPage() {
+function renderPage(url = "/horas/employee-1?period=2026-08") {
   return render(
-    <MemoryRouter initialEntries={["/horas/employee-1?period=2026-08"]}>
+    <MemoryRouter initialEntries={[url]}>
       <Routes>
         <Route path="/horas/:id" element={<EmployeeHoursPage />} />
       </Routes>
@@ -1029,5 +1029,175 @@ describe("EmployeeHoursPage — francos", () => {
     expect(screen.getByText(/lo que guardes computa y el franco se mantiene/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Guardar" }));
     await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 3, hours: 8 }), { knownExistingId: null }));
+  });
+});
+
+// Asistencia → Problemas de fichada → «Cargar horas» (FALTA_SALIDA): mismo
+// flujo de carga/corrección de la grilla, con el día en foco, sin sugerir
+// horas y con regreso validado al problema. Nunca crea fichadas.
+describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALIDA", () => {
+  const RETURN_TO = "/asistencia?type=SHIFT&focus=SHIFT-shift-1";
+  const contextUrl = (overrides: Record<string, string> = {}) => {
+    const params = new URLSearchParams({ period: "2026-08", date: "2026-08-04", shift: "shift-1", from: "attendance-problem", returnTo: RETURN_TO, ...overrides });
+    return `/horas/employee-1?${params.toString()}`;
+  };
+  const automaticZero = { id: "auto-1", employeeId: "employee-1", period: "2026-08", day: 4, type: "Hora normal", hours: 0, totalMinutes: 0, status: "Aprobado" as const, conceptId: "normal", origin: "MANUAL" as const, source: "KIOSK", workShiftId: "shift-1", notes: "0 h — Falta registrar la salida. La jornada venció y requiere revisión del encargado." };
+  const manualEntry = { id: "manual-1", employeeId: "employee-1", period: "2026-08", day: 4, type: "Hora normal", hours: 6, totalMinutes: 360, status: "Aprobado" as const, conceptId: "normal", origin: "MANUAL" as const, source: "ADMIN", workShiftId: "shift-1", createdBy: "user-9", updatedBy: "user-9", notes: "Ajuste informado por el encargado" };
+  const gridWith = (entries: EmployeeTimeGrid["entries"]) => ({ ...buildNormalOnlyGrid(), entries });
+  const hoursInput = () => screen.getByLabelText("Cantidad de horas") as HTMLInputElement;
+  const banner = () => document.querySelector(".hours-problem-banner") as HTMLElement;
+
+  beforeEach(() => {
+    vi.mocked(timeEntryApiService.canEdit).mockImplementation(() => true);
+  });
+
+  it("sin horas: banner, día resaltado, regreso al problema y modal SIN sugerencia; guardar crea la carga recién con un valor explícito", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    vi.mocked(timeEntryApiService.save).mockResolvedValueOnce({ ...automaticZero, id: "entry-new", hours: 7.5, source: null, workShiftId: null });
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+
+    expect(within(banner()).getByText(/Falta registrar la salida/)).toBeInTheDocument();
+    expect(within(banner()).getByText("No hay horas cargadas para este día.")).toBeInTheDocument();
+    expect(within(banner()).getByText(/No se registra ninguna fichada de salida/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "← Volver al problema de fichada" })).toHaveAttribute("href", RETURN_TO);
+    const focusHeader = document.querySelector("th.is-focus-day");
+    expect(focusHeader?.textContent).toMatch(/\b4 \(día del problema de fichada\)$/);
+    expect(document.querySelectorAll("th.is-focus-day")).toHaveLength(1);
+
+    await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
+    expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
+    expect(hoursInput()).toHaveValue(null);
+    expect(screen.getByRole("button", { name: "Guardar" })).toBeDisabled();
+
+    await user.type(hoursInput(), "7.5");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
+    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, hours: 7.5, conceptId: "normal", origin: "MANUAL" }), { knownExistingId: null });
+  });
+
+  it("valor fuera de rango: no guarda y explica por qué", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+    await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
+    await user.type(hoursInput(), "30");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    expect(await screen.findByText("Ingresá las horas reales trabajadas ese día (entre 0 y 24).")).toBeInTheDocument();
+    expect(timeEntryApiService.save).not.toHaveBeenCalled();
+  });
+
+  it("registro automático de 0 h: se explica, el modal no toma el 0 como dato y guardar CORRIGE ese mismo registro (sin duplicar)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([automaticZero]));
+    vi.mocked(timeEntryApiService.save).mockResolvedValueOnce({ ...automaticZero, hours: 6, source: "ADMIN" });
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+
+    expect(within(banner()).getByText(/registro automático de 0 h generado al vencer la jornada/)).toBeInTheDocument();
+    // También desde la celda del día en foco (no sólo desde el aviso).
+    await user.click(within(rowFor("Horas base")).getAllByRole("button")[3]!);
+    expect(await screen.findByText(/corrige ese mismo registro/)).toBeInTheDocument();
+    expect(hoursInput()).toHaveValue(null);
+    // La observación del vencimiento no se arrastra a las horas reales.
+    expect(screen.getByLabelText("Observaciones")).toHaveValue("");
+
+    await user.type(hoursInput(), "6");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
+    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, hours: 6, notes: "" }), { knownExistingId: "auto-1" });
+  });
+
+  it("carga manual existente: muestra su valor real y guardar actualiza ese registro", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([manualEntry]));
+    vi.mocked(timeEntryApiService.save).mockResolvedValueOnce({ ...manualEntry, hours: 7 });
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+
+    expect(within(banner()).getByText(/^Ya hay .+ registradas para este día/)).toBeInTheDocument();
+    await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
+    expect(await screen.findByText(/ya tiene horas registradas: revisalas/)).toBeInTheDocument();
+    expect(hoursInput()).toHaveValue(6);
+    expect(screen.getByLabelText("Observaciones")).toHaveValue("Ajuste informado por el encargado");
+
+    await user.clear(hoursInput());
+    await user.type(hoursInput(), "7");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ hours: 7 }), { knownExistingId: "manual-1" }));
+  });
+
+  it.each([
+    ["PERIOD_CLOSED", "El período está cerrado. Reabrilo desde Cierres mensuales para modificarlo."],
+    ["MONTHLY_CLOSURE_LOCKED", "El período está cerrado. Reabrilo desde Cierres mensuales para modificarlo."],
+    ["TIME_ENTRY_CLOCK_HOURS_EXIST", "Ese día ya tiene horas registradas por el fichador. Actualizá la página y corregí esa carga."],
+    ["TIME_ENTRY_DUPLICATED", "Ya existe una carga para esa persona, dia y tipo de hora."],
+    ["TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY", "Ese dia esta bloqueado por una novedad. Solo se permiten 0 hs salvo que se modifique la novedad."],
+  ])("respeta el rechazo del backend %s y lo explica sin cerrar el modal", async (code, message) => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([automaticZero]));
+    vi.mocked(timeEntryApiService.save).mockRejectedValueOnce(new ApiError("rejected", code, 409));
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+    await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
+    await user.type(await screen.findByLabelText("Cantidad de horas"), "6");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByText(/Cargar Horas base/i)).toBeInTheDocument();
+  });
+
+  it("carga bloqueada (cerrada/exportada): avisa y no ofrece guardar", async () => {
+    const user = userEvent.setup();
+    vi.mocked(timeEntryApiService.canEdit).mockImplementation((entry) => entry?.id !== "auto-1");
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([automaticZero]));
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+    await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
+    expect(await screen.findByText("Período cerrado")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Guardar" })).not.toBeInTheDocument();
+    expect(timeEntryApiService.save).not.toHaveBeenCalled();
+  });
+
+  it("returnTo inválido: el contexto se mantiene, pero el regreso vuelve al default de la pantalla", async () => {
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    renderPage(contextUrl({ returnTo: "https://evil.test/asistencia" }));
+    await waitForGridLoaded();
+    expect(banner()).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "← Volver a carga de horas" })).toHaveAttribute("href", "/horas?period=2026-08");
+    expect(within(banner()).queryByRole("link", { name: "Volver al problema" })).not.toBeInTheDocument();
+  });
+
+  it("fecha fuera del período: sin contexto (sin banner ni resaltado)", async () => {
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    renderPage(contextUrl({ date: "2026-09-04" }));
+    await waitForGridLoaded();
+    expect(document.querySelector(".hours-problem-banner")).toBeNull();
+    expect(document.querySelector(".is-focus-day")).toBeNull();
+  });
+
+  it("sin contexto nada cambia: la sugerencia de 8 h y el regreso a Carga de horas siguen igual", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    renderPage();
+    await waitForGridLoaded();
+    expect(document.querySelector(".hours-problem-banner")).toBeNull();
+    expect(screen.getByRole("link", { name: "← Volver a carga de horas" })).toBeInTheDocument();
+    await user.click(within(rowFor("Horas base")).getAllByRole("button")[3]!);
+    expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
+    expect(hoursInput()).toHaveValue(8);
+    expect(screen.queryByText(/Problema de fichada/)).not.toBeInTheDocument();
+  });
+
+  it("en contexto, otro día del mes conserva el comportamiento normal (sugerencia de 8 h)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValue(gridWith([]));
+    renderPage(contextUrl());
+    await waitForGridLoaded();
+    await user.click(within(rowFor("Horas base")).getAllByRole("button")[0]!);
+    expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
+    expect(hoursInput()).toHaveValue(8);
+    expect(screen.getByRole("button", { name: "Guardar" })).not.toBeDisabled();
   });
 });

@@ -50,10 +50,12 @@ type Modules = {
 // MANUAL_HOURS_VS_CLOCK_PUNCH.md: OUT 15/18/0 (+1 en TX: el lock persona+día que serializa la
 // salida con una carga manual; tiene que ir antes de leer las filas, en su propia sentencia) y
 // ROLLOVER 5/17/0 (+1 en TX: la lectura de horas manuales de la fecha de la jornada vencida).
+// Revisión del fix I1: ROLLOVER 5/18/0 (+1 en TX: el lock persona+día de la fecha de inicio antes de
+// leer sus Horas base, el mismo de la carga manual; en su propia sentencia, como el de la salida).
 const BUDGET = {
   IN: { pre: 4, tx: 11, post: 0 },
   OUT: { pre: 15, tx: 18, post: 0 },
-  ROLLOVER: { pre: 5, tx: 17, post: 0 },
+  ROLLOVER: { pre: 5, tx: 18, post: 0 },
 } as const;
 
 function describeSql(sql: string): Statement {

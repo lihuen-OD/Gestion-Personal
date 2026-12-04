@@ -13,7 +13,11 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
-    "jsx": "react-jsx"
+    "jsx": "react-jsx",
+    // Sin carga automática de @types/*: wrangler (devDependency) trae
+    // @types/node y el código del navegador no debe ver tipos de Node.
+    // Los tipos de Vite entran por src/vite-env.d.ts.
+    "types": []
   },
   "include": ["src"]
 }

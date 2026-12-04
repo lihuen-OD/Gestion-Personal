@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { AlertTriangle, Bell, CalendarDays, CheckCircle2, ClipboardList } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { employeeApiService } from "../services/api/employeeApiService";
-import { ApiError, getUserErrorMessage } from "../services/api/apiClient";
+import { getUserErrorMessage } from "../services/api/apiClient";
 import { noveltyApiService } from "../services/api/noveltyApiService";
 import { noveltyTypeApiService } from "../services/api/noveltyTypeApiService";
 import { timeEntryApiService } from "../services/api/timeEntryApiService";
@@ -45,49 +45,8 @@ import { NoveltyCoveragePreviewPanel } from "../components/novelties/NoveltyCove
 import { NoveltyLoadFields, NoveltyTypeLoadSummary } from "../components/novelties/NoveltyLoadFields";
 import { useNoveltyCoveragePreview } from "../components/novelties/useNoveltyCoveragePreview";
 import { adaptNoveltyLoadValues, buildNoveltyCreateInput, buildNoveltyPreviewInput, initialNoveltyLoadValues, noveltyLoadIssues, noveltyLoadLayout, type NoveltyLoadValues } from "../utils/noveltyLoad";
-
-function timeEntrySaveErrorMessage(error: unknown) {
-  if (error instanceof ApiError) {
-    if (error.code === "TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY") {
-      return "Ese dia esta bloqueado por una novedad. Solo se permiten 0 hs salvo que se modifique la novedad.";
-    }
-    if (error.code === "TIME_ENTRY_DUPLICATED") {
-      return "Ya existe una carga para esa persona, dia y tipo de hora.";
-    }
-    if (error.code === "TIME_ENTRY_LOCKED") {
-      return "La carga ya esta aprobada o cerrada y no puede editarse.";
-    }
-    if (error.code === "HOUR_CONCEPT_NOT_ENABLED") {
-      return "Ese tipo de hora no esta habilitado para este legajo.";
-    }
-    if (error.code === "MONTHLY_CLOSURE_LOCKED" || error.code === "PERIOD_CLOSED") {
-      // Un período CERRADO bloquea horas nuevas para cualquier rol.
-      return "El período está cerrado. Reabrilo desde Cierres mensuales para modificarlo.";
-    }
-    if (error.code === "RELATION_CONSTRAINT") {
-      return "El legajo o el tipo de hora seleccionado ya no está disponible. Actualizá la página e intentá nuevamente.";
-    }
-  }
-  return "No se pudo guardar la carga horaria. Revisa los datos e intenta nuevamente.";
-}
-
-function manualBreakdownSaveErrorMessage(error: unknown) {
-  if (error instanceof ApiError) {
-    if (error.code === "PERIOD_CLOSED") {
-      return "El período está cerrado. Reabrilo desde Cierres mensuales para modificarlo.";
-    }
-    if (error.code === "MANUAL_BREAKDOWN_CONCURRENT_CONFLICT") {
-      return "Alguien más modificó esta carga al mismo tiempo. Volvé a intentar.";
-    }
-    // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: el backend ya redacta
-    // estos dos rechazos de negocio en lenguaje de usuario (concepto y fecha).
-    if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS") {
-      return error.message;
-    }
-    return "No pudimos guardar la carga del concepto. Revisá los datos e intentá nuevamente.";
-  }
-  return "No pudimos guardar la carga del concepto. Intentá nuevamente.";
-}
+import { missingExitDayState, readHoursProblemContext, type MissingExitDayState } from "../utils/attendanceHoursLink";
+import { baseHoursPayload, isExplicitHours, manualBreakdownSaveErrorMessage, timeEntrySaveErrorMessage } from "../utils/hoursSave";
 
 async function fetchPeriodNovelties(employeeId: string, forPeriod: string) {
   const [noveltiesResult, typesResult] = await Promise.allSettled([
@@ -103,12 +62,26 @@ async function fetchPeriodNovelties(employeeId: string, forPeriod: string) {
   };
 }
 
+function missingExitStateText(state: MissingExitDayState) {
+  if (state.kind === "none") return "No hay horas cargadas para este día.";
+  if (state.kind === "automatic-zero") return "Hay un registro automático de 0 h generado al vencer la jornada. Si la persona trabajó, reemplazalo por las horas reales.";
+  const minutes = state.entry.totalMinutes ?? hoursDecimalToMinutes(state.entry.hours);
+  return `Ya hay ${formatDurationMinutes(minutes)} registradas para este día. Revisalas antes de modificarlas.`;
+}
+
 export function EmployeeHoursPage() {
   const { id } = useParams();
   const { user } = useAuth();
   const [searchParams] = useSearchParams();
   const [employee, setEmployee] = useState<Employee | null>(null);
   const period = searchParams.get("period") || currentMonthPeriod();
+  // Llegada desde Asistencia → Problemas de fichada (FALTA_SALIDA): día en
+  // foco y regreso validado. Sólo navegación: nada se carga ni se resuelve solo.
+  const problemContext = useMemo(() => readHoursProblemContext(searchParams, period), [searchParams, period]);
+  const focusDay = problemContext?.day;
+  const [requireExplicitHours, setRequireExplicitHours] = useState(false);
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
+  const focusDayHeaderRef = useRef<HTMLTableCellElement | null>(null);
   const [selected, setSelected] = useState<{ day: number; conceptId: string }>();
   const [manualSelected, setManualSelected] = useState<{ day: number; conceptId: string }>();
   const [manualHours, setManualHours] = useState("0");
@@ -271,6 +244,20 @@ export function EmployeeHoursPage() {
     };
   }, [refresh]);
 
+  // Lleva el día en foco al centro de la grilla (sólo scroll horizontal del
+  // contenedor: la página no salta y el aviso de contexto queda visible).
+  useEffect(() => {
+    if (loading || !focusDay) return;
+    const container = gridScrollRef.current;
+    const header = focusDayHeaderRef.current;
+    if (!container || !header) return;
+    const stickyWidth = container.querySelector("thead th")?.getBoundingClientRect().width ?? 0;
+    const headerRect = header.getBoundingClientRect();
+    const offset = headerRect.left - container.getBoundingClientRect().left + container.scrollLeft;
+    const visible = Math.max(container.clientWidth - stickyWidth, headerRect.width);
+    container.scrollLeft = Math.max(0, offset - stickyWidth - (visible - headerRect.width) / 2);
+  }, [loading, focusDay]);
+
   const selectedType = activeTypes.find((item) => item.id === noveltyTypeId);
   const coverageForDay = (day: number) => noveltiesByDay[String(day)] ?? [];
   const entryFor = (day: number, conceptId: string, conceptName: string) =>
@@ -293,7 +280,20 @@ export function EmployeeHoursPage() {
       ),
     );
     setHoursFromSuggestion(entry?.hours == null);
-    setNotes(formatTimeEntryObservation(entry?.notes));
+    // Problema de fichada (FALTA_SALIDA): sin sugerencia — ni las 8 h de una
+    // carga nueva ni el 0 del registro automático del vencimiento. Una carga
+    // existente de una persona muestra su valor real (dato persistido).
+    const fromProblem = Boolean(problemContext && day === problemContext.day);
+    setRequireExplicitHours(fromProblem);
+    const problemDayState = problemContext && fromProblem ? missingExitDayState(entry, problemContext.shiftId) : undefined;
+    if (problemDayState && problemDayState.kind !== "loaded") {
+      setHours("");
+      setHoursFromSuggestion(false);
+    }
+    // La observación del registro automático («0 h — Falta registrar la
+    // salida…») describe al vencimiento, no a las horas reales: no se arrastra
+    // a la corrección. Una observación de una persona se conserva.
+    setNotes(problemDayState?.kind === "automatic-zero" ? "" : formatTimeEntryObservation(entry?.notes));
     setNoveltyTypeId("");
     setNoveltyValues(initialNoveltyLoadValues(undefined, { fromDate: date }));
     setShowNoveltyIssues(false);
@@ -352,24 +352,16 @@ export function EmployeeHoursPage() {
         "La carga ya fue aprobada. Para modificarla primero hay que reabrirla.",
       );
     }
+    if (requireExplicitHours && !isExplicitHours(hours)) {
+      return setError("Ingresá las horas reales trabajadas ese día (entre 0 y 24).");
+    }
     if (noveltyIssues.length) {
       setShowNoveltyIssues(true);
       return setError("Faltan datos de la novedad. Revisá los campos marcados.");
     }
     const concept = selectedRow?.concept;
     const nextHours = Number(hours) || 0;
-    const payload = {
-        employeeId: id!,
-        period,
-        day: selected.day,
-        type: selectedConceptName,
-        hours: nextHours,
-        notes,
-        status,
-        conceptId: concept?.id,
-        isSpecial: false,
-        origin: "MANUAL",
-      } satisfies Omit<TimeEntry, "id">;
+    const payload = baseHoursPayload({ employeeId: id!, period, day: selected.day, conceptId: concept?.id, conceptName: selectedConceptName, hours: nextHours, notes, status });
     let savedEntry: TimeEntry | undefined;
     setSavingStatus(status);
     try {
@@ -438,12 +430,24 @@ export function EmployeeHoursPage() {
         ? { label: "Sin pendientes", tone: "success" as const }
         : { label: "Sin cargas", tone: "neutral" as const };
 
+  const baseRow = rows.find((row) => row.role === "NORMAL_BASE");
+  const focusDayState = problemContext && baseRow
+    ? missingExitDayState(entryFor(problemContext.day, baseRow.concept.id, baseRow.concept.name), problemContext.shiftId)
+    : undefined;
+  const selectedProblemState = problemContext && requireExplicitHours ? missingExitDayState(selectedEntry, problemContext.shiftId) : undefined;
+
   return (
     <>
       <div className="detail-hero compact">
-        <Link to={`/horas?period=${period}`} className="back-link">
-          ← Volver a carga de horas
-        </Link>
+        {problemContext?.returnTo ? (
+          <Link to={problemContext.returnTo} className="back-link">
+            ← Volver al problema de fichada
+          </Link>
+        ) : (
+          <Link to={`/horas?period=${period}`} className="back-link">
+            ← Volver a carga de horas
+          </Link>
+        )}
         <div>
           <div className="avatar">
             {employee.firstName[0]}
@@ -465,6 +469,25 @@ export function EmployeeHoursPage() {
           <Badge tone={periodState.tone}>{periodState.label}</Badge>
         </div>
       </div>
+
+      {problemContext ? (
+        <div className="novelty-review-banner hours-problem-banner" role="status">
+          <AlertTriangle size={18} aria-hidden="true" />
+          <div>
+            <b>Problema de fichada · Falta registrar la salida · {formatPeriodDay(period, problemContext.day)}</b>
+            {focusDayState ? <span>{missingExitStateText(focusDayState)}</span> : null}
+            <span>No se registra ninguna fichada de salida. Cargar horas no resuelve el problema: después resolvelo en Asistencia.</span>
+          </div>
+          <div className="hours-problem-banner-actions">
+            {baseRow && focusDayState ? (
+              <Button variant="primary" onClick={() => openCell(problemContext.day, baseRow.concept.id, baseRow.concept.name, focusDayState.kind === "none" ? undefined : focusDayState.entry)}>
+                Cargar horas del {`${String(problemContext.day).padStart(2, "0")}/${period.slice(5, 7)}`}
+              </Button>
+            ) : null}
+            {problemContext.returnTo ? <Link className="table-link" to={problemContext.returnTo}>Volver al problema</Link> : null}
+          </div>
+        </div>
+      ) : null}
 
       <div className={accounting.hasSpecialMultiplier ? "stat-grid employee-hours-kpis" : "stat-grid three employee-hours-kpis"}>
         <AccountingStatCards accounting={accounting} />
@@ -509,13 +532,17 @@ export function EmployeeHoursPage() {
         title="Grilla mensual por concepto"
         subtitle={`Horas base registradas, su distribución dentro de la jornada y las horas adicionales fuera de la fichada (${formatPeriodLabel(period)}). Los conceptos automáticos se calculan por sistema.`}
       >
-        <div className="hours-grid monthly-concept-grid" tabIndex={0} aria-label="Grilla mensual por concepto; desplazamiento horizontal disponible">
+        <div ref={gridScrollRef} className="hours-grid monthly-concept-grid" tabIndex={0} aria-label="Grilla mensual por concepto; desplazamiento horizontal disponible">
           <table className="monthly-concept-table">
             <thead>
               <tr>
                 <th>Concepto</th>
                 {monthDays.map((day) => (
-                  <th key={day}>{getWeekdayAbbr(period, day)} {day}</th>
+                  day === focusDay ? (
+                    <th key={day} ref={focusDayHeaderRef} className="is-focus-day" title="Día del problema de fichada">{getWeekdayAbbr(period, day)} {day}<span className="sr-only"> (día del problema de fichada)</span></th>
+                  ) : (
+                    <th key={day}>{getWeekdayAbbr(period, day)} {day}</th>
+                  )
                 ))}
                 <th>Total</th>
               </tr>
@@ -564,7 +591,7 @@ export function EmployeeHoursPage() {
                     const compactDuration = formatCompactDurationMinutes(minutes);
                     const fullDuration = amount ? amountDescription(amount, daySpecialHour?.ruleNames) : formatDurationMinutes(minutes);
                     return (
-                      <td key={`${row.concept.id}-${day}`}>
+                      <td key={`${row.concept.id}-${day}`} className={day === focusDay ? "is-focus-day" : undefined}>
                         {row.role === "NORMAL_BASE" ? (
                           <button
                             className={cellClass}
@@ -710,6 +737,19 @@ export function EmployeeHoursPage() {
                 </p>
               </div>
             ) : null}
+            {selectedProblemState ? (
+              <div className="info-note compact hours-problem-note">
+                <b>Problema de fichada · Falta registrar la salida</b>
+                <p>
+                  {selectedProblemState.kind === "automatic-zero"
+                    ? "Este día tiene un registro automático de 0 h generado al vencer la jornada: lo que guardes corrige ese mismo registro."
+                    : selectedProblemState.kind === "loaded"
+                      ? "Este día ya tiene horas registradas: revisalas antes de modificarlas."
+                      : "Ingresá las horas reales trabajadas ese día, si corresponde."}
+                  {" "}No se registra ninguna fichada de salida y el problema sigue pendiente hasta que lo resuelvas en Asistencia.
+                </p>
+              </div>
+            ) : null}
             {selectedLocked ? (
               <div className="info-note compact">
                 <b>Período cerrado</b>
@@ -731,6 +771,8 @@ export function EmployeeHoursPage() {
                     min="0"
                     step="0.5"
                     value={hours}
+                    placeholder={requireExplicitHours ? "Ej.: 7.5" : undefined}
+                    required={requireExplicitHours}
                     disabled={selectedLocked}
                     onChange={(event) => {
                       setHours(event.target.value);
@@ -740,7 +782,7 @@ export function EmployeeHoursPage() {
                   />
                 </label>
                 <small id="time-entry-hours-help" className="field-help">
-                  Formato decimal. Equivale a {formatDurationMinutes(hoursDecimalToMinutes(hours))}.
+                  {hours.trim() ? `Formato decimal. Equivale a ${formatDurationMinutes(hoursDecimalToMinutes(hours))}.` : "Formato decimal. Ingresá las horas reales trabajadas."}
                 </small>
               </div>
               <label className="form-wide">
@@ -835,7 +877,7 @@ export function EmployeeHoursPage() {
               <Button variant="subtle" onClick={() => setSelected(undefined)}>
                 Cancelar
               </Button>
-              {!selectedLocked ? <Button variant="primary" onClick={() => save("Aprobado")} disabled={isSaving}>{isSaving ? "Guardando..." : "Guardar"}</Button> : null}
+              {!selectedLocked ? <Button variant="primary" onClick={() => save("Aprobado")} disabled={isSaving || (requireExplicitHours && !hours.trim())}>{isSaving ? "Guardando..." : "Guardar"}</Button> : null}
             </div>
           </div>
         </Modal>

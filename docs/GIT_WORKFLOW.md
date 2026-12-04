@@ -139,13 +139,15 @@ npx tsx scripts/ci/check-migration-history.ts origin/development
 |---|---|---|
 | GitHub Actions | **No despliega nada.** Sólo valida | `.github/workflows/ci.yml` es el único workflow; sin secretos ni pasos de deploy |
 | Integraciones de Netlify / Render en GitHub | **Sin rastro.** Ningún deployment, environment, status ni check de terceros | API de GitHub: 0 deployments y 0 environments; el último commit de `main` sólo tiene los checks de Actions (igual que en la auditoría de F2) |
-| Admin (Netlify, base `frontend`) | Configuración versionada en `frontend/netlify.toml`: build en Netlify, deploy previews y branch deploys apagados | El panel no es verificable desde el repo |
-| Fichador (Netlify, base `fichador`) | Ídem, `fichador/netlify.toml` | Ídem |
+| Admin producción (Netlify, base `frontend`) | Configuración versionada en `frontend/netlify.toml`: build en Netlify, deploy previews y branch deploys apagados | El panel no es verificable desde el repo |
+| Fichador producción (Netlify, base `fichador`) | Ídem, `fichador/netlify.toml` | Ídem |
+| Admin development (Cloudflare Workers, root `frontend`) | Worker `gestion-personal-dev` con Workers Builds conectado sólo a `development`; `preview_urls: false` y, aparte, builds de otras ramas apagados en el panel; configuración versionada en `frontend/wrangler.jsonc` (`PUBLIC_STAGING_PLAN.md` §6). El sitio DEV de Netlify fue eliminado | El panel de Cloudflare no es verificable desde el repo. Despliegue efectivo pendiente: estado en `PUBLIC_STAGING_PLAN.md` §6 |
+| Fichador development (Cloudflare Workers, root `fichador`) | Worker `fichador-dev` con Workers Builds conectado sólo a `development` (include paths `fichador/**`); `preview_urls: false` y, aparte, builds de otras ramas apagados en el panel; configuración versionada en `fichador/wrangler.jsonc` (`PUBLIC_STAGING_PLAN.md` §6). El sitio DEV de Netlify fue eliminado | Ídem. Builds temporalmente desactivados en el panel |
 | Backend (Render) | Documentado en `PUBLIC_STAGING_PLAN.md` §4: rama `main`, deploy **manual** de un SHA con CI verde (auto-deploy apagado), pre-deploy `prisma migrate deploy` con `DIRECT_URL` | No hay `render.yaml`. El servicio real sólo es verificable en el panel |
 | Neon `development` (rama de prueba) | Base de staging/testing. 71 migraciones aplicadas, incluidas `20261026120000_add_clock_device_maintenance_access` y `20261103120000_add_employee_day_off` | `prisma migrate status` en sólo lectura: "up to date"; `migrate diff` contra `schema.prisma`: vacío |
 | Producción | No está descripta en el repositorio: otra configuración y otra base | — |
 
-**Qué se despliega automáticamente hoy:** nada desde GitHub. Los paneles de Netlify y Render pueden igual tener builds automáticos configurados. Por ejemplo, un sitio de Netlify enlazado al repo construye en cada push a su rama de producción, salvo que se hayan detenido los builds (lo que `PUBLIC_STAGING_PLAN.md` §6 recomienda). Hay que verificarlo en cada panel (§8).
+**Qué se despliega automáticamente hoy:** nada desde GitHub. Los paneles de Cloudflare, Netlify y Render pueden igual tener builds automáticos configurados (los Workers de Cloudflare compilan `development` cuando sus builds están activos). Por ejemplo, un sitio de Netlify enlazado al repo construye en cada push a su rama de producción, salvo que se hayan detenido los builds (lo que `PUBLIC_STAGING_PLAN.md` §6 recomienda). Hay que verificarlo en cada panel (§8).
 
 ### 6.2 Contradicción a resolver
 
@@ -185,9 +187,11 @@ Hoy `main` y `development` **no tienen protección ni rulesets** (verificado el 
 - **Render:**
   - verificar qué rama sigue el servicio de staging, si el auto-deploy está apagado y el pre-deploy;
   - pasar staging a `development` (§6.2–§6.3) y crear o confirmar el servicio de producción sobre `main`, con su propio entorno.
-- **Netlify:**
-  - verificar en cada sitio (admin y fichador) la rama de producción, que *Deploy previews* y *Branch deploys* estén en *None* y si los builds automáticos están detenidos;
-  - separar los sitios de staging (`development`) de los de producción (`main`).
+- **Cloudflare (admin y fichador development):** `CORS_ORIGIN` de Render staging ya incluye `https://gestion-personal-dev.lihuen.workers.dev` y `https://fichador-dev.lihuen.workers.dev`; los despliegues reales siguen pendientes de verificación.
+  - antes de cada despliegue, en cada Worker: build `npm run build:cloudflare`, deploy `npx wrangler deploy`, única rama `development` y *Builds for non-production branches* apagado (`preview_urls: false` no lo reemplaza);
+  - los builds sólo funcionan cuando `feat/cloudflare-dev-hosting` y `feat/cloudflare-fichador-dev` estén en `development`; recién ahí reactivar los builds del fichador;
+  - después del primer despliegue, verificar el preflight CORS desde cada origin, enrolar cada kiosco en el origin nuevo y revocar desde RRHH los `ClockDevice` del origin DEV de Netlify eliminado.
+- **Netlify (sólo producción):** verificar en cada sitio (admin y fichador) que la rama de producción es `main`, que *Deploy previews* y *Branch deploys* estén en *None* y si los builds automáticos están detenidos.
 - **Neon:**
   - confirmar que las credenciales de producción existen sólo en los servicios de producción;
   - confirmar el punto de restore antes de la primera promoción con migraciones nuevas: `20261026120000` y `20261103120000` todavía no están en producción.
