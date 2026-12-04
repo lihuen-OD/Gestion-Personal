@@ -2946,6 +2946,67 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
       });
     });
   });
+
+  // Revisión del fix I1 (P2-1 de la segunda revisión): una jornada FALTA_SALIDA
+  // sin fila de 0 h (la fecha ya tenía Horas base) sigue contando como
+  // incidencia del período, sin cambiar horas ni contar dos veces.
+  describe("incidencias de jornadas sin fila propia (revisión I1)", () => {
+    beforeEach(() => {
+      mockedPrisma.hourConceptBreakdown.findMany.mockResolvedValue([]);
+      mockedPrisma.workShift.findMany.mockResolvedValue([]);
+    });
+
+    it("dos jornadas del mismo día: una cerrada con su fila y otra FALTA_SALIDA sin fila → 1 incidencia y las horas de la cerrada intactas", async () => {
+      mockedPrisma.timeEntry.findMany.mockResolvedValue([
+        normalEntry(14, "4", 1, [], false, { workShift: { id: "shift-ok", status: "PROCESADO" } }),
+      ]);
+      mockedPrisma.workShift.findMany.mockResolvedValue([{ id: "shift-late", employeeId: "employee-1" }]);
+
+      const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
+
+      expect(result.items[0]!.summary.incidents).toBe(1);
+      expect(result.items[0]!.summary.accounting).toMatchObject({ baseMinutes: 240, totalWorkedMinutes: 240 });
+      expect(result.items[0]!.summary.status).toBe("APROBADO");
+    });
+
+    it("una FALTA_SALIDA con su fila de 0 h se cuenta una sola vez", async () => {
+      mockedPrisma.timeEntry.findMany.mockResolvedValue([
+        normalEntry(14, "4", 1, [], false, { workShift: { id: "shift-ok", status: "PROCESADO" } }),
+        normalEntry(15, "0", 1, [], false, { workShift: { id: "shift-late", status: "FALTA_SALIDA" } }),
+      ]);
+      mockedPrisma.workShift.findMany.mockResolvedValue([{ id: "shift-late", employeeId: "employee-1" }]);
+
+      const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
+
+      expect(result.items[0]!.summary.incidents).toBe(1);
+      expect(result.items[0]!.summary.accounting).toMatchObject({ baseMinutes: 240 });
+    });
+
+    it("busca las jornadas con incidencia de la página por inicio dentro del período Argentina (1 consulta)", async () => {
+      mockedPrisma.timeEntry.findMany.mockResolvedValue([]);
+
+      await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
+
+      expect(mockedPrisma.workShift.findMany).toHaveBeenCalledTimes(1);
+      expect(mockedPrisma.workShift.findMany).toHaveBeenCalledWith({
+        where: {
+          employeeId: { in: ["employee-1"] },
+          status: { in: ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"] },
+          startAt: { gte: new Date("2026-08-01T03:00:00.000Z"), lt: new Date("2026-09-01T03:00:00.000Z") },
+        },
+        select: { id: true, employeeId: true },
+      });
+    });
+
+    it("sin empleados en la página no consulta jornadas", async () => {
+      mockedPrisma.employee.findMany.mockResolvedValueOnce([]);
+      mockedPrisma.employee.count.mockResolvedValueOnce(0);
+
+      await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
+
+      expect(mockedPrisma.workShift.findMany).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("findForExport — filtra specialHourRuleApplications a isWinner=true (Etapa 11B)", () => {
@@ -3559,6 +3620,33 @@ describe("P2-1 — vencimiento y rollover con Horas base existentes en la fecha 
     expect(mockedPrisma.__tx.timeEntry.update).not.toHaveBeenCalled();
     expect(mockedPrisma.__tx.workShift.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "FALTA_SALIDA", observation: "Olvido de salida." }) }));
     expect(mockedPrisma.__tx.workShift.create).toHaveBeenCalled();
+  });
+
+  it("vencimiento y rollover toman el lock persona+día de la fecha de inicio ANTES de leer las filas", async () => {
+    const lockCallOrder = () => {
+      const index = mockedPrisma.__tx.$executeRaw.mock.calls.findIndex((call) => String(call[0]).includes("pg_advisory_xact_lock(hashtextextended"));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(mockedPrisma.__tx.$executeRaw.mock.calls[index]![1]).toEqual(["employee-day:employee-1:2026-08-14"]);
+      return mockedPrisma.__tx.$executeRaw.mock.invocationCallOrder[index]!;
+    };
+    mockedPrisma.workShift.findMany.mockResolvedValue([
+      { id: "shift-late", employeeId: "employee-1", startAt: new Date("2026-08-15T02:15:00.000Z"), maxAllowedMinutes: 60, source: "KIOSK", hourConcept: { id: "concept-1", name: "Normal" } },
+    ]);
+    mockedPrisma.__tx.workShift.updateMany.mockResolvedValue({ count: 1 });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({});
+
+    await timeEntriesRepository.expireOpenWorkShifts(new Date("2026-08-15T04:00:00.000Z"));
+    expect(lockCallOrder()).toBeLessThan(mockedPrisma.__tx.timeEntry.findFirst.mock.invocationCallOrder[0]!);
+
+    vi.clearAllMocks();
+    mockedPrisma.__tx.timeEntry.findFirst.mockResolvedValue(null);
+    mockedPrisma.__tx.workShift.findFirst.mockResolvedValue({ id: "shift-prev", startAt: new Date("2026-08-15T02:30:00.000Z"), source: "KIOSK", hourConcept: { id: "concept-1", name: "Normal" } });
+    mockedPrisma.__tx.workShift.updateMany.mockResolvedValue({ count: 1 });
+    mockedPrisma.__tx.attendancePunch.create.mockResolvedValue({ id: "punch-1" });
+    mockedPrisma.__tx.workShift.create.mockResolvedValue({ id: "shift-new" });
+
+    await timeEntriesRepository.rolloverExpiredOpenWorkShift({ openWorkShiftId: "shift-prev", employeeId: "employee-1", source: "KIOSK" as never, startAt: new Date("2026-08-15T10:00:00.000Z"), missingOutObservation: "Olvido de salida." });
+    expect(lockCallOrder()).toBeLessThan(mockedPrisma.__tx.timeEntry.findFirst.mock.invocationCallOrder[0]!);
   });
 
   it("sin Horas base en la fecha de inicio la fila de 0 h se sigue creando (control)", async () => {

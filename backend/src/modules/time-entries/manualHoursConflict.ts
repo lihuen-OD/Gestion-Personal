@@ -118,9 +118,11 @@ export async function notifyManualHoursConflict(workShiftId: string, options: { 
  * Asistencia para revisión; la fila de 0 h es sólo una marca y nunca imputa
  * horas.
  *
- * Sin lock: lo único que una carrera con una carga puede dejar es esa fila de
- * 0 h, que no cambia horas, y el rollover corre en el request del fichador
- * (F12_PERF_5.md).
+ * El llamador toma antes, en la MISMA transacción, el lock persona+día de la
+ * fecha de inicio (`lockEmployeeDays`, el mismo de la carga manual y de la
+ * salida). Así una carga concurrente de esa fecha espera o es esperada, y
+ * nunca quedan dos filas de Horas base. Es un único advisory lock, también en
+ * el request del fichador que hace el rollover.
  */
 export async function hasNormalEntryOnStartDate(db: Pick<Db, "timeEntry">, input: { employeeId: string; hourConceptId: string; startAt: Date }): Promise<boolean> {
   const existing = await db.timeEntry.findFirst({

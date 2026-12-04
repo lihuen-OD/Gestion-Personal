@@ -98,7 +98,8 @@ El único cambio de esquema es ese valor de enum. Ningún tipo existente describ
 - **Qué pasa con la fila existente:** no se toca.
 - **El incidente:** sigue visible y resoluble en Asistencia.
 - **Ajuste de la revisión P2-1 del fix I1 (2026-12-04):** antes sólo se miraban las filas manuales. Con la fecha ya corregida, una segunda jornada sin salida del mismo día sumaba una segunda fila al lado de la fila del fichador.
-- **Sin lock:** esta lectura no toma lock; una carrera sólo podría dejar esa fila de 0 h, que no cambia horas.
+- **Concurrencia (segunda revisión del fix I1):** antes de leer, el vencimiento y el rollover toman en la misma transacción el lock persona+día de la fecha de inicio (`lockEmployeeDays`), el mismo que la carga manual y la salida. Una carga manual concurrente de esa fecha queda serializada: o la carga se guarda primero y no se crea la fila de 0 h, o la fila de 0 h se crea primero y la carga responde `TIME_ENTRY_CLOCK_HOURS_EXIST`. Nunca quedan dos filas.
+- **Resumen del período:** `findPeriodEmployees` cuenta además las jornadas con incidencia que empezaron en el período y no tienen ninguna fila propia. Así una `FALTA_SALIDA` sin fila de 0 h sigue apareciendo en el resumen, sin contarse dos veces ni cambiar horas.
 
 **Resolución** (`POST /time-entries/manual-hours-conflicts/:id/resolve`):
 

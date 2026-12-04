@@ -45,6 +45,7 @@ import {
   argentinaCalendarDate,
   argentinaCalendarDayOfInstant,
   argentinaDateKey,
+  argentinaDayRange,
   calendarDateKey,
   dayOfMonthFromCalendarDate,
   formatArgentinaDate,
@@ -728,6 +729,9 @@ function buildPeriodEmployeeWhere(query: TimeEntriesPeriodEmployeesQuery, employ
   };
 }
 
+/** Estados de jornada que cuentan como incidencia en el resumen del período. */
+const INCIDENT_SHIFT_STATUSES = ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"] as const satisfies readonly WorkShiftStatus[];
+
 function resolvePeriodStatus(statuses: string[]) {
   return statusPriority.find((status) => statuses.includes(status)) || "PENDIENTE";
 }
@@ -1124,7 +1128,7 @@ export const timeEntriesRepository = {
     ]);
 
     const employeeIds = employees.map((employee) => employee.id);
-    const [entries, breakdowns, novelties, dayOffs, coverage] = await Promise.all([
+    const [entries, breakdowns, novelties, dayOffs, coverage, incidentShifts] = await Promise.all([
       employeeIds.length
         ? prisma.timeEntry.findMany({
             where: {
@@ -1135,7 +1139,7 @@ export const timeEntriesRepository = {
               ...accountingBaseEntrySelect,
               status: true,
               hourConcept: { select: { systemRole: true } },
-              workShift: { select: { status: true } },
+              workShift: { select: { id: true, status: true } },
               // Etapa 11A: nombre de la/las regla(s) ganadora(s) para el
               // indicador de la grilla — sólo existe para entradas del
               // fichador (timeSegmentId no nulo); una carga manual queda
@@ -1186,6 +1190,22 @@ export const timeEntriesRepository = {
       // Cobertura de novedades (NOVELTY_COVERAGE_ENGINE.md §12): 1 consulta
       // para toda la página, por (employeeId, period).
       loadNoveltyCoverageForAccounting({ period: query.period, employeeIds }),
+      // Jornadas con incidencia que empezaron en el período (día Argentina).
+      // Una jornada FALTA_SALIDA puede no tener TimeEntry propia: el
+      // vencimiento y el rollover no crean la fila de 0 h si la fecha de inicio
+      // ya tenía Horas base (MANUAL_HOURS_VS_CLOCK_PUNCH.md, revisión del fix
+      // I1). Sólo se usan para contar las que no están ya representadas por
+      // una fila; no cambian horas ni observaciones. 1 consulta por página.
+      employeeIds.length
+        ? prisma.workShift.findMany({
+            where: {
+              employeeId: { in: employeeIds },
+              status: { in: [...INCIDENT_SHIFT_STATUSES] },
+              startAt: { gte: argentinaDayRange(calendarDateKey(start)).startAt, lt: argentinaDayRange(calendarDateKey(end)).startAt },
+            },
+            select: { id: true, employeeId: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: Horas base = TimeEntry
@@ -1206,7 +1226,7 @@ export const timeEntriesRepository = {
     const rulesByEmployeeDay = new Map<string, Map<number, { names: string[]; conflict: boolean }>>();
     for (const entry of entries) {
       const meta = metaByEmployee.get(entry.employeeId) || { incidents: 0, statuses: [] };
-      if (entry.workShift && ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"].includes(entry.workShift.status)) meta.incidents += 1;
+      if (entry.workShift && (INCIDENT_SHIFT_STATUSES as readonly string[]).includes(entry.workShift.status)) meta.incidents += 1;
       meta.statuses.push(entry.status);
       metaByEmployee.set(entry.employeeId, meta);
       if (!isCountedBase(entry) || Number(entry.appliedMultiplier ?? 1) <= 1) continue;
@@ -1218,6 +1238,16 @@ export const timeEntriesRepository = {
       }
       dayMap.set(entry.day, dayRules);
       rulesByEmployeeDay.set(entry.employeeId, dayMap);
+    }
+
+    // Incidencias sin fila propia (ver la consulta de arriba): se suman al
+    // conteo por fila de siempre, sin contar dos veces las que ya tienen fila.
+    const shiftsWithEntry = new Set(entries.map((entry) => entry.workShift?.id).filter(Boolean));
+    for (const shift of incidentShifts) {
+      if (shiftsWithEntry.has(shift.id)) continue;
+      const meta = metaByEmployee.get(shift.employeeId) || { incidents: 0, statuses: [] };
+      meta.incidents += 1;
+      metaByEmployee.set(shift.employeeId, meta);
     }
 
     const noveltiesByEmployee = new Map<string, typeof novelties>();
@@ -1869,6 +1899,11 @@ export const timeEntriesRepository = {
           data: { status: WorkShiftStatus.FALTA_SALIDA, totalMinutes: 0, hourConceptId: concept.id, hourConceptName: concept.name, observation: isProtected ? `${observation} ${CLOSED_PERIOD_SHIFT_NOTE}` : observation, closedAt: now },
         });
         if (updated.count !== 1) continue;
+        // Mismo lock persona+día que la carga manual (repository.create) y la
+        // salida (closeOpenWorkShift), tomado en ESTA transacción antes de
+        // leer: la comprobación y la creación de la fila de 0 h quedan
+        // serializadas con una carga concurrente de la misma fecha.
+        if (!isProtected) await lockEmployeeDays(tx, [{ employeeId: shift.employeeId, dateKey: argentinaDateKey(shift.startAt) }]);
         if (isProtected || await hasNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
           count += 1;
           items.push({ employeeId: shift.employeeId, workShiftId: shift.id, startAt: shift.startAt });
@@ -1995,6 +2030,9 @@ export const timeEntriesRepository = {
         },
       });
       if (claimed.count !== 1) throw new Error("WORK_SHIFT_ALREADY_CLOSED");
+      // Lock persona+día de la fecha de inicio (mismo que la carga manual) en
+      // esta transacción antes de leer: comprobación y creación serializadas.
+      if (previous && previousConcept && !previousProtected) await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: argentinaDateKey(previous.startAt) }]);
       if (previous && previousConcept && !previousProtected && !await hasNormalEntryOnStartDate(tx, { employeeId: input.employeeId, hourConceptId: previousConcept.id, startAt: previous.startAt })) {
         await tx.timeEntry.create({
           data: {

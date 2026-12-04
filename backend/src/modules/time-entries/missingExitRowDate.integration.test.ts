@@ -12,9 +12,10 @@
  * vigentes (una fila de Horas base por persona y fecha; la del fichador se corrige, no se duplica).
  *
  * Opt-in: sólo corre con `MISSING_EXIT_DATE_IT_DATABASE_URL` apuntando a `localhost` y a la base
- * descartable con el nombre EXACTO `clock_it_ci_missing_exit_date` (el mismo en CI y en local), con
- * el schema de este commit. VACÍA esa base al empezar. Antes de cualquier TRUNCATE o escritura
- * valida la URL y el `current_database()` real de cada cliente; si algo no coincide, aborta sin
+ * descartable con el nombre EXACTO `clock_it_ci_missing_exit_date` (el mismo en CI y en local), en el
+ * esquema `public`, con el schema de este commit. VACÍA las tablas de `public` de esa base al empezar.
+ * Antes de cualquier TRUNCATE o escritura valida la URL (host, base y esquema) y el
+ * `current_database()`/`current_schema()` real de cada cliente; si algo no coincide, aborta sin
  * tocar datos. Nunca usa el DATABASE_URL del .env.
  */
 import { PrismaClient } from "@prisma/client";
@@ -24,10 +25,12 @@ const url = process.env.MISSING_EXIT_DATE_IT_DATABASE_URL;
 
 /** Única base que esta suite puede vaciar. Cualquier otra, aunque empiece con `clock_it`, se rechaza. */
 const DISPOSABLE_DATABASE = "clock_it_ci_missing_exit_date";
+/** Único esquema que esta suite puede vaciar. */
+const DISPOSABLE_SCHEMA = "public";
 
 type SqlClient = Pick<PrismaClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 
-/** Valida la URL sin conectarse: host local y nombre de base exacto. */
+/** Valida la URL sin conectarse: host local, nombre de base exacto y esquema `public` (o sin esquema). */
 function assertDisposableDatabaseUrl(rawUrl: string) {
   let parsed: URL;
   try {
@@ -39,28 +42,37 @@ function assertDisposableDatabaseUrl(rawUrl: string) {
   if (!["localhost", "127.0.0.1"].includes(parsed.hostname) || database !== DISPOSABLE_DATABASE) {
     throw new Error(`MISSING_EXIT_DATE_IT_DATABASE_URL debe ser localhost/${DISPOSABLE_DATABASE} (recibido: ${parsed.hostname}/${database}): se aborta sin escribir.`);
   }
-}
-
-/** Valida la conexión REAL del cliente: `current_database()` debe ser la base descartable. */
-async function assertConnectedToDisposableDatabase(client: Pick<SqlClient, "$queryRawUnsafe">, label: string) {
-  const [connected] = await client.$queryRawUnsafe<Array<{ db: string }>>("SELECT current_database() AS db");
-  if (connected?.db !== DISPOSABLE_DATABASE) {
-    throw new Error(`${label} quedó conectado a ${connected?.db}, no a ${DISPOSABLE_DATABASE}: se aborta sin escribir.`);
+  // Prisma toma el esquema de `?schema=`; `options` podría cambiar el search_path por otro camino.
+  const schemas = parsed.searchParams.getAll("schema");
+  if (schemas.length > 1 || (schemas.length === 1 && schemas[0] !== DISPOSABLE_SCHEMA) || parsed.searchParams.has("options")) {
+    throw new Error(`MISSING_EXIT_DATE_IT_DATABASE_URL debe usar el esquema ${DISPOSABLE_SCHEMA} (recibido: ${schemas.join(",") || "?"}${parsed.searchParams.has("options") ? " con options" : ""}): se aborta sin escribir.`);
   }
 }
 
-/** Vacía la base sólo después de validar la URL y la conexión real. */
+/** Valida la conexión REAL del cliente: `current_database()` y `current_schema()` deben ser los descartables. */
+async function assertConnectedToDisposableDatabase(client: Pick<SqlClient, "$queryRawUnsafe">, label: string) {
+  const [connected] = await client.$queryRawUnsafe<Array<{ db: string; schema: string | null }>>("SELECT current_database() AS db, current_schema() AS schema");
+  if (connected?.db !== DISPOSABLE_DATABASE) {
+    throw new Error(`${label} quedó conectado a ${connected?.db}, no a ${DISPOSABLE_DATABASE}: se aborta sin escribir.`);
+  }
+  if (connected.schema !== DISPOSABLE_SCHEMA) {
+    throw new Error(`${label} quedó en el esquema ${connected.schema}, no en ${DISPOSABLE_SCHEMA}: se aborta sin escribir.`);
+  }
+}
+
+/** Vacía las tablas de `public` sólo después de validar la URL y la conexión real; nombres calificados. */
 async function resetDisposableDatabase(rawUrl: string, client: SqlClient) {
   assertDisposableDatabaseUrl(rawUrl);
   await assertConnectedToDisposableDatabase(client, "La app");
-  const tables = await client.$queryRawUnsafe<Array<{ name: string }>>(`SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`);
-  await client.$executeRawUnsafe(`TRUNCATE TABLE ${tables.map((table) => `"${table.name}"`).join(", ")}`);
+  const tables = await client.$queryRawUnsafe<Array<{ name: string }>>(`SELECT tablename AS name FROM pg_tables WHERE schemaname = '${DISPOSABLE_SCHEMA}' AND tablename <> '_prisma_migrations'`);
+  if (!tables.length) throw new Error(`El esquema ${DISPOSABLE_SCHEMA} de ${DISPOSABLE_DATABASE} no tiene tablas (¿base sin migrar?): se aborta sin escribir.`);
+  await client.$executeRawUnsafe(`TRUNCATE TABLE ${tables.map((table) => `"${DISPOSABLE_SCHEMA}"."${table.name.replaceAll('"', '""')}"`).join(", ")}`);
 }
 
 // Siempre corre (sin base): la guarda rechaza cualquier otra base local `clock_it*` antes de escribir.
 describe("guarda de la base descartable de la suite I1", () => {
-  const fakeClient = (database: string) => ({
-    $queryRawUnsafe: vi.fn(async (sql: string) => (sql.includes("current_database") ? [{ db: database }] : [{ name: "TimeEntry" }])),
+  const fakeClient = (database: string, schema: string | null = DISPOSABLE_SCHEMA) => ({
+    $queryRawUnsafe: vi.fn(async (sql: string) => (sql.includes("current_database") ? [{ db: database, schema }] : [{ name: "TimeEntry" }])),
     $executeRawUnsafe: vi.fn(async () => 0),
   });
 
@@ -69,6 +81,9 @@ describe("guarda de la base descartable de la suite I1", () => {
     ["un nombre que sólo empieza igual", "postgresql://ci:ci@localhost:5432/clock_it_ci_missing_exit_date_old"],
     ["la base exacta en un host remoto", "postgresql://ci:ci@db.example.com:5432/clock_it_ci_missing_exit_date"],
     ["una URL inválida", "no-es-una-url"],
+    ["la base exacta en otro esquema", "postgresql://ci:ci@localhost:5432/clock_it_ci_missing_exit_date?schema=otro"],
+    ["dos esquemas en la URL", "postgresql://ci:ci@localhost:5432/clock_it_ci_missing_exit_date?schema=public&schema=otro"],
+    ["un search_path cambiado por options", "postgresql://ci:ci@localhost:5432/clock_it_ci_missing_exit_date?schema=public&options=-c%20search_path%3Dotro"],
   ])("rechaza %s sin consultar ni escribir", async (_label, rawUrl) => {
     const client = fakeClient(DISPOSABLE_DATABASE);
     await expect(resetDisposableDatabase(rawUrl, client as never)).rejects.toThrow("se aborta sin escribir");
@@ -83,14 +98,22 @@ describe("guarda de la base descartable de la suite I1", () => {
     expect(client.$executeRawUnsafe).not.toHaveBeenCalled();
   });
 
-  it("con la URL y la conexión correctas, vacía la base", async () => {
+  it.each([["otro"], [null]])("con la URL correcta pero con current_schema() = %s, aborta antes del TRUNCATE", async (schema) => {
+    const client = fakeClient(DISPOSABLE_DATABASE, schema);
+    await expect(resetDisposableDatabase(`postgresql://ci:ci@localhost:5432/${DISPOSABLE_DATABASE}?schema=public`, client as never)).rejects.toThrow(`quedó en el esquema ${schema}`);
+    expect(client.$executeRawUnsafe).not.toHaveBeenCalled();
+  });
+
+  it("con la URL y la conexión correctas, vacía sólo las tablas de public con nombres calificados", async () => {
     const client = fakeClient(DISPOSABLE_DATABASE);
     await resetDisposableDatabase(`postgresql://ci:ci@127.0.0.1:5432/${DISPOSABLE_DATABASE}?schema=public`, client as never);
-    expect(client.$executeRawUnsafe).toHaveBeenCalledWith('TRUNCATE TABLE "TimeEntry"');
+    expect(client.$queryRawUnsafe).toHaveBeenCalledWith(expect.stringContaining("schemaname = 'public'"));
+    expect(client.$executeRawUnsafe).toHaveBeenCalledWith('TRUNCATE TABLE "public"."TimeEntry"');
   });
 });
 
-const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "sameDayExpire", "sameDayRollover", "sameDayManual"] as const;
+const RACE_EMPLOYEES = ["race1", "race2", "race3", "race4", "race5", "race6"] as const;
+const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "sameDayExpire", "sameDayRollover", "sameDayManual", "heldExpire", "heldRollover", ...RACE_EMPLOYEES] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -99,6 +122,7 @@ type Modules = {
   timeEntries: typeof import("./timeEntries.service").timeEntriesService;
   repository: typeof import("./timeEntries.repository").timeEntriesRepository;
   datetime: typeof import("../../shared/datetime/argentinaTime");
+  lock: typeof import("../employee-day-offs/employeeDayLock");
 };
 
 /** Instante real a partir de una hora de pared Argentina ("2026-08-14 23:15"). */
@@ -158,14 +182,15 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
     assertDisposableDatabaseUrl(url!);
     process.env.DATABASE_URL = url;
     delete (globalThis as { prisma?: unknown }).prisma;
-    const [{ prisma }, { employeesService }, { timeEntriesService }, { timeEntriesRepository }, datetime] = await Promise.all([
+    const [{ prisma }, { employeesService }, { timeEntriesService }, { timeEntriesRepository }, datetime, lock] = await Promise.all([
       import("../../shared/prisma/client"),
       import("../employees/employees.service"),
       import("./timeEntries.service"),
       import("./timeEntries.repository"),
       import("../../shared/datetime/argentinaTime"),
+      import("../employee-day-offs/employeeDayLock"),
     ]);
-    m = { prisma, employees: employeesService, timeEntries: timeEntriesService, repository: timeEntriesRepository, datetime };
+    m = { prisma, employees: employeesService, timeEntries: timeEntriesService, repository: timeEntriesRepository, datetime, lock };
     // Valida URL + current_database() de la app y recién entonces vacía la base.
     await resetDisposableDatabase(url!, prisma);
     holder = new PrismaClient({ datasourceUrl: url });
@@ -176,7 +201,7 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
     rrhh = { id: rrhhUser.id, role: "NIVEL_1_RRHH" } as unknown as Express.AuthUser;
     audit = { userId: rrhhUser.id };
     for (const [index, key] of EMPLOYEES.entries()) {
-      const employee = await holder.employee.create({ data: { legajo: `I1-${index + 1}`, cuil: `20-6${index + 1}`, dni: `6${index + 1}`, firstName: "Prueba", lastName: `I1 ${key}` } });
+      const employee = await holder.employee.create({ data: { legajo: `I1-${String(index + 1).padStart(2, "0")}`, cuil: `20-6${index + 1}`, dni: `6${index + 1}`, firstName: "Prueba", lastName: `I1 ${key}` } });
       ids[key] = employee.id;
       await holder.employeeHourConcept.create({ data: { employeeId: employee.id, hourConceptId: normalConceptId } });
     }
@@ -371,5 +396,110 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
     expect(await fullRows("sameDayManual")).toEqual(before);
     expect(before[0]).toMatchObject({ totalMinutes: 360, source: null });
     await expectIncidentVisibleAndResolvable(late.id, "2026-08-14");
+  });
+
+  /** Incidencias del resumen del período (grilla de Carga de horas por período), sólo para esa persona. */
+  async function periodIncidents(key: EmployeeKey, period: string) {
+    const legajo = (await holder.employee.findUniqueOrThrow({ where: { id: employeeId(key) }, select: { legajo: true } })).legajo;
+    const result = await m.timeEntries.periodEmployees({ period, search: legajo, page: 1, take: 25 } as never, rrhh) as unknown as { items: Array<{ employee: { id: string }; summary: { incidents: number; accounting: { totalWorkedMinutes: number } } }> };
+    const item = result.items.find((row) => row.employee.id === employeeId(key))!;
+    return { incidents: item.summary.incidents, totalWorkedMinutes: item.summary.accounting.totalWorkedMinutes };
+  }
+
+  it("resumen del período: dos jornadas del mismo día, una cerrada y otra sin salida (sin fila de 0 h), cuenta 1 incidencia y conserva las horas", async () => {
+    // sameDayExpire / sameDayRollover / sameDayManual ya pasaron por los casos P2-1 de arriba
+    // (sus FALTA_SALIDA quedaron resueltas: el resumen cuenta por estado, igual que siempre).
+    expect(await periodIncidents("sameDayExpire", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 240 });
+    expect(await periodIncidents("sameDayRollover", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 720 });
+    expect(await periodIncidents("sameDayManual", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 360 });
+    // Con su fila de 0 h la incidencia se cuenta una sola vez.
+    expect(await periodIncidents("expire", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 180 });
+  });
+
+  /** Espera a que otra conexión quede bloqueada esperando un advisory lock. */
+  async function waitForBlockedAdvisoryLock() {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const [row] = await holder.$queryRawUnsafe<Array<{ waiting: number }>>(`SELECT count(*)::int AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`);
+      if ((row?.waiting ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("El vencimiento/rollover no esperó el lock persona+día.");
+  }
+
+  /**
+   * Carga manual concurrente: otra transacción toma el MISMO lock persona+día (la carga manual real lo
+   * toma en repository.create), queda abierta mientras corre el proceso automático y recién entonces
+   * escribe su fila y confirma. Sin el lock en el vencimiento/rollover, éste no ve la fila sin confirmar
+   * y agrega la de 0 h: dos filas de Horas base.
+   */
+  async function withConcurrentManualLoad(key: EmployeeKey, dateKey: string, run: () => Promise<unknown>) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let markLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+    const manualLoad = holder.$transaction(async (tx) => {
+      await m.lock.lockEmployeeDays(tx, [{ employeeId: employeeId(key), dateKey }]);
+      markLocked();
+      await gate;
+      await tx.timeEntry.create({ data: { employeeId: employeeId(key), hourConceptId: normalConceptId, date: m.datetime.argentinaCalendarDate(dateKey), period: dateKey.slice(0, 7), day: Number(dateKey.slice(8, 10)), hours: 6, totalMinutes: 360, status: "APROBADO", createdByUserId: audit.userId } });
+    }, { timeout: 20_000 });
+    await locked;
+    const automatic = run();
+    try {
+      await waitForBlockedAdvisoryLock();
+    } finally {
+      // Siempre se libera: sin el lock, la prueba falla por no esperar y no deja la transacción abierta.
+      release();
+      await manualLoad;
+      await automatic;
+    }
+  }
+
+  it("concurrencia real: carga manual en curso + vencimiento de la misma fecha → el vencimiento espera el lock y no agrega la fila de 0 h", async () => {
+    const shift = await openShift("heldExpire", art("2026-08-20 23:15"));
+    await withConcurrentManualLoad("heldExpire", "2026-08-20", () => m.repository.expireOpenWorkShifts(art("2026-08-21 02:00")));
+
+    expect((await rows("heldExpire")).map(({ date, minutes, byUser }) => ({ date, minutes, byUser }))).toEqual([{ date: "2026-08-20", minutes: 360, byUser: true }]);
+    expect((await holder.workShift.findUniqueOrThrow({ where: { id: shift.id } })).status).toBe("FALTA_SALIDA");
+    expect(await pendingShiftIncidents("2026-08-20")).toContainEqual({ id: shift.id, status: "FALTA_SALIDA" });
+  });
+
+  it("concurrencia real: carga manual en curso + rollover de la misma fecha → el rollover espera el lock y no agrega la fila de 0 h", async () => {
+    const previous = await openShift("heldRollover", art("2026-08-20 23:15"));
+    await withConcurrentManualLoad("heldRollover", "2026-08-20", () => m.repository.rolloverExpiredOpenWorkShift({
+      openWorkShiftId: previous.id,
+      employeeId: employeeId("heldRollover"),
+      hourConceptId: normalConceptId,
+      hourConceptName: "Hora normal",
+      source: "KIOSK",
+      startAt: art("2026-08-21 10:00"),
+      missingOutObservation: "Falta registrar la salida (prueba de concurrencia).",
+    }));
+
+    expect((await rows("heldRollover")).map(({ date, minutes, byUser }) => ({ date, minutes, byUser }))).toEqual([{ date: "2026-08-20", minutes: 360, byUser: true }]);
+    expect((await holder.workShift.findUniqueOrThrow({ where: { id: previous.id } })).status).toBe("FALTA_SALIDA");
+    // El nuevo ingreso quedó abierto: se cierra para no dejar jornadas abiertas a los demás casos.
+    const next = await holder.workShift.findFirstOrThrow({ where: { employeeId: employeeId("heldRollover"), status: "ABIERTO" } });
+    await m.timeEntries.closeWorkShiftManually(next.id, { endAt: art("2026-08-21 12:00"), reason: "Prueba de concurrencia" } as never, rrhh, audit as never);
+  });
+
+  it("concurrencia real: cargas manuales por el camino productivo en paralelo con el vencimiento → nunca dos filas; o gana la carga o gana la fila de 0 h y la carga se rechaza", async () => {
+    const shifts = await Promise.all(RACE_EMPLOYEES.map((key) => openShift(key, art("2026-08-25 23:15"))));
+    const outcomes = await Promise.all([
+      m.repository.expireOpenWorkShifts(art("2026-08-26 02:00")),
+      ...RACE_EMPLOYEES.map((key) => errorCode(manualCreate(key, "2026-08-25", 6))),
+    ]);
+    const manualOutcomes = outcomes.slice(1) as string[];
+
+    for (const [index, key] of RACE_EMPLOYEES.entries()) {
+      const persisted = await rows(key);
+      expect(persisted).toHaveLength(1);
+      if (manualOutcomes[index] === "OK") expect(persisted[0]).toMatchObject({ date: "2026-08-25", minutes: 360, byUser: true });
+      else {
+        expect(manualOutcomes[index]).toBe("TIME_ENTRY_CLOCK_HOURS_EXIST");
+        expect(persisted[0]).toMatchObject({ date: "2026-08-25", minutes: 0, byUser: false, workShiftId: shifts[index]!.id });
+      }
+      expect((await holder.workShift.findUniqueOrThrow({ where: { id: shifts[index]!.id } })).status).toBe("FALTA_SALIDA");
+    }
   });
 });
