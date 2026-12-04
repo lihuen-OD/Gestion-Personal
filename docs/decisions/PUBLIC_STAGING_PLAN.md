@@ -33,7 +33,7 @@ Fuera de alcance: producción, F13, reconocimiento facial, cambios de storage, m
 
 ```text
 Kioscos / RRHH ──HTTPS──> Fichador PWA (Netlify, CDN) ──┐
-               ──HTTPS──> Admin (Netlify, CDN) ─────────┤ fetch HTTPS, CORS exacto
+               ──HTTPS──> Admin (Cloudflare, CDN) ──────┤ fetch HTTPS, CORS exacto
                                                         ▼
             Backend staging · Render Web Service Starter · región virginia
             una instancia: HTTP + workers en el mismo proceso
@@ -47,7 +47,7 @@ Kioscos / RRHH ──HTTPS──> Fichador PWA (Netlify, CDN) ──┐
 |---|---|---|---|---|---|
 | Backend | Render, Web Service **Starter** | `virginia` (Virginia, USA) | API, auth, fichadas, jobs | Todos los del backend (§5) | Sí, en el mismo proceso (§11) |
 | Fichador | Netlify (sitio propio, base `fichador`) | CDN global | PWA de kiosco: cámara, IndexedDB, service worker | Ninguno (todo `VITE_*` es público) | No |
-| Admin | Netlify (sitio propio, base `frontend`) | CDN global | RRHH, pairing, asistencia | Ninguno | No |
+| Admin | Cloudflare Workers Static Assets (Worker `gestion-personal-dev`, root `frontend`) | CDN global | RRHH, pairing, asistencia | Ninguno | No |
 | Base | Neon, rama `development` | `aws-us-east-1` (N. Virginia) | Datos | Connection strings | — |
 | Fotos | Neon Object Storage | us-east-1 | Primary de evidencia de fichadas | Access key / secret | — |
 | Archivo y documentos | Google Drive de prueba | Global | Documentos y copia async de fotos (`StorageArchiveJob`) | Service account | Lo procesa el backend |
@@ -68,7 +68,7 @@ La región no se puede cambiar una vez creado el servicio. Se descartaron:
 |---|---|
 | API | `https://<api-staging>/api`, p. ej. `https://<servicio>.onrender.com/api` o `https://api-staging.<dominio>/api` |
 | Fichador | `https://<fichador-staging>`, p. ej. `https://<sitio>.netlify.app` |
-| Admin | `https://<admin-staging>`, p. ej. `https://<sitio>.netlify.app` |
+| Admin | `https://gestion-personal-dev.lihuen.workers.dev` (Cloudflare, desde 2026-12) |
 
 Los subdominios de los proveedores sirven: son estables y tienen HTTPS válido. El dominio se decide **antes** de enrolar dispositivos, porque cambiar el origin del fichador obliga a:
 
@@ -143,9 +143,23 @@ Se cargan sólo en el panel de Render. No se registran valores en el repo ni en 
   - `CLOCK_DEVICE_TOKEN` y `JSON_BODY_LIMIT` (retiradas);
   - `DEMO_SEED_PASSWORD` (no se corre el demo seed).
 
-## 6. Sitios estáticos (Netlify)
+## 6. Sitios estáticos
 
-### Admin
+### Admin (Cloudflare Workers Static Assets)
+
+Desde 2026-12 el admin del entorno development se sirve desde Cloudflare y reemplaza al sitio DEV de Netlify. La producción del admin sigue en Netlify con `frontend/netlify.toml`, sin cambios.
+
+- **Worker:** `gestion-personal-dev`, URL `https://gestion-personal-dev.lihuen.workers.dev`, conectado a la rama `development` en Workers Builds. Builds de preview apagados (`preview_urls: false`): `CORS_ORIGIN` es una allowlist exacta.
+- **Configuración versionada:** `frontend/wrangler.jsonc`. Worker de sólo assets: sin `main`, no se ejecuta código Worker.
+  - root directory `frontend`, build `npm run build`, deploy `npx wrangler deploy`;
+  - `wrangler` fijado como devDependency exacta en `frontend/package.json` (despliegues reproducibles; Node ≥ 22.12);
+  - `assets.directory` `./dist` con `not_found_handling: single-page-application` (SPA fallback: rutas sin archivo devuelven `index.html` 200);
+  - `build.command` corre `frontend/scripts/cloudflare-assets.mjs` antes de subir los assets: falla si el bundle quedó con la API local (`localhost:4002`, falta `VITE_API_URL`), si contiene variables `VITE_DEMO_*`, o si el entorno define `VITE_DEMO_MODE≠false`, credenciales demo o una `VITE_API_URL` sin `https://`; después copia `frontend/cloudflare/_headers` a `dist/_headers`.
+- **Headers** (`frontend/cloudflare/_headers`, mismos valores que `netlify.toml`): HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` en todo el sitio; `immutable` en `/assets/*`; `no-cache` en `/` e `/index.html`. Las rutas profundas usan el default de Cloudflare (`public, max-age=0, must-revalidate`). Cloudflare une con coma un header repetido en varias reglas: `Cache-Control` no va en `/*`. Si cambia un header, cambiarlo en ambos archivos.
+- **Variables de compilación** (panel del Worker → Build → Variables): `NODE_VERSION=22`, `VITE_DEMO_MODE=false`, `VITE_API_URL=https://<api-staging>/api`. **Nunca** definir `VITE_DEMO_*`. El backend debe incluir `https://gestion-personal-dev.lihuen.workers.dev` en `CORS_ORIGIN`.
+- **Build sólo en Workers Builds.** No ejecutar `wrangler deploy` desde una máquina local, por el mismo motivo que abajo.
+
+### Admin de producción (Netlify)
 
 - **Sitio:** propio, con base directory `frontend`. La configuración versionada es `frontend/netlify.toml`:
   - build `npm run build`, publish `dist`, Node 22;
@@ -153,7 +167,7 @@ Se cargan sólo en el panel de Render. No se registran valores en el repo ni en 
   - SPA fallback `/* → /index.html 200` (el admin usa `BrowserRouter` con rutas profundas);
   - headers HSTS, `nosniff`, `X-Frame-Options: DENY` y `Referrer-Policy`;
   - cache inmutable de `/assets/*`.
-- **Variables:** sólo `VITE_API_URL=https://<api-staging>/api` y `VITE_DEMO_MODE=false`. **Nunca** definir `VITE_DEMO_*`.
+- **Variables:** sólo `VITE_API_URL=https://<api>/api` y `VITE_DEMO_MODE=false`. **Nunca** definir `VITE_DEMO_*`.
 - **Build sólo en Netlify.** Nunca publicar un `dist/` local: `frontend/.env.local` puede activar el modo demo y `runtimeMode.ts` pasa `import.meta.env` completo, así que esas credenciales terminarían en el bundle (§18).
 - **CSP diferida.** El admin carga Google Fonts, tiles de OpenTopoMap, Georef (`apis.datos.gob.ar`), imágenes `blob:` y la API, cuyo origin cambia por entorno. Una CSP correcta debe generarse en el build y verificarse en un navegador antes de forzarla (§18).
 
@@ -337,6 +351,7 @@ Los logs son JSON por stdout y se ven en el panel de Render. La retención y la 
 | Falla la migración | El pre-deploy cancela el deploy y sigue la versión anterior. Analizar `_prisma_migrations`; nunca reset; `resolve` sólo con aprobación. La migración de 5D es aditiva y ya está aplicada |
 | Falla un worker | Volver a la fase anterior (`CLOCK_POSTPROCESS_WORKER_ENABLED=false` y/o `AUTOMATIC_JOBS_ENABLED=false`) y reiniciar. Los jobs quedan `PENDING` (son durables), las fichadas siguen funcionando y el envío de cierres procesa en línea. Nunca borrar jobs |
 | Falla CORS | Corregir `CORS_ORIGIN` con el origin exacto y reiniciar |
+| El admin DEV no conecta o no carga | Revisar las build variables del Worker, `CORS_ORIGIN` y el log de `cloudflare-assets`. En Cloudflare → Deployments se puede volver a una versión anterior del Worker |
 | El fichador no conecta | Revisar `VITE_API_URL`, `connect-src` en `_headers` y CORS. Rebuildear el sitio; Netlify permite volver a publicar un deploy anterior |
 | Falla el storage | Las fichadas responden 503 sin escrituras parciales. Revisar `NEON_OBJECT_STORAGE_*` y el bucket. Cambiar de provider es un cambio de storage que requiere aprobación: hasta entonces se frena PERF-5G |
 | Problema general | Revocar los `ClockDevice` desde RRHH, suspender el servicio de Render y conservar DB, auditoría, intentos, fichadas y `StorageFile` para el análisis. Restaurar desde snapshot sólo ante corrupción confirmada |

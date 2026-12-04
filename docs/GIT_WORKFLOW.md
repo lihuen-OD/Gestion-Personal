@@ -139,7 +139,8 @@ npx tsx scripts/ci/check-migration-history.ts origin/development
 |---|---|---|
 | GitHub Actions | **No despliega nada.** Sólo valida | `.github/workflows/ci.yml` es el único workflow; sin secretos ni pasos de deploy |
 | Integraciones de Netlify / Render en GitHub | **Sin rastro.** Ningún deployment, environment, status ni check de terceros | API de GitHub: 0 deployments y 0 environments; el último commit de `main` sólo tiene los checks de Actions (igual que en la auditoría de F2) |
-| Admin (Netlify, base `frontend`) | Configuración versionada en `frontend/netlify.toml`: build en Netlify, deploy previews y branch deploys apagados | El panel no es verificable desde el repo |
+| Admin producción (Netlify, base `frontend`) | Configuración versionada en `frontend/netlify.toml`: build en Netlify, deploy previews y branch deploys apagados | El panel no es verificable desde el repo |
+| Admin development (Cloudflare Workers, root `frontend`) | Desde 2026-12 reemplaza al sitio DEV de Netlify. Worker `gestion-personal-dev` con Workers Builds sobre `development`, preview builds apagados; configuración versionada en `frontend/wrangler.jsonc` (`PUBLIC_STAGING_PLAN.md` §6) | Ídem: el panel de Cloudflare no es verificable desde el repo |
 | Fichador (Netlify, base `fichador`) | Ídem, `fichador/netlify.toml` | Ídem |
 | Backend (Render) | Documentado en `PUBLIC_STAGING_PLAN.md` §4: rama `main`, deploy **manual** de un SHA con CI verde (auto-deploy apagado), pre-deploy `prisma migrate deploy` con `DIRECT_URL` | No hay `render.yaml`. El servicio real sólo es verificable en el panel |
 | Neon `development` (rama de prueba) | Base de staging/testing. 71 migraciones aplicadas, incluidas `20261026120000_add_clock_device_maintenance_access` y `20261103120000_add_employee_day_off` | `prisma migrate status` en sólo lectura: "up to date"; `migrate diff` contra `schema.prisma`: vacío |
@@ -185,6 +186,7 @@ Hoy `main` y `development` **no tienen protección ni rulesets** (verificado el 
 - **Render:**
   - verificar qué rama sigue el servicio de staging, si el auto-deploy está apagado y el pre-deploy;
   - pasar staging a `development` (§6.2–§6.3) y crear o confirmar el servicio de producción sobre `main`, con su propio entorno.
+- **Cloudflare (admin development):** confirmar que `CORS_ORIGIN` del backend de staging incluye `https://gestion-personal-dev.lihuen.workers.dev`, que el deploy command es `npx wrangler deploy` y, después del primer deploy correcto, dar de baja el sitio DEV del admin en Netlify.
 - **Netlify:**
   - verificar en cada sitio (admin y fichador) la rama de producción, que *Deploy previews* y *Branch deploys* estén en *None* y si los builds automáticos están detenidos;
   - separar los sitios de staging (`development`) de los de producción (`main`).
