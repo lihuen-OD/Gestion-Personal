@@ -103,18 +103,29 @@ export async function notifyManualHoursConflict(workShiftId: string, options: { 
 }
 
 /**
- * Vencimiento sin salida (expireOpenWorkShifts y el rollover del ingreso): si
- * la fecha del ingreso ya tiene Horas base fijadas por una persona, la jornada
- * queda FALTA_SALIDA sin agregar la fila automática de 0 h al lado (la fila
- * manual sigue siendo la única de ese día). Sin lock: lo único que una carrera
- * con una carga manual puede dejar es esa fila de 0 h, que no cambia horas, y
- * el rollover corre en el request del fichador (F12_PERF_5.md).
+ * Vencimiento sin salida (expireOpenWorkShifts y el rollover del ingreso): la
+ * fila automática de 0 h sólo se crea si la fecha Argentina del ingreso todavía
+ * no tiene ninguna fila de Horas base de ese concepto, cualquiera sea su origen.
+ *
+ * - **Carga manual o corrección:** la fila de la persona sigue siendo la única
+ *   del día.
+ * - **Fila del fichador de otra jornada del mismo día:** por ejemplo, 08–12
+ *   procesada y una segunda jornada 23:15 sin salida. No se agrega una segunda
+ *   fila: se respeta la regla de una fila de Horas base por persona, fecha y
+ *   concepto, y la fila existente no se toca.
+ *
+ * En ambos casos la jornada queda FALTA_SALIDA con su observación y aparece en
+ * Asistencia para revisión; la fila de 0 h es sólo una marca y nunca imputa
+ * horas.
+ *
+ * Sin lock: lo único que una carrera con una carga puede dejar es esa fila de
+ * 0 h, que no cambia horas, y el rollover corre en el request del fichador
+ * (F12_PERF_5.md).
  */
-export async function hasManualNormalEntryOnStartDate(db: Pick<Db, "timeEntry">, input: { employeeId: string; hourConceptId: string; startAt: Date }): Promise<boolean> {
-  const dateKey = argentinaDateKey(input.startAt);
-  const rows = await db.timeEntry.findMany({
-    where: { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: argentinaCalendarDate(dateKey) },
-    select: { date: true, source: true },
+export async function hasNormalEntryOnStartDate(db: Pick<Db, "timeEntry">, input: { employeeId: string; hourConceptId: string; startAt: Date }): Promise<boolean> {
+  const existing = await db.timeEntry.findFirst({
+    where: { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: argentinaCalendarDate(argentinaDateKey(input.startAt)) },
+    select: { id: true },
   });
-  return manualHoursDateKeys(rows, [dateKey], null).length > 0;
+  return existing !== null;
 }

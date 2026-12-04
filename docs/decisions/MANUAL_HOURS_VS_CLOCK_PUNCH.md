@@ -93,7 +93,12 @@ El único cambio de esquema es ese valor de enum. Ningún tipo existente describ
 - Si la fila existente es del fichador, responde `409 TIME_ENTRY_CLOCK_HOURS_EXIST`, con mensaje claro. Ese es el caso 3 (ingreso → salida → carga manual posterior).
 - La vía para reemplazar horas ya fichadas sigue siendo la corrección explícita de esa carga: RRHH con motivo, queda `source = ADMIN` y auditoría.
 
-**Vencimiento y rollover:** si la fecha del ingreso tiene horas manuales, la jornada queda `FALTA_SALIDA` sin la fila de 0 h. Esta lectura no toma lock: una carrera sólo podría dejar esa fila de 0 h, que no cambia horas.
+**Vencimiento y rollover:** si la fecha Argentina del ingreso ya tiene una fila de Horas base de ese concepto, cualquiera sea su origen, la jornada queda `FALTA_SALIDA` sin la fila de 0 h. La función es `hasNormalEntryOnStartDate`.
+- **Orígenes que cuentan:** una carga manual, una corrección o la fila del fichador de otra jornada del mismo día.
+- **Qué pasa con la fila existente:** no se toca.
+- **El incidente:** sigue visible y resoluble en Asistencia.
+- **Ajuste de la revisión P2-1 del fix I1 (2026-12-04):** antes sólo se miraban las filas manuales. Con la fecha ya corregida, una segunda jornada sin salida del mismo día sumaba una segunda fila al lado de la fila del fichador.
+- **Sin lock:** esta lectura no toma lock; una carrera sólo podría dejar esa fila de 0 h, que no cambia horas.
 
 **Resolución** (`POST /time-entries/manual-hours-conflicts/:id/resolve`):
 
@@ -176,8 +181,10 @@ Ver `backend/prisma/migrations/20261103180000_add_shift_alert_manual_hours_confl
   - **Filas históricas:** el cambio no las toca. Su detección y corrección son un paso aparte que requiere autorización.
   - **Tests:**
     - `argentinaTime.test.ts`: ingresos 20:59, 21:00 y 23:15, cambio de mes y cambio de año.
-    - `timeEntries.repository.test.ts`: vencimiento y rollover, con cambio de mes.
+    - `timeEntries.repository.test.ts`: vencimiento y rollover, con cambio de mes. También cubre una fila existente en la fecha de inicio (del fichador, manual o ADMIN): no se crea la fila de 0 h y la existente no cambia.
     - `missingExitRowDate.integration.test.ts` (PostgreSQL): vencimiento, rollover con trabajo al día siguiente, cambio de mes, sereno cargado a mano en las dos fechas, noches consecutivas y carga del día siguiente antes de la segunda salida.
+      - Revisión P2-1: jornada fichada y segunda jornada sin salida el mismo día (vencimiento y rollover), y carga manual del día. Se verifica que haya una sola fila, sin cambios, y que el incidente se vea y se resuelva en Asistencia.
+      - Revisión P2-2: la suite sólo acepta la base `clock_it_ci_missing_exit_date` y valida la URL y el `current_database()` antes de vaciarla. Las pruebas negativas, sin base, rechazan otra base local `clock_it*`.
 - **Otros bloqueos de la salida:**
   - una fila **automática** en `EN_REVISION` (por ejemplo, una carga del fichador enviada a revisión) sigue bloqueando la salida, igual que antes. Es el mismo defecto de origen, para otra etapa;
   - una novedad aprobada que bloquea el día (`TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY`) también sigue rechazando la salida, con su propio comportamiento previo.

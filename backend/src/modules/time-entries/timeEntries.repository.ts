@@ -16,7 +16,7 @@ import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import {
   calendarDatesOf,
   candidateDateKeys,
-  hasManualNormalEntryOnStartDate,
+  hasNormalEntryOnStartDate,
   MANUAL_HOURS_CONFLICT_ALERT_TYPE,
   MANUAL_HOURS_SHIFT_NOTE,
   manualHoursDateKeys,
@@ -1869,7 +1869,7 @@ export const timeEntriesRepository = {
           data: { status: WorkShiftStatus.FALTA_SALIDA, totalMinutes: 0, hourConceptId: concept.id, hourConceptName: concept.name, observation: isProtected ? `${observation} ${CLOSED_PERIOD_SHIFT_NOTE}` : observation, closedAt: now },
         });
         if (updated.count !== 1) continue;
-        if (isProtected || await hasManualNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
+        if (isProtected || await hasNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
           count += 1;
           items.push({ employeeId: shift.employeeId, workShiftId: shift.id, startAt: shift.startAt });
           continue;
@@ -1995,7 +1995,7 @@ export const timeEntriesRepository = {
         },
       });
       if (claimed.count !== 1) throw new Error("WORK_SHIFT_ALREADY_CLOSED");
-      if (previous && previousConcept && !previousProtected && !await hasManualNormalEntryOnStartDate(tx, { employeeId: input.employeeId, hourConceptId: previousConcept.id, startAt: previous.startAt })) {
+      if (previous && previousConcept && !previousProtected && !await hasNormalEntryOnStartDate(tx, { employeeId: input.employeeId, hourConceptId: previousConcept.id, startAt: previous.startAt })) {
         await tx.timeEntry.create({
           data: {
             employeeId: input.employeeId,
