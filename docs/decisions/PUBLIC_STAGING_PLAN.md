@@ -46,7 +46,7 @@ Kioscos / RRHH ──HTTPS──> Fichador PWA (Cloudflare, CDN)┐
 | Componente | Proveedor | Región | Responsabilidad | Secretos | Workers |
 |---|---|---|---|---|---|
 | Backend | Render, Web Service **Starter** | `virginia` (Virginia, USA) | API, auth, fichadas, jobs | Todos los del backend (§5) | Sí, en el mismo proceso (§11) |
-| Fichador | Cloudflare Workers Static Assets (Worker `fichador-dev`, root `fichador`); `fichador/netlify.toml` sigue soportado | CDN global | PWA de kiosco: cámara, IndexedDB, service worker | Ninguno (todo `VITE_*` es público) | No |
+| Fichador | Cloudflare Workers Static Assets (Worker `fichador-dev`, root `fichador`); `fichador/netlify.toml` sigue soportado (producción) | CDN global | PWA de kiosco: cámara, IndexedDB, service worker | Ninguno (todo `VITE_*` es público) | No |
 | Admin | Cloudflare Workers Static Assets (Worker `gestion-personal-dev`, root `frontend`) | CDN global | RRHH, pairing, asistencia | Ninguno | No |
 | Base | Neon, rama `development` | `aws-us-east-1` (N. Virginia) | Datos | Connection strings | — |
 | Fotos | Neon Object Storage | us-east-1 | Primary de evidencia de fichadas | Access key / secret | — |
@@ -114,7 +114,7 @@ Se cargan sólo en el panel de Render. No se registran valores en el repo ni en 
 | `API_PREFIX` | `/api` | No | Equipo | Rutas incorrectas |
 | `DATABASE_URL` | Neon `development`, pooled | **Sí** | Consola Neon | No arranca |
 | `DIRECT_URL` | Neon `development`, directa | **Sí** | Consola Neon | El pre-deploy falla o migra por el pooler |
-| `CORS_ORIGIN` | `https://gestion-personal-dev.lihuen.workers.dev,https://fichador-dev.lihuen.workers.dev` | No | URLs de Cloudflare (§6) | Admin y fichador bloqueados |
+| `CORS_ORIGIN` | `https://gestion-personal-dev.lihuen.workers.dev,https://fichador-dev.lihuen.workers.dev` | No | URLs de Cloudflare (§6); configurado en Render el 2026-12-04 | Admin y fichador bloqueados |
 | `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` | Aleatorios nuevos (32 bytes o más) | **Sí** | Se generan para staging | No arranca (mínimo 16) |
 | `TRUST_PROXY_HOPS` | Medido (§8); `0` sólo hasta medir | No | Medición | Rate limit agrupado o IP falsificable |
 | `CLIENT_IP_DIAGNOSTICS_ENABLED` | `true` sólo durante la medición; después `false` | No | Equipo | Sonda expuesta |
@@ -145,67 +145,66 @@ Se cargan sólo en el panel de Render. No se registran valores en el repo ni en 
 
 ## 6. Sitios estáticos
 
-### Admin (Cloudflare Workers Static Assets)
+Los dos frontends de **development** se sirven desde Cloudflare Workers Static Assets, uno por Worker. Los sitios DEV de Netlify (admin y fichador) fueron **eliminados** y no se recrean. La **producción** de las dos apps sigue en Netlify con `frontend/netlify.toml` y `fichador/netlify.toml` (fuera del alcance de este plan; ver "Producción en Netlify").
 
-Desde 2026-12 el admin del entorno development se sirve desde Cloudflare y reemplaza al sitio DEV de Netlify. La producción del admin sigue en Netlify con `frontend/netlify.toml`, sin cambios.
+### Estado: configuración vs. despliegue efectivo (2026-12-04)
 
-- **Worker:** `gestion-personal-dev`, URL `https://gestion-personal-dev.lihuen.workers.dev`, conectado en Workers Builds a una **única rama: `development`**.
-- **Previews: dos controles independientes**, los dos obligatorios (`CORS_ORIGIN` es una allowlist exacta y no hay backend de previews):
-  - `preview_urls: false` en `frontend/wrangler.jsonc`: Cloudflare no publica URLs de preview para las versiones del Worker. **No** impide que se compilen otras ramas.
-  - *Builds for non-production branches* (panel del Worker → Settings → Build → Branch control; a veces llamado "Builds for Preview branches"): **apagado**. Es lo que impide que un push a otra rama compile y suba una versión del Worker. No se puede versionar en el repo.
-- **Requisito previo a cada despliegue** (y después de cualquier cambio en el panel): verificar en Branch control que la rama de producción es `development` y que los builds de otras ramas están desactivados.
-- **Configuración versionada:** `frontend/wrangler.jsonc`. Worker de sólo assets: sin `main`, no se ejecuta código Worker.
-  - root directory `frontend`, build `npm run build:cloudflare`, deploy `npx wrangler deploy`;
-  - `build:cloudflare` corre `frontend/scripts/cloudflare-build.mjs` antes de `npm run build`: resuelve `VITE_*` como Vite (modo production; `process.env` tiene prioridad) y corta el build si `VITE_API_URL` falta, no es una URL `https://` válida o apunta a localhost/loopback, si `VITE_DEMO_MODE` no está definida explícitamente como `false` (sin ella el bundle conserva el código demo) o si hay credenciales `VITE_DEMO_*` definidas. `npm run build` (Netlify y local) no cambia;
-  - `wrangler` fijado como devDependency exacta en `frontend/package.json` (despliegues reproducibles; Node ≥ 22.12);
-  - `assets.directory` `./dist` con `not_found_handling: single-page-application` (SPA fallback: rutas sin archivo devuelven `index.html` 200);
-  - segunda barrera: `build.command` corre `frontend/scripts/cloudflare-assets.mjs` antes de subir los assets, aunque el paso de deploy no reciba las build variables: falla si el bundle quedó con la API local (`localhost:4002`, falta `VITE_API_URL`), si contiene variables `VITE_DEMO_*`, o si el entorno define `VITE_DEMO_MODE≠false`, credenciales demo o una `VITE_API_URL` sin `https://`; después copia `frontend/cloudflare/_headers` a `dist/_headers`.
-- **Headers** (`frontend/cloudflare/_headers`, mismos valores que `netlify.toml`): HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` en todo el sitio; `immutable` en `/assets/*`; `no-cache` en `/` e `/index.html`. Las rutas profundas usan el default de Cloudflare (`public, max-age=0, must-revalidate`). Cloudflare une con coma un header repetido en varias reglas: `Cache-Control` no va en `/*`. Si cambia un header, cambiarlo en ambos archivos.
-- **Variables de compilación** (panel del Worker → Build → Variables): `NODE_VERSION=22`, `VITE_DEMO_MODE=false`, `VITE_API_URL=https://<api-staging>/api`. **Nunca** definir `VITE_DEMO_*`. El backend debe incluir `https://gestion-personal-dev.lihuen.workers.dev` en `CORS_ORIGIN`.
-- **Build sólo en Workers Builds.** No ejecutar `wrangler deploy` desde una máquina local, por el mismo motivo que abajo.
+La configuración de los paneles la informó el responsable; no es verificable desde el repositorio. Que esté configurado **no** significa que esté desplegado.
 
-### Admin de producción (Netlify)
+| Componente | Configuración | Despliegue efectivo |
+|---|---|---|
+| Admin DEV — Worker `gestion-personal-dev` | Panel configurado: rama `development`, root `frontend`, build `npm run build:cloudflare`, deploy `npx wrangler deploy`, preview builds apagados, build variables cargadas. Configuración del repo en la rama `feat/cloudflare-dev-hosting`, ya integrada en `pre-development` (PR #44) y todavía no en `development` | **Pendiente.** Sin `build:cloudflare` en `development`, un build de esa rama falla. Verificar después de integrar la rama |
+| Fichador DEV — Worker `fichador-dev` | Panel configurado: rama `development`, root `fichador`, include paths `fichador/**`, mismos comandos, preview builds apagados, `NODE_VERSION=22`, `VITE_API_URL`. Configuración del repo en la rama `feat/cloudflare-fichador-dev`, todavía no integrada en `development` | **Pendiente.** Builds temporalmente desactivados en el panel. Reactivarlos después de integrar la rama |
+| `CORS_ORIGIN` de Render staging | Configurado con los dos origins de Cloudflare (§5) | Se verifica con el preflight real desde cada origin en el primer despliegue (§7) |
+| Kioscos | — | Sin enrolar en el origin nuevo (ver "Re-enrolamiento") |
+| Sitios DEV de Netlify | Eliminados | — |
 
-- **Sitio:** propio, con base directory `frontend`. La configuración versionada es `frontend/netlify.toml`:
-  - build `npm run build`, publish `dist`, Node 22;
-  - deploy previews y branch deploys apagados;
-  - SPA fallback `/* → /index.html 200` (el admin usa `BrowserRouter` con rutas profundas);
-  - headers HSTS, `nosniff`, `X-Frame-Options: DENY` y `Referrer-Policy`;
-  - cache inmutable de `/assets/*`.
-- **Variables:** sólo `VITE_API_URL=https://<api>/api` y `VITE_DEMO_MODE=false`. **Nunca** definir `VITE_DEMO_*`.
-- **Build sólo en Netlify.** Nunca publicar un `dist/` local: `frontend/.env.local` puede activar el modo demo y `runtimeMode.ts` pasa `import.meta.env` completo, así que esas credenciales terminarían en el bundle (§18).
+### Reglas comunes a los dos Workers
+
+- **Worker de sólo assets:** sin `main`, no se ejecuta código Worker. `assets.directory` `./dist` con `not_found_handling: single-page-application`: cualquier ruta sin archivo devuelve `index.html` 200.
+- **`wrangler` fijado** como devDependency exacta (despliegues reproducibles; Node ≥ 22.12, `NODE_VERSION=22`).
+- **Comandos:** build `npm run build:cloudflare` (valida `VITE_*` resueltas como Vite y después corre `npm run build`, que no cambia y sigue siendo el de Netlify); deploy `npx wrangler deploy`, que corre `build.command` (segunda barrera sobre el artefacto, aunque el paso de deploy no reciba las build variables) y sube `dist/`.
+- **Previews: dos controles independientes**, los dos obligatorios (`CORS_ORIGIN` es una allowlist exacta, no hay backend de previews y cada origin del fichador necesita su enrolamiento):
+  - `preview_urls: false` en `wrangler.jsonc`: no hay URLs de preview. **No** impide compilar otras ramas.
+  - *Builds for non-production branches* (Settings → Build → Branch control; a veces "Builds for Preview branches") **apagado**: es lo que impide compilar y subir versiones de otras ramas. No se versiona en el repo.
+- **Requisito previo a cada despliegue** (y después de cualquier cambio en el panel): en Branch control, la única rama conectada es `development` y los builds de otras ramas están desactivados.
+- **Nunca** ejecutar `wrangler deploy` desde una máquina local: el build se hace sólo en Workers Builds.
+
+### Admin (Worker `gestion-personal-dev`)
+
+- URL `https://gestion-personal-dev.lihuen.workers.dev`, root directory `frontend`.
+- Configuración versionada (rama `feat/cloudflare-dev-hosting`): `frontend/wrangler.jsonc`, `frontend/cloudflare/_headers` (mismos headers que `frontend/netlify.toml`; mantener ambos en sincronía), `frontend/scripts/cloudflare-build.mjs` y `frontend/scripts/cloudflare-assets.mjs`.
+- **Primera barrera, antes de compilar** (`frontend/scripts/cloudflare-build.mjs`): resuelve `VITE_*` como Vite (modo production; `process.env` tiene prioridad) y corta el build si `VITE_API_URL` falta, no es una URL `https://` válida o apunta a localhost/loopback, si `VITE_DEMO_MODE` no está definida explícitamente como `false` (sin ella el bundle conserva el código demo) o si hay credenciales `VITE_DEMO_*` definidas.
+- **Segunda barrera, antes de subir los assets** (`frontend/scripts/cloudflare-assets.mjs`, `build.command` de wrangler): falla si el bundle quedó con la API local (`localhost:4002`, falta `VITE_API_URL`), si contiene variables `VITE_DEMO_*`, o si el entorno define `VITE_DEMO_MODE≠false`, credenciales demo o una `VITE_API_URL` sin `https://`; después copia `frontend/cloudflare/_headers` a `dist/_headers`.
+- **Headers** (`frontend/cloudflare/_headers`): HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` en todo el sitio; `immutable` en `/assets/*`; `no-cache` en `/` e `/index.html`. Las rutas profundas usan el default de Cloudflare (`public, max-age=0, must-revalidate`). Cloudflare une con coma un header repetido en varias reglas: `Cache-Control` no va en `/*`.
+- **Variables de compilación:** `NODE_VERSION=22`, `VITE_DEMO_MODE=false` (explícita), `VITE_API_URL=https://<api-staging>/api`. **Nunca** definir `VITE_DEMO_*`: `runtimeMode.ts` pasa `import.meta.env` completo y esas credenciales terminarían en el bundle (§18).
 - **CSP diferida.** El admin carga Google Fonts, tiles de OpenTopoMap, Georef (`apis.datos.gob.ar`), imágenes `blob:` y la API, cuyo origin cambia por entorno. Una CSP correcta debe generarse en el build y verificarse en un navegador antes de forzarla (§18).
 
-### Fichador (Cloudflare Workers Static Assets)
+### Fichador (Worker `fichador-dev`)
 
-Desde 2026-12 el fichador del entorno development se sirve desde Cloudflare y reemplaza al sitio DEV de Netlify. `fichador/netlify.toml` y `npm run build` siguen intactos y compatibles con Netlify (ver abajo).
-
-- **Worker:** `fichador-dev`, URL `https://fichador-dev.lihuen.workers.dev`, Workers Builds conectado a una **única rama: `development`**; root directory `fichador`; include paths `fichador/**`; `NODE_VERSION=22`.
-- **Configuración versionada:** `fichador/wrangler.jsonc`. Worker de sólo assets (sin `main`, no se ejecuta código Worker), `assets.directory` `./dist` con `not_found_handling: single-page-application` (cualquier ruta sin archivo devuelve `index.html` 200 y el fichador muestra su propio 404, igual que el redirect de Netlify). `wrangler` fijado como devDependency exacta. Como wrangler trae `@types/node`, `tsconfig.app.json` declara `"types": []` para que el código del navegador no vea tipos de Node.
-- **Comandos:** build `npm run build:cloudflare`, deploy `npx wrangler deploy`.
-- **Primera barrera, antes de compilar:** `build:cloudflare` corre `scripts/cloudflare-build.mjs` y después `npm run build`. Resuelve `VITE_*` como Vite (modo production; `process.env` tiene prioridad) y aplica las mismas reglas que el build de Netlify (`deployEnvProblems` en `scripts/hosting-headers.mjs`): `VITE_API_URL` `https://` válida, sin localhost/loopback, credenciales ni comodines, y `VITE_CLOCK_DEVICE_TOKEN` prohibida.
-- **Segunda barrera, antes de subir los assets:** `build.command` de wrangler corre `scripts/cloudflare-assets.mjs`, aunque el paso de deploy no reciba las build variables. Exige `index.html`, `_headers`, `sw.js` y `manifest.webmanifest`; que la CSP tenga un único backend `https://` en `connect-src`; que `dist/_headers` sea exactamente el que genera `hosting-headers.mjs` para ese backend (reglas de caché de la PWA intactas); que el bundle use ese backend y no el fallback `localhost:4002`. Si el entorno trae `VITE_API_URL`, tiene que coincidir.
-- **Headers:** los mismos de Netlify, sin archivo nuevo: el build genera `dist/_headers` con `scripts/hosting-headers.mjs` y Cloudflare lo aplica con la misma sintaxis. Verificado con `wrangler dev`: CSP enforced, `Permissions-Policy: camera=(self)`, HSTS, `no-cache` en `/`, `sw.js`, `manifest.webmanifest` y `/mediapipe/*`, `immutable` en `/assets/*`; `.wasm` servido como `application/wasm` y el manifest como `application/manifest+json`. Ningún archivo supera el límite de 25 MiB por asset (el WASM SIMD pesa ~11 MB).
+- URL `https://fichador-dev.lihuen.workers.dev`, root directory `fichador`, include paths `fichador/**`.
+- **Configuración versionada:** `fichador/wrangler.jsonc`. Como wrangler trae `@types/node`, `tsconfig.app.json` declara `"types": []` para que el código del navegador no vea tipos de Node.
+- **Variables de compilación:** `NODE_VERSION=22`, `VITE_API_URL=https://<api-staging>/api`; `VITE_APP_VERSION` opcional; `VITE_CLOCK_DEVICE_TOKEN` prohibida.
+- **Primera barrera, antes de compilar** (`scripts/cloudflare-build.mjs`): mismas reglas que el build de Netlify (`deployEnvProblems` en `scripts/hosting-headers.mjs`): `VITE_API_URL` `https://` válida, sin localhost/loopback, credenciales ni comodines.
+- **Segunda barrera, antes de subir los assets** (`scripts/cloudflare-assets.mjs`):
+  - exige `index.html`, `_headers`, `sw.js` y `manifest.webmanifest`;
+  - la CSP tiene un único backend `https://` en `connect-src` y `dist/_headers` es exactamente el que genera `hosting-headers.mjs` (reglas de caché de la PWA intactas);
+  - toma la **URL efectiva del cliente** (el literal compilado de `src/services/api/apiClient.ts`) sólo de los chunks que carga `index.html`, transitivamente: un chunk obsoleto que nadie referencia no cuenta, y un `index.html` que referencia chunks inexistentes se rechaza;
+  - normaliza esa URL como el navegador (host en minúsculas, sin puerto por defecto ni barra final) y exige que su origin sea el de la CSP;
+  - si el entorno de deploy trae `VITE_API_URL`, exige además el mismo prefijo completo del API (origin y ruta);
+  - si no encuentra el cliente o encuentra más de una URL, falla cerrada.
+- **Headers:** los mismos que en Netlify, sin archivo nuevo: el build genera `dist/_headers` con `scripts/hosting-headers.mjs` y Cloudflare lo aplica con la misma sintaxis. Verificado con `wrangler dev`: CSP enforced, `Permissions-Policy: camera=(self)`, HSTS, `no-cache` en `/`, `sw.js`, `manifest.webmanifest` y `/mediapipe/*`, `immutable` en `/assets/*`; `.wasm` servido como `application/wasm` y el manifest como `application/manifest+json`. Ningún archivo supera el límite de 25 MiB por asset (el WASM SIMD pesa ~11 MB).
 - **PWA:** los E2E `csp.pwa.ts` y `offlineShell.pwa.ts` pasan contra `wrangler dev` (detector real con WASM sin violaciones de CSP, service worker con shell y MediaPipe precacheados, modo sin red). Diferencia con Netlify: `/index.html` responde 307 a `/` (manejo HTML por defecto de Cloudflare); el precache de Workbox sigue funcionando.
-- **Previews: dos controles independientes**, los dos obligatorios: `preview_urls: false` en `wrangler.jsonc` (no hay URLs de preview) y *Builds for non-production branches* apagado en el panel (Settings → Build → Branch control), que es lo que impide compilar otras ramas. Verificarlo antes de cada despliegue.
-- **Re-enrolamiento obligatorio:** la identidad del equipo (`{id, secret}` del `ClockDevice`) vive en la IndexedDB `fichador-device`, que es por origin. En `fichador-dev.lihuen.workers.dev` cada kiosco arranca sin identidad: hay que volver a instalar la PWA desde la URL nueva, conceder otra vez la cámara y enrolar el equipo (código nuevo y aprobación de RRHH). Los `ClockDevice` enrolados en el origin anterior siguen `ACTIVE` y funcionan mientras ese sitio siga publicado: revocarlos desde RRHH cuando cada kiosco quede enrolado en el origin nuevo.
-- **CORS:** `CORS_ORIGIN` del backend de staging = `https://gestion-personal-dev.lihuen.workers.dev,https://fichador-dev.lihuen.workers.dev` (§5, §7).
+- **Re-enrolamiento obligatorio:** la identidad del equipo (`{id, secret}` del `ClockDevice`) vive en la IndexedDB `fichador-device`, que es por origin. En `fichador-dev.lihuen.workers.dev` cada kiosco arranca sin identidad: instalar la PWA desde la URL nueva, conceder otra vez la cámara y enrolar el equipo (código nuevo y aprobación de RRHH). El origin DEV anterior ya no existe, pero sus `ClockDevice` siguen `ACTIVE` en la base: revocarlos desde RRHH, porque la credencial sigue siendo válida contra el API.
 
-### Fichador en Netlify (compatibilidad)
+### Producción en Netlify
 
-- **Sitio:** propio, con base directory `fichador`. Usa `fichador/netlify.toml` sin cambios: build, publish `dist`, Node 22, previews y branch deploys apagados y SPA fallback.
-- **Headers:** el build los genera en `dist/_headers`:
-  - CSP enforced con `connect-src` igual al origin exacto de la API;
-  - HSTS, `Permissions-Policy: camera=(self)`;
-  - `no-cache` en el documento, `sw.js` y el manifest; `immutable` en `/assets`.
-- **Variables:**
-  - `VITE_API_URL=https://<api-staging>/api` (en Netlify el build falla si no es HTTPS);
-  - `VITE_APP_VERSION=<SHA corto>` (opcional, lo ve RRHH);
-  - `VITE_CLOCK_DEVICE_TOKEN` está prohibida y hace fallar el build.
+Fuera del alcance de public staging; se documenta para no confundir entornos. Las dos apps de producción siguen en Netlify con su configuración versionada, sin cambios:
 
-### Créditos de Netlify
-
-En el plan Free cada deploy de producción cuesta créditos (15 de 300 por mes en cuentas nuevas), y un push a `main` dispara el build de los dos sitios. Hay que apagar los builds automáticos (Build settings → Stop builds) y desplegar con "Trigger deploy" sólo cuando haga falta. Verificar en el panel el plan y los límites vigentes de la cuenta.
+- **Admin:** `frontend/netlify.toml`: build `npm run build`, publish `dist`, Node 22, previews y branch deploys apagados, SPA fallback, headers HSTS, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` y caché inmutable de `/assets/*`. Variables: sólo `VITE_API_URL` y `VITE_DEMO_MODE=false`.
+- **Fichador:** `fichador/netlify.toml`: mismo esquema; el build genera `dist/_headers` y falla dentro de Netlify si `VITE_API_URL` no es `https://` o si `VITE_CLOCK_DEVICE_TOKEN` está definida.
+- **Build sólo en el hosting.** Nunca publicar un `dist/` local: `frontend/.env.local` puede activar el modo demo y `runtimeMode.ts` pasa `import.meta.env` completo, así que esas credenciales terminarían en el bundle (§18).
+- **Créditos:** en el plan Free cada deploy cuesta créditos (15 de 300 por mes en cuentas nuevas) y un push a `main` dispara el build de los dos sitios. Apagar los builds automáticos (Build settings → Stop builds) y desplegar con "Trigger deploy" sólo cuando haga falta.
 
 ## 7. CORS y HTTPS
 
@@ -371,8 +370,8 @@ Los logs son JSON por stdout y se ven en el panel de Render. La retención y la 
 | Falla la migración | El pre-deploy cancela el deploy y sigue la versión anterior. Analizar `_prisma_migrations`; nunca reset; `resolve` sólo con aprobación. La migración de 5D es aditiva y ya está aplicada |
 | Falla un worker | Volver a la fase anterior (`CLOCK_POSTPROCESS_WORKER_ENABLED=false` y/o `AUTOMATIC_JOBS_ENABLED=false`) y reiniciar. Los jobs quedan `PENDING` (son durables), las fichadas siguen funcionando y el envío de cierres procesa en línea. Nunca borrar jobs |
 | Falla CORS | Corregir `CORS_ORIGIN` con el origin exacto y reiniciar |
-| El admin DEV no conecta o no carga | Revisar las build variables del Worker, `CORS_ORIGIN` y el log de `cloudflare-assets`. En Cloudflare → Deployments se puede volver a una versión anterior del Worker |
-| El fichador no conecta | Revisar `VITE_API_URL`, `connect-src` en `_headers` y CORS. Rebuildear el sitio; en Cloudflare → Deployments se puede volver a una versión anterior del Worker (en producción, Netlify permite volver a publicar un deploy anterior). Un kiosco sin identidad tras el cambio de origin no es una falla: hay que enrolarlo (§6) |
+| El admin no conecta o no carga | Revisar las build variables del Worker, `CORS_ORIGIN` y el log de la validación de Cloudflare. En Cloudflare → Deployments se puede volver a una versión anterior del Worker |
+| El fichador no conecta | Revisar `VITE_API_URL`, `connect-src` en `_headers` y CORS. Rebuildear en Workers Builds; en Cloudflare → Deployments se puede volver a una versión anterior. Un kiosco sin identidad tras el cambio de origin no es una falla: hay que enrolarlo (§6) |
 | Falla el storage | Las fichadas responden 503 sin escrituras parciales. Revisar `NEON_OBJECT_STORAGE_*` y el bucket. Cambiar de provider es un cambio de storage que requiere aprobación: hasta entonces se frena PERF-5G |
 | Problema general | Revocar los `ClockDevice` desde RRHH, suspender el servicio de Render y conservar DB, auditoría, intentos, fichadas y `StorageFile` para el análisis. Restaurar desde snapshot sólo ante corrupción confirmada |
 
@@ -383,7 +382,7 @@ Los logs son JSON por stdout y se ven en el panel de Render. La retención y la 
 3. **Sin graceful shutdown:** con ~60 s de solape por deploy hay dos procesos con schedulers. Los outbox se recuperan por lease (≤ 2 min de demora); los checkpoints pueden duplicar avisos.
 4. **Base compartida** con el backend local: aplica la regla de §11.
 5. **Health check HTTP:** el limitador global por IP puede devolver 429 y provocar reinicios (§9).
-6. **Créditos de Netlify Free** (§6).
+6. **Configuración de Cloudflare fuera del repo** (§6): ramas conectadas y builds de otras ramas se verifican en el panel antes de cada despliegue.
 7. **Límite global por IP** compartido por kioscos detrás de un mismo NAT: aceptable para el piloto, a dimensionar antes de producción.
 8. **Logs de Render:** retención y exportación sin verificar.
 9. **Admin sin CSP** (§18).
@@ -391,7 +390,7 @@ Los logs son JSON por stdout y se ven en el panel de Render. La retención y la 
 
 ## 18. Seguimientos de seguridad (SECURITY FOLLOW-UPS)
 
-- **`frontend/src/config/runtimeMode.ts`** pasa `import.meta.env` completo a `resolveDemoLoginProfiles`. Así, cualquier `VITE_*` definida en el build, incluidas las credenciales demo de un `.env.local`, termina en el bundle. Ningún secreto está versionado (`frontend/.env.example` trae `VITE_DEMO_MODE=false` y las `VITE_DEMO_*` vacías). Se mitiga buildeando sólo en Netlify con las dos variables permitidas. Corrección pendiente: leer sólo las variables necesarias.
+- **`frontend/src/config/runtimeMode.ts`** pasa `import.meta.env` completo a `resolveDemoLoginProfiles`. Así, cualquier `VITE_*` definida en el build, incluidas las credenciales demo de un `.env.local`, termina en el bundle. Ningún secreto está versionado (`frontend/.env.example` trae `VITE_DEMO_MODE=false` y las `VITE_DEMO_*` vacías). Se mitiga buildeando sólo en el hosting con las variables permitidas (Workers Builds en DEV, con `build:cloudflare` rechazando credenciales demo; Netlify en producción). Corrección pendiente: leer sólo las variables necesarias.
 - **CSP del admin:** generarla en el build con el origin de la API de cada entorno, como hace el fichador, y validarla en navegador.
 - **Device secret del fichador** en IndexedDB en texto plano: aceptado para el kiosco, porque el dispositivo es revocable desde RRHH. Revisar antes de producción.
 - **Headers del backend:** `CORS` no expone `Content-Disposition`; preexistente, afecta sólo el nombre sugerido de descargas cross-origin.
@@ -403,7 +402,7 @@ Sujeto a los paneles vigentes al momento de crear los servicios:
 | Componente | Tipo | Estimado |
 |---|---|---|
 | Backend: Render Web Service Starter | Pago | ~US$7/mes; el workspace Hobby no tendría costo fijo (verificar) |
-| Admin + fichador: Netlify | Free, potencialmente pago | 300 créditos/mes en cuentas nuevas; con builds manuales alcanza |
+| Admin + fichador DEV: Cloudflare Workers | Free, potencialmente pago | Verificar en el panel los límites de builds y requests de la cuenta |
 | Neon (DB y Object Storage) | Existente, potencialmente pago | Según el plan de la cuenta; tráfico de staging bajo |
 | Google Drive de prueba | Existente | — |
 | Dominio | Opcional | US$0 con subdominios de los proveedores |

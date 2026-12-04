@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { findDistProblems, REQUIRED_FILES } from "./cloudflare-assets.mjs";
+import { findDistProblems, normalizeApiUrl, reachableChunks, REQUIRED_FILES } from "./cloudflare-assets.mjs";
 import { findBuildEnvProblems } from "./cloudflare-build.mjs";
 import { assertDeployEnv, deployEnvProblems, hostingHeaders } from "./hosting-headers.mjs";
 
@@ -65,10 +65,18 @@ describe("findBuildEnvProblems — resolución efectiva de Vite antes de compila
 });
 
 describe("findDistProblems — segunda barrera antes del deploy", () => {
-  const valid = () => ({
+  // Forma compilada real de apiClient.ts (minificada por Vite).
+  const client = (url) => `const Gp=${JSON.stringify(url)}.replace(/\\/$/,"");class xt extends Error{}`;
+  const valid = ({ url = API, headersApi = API, extraChunks = {} } = {}) => ({
     files: [...REQUIRED_FILES, "assets", "mediapipe"],
-    headersText: hostingHeaders(API),
-    jsSources: [`const a="${API}".replace(/\\/$/,"");`],
+    headersText: hostingHeaders(headersApi),
+    indexHtml: '<script type="module" crossorigin src="/assets/index-A1.js"></script>',
+    chunks: new Map(Object.entries({
+      "index-A1.js": `import{a}from"./vendor-B2.js";const m=()=>import("./FaceCaptureModal-C3.js");${client(url)}`,
+      "vendor-B2.js": 'export const a="https://reactjs.org/docs/error-decoder.html?invariant=";',
+      "FaceCaptureModal-C3.js": "export default 1;",
+      ...extraChunks,
+    })),
   });
 
   it("acepta el artefacto sin build variables en el paso de deploy", () => {
@@ -85,29 +93,62 @@ describe("findDistProblems — segunda barrera antes del deploy", () => {
     expect(findDistProblems(dist, {})).toEqual([expect.stringContaining(file)]);
   });
 
-  it("rechaza un bundle compilado sin VITE_API_URL", () => {
+  it("normaliza mayúsculas del host y la barra final, en el bundle y en el entorno", () => {
+    const upper = "https://API-Staging.Example.com/api/";
+    expect(findDistProblems(valid({ url: upper }), {})).toEqual([]);
+    expect(findDistProblems(valid({ url: upper }), { VITE_API_URL: "https://api-staging.EXAMPLE.com/api" })).toEqual([]);
+  });
+
+  it("rechaza un bundle compilado sin VITE_API_URL (fallback local del cliente)", () => {
     const local = "http://localhost:4002/api";
-    expect(findDistProblems({ ...valid(), headersText: hostingHeaders(local), jsSources: [`"${local}"`] }, {})).toEqual([
-      expect.stringContaining("localhost:4002"),
-      expect.stringContaining("connect-src"),
+    expect(findDistProblems(valid({ url: local, headersApi: local }), {})).toEqual([
+      expect.stringContaining("connect-src: VITE_API_URL"),
+      expect.stringContaining("Bundle: VITE_API_URL"),
     ]);
+  });
+
+  it("rechaza un cliente con otro backend aunque su origin aparezca en otro literal", () => {
+    const dist = valid({ url: "https://otro.example.com/api" });
+    dist.chunks.set("vendor-B2.js", `export const a="${ORIGIN}/docs";`);
+    expect(findDistProblems(dist, {})).toEqual([expect.stringContaining("otro backend que el connect-src")]);
+  });
+
+  it("con VITE_API_URL en el deploy, compara el prefijo completo del API (ruta distinta)", () => {
+    expect(findDistProblems(valid({ url: `${ORIGIN}/api/v2` }), { VITE_API_URL: API })).toEqual([
+      expect.stringContaining("otro VITE_API_URL"),
+    ]);
+  });
+
+  it("ignora chunks obsoletos que index.html no carga", () => {
+    const stale = { "index-OLD.js": client("https://viejo.example.com/api") };
+    expect(findDistProblems(valid({ extraChunks: stale }), {})).toEqual([]);
+  });
+
+  it("rechaza un index.html que referencia un chunk inexistente", () => {
+    const dist = valid();
+    dist.chunks.delete("FaceCaptureModal-C3.js");
+    expect(findDistProblems(dist, {})).toEqual([expect.stringContaining("FaceCaptureModal-C3.js")]);
+  });
+
+  it("falla cerrada si no encuentra el cliente o encuentra dos URLs", () => {
+    const none = valid();
+    none.chunks.set("index-A1.js", 'import"./vendor-B2.js";');
+    expect(findDistProblems(none, {})).toEqual([expect.stringContaining("No se encontró la URL del API")]);
+    const two = valid({ extraChunks: {} });
+    two.chunks.set("FaceCaptureModal-C3.js", client("https://otro.example.com/api"));
+    expect(findDistProblems(two, {})).toEqual([expect.stringContaining("más de una URL")]);
   });
 
   it("rechaza headers editados o sin las reglas de caché de la PWA", () => {
-    const headersText = hostingHeaders(API).replace("/sw.js\n  Cache-Control: no-cache\n", "");
-    expect(findDistProblems({ ...valid(), headersText }, {})).toEqual([expect.stringContaining("no coincide")]);
+    const dist = valid();
+    dist.headersText = hostingHeaders(API).replace("/sw.js\n  Cache-Control: no-cache\n", "");
+    expect(findDistProblems(dist, {})).toEqual([expect.stringContaining("no coincide")]);
   });
 
   it("rechaza headers sin CSP", () => {
-    expect(findDistProblems({ ...valid(), headersText: "/*\n  X-Frame-Options: DENY\n" }, {})).toEqual([
-      expect.stringContaining("connect-src"),
-    ]);
-  });
-
-  it("rechaza un bundle que no usa el backend de la CSP", () => {
-    expect(findDistProblems({ ...valid(), jsSources: ['"https://otro.example.com/api"'] }, {})).toEqual([
-      expect.stringContaining("no usa el backend"),
-    ]);
+    const dist = valid();
+    dist.headersText = "/*\n  X-Frame-Options: DENY\n";
+    expect(findDistProblems(dist, {})).toEqual([expect.stringContaining("connect-src")]);
   });
 
   it("rechaza un entorno de deploy con otra API o el token retirado", () => {
@@ -117,6 +158,26 @@ describe("findDistProblems — segunda barrera antes del deploy", () => {
     expect(findDistProblems(valid(), { VITE_CLOCK_DEVICE_TOKEN: "x" })).toEqual([
       expect.stringContaining("VITE_CLOCK_DEVICE_TOKEN"),
     ]);
+  });
+});
+
+describe("reachableChunks / normalizeApiUrl", () => {
+  it("sigue imports estáticos, dinámicos y la lista de preload de Vite", () => {
+    const chunks = new Map([
+      ["a.js", 'import"./b.js";const d=["assets/c.js"];'],
+      ["b.js", 'import("./d.js")'],
+      ["c.js", ""],
+      ["d.js", ""],
+      ["viejo.js", ""],
+    ]);
+    const { names, missing } = reachableChunks('<script src="/assets/a.js"></script>', chunks);
+    expect(names.sort()).toEqual(["a.js", "b.js", "c.js", "d.js"]);
+    expect(missing).toEqual([]);
+  });
+
+  it("normaliza host, puerto por defecto y barra final; conserva la ruta", () => {
+    expect(normalizeApiUrl("https://API.Example.com:443/Api/")).toBe("https://api.example.com/Api");
+    expect(normalizeApiUrl("no-es-url")).toBeUndefined();
   });
 });
 
