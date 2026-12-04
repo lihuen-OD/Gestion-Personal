@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, CalendarDays, Camera, CheckCircle2, Clock3, DoorOpen, Eye, FilePlus2, Search, TimerReset, X } from "lucide-react";
 import { attendanceApiService, type AttendanceObservation, type AttendancePunch, type AttendanceShift } from "../services/api/attendanceApiService";
@@ -22,6 +22,7 @@ import { buildNoveltyPrefillFromAttendanceShiftProblem, buildNoveltyPrefillFromI
 import { TOAST_SUCCESS_MS } from "../utils/toast";
 import { workShiftStatusLabel, workShiftStatusTone } from "../utils/status";
 import { attendanceSourceLabel } from "../utils/attendanceSource";
+import { buildAttendanceHoursLink, readAttendanceFilters, type AttendanceObservationTypeFilter, type AttendanceReturnFilters, type AttendanceReviewStatusFilter } from "../utils/attendanceHoursLink";
 
 const OBSERVED_PAGE_SIZE = 10;
 // Refresco automático del resumen mientras la pestaña está visible: una
@@ -232,7 +233,7 @@ type ShiftAction = {
   type: ShiftActionType;
 };
 
-function ObservationRows({ items, onViewPhoto, onResolve, onViewSegments, onCreateNovelty }: { items: AttendanceObservation[]; onViewPhoto: (id: string) => void; onResolve: (kind: "SHIFT" | "PUNCH" | "INACTIVITY", id: string) => void; onViewSegments: (shift: AttendanceShift) => void; onCreateNovelty: (context: NoveltyPrefillContext) => void }) {
+function ObservationRows({ items, filters, focusId, onViewPhoto, onResolve, onViewSegments, onCreateNovelty }: { items: AttendanceObservation[]; filters: AttendanceReturnFilters; focusId?: string; onViewPhoto: (id: string) => void; onResolve: (kind: "SHIFT" | "PUNCH" | "INACTIVITY", id: string) => void; onViewSegments: (shift: AttendanceShift) => void; onCreateNovelty: (context: NoveltyPrefillContext) => void }) {
   if (!items.length) {
     return <EmptyState text="No hay problemas de fichada para los filtros seleccionados." icon={AlertTriangle} />;
   }
@@ -262,7 +263,8 @@ function ObservationRows({ items, onViewPhoto, onResolve, onViewSegments, onCrea
         const detail = item.kind === "SHIFT"
           ? item.shift.observation || (item.shift.status === "FALTA_SALIDA" ? "No se registró la salida" : "Jornada con conflicto")
           : item.punch.observation || faceStatusLabel(item.punch.faceValidationStatus);
-        return <tr key={`${item.kind}-${record.id}`}>
+        const rowId = observationId(item);
+        return <tr key={rowId} data-observation-id={rowId} className={rowId === focusId ? "is-focus-row" : undefined}>
           <td><strong>{employeeName(record)}</strong><span className="muted-line">Legajo {record.employee.legajo}</span></td>
           <td>{formatDateTime(item.occurredAt)}</td>
           <td><Badge tone="danger">{problem}</Badge></td>
@@ -273,6 +275,14 @@ function ObservationRows({ items, onViewPhoto, onResolve, onViewSegments, onCrea
           </td>
           <td>{attendanceSourceLabel(record.source, item.kind === "SHIFT" ? item.shift.startPunch?.device?.name : item.punch.device?.name)}</td>
           <td>
+            {/* FALTA_SALIDA: ir a cargar las horas reales del día en la Carga de horas
+                existente. Sólo navegación — no crea la salida ni resuelve el problema. */}
+            {item.kind === "SHIFT" && item.shift.status === "FALTA_SALIDA" ? (
+              <Link className="table-link attendance-hours-link" to={buildAttendanceHoursLink(item.shift, filters)} title="Cargar las horas reales del día en Carga de horas">
+                <Clock3 size={14} aria-hidden="true" />
+                Cargar horas
+              </Link>
+            ) : null}
             {isPending ? <button type="button" className="table-icon-action" title="Resolver" aria-label="Resolver" onClick={() => onResolve(item.kind, record.id)}><CheckCircle2 size={14} /><span>Resolver</span></button> : <Badge tone="success">Resuelta</Badge>}
             {item.kind === "SHIFT" ? <button type="button" className="table-icon-action" title="Registrar novedad a partir de esta alerta" aria-label="Crear novedad" onClick={() => onCreateNovelty(buildNoveltyPrefillFromAttendanceShiftProblem(item.shift, problem))}><FilePlus2 size={14} /><span>Crear novedad</span></button> : null}
           </td>
@@ -290,11 +300,17 @@ export function AttendancePage() {
     const requested = searchParams.get("date");
     return requested && /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : todayKey();
   });
-  const [observationDate, setObservationDate] = useState(() => searchParams.get("observationDate") || "");
-  const [observedQuery, setObservedQuery] = useState("");
+  // `?observationDate`, `type`, `status`, `q`, `focus`: llegada desde Cierres
+  // mensuales o regreso desde Carga de horas («Cargar horas» de un problema).
+  // Cada valor se valida; uno inválido se ignora y queda el default.
+  const [initialFilters] = useState(() => readAttendanceFilters(searchParams));
+  const [observationDate, setObservationDate] = useState(initialFilters.observationDate ?? "");
+  const [observedQuery, setObservedQuery] = useState(initialFilters.q ?? "");
   const debouncedObservedQuery = useDebouncedValue(observedQuery, 300);
-  const [observedType, setObservedType] = useState<"ALL" | "SHIFT" | "PUNCH" | "INACTIVITY">("ALL");
-  const [observedStatus, setObservedStatus] = useState<"PENDIENTE" | "RESUELTA">("PENDIENTE");
+  const [observedType, setObservedType] = useState<AttendanceObservationTypeFilter>(initialFilters.type ?? "ALL");
+  const [observedStatus, setObservedStatus] = useState<AttendanceReviewStatusFilter>(initialFilters.status ?? "PENDIENTE");
+  const focusObservationId = initialFilters.focus;
+  const focusScrolled = useRef(false);
   const [observations, setObservations] = useState<AttendanceObservation[]>([]);
   const [observationsMeta, setObservationsMeta] = useState({ total: 0, hasMore: false, nextBefore: null as string | null });
   const [observationsLoading, setObservationsLoading] = useState(true);
@@ -398,6 +414,16 @@ export function AttendancePage() {
       .finally(() => { if (!cancelled) setObservationsLoading(false); });
     return () => { cancelled = true; };
   }, [observationDate, debouncedObservedQuery, observedType, observedStatus, observationsRefresh]);
+
+  // Regreso desde Carga de horas: la fila del problema queda resaltada y a la
+  // vista una sola vez. Si ya no está en la lista (p. ej. se resolvió), nada.
+  useEffect(() => {
+    if (!focusObservationId || focusScrolled.current || observationsLoading) return;
+    const row = document.querySelector(`[data-observation-id="${focusObservationId}"]`);
+    if (!row) return;
+    focusScrolled.current = true;
+    row.scrollIntoView?.({ block: "center" });
+  }, [focusObservationId, observations, observationsLoading]);
 
   useEffect(() => {
     return () => {
@@ -586,7 +612,7 @@ export function AttendancePage() {
         {observationsError ? <div className="form-error">{observationsError}</div> : null}
         {observationsLoading ? <LoadingState variant="table" columns={6} rows={4} /> : (
           <>
-            <ObservationRows items={observations} onViewPhoto={openPunchPhoto} onResolve={(kind, id) => { setReviewAction({ kind, id }); setReviewReason(""); setActionError(""); }} onViewSegments={setSegmentsShift} onCreateNovelty={setNoveltyContext} />
+            <ObservationRows items={observations} filters={{ observationDate: observationDate || undefined, type: observedType, status: observedStatus, q: observedQuery || undefined }} focusId={focusObservationId} onViewPhoto={openPunchPhoto} onResolve={(kind, id) => { setReviewAction({ kind, id }); setReviewReason(""); setActionError(""); }} onViewSegments={setSegmentsShift} onCreateNovelty={setNoveltyContext} />
             {observationsMeta.hasMore ? <div className="attendance-load-more"><Button variant="subtle" onClick={loadMoreObservations} loading={observationsLoadingMore}>Cargar 10 más</Button></div> : null}
           </>
         )}

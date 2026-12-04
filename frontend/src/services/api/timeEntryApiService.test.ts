@@ -171,3 +171,19 @@ describe("timeEntryApiService.save — knownExistingId evita el GET redundante (
     updateSpy.mockRestore();
   });
 });
+
+// Asistencia → «Cargar horas» (FALTA_SALIDA): el canal y la jornada de origen
+// distinguen la fila automática de 0 h de un vencimiento de una carga de persona.
+describe("mapTimeEntryFromApi — origen y jornada", () => {
+  const base = { id: "entry-1", employeeId: "employee-1", hourConceptId: "concept-normal", date: "2026-08-27", hours: "0", status: "APROBADO" as const };
+
+  it("conserva source, workShiftId y autoría tal como llegan del backend", () => {
+    const entry = mapTimeEntryFromApi({ ...base, source: "KIOSK", workShiftId: "shift-1", createdByUserId: null, updatedByUserId: null });
+    expect(entry).toMatchObject({ source: "KIOSK", workShiftId: "shift-1", createdBy: undefined, updatedBy: undefined });
+  });
+
+  it("una carga manual sin origen queda con source y workShiftId en null", () => {
+    const entry = mapTimeEntryFromApi({ ...base, createdByUserId: "user-1" });
+    expect(entry).toMatchObject({ source: null, workShiftId: null, createdBy: "user-1" });
+  });
+});

@@ -3198,3 +3198,15 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
   .closure-blocker-link{justify-self:start}
   .closure-blocker-group>header{flex-wrap:wrap}
 }
+
+/* Asistencia → «Cargar horas» de un problema FALTA_SALIDA (deep-link a Carga de horas). */
+.attendance-hours-link{margin-right:10px;vertical-align:middle}
+.attendance-review-table tr.is-focus-row td{background:var(--color-primary-subtle)}
+.attendance-review-table tr.is-focus-row td:first-child{box-shadow:inset 3px 0 0 var(--color-primary)}
+.hours-problem-banner{margin:0 0 16px}
+.hours-problem-banner>div{flex:1;min-width:0}
+.hours-problem-banner .hours-problem-banner-actions{display:flex;flex:0 0 auto;align-items:center;gap:12px}
+.monthly-concept-table th.is-focus-day,.monthly-concept-table td.is-focus-day{background:var(--color-primary-subtle)}
+/* Igual que .rotation-preview-grid th.is-today: hay que ganarle a la regla global thead th{…!important}. */
+.monthly-concept-table thead th.is-focus-day{background:var(--color-primary-subtle)!important;color:var(--color-primary)!important;box-shadow:inset 0 -2px 0 var(--color-primary)}
+@media(max-width:620px){.hours-problem-banner .hours-problem-banner-actions{flex-wrap:wrap}}

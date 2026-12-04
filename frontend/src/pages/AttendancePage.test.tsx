@@ -126,9 +126,9 @@ function buildGenericActiveType(): NoveltyType {
   };
 }
 
-function renderPage() {
+function renderPage(url = "/asistencia") {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[url]}>
       <AttendancePage />
     </MemoryRouter>,
   );
@@ -524,5 +524,92 @@ describe("AttendancePage — F9 (Kiosco · <dispositivo>)", () => {
     expect(screen.getByText("Kiosco")).toBeInTheDocument();
     expect(screen.getByText("Fichador con foto")).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/undefined|KIOSK|PUBLIC_CLOCK_PHOTO/);
+  });
+});
+
+// Problemas de fichada → «Cargar horas» (FALTA_SALIDA): navegación a la Carga
+// de horas existente del legajo con el día en foco y regreso al problema.
+// «Resolver» sigue siendo una acción aparte (motivo obligatorio, auditada).
+describe("AttendancePage — «Cargar horas» en problemas FALTA_SALIDA", () => {
+  const faltaSalida = (overrides: Partial<AttendanceShift> = {}): AttendanceObservation => ({
+    kind: "SHIFT",
+    occurredAt: "2026-08-27T12:00:00.000Z",
+    shift: buildShift({ id: "shift-fs", status: "FALTA_SALIDA", reviewStatus: "PENDIENTE", startAt: "2026-08-27T12:00:00.000Z", ...overrides }),
+  });
+  const mockObservations = (data: AttendanceObservation[]) => vi.mocked(attendanceApiService.getObservations).mockResolvedValue({ data, meta: { total: data.length, pageSize: 10, hasMore: false, nextBefore: null } });
+
+  beforeEach(() => {
+    vi.mocked(attendanceApiService.getSummary).mockResolvedValue(buildSummary({ totals: { open: 0, closed: 0, observed: 1, workedHours: 0 }, openShifts: [] }));
+  });
+
+  it("lleva a la Carga de horas del legajo con período, día, jornada y regreso al problema", async () => {
+    mockObservations([faltaSalida()]);
+    renderPage();
+    const link = await screen.findByRole("link", { name: "Cargar horas" });
+    const url = new URL(link.getAttribute("href")!, "http://app.test");
+    expect(url.pathname).toBe("/horas/employee-1");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      period: "2026-08",
+      date: "2026-08-27",
+      shift: "shift-fs",
+      from: "attendance-problem",
+      returnTo: "/asistencia?focus=SHIFT-shift-fs",
+    });
+  });
+
+  it("el regreso conserva los filtros activos de Problemas de fichada", async () => {
+    mockObservations([faltaSalida()]);
+    renderPage();
+    await screen.findByRole("link", { name: "Cargar horas" });
+    fireEvent.change(screen.getByLabelText("Mostrar"), { target: { value: "SHIFT" } });
+    fireEvent.change(screen.getByPlaceholderText("Nombre, legajo o puesto"), { target: { value: "Gomez" } });
+    const href = screen.getByRole("link", { name: "Cargar horas" }).getAttribute("href")!;
+    expect(new URL(href, "http://app.test").searchParams.get("returnTo")).toBe("/asistencia?type=SHIFT&q=Gomez&focus=SHIFT-shift-fs");
+  });
+
+  it("no aparece en otros problemas (jornada observada, intento inválido, sin actividad)", async () => {
+    mockObservations([
+      { kind: "SHIFT", occurredAt: "2026-08-27T12:00:00.000Z", shift: buildShift({ id: "shift-obs", status: "OBSERVADO", reviewStatus: "PENDIENTE" }) },
+      { kind: "PUNCH", occurredAt: "2026-08-27T12:00:00.000Z", punch: { id: "punch-1", type: "INGRESO", reviewStatus: "PENDIENTE", source: "KIOSK", faceValidationStatus: "NO_FACE", employee: { id: "employee-1", legajo: "100", firstName: "Ana", lastName: "Gomez" } } as never },
+      { kind: "INACTIVITY", occurredAt: "2026-08-27T00:00:00.000Z", incident: buildInactivityIncident() },
+    ]);
+    renderPage();
+    await screen.findByText("Jornada observada");
+    expect(screen.queryByRole("link", { name: "Cargar horas" })).not.toBeInTheDocument();
+  });
+
+  it("«Resolver» sigue siendo independiente: abre su modal con motivo obligatorio y no navega", async () => {
+    mockObservations([faltaSalida()]);
+    const resolveSpy = vi.spyOn(attendanceApiService, "resolveObservation");
+    renderPage();
+    await screen.findByRole("link", { name: "Cargar horas" });
+    await userEvent.click(screen.getByRole("button", { name: "Resolver" }));
+    expect(await screen.findByText("Resolver problema de fichada")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirmar resolución" })).toBeDisabled();
+    expect(resolveSpy).not.toHaveBeenCalled();
+    resolveSpy.mockRestore();
+  });
+
+  it("también se ofrece en problemas ya resueltos (es sólo navegación)", async () => {
+    mockObservations([faltaSalida({ reviewStatus: "RESUELTA" })]);
+    renderPage("/asistencia?status=RESUELTA");
+    expect(await screen.findByRole("link", { name: "Cargar horas" })).toBeInTheDocument();
+  });
+
+  it("al volver, aplica los filtros validados de la URL y resalta la fila del problema", async () => {
+    mockObservations([faltaSalida()]);
+    renderPage("/asistencia?type=SHIFT&status=RESUELTA&q=Gomez&observationDate=2026-08-27&focus=SHIFT-shift-fs");
+    await screen.findByRole("link", { name: "Cargar horas" });
+    expect(attendanceApiService.getObservations).toHaveBeenCalledWith(expect.objectContaining({ type: "SHIFT", reviewStatus: "RESUELTA", search: "Gomez", date: "2026-08-27" }));
+    expect(screen.getByLabelText("Mostrar")).toHaveValue("SHIFT");
+    expect(document.querySelector('tr.is-focus-row')?.getAttribute("data-observation-id")).toBe("SHIFT-shift-fs");
+  });
+
+  it("ignora parámetros de regreso inválidos y usa los valores por defecto", async () => {
+    mockObservations([faltaSalida()]);
+    renderPage("/asistencia?type=OTRO&status=X&focus=PUNCH-1&observationDate=2026-02-30");
+    await screen.findByRole("link", { name: "Cargar horas" });
+    expect(attendanceApiService.getObservations).toHaveBeenCalledWith(expect.objectContaining({ type: "ALL", reviewStatus: "PENDIENTE", date: undefined }));
+    expect(document.querySelector("tr.is-focus-row")).toBeNull();
   });
 });

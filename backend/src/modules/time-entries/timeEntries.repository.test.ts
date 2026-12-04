@@ -284,6 +284,17 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
     expect(call.data).not.toHaveProperty("timeSegmentId");
   });
 
+  // Asistencia → «Cargar horas» (FALTA_SALIDA): si la grilla quedó vieja y se
+  // intenta un ALTA sobre el día que ya tiene la fila automática de 0 h del
+  // vencimiento, el chequeo serializado dentro de la transacción lo rechaza:
+  // nunca quedan dos filas ni se suman horas a la de la jornada.
+  it("create sobre un día con la fila automática de 0 h del fichador: TIME_ENTRY_CLOCK_HOURS_EXIST y no crea otra fila", async () => {
+    mockedPrisma.__tx.timeEntry.findFirst.mockResolvedValueOnce({ id: "entry-auto", source: "KIOSK" });
+
+    await expect(timeEntriesRepository.create(input, "user-nivel2", "user-nivel2")).rejects.toMatchObject({ statusCode: 409, code: "TIME_ENTRY_CLOCK_HOURS_EXIST" });
+    expect(mockedPrisma.__tx.timeEntry.create).not.toHaveBeenCalled();
+  });
+
   it("editar sólo la observación no cambia el canal de las horas", async () => {
     mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
 
