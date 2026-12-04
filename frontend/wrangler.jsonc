@@ -1,0 +1,36 @@
+// Admin DEV en Cloudflare Workers Static Assets (docs/DEVOPS_DEPLOYMENT_STANDARDS.md,
+// "Frontend deploy"). Sólo el entorno development: producción sigue en Netlify
+// con frontend/netlify.toml, que esta configuración no reemplaza.
+//
+// Worker de sólo assets: sin `main`, así que no se ejecuta código Worker.
+// Cloudflare sirve dist/ directamente y aplica dist/_headers.
+//
+// Flujo en Workers Builds (root directory `frontend`, rama `development`):
+//   build:  npm run build:cloudflare     (valida VITE_* y después npm run build)
+//   deploy: npx wrangler deploy          (corre `build.command` y sube dist/)
+// Única rama conectada: development. "Builds for non-production branches"
+// apagado en el panel: es un control distinto de `preview_urls` (ver
+// PUBLIC_STAGING_PLAN.md §6).
+// No desplegar desde una máquina local: el .env.local de desarrollo puede
+// activar el modo demo y sus credenciales (PUBLIC_STAGING_PLAN.md §6).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "gestion-personal-dev",
+  // Fecha soportada por el workerd de la versión fijada de wrangler.
+  "compatibility_date": "2026-11-18",
+  "workers_dev": true,
+  // Sin URLs de preview: CORS_ORIGIN del backend es una allowlist exacta.
+  // No impide builds de otras ramas; eso se apaga en el panel.
+  "preview_urls": false,
+  // Corre antes de subir los assets (deploy) y antes de `wrangler dev`:
+  // valida el bundle ya compilado y copia cloudflare/_headers a dist/.
+  "build": {
+    "command": "node scripts/cloudflare-assets.mjs"
+  },
+  "assets": {
+    "directory": "./dist",
+    // Fallback SPA: el admin usa BrowserRouter con rutas profundas
+    // (p. ej. /legajos/:id); cualquier ruta sin archivo devuelve index.html 200.
+    "not_found_handling": "single-page-application"
+  }
+}
