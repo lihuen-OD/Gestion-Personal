@@ -113,7 +113,7 @@ describe("guarda de la base descartable de la suite I1", () => {
 });
 
 const RACE_EMPLOYEES = ["race1", "race2", "race3", "race4", "race5", "race6"] as const;
-const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "sameDayExpire", "sameDayRollover", "sameDayManual", "heldExpire", "heldRollover", ...RACE_EMPLOYEES] as const;
+const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "sameDayExpire", "sameDayRollover", "sameDayManual", "heldExpire", "heldRollover", "sumExpire", "sumRollover", "sumManual", "sumZeroRow", "sumCrossMonth", "lockA", "lockB", ...RACE_EMPLOYEES] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -402,18 +402,53 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
   async function periodIncidents(key: EmployeeKey, period: string) {
     const legajo = (await holder.employee.findUniqueOrThrow({ where: { id: employeeId(key) }, select: { legajo: true } })).legajo;
     const result = await m.timeEntries.periodEmployees({ period, search: legajo, page: 1, take: 25 } as never, rrhh) as unknown as { items: Array<{ employee: { id: string }; summary: { incidents: number; accounting: { totalWorkedMinutes: number } } }> };
-    const item = result.items.find((row) => row.employee.id === employeeId(key))!;
+    const item = result.items.find((row) => row.employee.id === employeeId(key));
+    if (!item) throw new Error(`${key} no aparece en el resumen de ${period}`);
     return { incidents: item.summary.incidents, totalWorkedMinutes: item.summary.accounting.totalWorkedMinutes };
   }
 
+  // Independiente del resto de la suite: personas y período (2026-10) propios, armado completo acá.
   it("resumen del período: dos jornadas del mismo día, una cerrada y otra sin salida (sin fila de 0 h), cuenta 1 incidencia y conserva las horas", async () => {
-    // sameDayExpire / sameDayRollover / sameDayManual ya pasaron por los casos P2-1 de arriba
-    // (sus FALTA_SALIDA quedaron resueltas: el resumen cuenta por estado, igual que siempre).
-    expect(await periodIncidents("sameDayExpire", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 240 });
-    expect(await periodIncidents("sameDayRollover", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 720 });
-    expect(await periodIncidents("sameDayManual", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 360 });
+    await workedShift("sumExpire", art("2026-10-14 08:00"), art("2026-10-14 12:00"));
+    await openShift("sumExpire", art("2026-10-14 23:15"));
+    await m.repository.expireOpenWorkShifts(art("2026-10-15 02:00"));
+
+    await workedShift("sumRollover", art("2026-10-14 08:00"), art("2026-10-14 12:00"));
+    const late = await openShift("sumRollover", art("2026-10-14 23:15"));
+    await m.repository.rolloverExpiredOpenWorkShift({
+      openWorkShiftId: late.id,
+      employeeId: employeeId("sumRollover"),
+      hourConceptId: normalConceptId,
+      hourConceptName: "Hora normal",
+      source: "KIOSK",
+      startAt: art("2026-10-15 10:00"),
+      missingOutObservation: "Falta registrar la salida (prueba del resumen).",
+    });
+    const next = await holder.workShift.findFirstOrThrow({ where: { employeeId: employeeId("sumRollover"), status: "ABIERTO" } });
+    await m.timeEntries.closeWorkShiftManually(next.id, { endAt: art("2026-10-15 18:00"), reason: "Prueba del resumen" } as never, rrhh, audit as never);
+
+    expect(await errorCode(manualCreate("sumManual", "2026-10-14", 6))).toBe("OK");
+    await openShift("sumManual", art("2026-10-14 23:15"));
+    await openShift("sumZeroRow", art("2026-10-14 23:15"));
+    await m.repository.expireOpenWorkShifts(art("2026-10-15 02:00"));
+
+    // Las tres primeras no tienen fila de 0 h (la fecha ya tenía Horas base): la incidencia se cuenta igual.
+    expect(await rows("sumExpire")).toHaveLength(1);
+    expect(await periodIncidents("sumExpire", "2026-10")).toEqual({ incidents: 1, totalWorkedMinutes: 240 });
+    expect(await periodIncidents("sumRollover", "2026-10")).toEqual({ incidents: 1, totalWorkedMinutes: 720 });
+    expect(await periodIncidents("sumManual", "2026-10")).toEqual({ incidents: 1, totalWorkedMinutes: 360 });
     // Con su fila de 0 h la incidencia se cuenta una sola vez.
-    expect(await periodIncidents("expire", "2026-08")).toEqual({ incidents: 1, totalWorkedMinutes: 180 });
+    expect(await rows("sumZeroRow")).toHaveLength(1);
+    expect(await periodIncidents("sumZeroRow", "2026-10")).toEqual({ incidents: 1, totalWorkedMinutes: 0 });
+  });
+
+  it("resumen del período: una jornada sin salida del 31/10 con su fila vinculada en noviembre (histórico caso B) se cuenta sólo en noviembre", async () => {
+    // Dato histórico armado a mano: la fila quedó fechada en el mes siguiente y vinculada a la jornada.
+    const shift = await holder.workShift.create({ data: { employeeId: employeeId("sumCrossMonth"), hourConceptId: normalConceptId, hourConceptName: "Hora normal", source: "KIOSK", status: "FALTA_SALIDA", startAt: art("2026-10-31 23:15"), maxAllowedMinutes: 60, totalMinutes: 0 } });
+    await holder.timeEntry.create({ data: { employeeId: employeeId("sumCrossMonth"), hourConceptId: normalConceptId, workShiftId: shift.id, date: m.datetime.argentinaCalendarDate("2026-11-01"), period: "2026-11", day: 1, hours: 8, totalMinutes: 480, status: "APROBADO", source: "KIOSK" } });
+
+    expect((await periodIncidents("sumCrossMonth", "2026-10")).incidents).toBe(0);
+    expect(await periodIncidents("sumCrossMonth", "2026-11")).toEqual({ incidents: 1, totalWorkedMinutes: 480 });
   });
 
   /** Espera a que otra conexión quede bloqueada esperando un advisory lock. */
@@ -500,6 +535,39 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
         expect(persisted[0]).toMatchObject({ date: "2026-08-25", minutes: 0, byUser: false, workShiftId: shifts[index]!.id });
       }
       expect((await holder.workShift.findUniqueOrThrow({ where: { id: shifts[index]!.id } })).status).toBe("FALTA_SALIDA");
+    }
+  });
+
+  it("orden de locks del vencimiento: recorre las jornadas en el orden de lockEmployeeDays (no por hora de inicio) y no se cruza con quien toma varios locks", async () => {
+    const day = (key: EmployeeKey) => ({ employeeId: employeeId(key), dateKey: "2026-11-10" });
+    const [low, high] = (["lockA", "lockB"] as const).slice().sort((a, b) => m.lock.compareEmployeeDays(day(a), day(b)));
+    // La jornada con la clave MAYOR empezó antes: recorriendo por startAt, el vencimiento tomaría primero su lock.
+    const highShift = await openShift(high!, art("2026-11-10 22:00"));
+    const lowShift = await openShift(low!, art("2026-11-10 23:15"));
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let markLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+    // Otra transacción toma los dos locks en orden de clave, de a uno (como lockEmployeeDays con varios días).
+    const other = holder.$transaction(async (tx) => {
+      await m.lock.lockEmployeeDays(tx, [day(low!)]);
+      markLocked();
+      await gate;
+      await m.lock.lockEmployeeDays(tx, [day(high!)]);
+    }, { timeout: 20_000 });
+    await locked;
+    const expire = m.repository.expireOpenWorkShifts(art("2026-11-11 02:00"));
+    try {
+      await waitForBlockedAdvisoryLock();
+    } finally {
+      release();
+    }
+    // Con el orden por startAt, el vencimiento retenía el lock de `high` esperando el de `low`: deadlock.
+    const outcomes = await Promise.allSettled([other, expire]);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "fulfilled"]);
+    for (const [key, shift] of [[low!, lowShift], [high!, highShift]] as const) {
+      expect((await rows(key)).map(({ date, minutes, workShiftId }) => ({ date, minutes, workShiftId }))).toEqual([{ date: "2026-11-10", minutes: 0, workShiftId: shift.id }]);
     }
   });
 });

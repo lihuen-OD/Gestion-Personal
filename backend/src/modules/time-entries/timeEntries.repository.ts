@@ -12,7 +12,7 @@ import { loadNoveltyCoverageForAccounting, noveltyDayItemsView, periodNoveltyCov
 import { dayOffsWithin, loadDayOffAccounting, periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
 import { resolveActiveWorkRegime } from "../work-regimes/workRegimes.service";
 import { createShiftAlert, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
-import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { compareEmployeeDays, lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import {
   calendarDatesOf,
   candidateDateKeys,
@@ -1139,7 +1139,7 @@ export const timeEntriesRepository = {
               ...accountingBaseEntrySelect,
               status: true,
               hourConcept: { select: { systemRole: true } },
-              workShift: { select: { id: true, status: true } },
+              workShift: { select: { status: true } },
               // Etapa 11A: nombre de la/las regla(s) ganadora(s) para el
               // indicador de la grilla — sólo existe para entradas del
               // fichador (timeSegmentId no nulo); una carga manual queda
@@ -1190,17 +1190,20 @@ export const timeEntriesRepository = {
       // Cobertura de novedades (NOVELTY_COVERAGE_ENGINE.md §12): 1 consulta
       // para toda la página, por (employeeId, period).
       loadNoveltyCoverageForAccounting({ period: query.period, employeeIds }),
-      // Jornadas con incidencia que empezaron en el período (día Argentina).
-      // Una jornada FALTA_SALIDA puede no tener TimeEntry propia: el
-      // vencimiento y el rollover no crean la fila de 0 h si la fecha de inicio
-      // ya tenía Horas base (MANUAL_HOURS_VS_CLOCK_PUNCH.md, revisión del fix
-      // I1). Sólo se usan para contar las que no están ya representadas por
-      // una fila; no cambian horas ni observaciones. 1 consulta por página.
+      // Jornadas con incidencia que empezaron en el período (día Argentina) y
+      // que no tienen NINGUNA TimeEntry vinculada, en ningún período. Una
+      // jornada FALTA_SALIDA puede no tener fila propia: el vencimiento y el
+      // rollover no crean la fila de 0 h si la fecha de inicio ya tenía Horas
+      // base (MANUAL_HOURS_VS_CLOCK_PUNCH.md, revisión del fix I1). Una jornada
+      // con filas (aunque estén en otro mes) ya se cuenta por esas filas, en su
+      // período: contarla acá también la sumaría en dos meses. No cambian horas
+      // ni observaciones. 1 consulta por página.
       employeeIds.length
         ? prisma.workShift.findMany({
             where: {
               employeeId: { in: employeeIds },
               status: { in: [...INCIDENT_SHIFT_STATUSES] },
+              timeEntries: { none: {} },
               startAt: { gte: argentinaDayRange(calendarDateKey(start)).startAt, lt: argentinaDayRange(calendarDateKey(end)).startAt },
             },
             select: { id: true, employeeId: true },
@@ -1240,11 +1243,9 @@ export const timeEntriesRepository = {
       rulesByEmployeeDay.set(entry.employeeId, dayMap);
     }
 
-    // Incidencias sin fila propia (ver la consulta de arriba): se suman al
-    // conteo por fila de siempre, sin contar dos veces las que ya tienen fila.
-    const shiftsWithEntry = new Set(entries.map((entry) => entry.workShift?.id).filter(Boolean));
+    // Incidencias sin ninguna fila (ver la consulta de arriba): se suman al
+    // conteo por fila de siempre; las que tienen fila ya se contaron por ella.
     for (const shift of incidentShifts) {
-      if (shiftsWithEntry.has(shift.id)) continue;
       const meta = metaByEmployee.get(shift.employeeId) || { incidents: 0, statuses: [] };
       meta.incidents += 1;
       metaByEmployee.set(shift.employeeId, meta);
@@ -1887,9 +1888,17 @@ export const timeEntriesRepository = {
     let count = 0;
     const items: Array<{ employeeId: string; workShiftId: string; startAt: Date }> = [];
 
+    // Una sola transacción toma un lock persona+día por jornada, de a uno: se
+    // recorren en el orden de las claves de lockEmployeeDays (persona, fecha de
+    // inicio Argentina), no por startAt, para no cruzarse con otra transacción
+    // que tome varios de esos locks a la vez (deadlock). El sort es estable:
+    // dentro de la misma persona+día se conserva el orden por startAt.
+    const ordered = expired
+      .map((shift, index) => ({ shift, concept: resolvedConcepts[index], lockDay: { employeeId: shift.employeeId, dateKey: argentinaDateKey(shift.startAt) } }))
+      .sort((a, b) => compareEmployeeDays(a.lockDay, b.lockDay));
+
     await prisma.$transaction(async (tx) => {
-      for (const [index, shift] of expired.entries()) {
-        const concept = resolvedConcepts[index];
+      for (const { shift, concept, lockDay } of ordered) {
         if (!concept) continue;
         // D-5: una tarea automática nunca escribe en un período protegido.
         const shiftPeriod = { employeeId: shift.employeeId, period: periodFromInstant(shift.startAt) };
@@ -1903,7 +1912,7 @@ export const timeEntriesRepository = {
         // salida (closeOpenWorkShift), tomado en ESTA transacción antes de
         // leer: la comprobación y la creación de la fila de 0 h quedan
         // serializadas con una carga concurrente de la misma fecha.
-        if (!isProtected) await lockEmployeeDays(tx, [{ employeeId: shift.employeeId, dateKey: argentinaDateKey(shift.startAt) }]);
+        if (!isProtected) await lockEmployeeDays(tx, [lockDay]);
         if (isProtected || await hasNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
           count += 1;
           items.push({ employeeId: shift.employeeId, workShiftId: shift.id, startAt: shift.startAt });

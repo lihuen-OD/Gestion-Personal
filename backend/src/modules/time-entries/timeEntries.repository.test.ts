@@ -2974,7 +2974,8 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
         normalEntry(14, "4", 1, [], false, { workShift: { id: "shift-ok", status: "PROCESADO" } }),
         normalEntry(15, "0", 1, [], false, { workShift: { id: "shift-late", status: "FALTA_SALIDA" } }),
       ]);
-      mockedPrisma.workShift.findMany.mockResolvedValue([{ id: "shift-late", employeeId: "employee-1" }]);
+      // La consulta de jornadas excluye las que tienen alguna fila (en cualquier período): no la devuelve.
+      mockedPrisma.workShift.findMany.mockResolvedValue([]);
 
       const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
 
@@ -2992,6 +2993,8 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
         where: {
           employeeId: { in: ["employee-1"] },
           status: { in: ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"] },
+          // Una jornada con filas vinculadas, aunque estén en otro mes, se cuenta por esas filas (no en dos meses).
+          timeEntries: { none: {} },
           startAt: { gte: new Date("2026-08-01T03:00:00.000Z"), lt: new Date("2026-09-01T03:00:00.000Z") },
         },
         select: { id: true, employeeId: true },
