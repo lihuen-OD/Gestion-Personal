@@ -8,3 +8,5 @@ dist
 test-results
 playwright-report
 blob-report
+# Estado local de wrangler (wrangler dev / deploy --dry-run)
+.wrangler

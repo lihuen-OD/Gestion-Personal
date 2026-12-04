@@ -32,7 +32,7 @@ Fuera de alcance: producción, F13, reconocimiento facial, cambios de storage, m
 ## 2. Arquitectura
 
 ```text
-Kioscos / RRHH ──HTTPS──> Fichador PWA (Netlify, CDN) ──┐
+Kioscos / RRHH ──HTTPS──> Fichador PWA (Cloudflare, CDN)┐
                ──HTTPS──> Admin (Cloudflare, CDN) ──────┤ fetch HTTPS, CORS exacto
                                                         ▼
             Backend staging · Render Web Service Starter · región virginia
@@ -46,7 +46,7 @@ Kioscos / RRHH ──HTTPS──> Fichador PWA (Netlify, CDN) ──┐
 | Componente | Proveedor | Región | Responsabilidad | Secretos | Workers |
 |---|---|---|---|---|---|
 | Backend | Render, Web Service **Starter** | `virginia` (Virginia, USA) | API, auth, fichadas, jobs | Todos los del backend (§5) | Sí, en el mismo proceso (§11) |
-| Fichador | Netlify (sitio propio, base `fichador`) | CDN global | PWA de kiosco: cámara, IndexedDB, service worker | Ninguno (todo `VITE_*` es público) | No |
+| Fichador | Cloudflare Workers Static Assets (Worker `fichador-dev`, root `fichador`); `fichador/netlify.toml` sigue soportado | CDN global | PWA de kiosco: cámara, IndexedDB, service worker | Ninguno (todo `VITE_*` es público) | No |
 | Admin | Cloudflare Workers Static Assets (Worker `gestion-personal-dev`, root `frontend`) | CDN global | RRHH, pairing, asistencia | Ninguno | No |
 | Base | Neon, rama `development` | `aws-us-east-1` (N. Virginia) | Datos | Connection strings | — |
 | Fotos | Neon Object Storage | us-east-1 | Primary de evidencia de fichadas | Access key / secret | — |
@@ -67,7 +67,7 @@ La región no se puede cambiar una vez creado el servicio. Se descartaron:
 | Recurso | URL conceptual |
 |---|---|
 | API | `https://<api-staging>/api`, p. ej. `https://<servicio>.onrender.com/api` o `https://api-staging.<dominio>/api` |
-| Fichador | `https://<fichador-staging>`, p. ej. `https://<sitio>.netlify.app` |
+| Fichador | `https://fichador-dev.lihuen.workers.dev` (Cloudflare, desde 2026-12) |
 | Admin | `https://gestion-personal-dev.lihuen.workers.dev` (Cloudflare, desde 2026-12) |
 
 Los subdominios de los proveedores sirven: son estables y tienen HTTPS válido. El dominio se decide **antes** de enrolar dispositivos, porque cambiar el origin del fichador obliga a:
@@ -114,7 +114,7 @@ Se cargan sólo en el panel de Render. No se registran valores en el repo ni en 
 | `API_PREFIX` | `/api` | No | Equipo | Rutas incorrectas |
 | `DATABASE_URL` | Neon `development`, pooled | **Sí** | Consola Neon | No arranca |
 | `DIRECT_URL` | Neon `development`, directa | **Sí** | Consola Neon | El pre-deploy falla o migra por el pooler |
-| `CORS_ORIGIN` | `https://<admin-staging>,https://<fichador-staging>` | No | URLs de Netlify | Admin y fichador bloqueados |
+| `CORS_ORIGIN` | `https://gestion-personal-dev.lihuen.workers.dev,https://fichador-dev.lihuen.workers.dev` | No | URLs de Cloudflare (§6) | Admin y fichador bloqueados |
 | `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` | Aleatorios nuevos (32 bytes o más) | **Sí** | Se generan para staging | No arranca (mínimo 16) |
 | `TRUST_PROXY_HOPS` | Medido (§8); `0` sólo hasta medir | No | Medición | Rate limit agrupado o IP falsificable |
 | `CLIENT_IP_DIAGNOSTICS_ENABLED` | `true` sólo durante la medición; después `false` | No | Equipo | Sonda expuesta |
@@ -176,7 +176,22 @@ Desde 2026-12 el admin del entorno development se sirve desde Cloudflare y reemp
 - **Build sólo en Netlify.** Nunca publicar un `dist/` local: `frontend/.env.local` puede activar el modo demo y `runtimeMode.ts` pasa `import.meta.env` completo, así que esas credenciales terminarían en el bundle (§18).
 - **CSP diferida.** El admin carga Google Fonts, tiles de OpenTopoMap, Georef (`apis.datos.gob.ar`), imágenes `blob:` y la API, cuyo origin cambia por entorno. Una CSP correcta debe generarse en el build y verificarse en un navegador antes de forzarla (§18).
 
-### Fichador
+### Fichador (Cloudflare Workers Static Assets)
+
+Desde 2026-12 el fichador del entorno development se sirve desde Cloudflare y reemplaza al sitio DEV de Netlify. `fichador/netlify.toml` y `npm run build` siguen intactos y compatibles con Netlify (ver abajo).
+
+- **Worker:** `fichador-dev`, URL `https://fichador-dev.lihuen.workers.dev`, Workers Builds conectado a una **única rama: `development`**; root directory `fichador`; include paths `fichador/**`; `NODE_VERSION=22`.
+- **Configuración versionada:** `fichador/wrangler.jsonc`. Worker de sólo assets (sin `main`, no se ejecuta código Worker), `assets.directory` `./dist` con `not_found_handling: single-page-application` (cualquier ruta sin archivo devuelve `index.html` 200 y el fichador muestra su propio 404, igual que el redirect de Netlify). `wrangler` fijado como devDependency exacta. Como wrangler trae `@types/node`, `tsconfig.app.json` declara `"types": []` para que el código del navegador no vea tipos de Node.
+- **Comandos:** build `npm run build:cloudflare`, deploy `npx wrangler deploy`.
+- **Primera barrera, antes de compilar:** `build:cloudflare` corre `scripts/cloudflare-build.mjs` y después `npm run build`. Resuelve `VITE_*` como Vite (modo production; `process.env` tiene prioridad) y aplica las mismas reglas que el build de Netlify (`deployEnvProblems` en `scripts/hosting-headers.mjs`): `VITE_API_URL` `https://` válida, sin localhost/loopback, credenciales ni comodines, y `VITE_CLOCK_DEVICE_TOKEN` prohibida.
+- **Segunda barrera, antes de subir los assets:** `build.command` de wrangler corre `scripts/cloudflare-assets.mjs`, aunque el paso de deploy no reciba las build variables. Exige `index.html`, `_headers`, `sw.js` y `manifest.webmanifest`; que la CSP tenga un único backend `https://` en `connect-src`; que `dist/_headers` sea exactamente el que genera `hosting-headers.mjs` para ese backend (reglas de caché de la PWA intactas); que el bundle use ese backend y no el fallback `localhost:4002`. Si el entorno trae `VITE_API_URL`, tiene que coincidir.
+- **Headers:** los mismos de Netlify, sin archivo nuevo: el build genera `dist/_headers` con `scripts/hosting-headers.mjs` y Cloudflare lo aplica con la misma sintaxis. Verificado con `wrangler dev`: CSP enforced, `Permissions-Policy: camera=(self)`, HSTS, `no-cache` en `/`, `sw.js`, `manifest.webmanifest` y `/mediapipe/*`, `immutable` en `/assets/*`; `.wasm` servido como `application/wasm` y el manifest como `application/manifest+json`. Ningún archivo supera el límite de 25 MiB por asset (el WASM SIMD pesa ~11 MB).
+- **PWA:** los E2E `csp.pwa.ts` y `offlineShell.pwa.ts` pasan contra `wrangler dev` (detector real con WASM sin violaciones de CSP, service worker con shell y MediaPipe precacheados, modo sin red). Diferencia con Netlify: `/index.html` responde 307 a `/` (manejo HTML por defecto de Cloudflare); el precache de Workbox sigue funcionando.
+- **Previews: dos controles independientes**, los dos obligatorios: `preview_urls: false` en `wrangler.jsonc` (no hay URLs de preview) y *Builds for non-production branches* apagado en el panel (Settings → Build → Branch control), que es lo que impide compilar otras ramas. Verificarlo antes de cada despliegue.
+- **Re-enrolamiento obligatorio:** la identidad del equipo (`{id, secret}` del `ClockDevice`) vive en la IndexedDB `fichador-device`, que es por origin. En `fichador-dev.lihuen.workers.dev` cada kiosco arranca sin identidad: hay que volver a instalar la PWA desde la URL nueva, conceder otra vez la cámara y enrolar el equipo (código nuevo y aprobación de RRHH). Los `ClockDevice` enrolados en el origin anterior siguen `ACTIVE` y funcionan mientras ese sitio siga publicado: revocarlos desde RRHH cuando cada kiosco quede enrolado en el origin nuevo.
+- **CORS:** `CORS_ORIGIN` del backend de staging = `https://gestion-personal-dev.lihuen.workers.dev,https://fichador-dev.lihuen.workers.dev` (§5, §7).
+
+### Fichador en Netlify (compatibilidad)
 
 - **Sitio:** propio, con base directory `fichador`. Usa `fichador/netlify.toml` sin cambios: build, publish `dist`, Node 22, previews y branch deploys apagados y SPA fallback.
 - **Headers:** el build los genera en `dist/_headers`:
@@ -357,7 +372,7 @@ Los logs son JSON por stdout y se ven en el panel de Render. La retención y la 
 | Falla un worker | Volver a la fase anterior (`CLOCK_POSTPROCESS_WORKER_ENABLED=false` y/o `AUTOMATIC_JOBS_ENABLED=false`) y reiniciar. Los jobs quedan `PENDING` (son durables), las fichadas siguen funcionando y el envío de cierres procesa en línea. Nunca borrar jobs |
 | Falla CORS | Corregir `CORS_ORIGIN` con el origin exacto y reiniciar |
 | El admin DEV no conecta o no carga | Revisar las build variables del Worker, `CORS_ORIGIN` y el log de `cloudflare-assets`. En Cloudflare → Deployments se puede volver a una versión anterior del Worker |
-| El fichador no conecta | Revisar `VITE_API_URL`, `connect-src` en `_headers` y CORS. Rebuildear el sitio; Netlify permite volver a publicar un deploy anterior |
+| El fichador no conecta | Revisar `VITE_API_URL`, `connect-src` en `_headers` y CORS. Rebuildear el sitio; en Cloudflare → Deployments se puede volver a una versión anterior del Worker (en producción, Netlify permite volver a publicar un deploy anterior). Un kiosco sin identidad tras el cambio de origin no es una falla: hay que enrolarlo (§6) |
 | Falla el storage | Las fichadas responden 503 sin escrituras parciales. Revisar `NEON_OBJECT_STORAGE_*` y el bucket. Cambiar de provider es un cambio de storage que requiere aprobación: hasta entonces se frena PERF-5G |
 | Problema general | Revocar los `ClockDevice` desde RRHH, suspender el servicio de Render y conservar DB, auditoría, intentos, fichadas y `StorageFile` para el análisis. Restaurar desde snapshot sólo ante corrupción confirmada |
 

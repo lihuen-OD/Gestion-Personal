@@ -1775,6 +1775,11 @@ ahora.** Ya figuraba como riesgo en §16.2.
   - hace falta un enrolamiento por origin.
 
   Se decide cuando exista el hosting.
+- **Hosting DEV en Cloudflare (2026-12):** el fichador de development pasa a
+  Cloudflare Workers Static Assets (`fichador/wrangler.jsonc`,
+  `PUBLIC_STAGING_PLAN.md` §6). Las previews siguen apagadas. El cambio de
+  origin obliga a re-enrolar cada kiosco (la identidad está en la IndexedDB
+  del origin) y a revocar los `ClockDevice` del origin anterior.
 - **Variables legacy del hosting:** no se definen al crear la infraestructura
   (§24.8).
 - **`TRUST_PROXY_HOPS`:** se mide en el primer deploy real del backend (§18.5).

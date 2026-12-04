@@ -1,0 +1,36 @@
+// Fichador DEV en Cloudflare Workers Static Assets
+// (docs/decisions/PUBLIC_STAGING_PLAN.md §6). Sólo el entorno development:
+// fichador/netlify.toml sigue vigente para Netlify y esta configuración no lo
+// reemplaza.
+//
+// Worker de sólo assets: sin `main`, así que no se ejecuta código Worker.
+// Cloudflare sirve dist/ y aplica dist/_headers, que genera el build con
+// scripts/hosting-headers.mjs (CSP con el backend del entorno, caché de la PWA).
+//
+// Flujo en Workers Builds (root directory `fichador`, include paths `fichador/**`):
+//   build:  npm run build:cloudflare     (valida VITE_* y después npm run build)
+//   deploy: npx wrangler deploy          (corre `build.command` y sube dist/)
+// Única rama conectada: development. "Builds for non-production branches"
+// apagado en el panel: es un control distinto de `preview_urls`.
+// No desplegar desde una máquina local.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "fichador-dev",
+  // Fecha soportada por el workerd de la versión fijada de wrangler.
+  "compatibility_date": "2026-11-18",
+  "workers_dev": true,
+  // Sin URLs de preview: CORS_ORIGIN es una allowlist exacta y cada origin
+  // necesita su propio enrolamiento. No impide builds de otras ramas.
+  "preview_urls": false,
+  // Corre antes de subir los assets (deploy) y antes de `wrangler dev`:
+  // valida el artefacto ya compilado; no lo modifica.
+  "build": {
+    "command": "node scripts/cloudflare-assets.mjs"
+  },
+  "assets": {
+    "directory": "./dist",
+    // Fallback SPA: cualquier ruta sin archivo devuelve index.html 200 y el
+    // fichador muestra su propio 404 (igual que el redirect de netlify.toml).
+    "not_found_handling": "single-page-application"
+  }
+}
