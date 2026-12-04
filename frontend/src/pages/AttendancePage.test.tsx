@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { ATTENDANCE_REFRESH_INTERVAL_MS, AttendancePage } from "./AttendancePage";
 import { attendanceApiService, type AttendanceInactivityIncident, type AttendanceObservation, type AttendanceShift, type AttendanceSummary } from "../services/api/attendanceApiService";
 import { employeeApiService } from "../services/api/employeeApiService";
@@ -753,5 +753,66 @@ describe("AttendancePage — E3 (tarjetas en móvil y acciones agrupadas)", () =
     expect(within(firstRowGroups[0] as HTMLElement).getByRole("link", { name: "Cargar horas" })).toBeInTheDocument();
     expect(within(firstRowGroups[0] as HTMLElement).getByRole("button", { name: "Resolver" })).toBeInTheDocument();
     expect(within(firstRowGroups[1] as HTMLElement).getByRole("button", { name: "Crear novedad" })).toBeInTheDocument();
+  });
+});
+
+describe("AttendancePage — navegación a la misma ruta (M1) y tope de búsqueda (M2)", () => {
+  function renderWithMenu(url: string) {
+    return render(
+      <MemoryRouter initialEntries={[url]}>
+        <Link to="/asistencia">Menú: Asistencia</Link>
+        <Link to="/asistencia?type=PUNCH&status=RESUELTA">Menú: intentos resueltos</Link>
+        <AttendancePage />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+  }
+
+  beforeEach(() => {
+    vi.mocked(attendanceApiService.getSummary).mockResolvedValue(buildSummary());
+  });
+
+  it("volver a /asistencia desde el menú estando en otra pestaña reinicia la vista y la URL queda coherente", async () => {
+    renderWithMenu("/asistencia?tab=cerradas&type=SHIFT");
+    expect(await screen.findByRole("tab", { name: /Jornadas cerradas/ })).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(screen.getByRole("link", { name: "Menú: Asistencia" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Problemas de fichada/ })).toHaveAttribute("aria-selected", "true"));
+    expect(screen.getByLabelText("Mostrar")).toHaveValue("ALL");
+    expect(currentUrl()).toBe("/asistencia");
+    await waitFor(() => expect(attendanceApiService.getObservations).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ALL" })));
+  });
+
+  it("una navegación externa con filtros en la URL los aplica a la vista", async () => {
+    renderWithMenu("/asistencia");
+    await screen.findByRole("tab", { name: /Problemas de fichada/ });
+    await userEvent.click(screen.getByRole("link", { name: "Menú: intentos resueltos" }));
+    await waitFor(() => expect(screen.getByLabelText("Mostrar")).toHaveValue("PUNCH"));
+    expect(screen.getByLabelText("Estado")).toHaveValue("RESUELTA");
+    expect(currentUrl()).toBe("/asistencia?type=PUNCH&status=RESUELTA");
+    await waitFor(() => expect(attendanceApiService.getObservations).toHaveBeenLastCalledWith(expect.objectContaining({ type: "PUNCH", reviewStatus: "RESUELTA" })));
+  });
+
+  it("los cambios propios de la vista no se pisan con la URL que ella misma escribe", async () => {
+    renderWithMenu("/asistencia");
+    await screen.findByRole("tab", { name: /Problemas de fichada/ });
+    fireEvent.change(screen.getByLabelText("Mostrar"), { target: { value: "SHIFT" } });
+    await userEvent.click(screen.getByRole("tab", { name: /Jornadas abiertas/ }));
+    expect(currentUrl()).toBe("/asistencia?tab=abiertas&type=SHIFT");
+    expect(screen.getByRole("tab", { name: /Jornadas abiertas/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("Mostrar")).toHaveValue("SHIFT");
+  });
+
+  it("la búsqueda no supera los 100 caracteres, así sobrevive al regreso desde Carga de horas", async () => {
+    vi.mocked(attendanceApiService.getObservations).mockResolvedValue({
+      data: [{ kind: "SHIFT", occurredAt: "2026-08-27T12:00:00.000Z", shift: buildShift({ id: "shift-fs", status: "FALTA_SALIDA", reviewStatus: "PENDIENTE" }) }],
+      meta: { total: 1, pageSize: 10, hasMore: false, nextBefore: null },
+    });
+    renderWithMenu("/asistencia");
+    await screen.findByRole("link", { name: "Cargar horas" });
+    const search = screen.getByPlaceholderText("Nombre, legajo o puesto");
+    fireEvent.change(search, { target: { value: "a".repeat(120) } });
+    expect(search).toHaveValue("a".repeat(100));
+    const href = screen.getByRole("link", { name: "Cargar horas" }).getAttribute("href")!;
+    expect(new URL(href, "http://app.test").searchParams.get("returnTo")).toBe(`/asistencia?q=${"a".repeat(100)}&focus=SHIFT-shift-fs`);
   });
 });

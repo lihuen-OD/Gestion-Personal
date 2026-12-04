@@ -21,7 +21,7 @@ import { argentinaDateKey } from "../utils/argentinaDateKey";
 import { NoveltyFromContextModal } from "../components/novelties/NoveltyFromContextModal";
 import type { NoveltyPrefillContext } from "../utils/noveltyFromAlert";
 import { TOAST_SUCCESS_MS } from "../utils/toast";
-import { isCalendarDateKey, readAttendanceFilters, type AttendanceObservationTypeFilter, type AttendanceReviewStatusFilter } from "../utils/attendanceHoursLink";
+import { ATTENDANCE_SEARCH_MAX_LENGTH, isCalendarDateKey, readAttendanceFilters, type AttendanceObservationTypeFilter, type AttendanceReviewStatusFilter } from "../utils/attendanceHoursLink";
 
 const OBSERVED_PAGE_SIZE = 10;
 // Refresco automático del resumen mientras la pestaña está visible: una
@@ -192,12 +192,32 @@ export function AttendancePage() {
     return () => { cancelled = true; };
   }, [observationDate, debouncedObservedQuery, observedType, observedStatus, observationsRefresh]);
 
-  // La pestaña y los filtros quedan en la URL (replace: sin entradas nuevas en
-  // el historial), así volver desde otra pantalla o recargar conserva la vista.
-  // Sólo escribe la URL: los efectos de datos de arriba no dependen de
-  // `searchParams`, así que esto nunca dispara un request. `searchParams` no es
-  // dependencia a propósito: el efecto reacciona a la vista, no a la URL que
-  // él mismo escribe.
+  // Última URL que la propia vista escribió (o con la que se montó). Distingue
+  // los cambios propios de una navegación externa a la misma ruta.
+  const lastSyncedSearch = useRef(searchParams.toString());
+
+  // URL → vista: una navegación a /asistencia sin desmontar la pantalla (p. ej.
+  // el menú lateral estando en `?tab=cerradas`) vuelve a aplicar la pestaña y
+  // los filtros de la URL nueva, igual que una carga desde cero. Declarado
+  // antes que el efecto de abajo para que en el montaje no haga nada.
+  useEffect(() => {
+    const current = searchParams.toString();
+    if (current === lastSyncedSearch.current) return;
+    lastSyncedSearch.current = current;
+    const requestedDate = searchParams.get("date");
+    const filters = readAttendanceFilters(searchParams);
+    setTab(initialTab(searchParams));
+    setDate(isCalendarDateKey(requestedDate) ? requestedDate : todayKey());
+    setObservationDate(filters.observationDate ?? "");
+    setObservedQuery(filters.q ?? "");
+    setObservedType(filters.type ?? "ALL");
+    setObservedStatus(filters.status ?? "PENDIENTE");
+  }, [searchParams]);
+
+  // Vista → URL: la pestaña y los filtros quedan en la URL (replace: sin
+  // entradas nuevas en el historial), así volver desde otra pantalla o recargar
+  // conserva la vista. Sólo escribe la URL: los efectos de datos de arriba no
+  // dependen de `searchParams`, así que esto nunca dispara un request.
   useEffect(() => {
     const next = new URLSearchParams();
     if (tab !== "problemas") next.set("tab", tab);
@@ -206,7 +226,9 @@ export function AttendancePage() {
     if (observedType !== "ALL") next.set("type", observedType);
     if (observedStatus !== "PENDIENTE") next.set("status", observedStatus);
     if (debouncedObservedQuery.trim()) next.set("q", debouncedObservedQuery.trim());
-    if (next.toString() !== searchParams.toString()) setSearchParams(next, { replace: true });
+    const value = next.toString();
+    lastSyncedSearch.current = value;
+    if (value !== searchParams.toString()) setSearchParams(next, { replace: true });
   }, [tab, date, observationDate, observedType, observedStatus, debouncedObservedQuery]);
 
   // Regreso desde Carga de horas: la fila del problema queda resaltada y a la
@@ -407,7 +429,13 @@ export function AttendancePage() {
         >
           <FilterPanel
             title="Filtros"
-            search={{ value: observedQuery, onChange: setObservedQuery, placeholder: "Nombre, legajo o puesto" }}
+            search={{
+              value: observedQuery,
+              // Mismo tope que el regreso desde Carga de horas: un texto más largo no
+              // sobreviviría a la vuelta (parseAttendanceReturnPath lo rechaza).
+              onChange: (value) => setObservedQuery(value.slice(0, ATTENDANCE_SEARCH_MAX_LENGTH)),
+              placeholder: "Nombre, legajo o puesto",
+            }}
             onClear={clearObservationFilters}
           >
             <label>
