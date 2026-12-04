@@ -7,7 +7,7 @@ The sections below are a generic design-system template shared across projects a
 * **Dashboard** — home KPIs and indicators (`DashboardPage.tsx`).
 * **Legajos** — employee list/detail/create, with tabs for contact, address, transport, labor data, assignments, documents, field history (`EmployeesPage.tsx`, `EmployeeDetailPage.tsx`, `EmployeeCreatePage.tsx`).
 * **Carga Horaria / Horas** — period review, approval, export (`HoursPage.tsx`, `EmployeeHoursPage.tsx`).
-* **Asistencia** — tabs for punch problems, open and closed shifts, with a «Cargar horas» deep-link to Carga de horas (`AttendancePage.tsx`, `components/attendance/`). See «Asistencia — pestañas y «Cargar horas»» below.
+* **Asistencia** — tabs for punch problems, open and closed shifts, with a «Corregir horas» modal for missing-exit shifts (`AttendancePage.tsx`, `components/attendance/`). See «Asistencia — pestañas y «Corregir horas»» below.
 * **Fichador** — time-clock kiosk UI without user session, by name search + photo. Since F6 it lives only in the standalone app (`fichador/`), authenticated per device (`ClockDevice`); since F11 the admin app has no `/fichador` route at all.
   * Since 2026-10-26 it has a hidden RRHH maintenance mode: a 5 s long press on the title plus a temporary code issued from Admin → Dispositivos de fichada (key icon, `MaintenanceCodeModal`). The employee-facing screen gets no new visible control.
   * See `docs/decisions/FICHADOR_MAINTENANCE_MODE.md` and `docs/fichador-kiosk/OPERACION_RRHH.md`.
@@ -186,7 +186,7 @@ exportación).
   insertara la fila directo en la lista visible); una novedad creada fuera
   del período seleccionado no debe quedar visible por error.
 
-### Asistencia — pestañas y «Cargar horas» (2026-12)
+### Asistencia — pestañas y «Corregir horas» (2026-12)
 
 `AttendancePage.tsx` (`/asistencia`) se organiza en tres pestañas (`Tabs`):
 **Problemas de fichada** (por defecto), **Jornadas abiertas** y **Jornadas
@@ -209,7 +209,7 @@ cerradas**. Las tablas viven en `frontend/src/components/attendance/`
   «Reintentar» ante un error (nunca un vacío falso); `EmptyState` sólo para
   resultados realmente vacíos.
 * **Acciones de fila**: dos grupos que no se parten por dentro — las
-  acciones principales con texto (`RowAction`: «Cargar horas», «Resolver»,
+  acciones principales con texto (`RowAction`: «Corregir horas», «Resolver»,
   «Cerrar») y las secundarias como ícono con nombre accesible y tooltip
   (`IconAction`: crear novedad, tramos, foto, observar, olvido de salida,
   ver carga). En columnas angostas el grupo de íconos baja entero.
@@ -217,20 +217,35 @@ cerradas**. Las tablas viven en `frontend/src/components/attendance/`
   tarjeta (sólo CSS, con `data-label` por celda: mismo markup y mismas
   acciones). Las tablas de jornadas mantienen scroll horizontal dentro de
   `TableShell`.
-* **«Cargar horas»** (sólo problemas `FALTA_SALIDA`): es navegación a
-  `/horas/{employeeId}?period&date&shift&from=attendance-problem&returnTo=…`.
-  No crea fichadas ni resuelve el problema; «Resolver» sigue siendo una
-  acción aparte, con motivo obligatorio y auditada en el backend.
-  * En Carga de horas, un banner de contexto indica el estado del día (sin
-    horas, registro automático de 0 h, o carga existente), el día queda
-    resaltado y el modal de ese día abre **sin** la sugerencia de 8 h
-    (horas obligatorias y explícitas). Guardar usa el flujo normal de
-    alta/corrección (sin duplicados; período cerrado y bloqueos por
-    novedad los valida el backend).
+* **«Corregir horas»** (sólo problemas `FALTA_SALIDA`): abre
+  `MissingExitHoursModal` sin salir de Asistencia. Flujo: corregir horas →
+  guardar → resolver con motivo obligatorio.
+  * Muestra el empleado, el ingreso registrado y dos fechas: la de inicio y
+    el día siguiente (jornada que cruza la medianoche, aunque cambie el mes;
+    cada fecha se guarda en su período). Las filas son los conceptos
+    habilitados del legajo: Horas base y los manuales se editan; los
+    automáticos se muestran como «Lo calcula el sistema».
+  * Reutiliza la grilla: lee `getTimeGrid` (uno o dos períodos) y guarda con
+    `timeEntryApiService.save` y `saveManualHourConceptBreakdown`, con el
+    payload, la validación y los mensajes compartidos de
+    `frontend/src/utils/hoursSave.ts`.
+  * No sugiere horas: el día sin carga y el registro automático de 0 h
+    arrancan vacíos, y una carga de una persona muestra su valor. Sólo se
+    guardan los campos modificados; el 0 h existente se corrige (no se crea
+    otra fila). No crea ninguna fichada de salida.
+  * Si un guardado falla, se informa sin perder lo escrito; lo ya guardado
+    pasa a ser la base y no se repite en el reintento. Si falla la
+    resolución, las horas no se vuelven a guardar y el motivo se conserva.
+  * «Abrir en Carga de horas» mantiene el enlace a la grilla completa:
+    `/horas/{employeeId}?period&date&shift&from=attendance-problem&returnTo=…`.
+    Allí, un banner de contexto indica el estado del día, el día queda
+    resaltado y su modal abre **sin** la sugerencia de 8 h.
   * `returnTo` se valida de forma estricta (sólo `/asistencia` con una
     lista cerrada de parámetros) y se reconstruye a partir de los valores
     validados (`frontend/src/utils/attendanceHoursLink.ts`). Al volver, se
     restauran los filtros y la fila del problema queda resaltada.
+  * «Resolver» sigue disponible como acción aparte, con motivo obligatorio y
+    auditada en el backend.
 
 ### Política de scroll vertical (Etapa 15M.14)
 

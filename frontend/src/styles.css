@@ -3221,3 +3221,21 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 /* Igual que .rotation-preview-grid th.is-today: hay que ganarle a la regla global thead th{…!important}. */
 .monthly-concept-table thead th.is-focus-day{background:var(--color-primary-subtle)!important;color:var(--color-primary)!important;box-shadow:inset 0 -2px 0 var(--color-primary)}
 @media(max-width:620px){.hours-problem-banner .hours-problem-banner-actions{flex-wrap:wrap}}
+
+/* Asistencia → «Corregir horas» (MissingExitHoursModal): resumen y tabla
+   concepto × fecha (inicio y día siguiente) con los inputs de la grilla. */
+.modal-body .form-stack.missing-exit-hours{grid-template-columns:minmax(0,1fr)}
+.modal-body .form-stack.missing-exit-hours>*{grid-column:1/-1;min-width:0}
+.missing-exit-hours-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0}
+.missing-exit-hours-summary>div{min-width:0;padding:10px 12px;border:1px solid var(--color-border,#e2e8ee);border-radius:8px;background:#fbfdfe}
+.missing-exit-hours-summary dt{color:#66788a;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.03em}
+.missing-exit-hours-summary dd{margin:4px 0 0;color:#1f3448;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.missing-exit-hours-table-shell{overflow-x:auto}
+.missing-exit-hours-table{width:100%;border-collapse:collapse;font-size:13px}
+.missing-exit-hours-table th,.missing-exit-hours-table td{padding:10px 12px;border-bottom:1px solid #edf0f4;text-align:left;vertical-align:top}
+.missing-exit-hours-table thead th{background:#f6f9fb;color:#31485a;font-size:12px;font-weight:800;white-space:nowrap}
+.missing-exit-hours-table tbody th{color:#1f3448;font-weight:700;min-width:140px}
+.missing-exit-hours-table thead th:not(:first-child){width:34%}
+.missing-exit-hours-table .muted-line{display:block;margin-top:3px;font-size:11px;font-weight:500;white-space:normal}
+.missing-exit-hours-table input{width:100%;max-width:140px}
+@media(max-width:640px){.missing-exit-hours-summary{grid-template-columns:1fr}.missing-exit-hours-table tbody th{min-width:110px}}

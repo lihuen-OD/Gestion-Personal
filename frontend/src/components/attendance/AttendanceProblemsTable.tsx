@@ -1,7 +1,6 @@
 import { AlertTriangle, Camera, CheckCircle2, Clock3, FilePlus2, ListTree } from "lucide-react";
 import type { AttendanceObservation, AttendanceShift } from "../../services/api/attendanceApiService";
 import { attendanceSourceLabel } from "../../utils/attendanceSource";
-import { buildAttendanceHoursLink, type AttendanceReturnFilters } from "../../utils/attendanceHoursLink";
 import { formatCalendarDate } from "../../utils/date";
 import { buildNoveltyPrefillFromAttendanceShiftProblem, buildNoveltyPrefillFromInactivityIncident, type NoveltyPrefillContext } from "../../utils/noveltyFromAlert";
 import { attendanceProblemTone, attendanceShiftProblemLabel, faceValidationLabel } from "../../utils/status";
@@ -22,14 +21,14 @@ function ResolveOrResolved({ pending, onResolve }: { pending: boolean; onResolve
 }
 
 /**
- * Problemas de fichada. «Cargar horas» (sólo jornadas FALTA_SALIDA) es
- * navegación a la Carga de horas existente; «Resolver» y «Crear novedad»
- * siguen siendo acciones independientes.
+ * Problemas de fichada. «Corregir horas» (sólo jornadas FALTA_SALIDA) abre
+ * la corrección de la carga horaria en un modal, sin salir de Asistencia;
+ * «Resolver» y «Crear novedad» siguen siendo acciones independientes.
  */
-export function AttendanceProblemsTable({ items, filters, focusId, onViewPhoto, onResolve, onViewSegments, onCreateNovelty }: {
+export function AttendanceProblemsTable({ items, focusId, onViewPhoto, onResolve, onCorrectHours, onViewSegments, onCreateNovelty }: {
   items: AttendanceObservation[];
-  filters: AttendanceReturnFilters;
   focusId?: string;
+  onCorrectHours: (shift: AttendanceShift) => void;
   onViewPhoto: (id: string) => void;
   onResolve: (kind: ObservationKind, id: string) => void;
   onViewSegments: (shift: AttendanceShift) => void;
@@ -81,10 +80,10 @@ export function AttendanceProblemsTable({ items, filters, focusId, onViewPhoto, 
             <td data-label="Acciones">
               <RowActions
                 primary={<>
-                  {/* FALTA_SALIDA: ir a cargar las horas reales del día en la Carga de horas
-                      existente. Sólo navegación — no crea la salida ni resuelve el problema. */}
+                  {/* FALTA_SALIDA: corregir las horas reales en un modal (mismo guardado que
+                      la grilla). No crea la salida; la resolución pide motivo aparte. */}
                   {item.kind === "SHIFT" && item.shift.status === "FALTA_SALIDA" ? (
-                    <RowAction icon={Clock3} label="Cargar horas" title="Cargar las horas reales del día en Carga de horas" emphasis to={buildAttendanceHoursLink(item.shift, filters)} />
+                    <RowAction icon={Clock3} label="Corregir horas" title="Corregir la carga horaria de la jornada sin salida" emphasis onClick={() => onCorrectHours(item.shift)} />
                   ) : null}
                   <ResolveOrResolved pending={record.reviewStatus === "PENDIENTE"} onResolve={() => onResolve(item.kind, record.id)} />
                 </>}

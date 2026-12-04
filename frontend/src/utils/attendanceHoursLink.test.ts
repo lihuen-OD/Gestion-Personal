@@ -3,6 +3,7 @@ import type { TimeEntry } from "../types";
 import {
   CLOCK_TIME_ENTRY_SOURCES,
   buildAttendanceHoursLink,
+  nextCalendarDateKey,
   buildAttendanceReturnPath,
   isCalendarDateKey,
   missingExitDayState,
@@ -142,5 +143,17 @@ describe("isCalendarDateKey", () => {
     expect(isCalendarDateKey("2028-02-29")).toBe(true);
     expect(isCalendarDateKey("2026-02-29")).toBe(false);
     expect(isCalendarDateKey("2026-8-1")).toBe(false);
+  });
+});
+
+describe("nextCalendarDateKey (jornada que cruza la medianoche)", () => {
+  it.each([
+    ["2026-08-14", "2026-08-15"],
+    ["2026-08-31", "2026-09-01"],
+    ["2026-12-31", "2027-01-01"],
+    ["2028-02-28", "2028-02-29"],
+    ["2026-02-28", "2026-03-01"],
+  ])("%s → %s", (from, to) => {
+    expect(nextCalendarDateKey(from)).toBe(to);
   });
 });

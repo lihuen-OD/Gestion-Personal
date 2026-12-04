@@ -133,6 +133,12 @@ export function parseAttendanceReturnPath(value: string | null | undefined): str
   return buildAttendanceReturnPath(filters);
 }
 
+/** Día calendario siguiente a `YYYY-MM-DD` (cruza mes y año): la jornada que pasa la medianoche. */
+export function nextCalendarDateKey(dateKey: string): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  return new Date(Date.UTC(year!, month! - 1, day! + 1)).toISOString().slice(0, 10);
+}
+
 export type AttendanceHoursShift = { id: string; employeeId: string; startAt: string };
 
 /** Link a la Carga de horas del legajo, con el día de la jornada (calendario Argentina) en foco. */

@@ -6,6 +6,7 @@ import { getUserErrorMessage } from "../services/api/apiClient";
 import { WorkShiftSegmentsPanel } from "../components/attendance/WorkShiftSegmentsPanel";
 import { AttendanceProblemsTable, type ObservationKind } from "../components/attendance/AttendanceProblemsTable";
 import { AttendanceShiftsTable, type ShiftActionType } from "../components/attendance/AttendanceShiftsTable";
+import { MissingExitHoursModal } from "../components/attendance/MissingExitHoursModal";
 import { attendanceEmployeeName, attendanceObservationId, formatAttendanceDateTime } from "../components/attendance/attendanceFormat";
 import { Button } from "../components/ui/Button";
 import { ErrorState } from "../components/ui/ErrorState";
@@ -94,6 +95,8 @@ export function AttendancePage() {
   const [loadMoreError, setLoadMoreError] = useState("");
   const [observationsRefresh, setObservationsRefresh] = useState(0);
   const [reviewAction, setReviewAction] = useState<{ kind: ObservationKind; id: string }>();
+  // «Corregir horas» de una jornada FALTA_SALIDA (modal, sin salir de Asistencia).
+  const [hoursShift, setHoursShift] = useState<AttendanceShift>();
   const [reviewReason, setReviewReason] = useState("");
   // Etapa 15G.2: contexto de la observación desde la que se está creando una
   // novedad. Crear la novedad no resuelve la observación -- eso sigue siendo
@@ -470,8 +473,8 @@ export function AttendancePage() {
               </div>
               <AttendanceProblemsTable
                 items={observations}
-                filters={{ observationDate: observationDate || undefined, type: observedType, status: observedStatus, q: observedQuery || undefined }}
                 focusId={focusObservationId}
+                onCorrectHours={setHoursShift}
                 onViewPhoto={openPunchPhoto}
                 onResolve={(kind, id) => { setReviewAction({ kind, id }); setReviewReason(""); setActionError(""); }}
                 onViewSegments={setSegmentsShift}
@@ -495,6 +498,22 @@ export function AttendancePage() {
           {shiftPanel("closed")}
         </Section>
       </div>
+
+      {hoursShift ? (
+        <MissingExitHoursModal
+          shift={hoursShift}
+          filters={{ observationDate: observationDate || undefined, type: observedType, status: observedStatus, q: observedQuery || undefined }}
+          onClose={(saved) => {
+            setHoursShift(undefined);
+            if (saved) setRefreshKey((value) => value + 1);
+          }}
+          onResolved={() => {
+            setHoursShift(undefined);
+            setObservationsRefresh((value) => value + 1);
+            setRefreshKey((value) => value + 1);
+          }}
+        />
+      ) : null}
 
       {reviewAction ? (
         <Modal title="Resolver problema de fichada" close={() => setReviewAction(undefined)}>
