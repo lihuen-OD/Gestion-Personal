@@ -30,9 +30,9 @@ describe("findBundleProblems", () => {
       VITE_DEMO_CARGA_PASSWORD: "x",
     });
     expect(problems).toEqual([
+      expect.stringContaining("https://"),
       expect.stringContaining("VITE_DEMO_MODE"),
       expect.stringContaining("VITE_DEMO_CARGA_PASSWORD"),
-      expect.stringContaining("https://"),
     ]);
   });
 

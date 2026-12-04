@@ -1,27 +1,20 @@
 // Preparación de dist/ para Cloudflare Workers Static Assets (admin DEV).
 // Lo ejecuta wrangler (`build.command` en wrangler.jsonc) antes de subir los
-// assets. No compila: valida el bundle que dejó `npm run build` y copia los
+// assets. No compila: valida el bundle que dejó `npm run build:cloudflare` y copia los
 // headers versionados. Netlify (producción) no lo usa.
 import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-const DEMO_CREDENTIAL_VARS = [
-  "VITE_DEMO_ADMIN_EMAIL",
-  "VITE_DEMO_ADMIN_PASSWORD",
-  "VITE_DEMO_SUPERVISOR_EMAIL",
-  "VITE_DEMO_SUPERVISOR_PASSWORD",
-  "VITE_DEMO_CARGA_EMAIL",
-  "VITE_DEMO_CARGA_PASSWORD",
-];
+import { findEnvProblems } from "./cloudflare-env.mjs";
 
 // Default de src/services/api/apiClient.ts cuando falta VITE_API_URL.
 const LOCAL_API_FALLBACK = "localhost:4002";
 
 /**
  * Errores que impiden publicar el bundle. `jsSources` es el contenido de los
- * .js de dist/assets; `env` el entorno del paso de deploy (puede no traer las
- * build variables, por eso el bundle se revisa siempre).
+ * .js de dist/assets; `env` el entorno del paso de deploy. Es la segunda
+ * barrera (la primera es `npm run build:cloudflare`): el deploy puede no
+ * recibir las build variables, por eso el bundle se revisa siempre.
  */
 export function findBundleProblems(jsSources, env) {
   const problems = [];
@@ -36,25 +29,11 @@ export function findBundleProblems(jsSources, env) {
     problems.push("El bundle contiene variables VITE_DEMO_*: el modo demo publicaría credenciales.");
   }
 
-  if (env.VITE_DEMO_MODE !== undefined && env.VITE_DEMO_MODE !== "false") {
-    problems.push("VITE_DEMO_MODE debe ser \"false\" en el entorno DEV de Cloudflare.");
-  }
-  const definedCredentials = DEMO_CREDENTIAL_VARS.filter((name) => env[name] !== undefined);
-  if (definedCredentials.length > 0) {
-    problems.push(`No definir ${definedCredentials.join(", ")} en Cloudflare.`);
-  }
-  if (env.VITE_API_URL !== undefined) {
-    let url;
-    try {
-      url = new URL(env.VITE_API_URL);
-    } catch {
-      problems.push("VITE_API_URL no es una URL válida.");
-    }
-    if (url && url.protocol !== "https:") problems.push("VITE_API_URL debe usar https://.");
-    const expected = env.VITE_API_URL.replace(/\/$/, "");
-    if (url && !bundle.includes(expected)) {
-      problems.push("El bundle no contiene el VITE_API_URL del entorno: recompilar con npm run build.");
-    }
+  const envProblems = findEnvProblems(env, { strict: false });
+  problems.push(...envProblems);
+  const apiUrl = env.VITE_API_URL?.trim();
+  if (apiUrl && envProblems.length === 0 && !bundle.includes(apiUrl.replace(/\/$/, ""))) {
+    problems.push("El bundle no contiene el VITE_API_URL del entorno: recompilar con npm run build:cloudflare.");
   }
   return problems;
 }
