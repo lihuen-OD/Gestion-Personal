@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  argentinaCalendarDayOfInstant,
   argentinaCalendarDate,
   argentinaDateKey,
   argentinaDayRange,
@@ -277,5 +278,23 @@ describe("calendarDaysBetweenKeys / calendarWeekdayOfKey / mondayOfCalendarDateK
     expect(mondayOfCalendarDateKey("2026-11-09")).toBe("2026-11-09");
     expect(mondayOfCalendarDateKey("2026-12-01")).toBe("2026-11-30");
     expect(mondayOfCalendarDateKey("2027-01-01")).toBe("2026-12-28");
+  });
+});
+
+describe("argentinaCalendarDayOfInstant — I1 (fila de 0 h de una jornada sin salida)", () => {
+  it.each([
+    ["ingreso 23:15 ART: día de inicio, no el día UTC siguiente", "2026-08-15T02:15:00.000Z", "2026-08-14", "2026-08", 14],
+    ["ingreso 21:00 ART exacto (00:00 UTC del día siguiente)", "2026-08-15T00:00:00.000Z", "2026-08-14", "2026-08", 14],
+    ["ingreso 20:59 ART: mismo día en ambos husos", "2026-08-14T23:59:00.000Z", "2026-08-14", "2026-08", 14],
+    ["ingreso 19:00 ART (sereno)", "2026-08-31T22:00:00.000Z", "2026-08-31", "2026-08", 31],
+    ["cambio de mes: 31/08 23:15 ART queda en agosto", "2026-09-01T02:15:00.000Z", "2026-08-31", "2026-08", 31],
+    ["cambio de año: 31/12 23:30 ART queda en diciembre", "2027-01-01T02:30:00.000Z", "2026-12-31", "2026-12", 31],
+    ["ingreso 00:30 ART: ya es el día siguiente", "2026-09-01T03:30:00.000Z", "2026-09-01", "2026-09", 1],
+  ])("%s", (_label, instant, dateKey, period, day) => {
+    const result = argentinaCalendarDayOfInstant(new Date(instant));
+    expect(result.date.toISOString()).toBe(`${dateKey}T00:00:00.000Z`);
+    expect(result).toMatchObject({ period, day });
+    // Invariante que la detección histórica verifica en la base: date == make_date(period, day).
+    expect(`${result.period}-${String(result.day).padStart(2, "0")}`).toBe(dateKey);
   });
 });

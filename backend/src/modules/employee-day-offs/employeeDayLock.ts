@@ -11,8 +11,25 @@ export type EmployeeDay = { employeeId: string; dateKey: string };
  * convocatoria activos a la vez, ni dos alertas/notificaciones por la misma
  * jornada. Orden estable (sin deadlocks); se libera al terminar la transacción.
  */
+/** Clave del lock persona+día. El orden de toma es el orden de esta clave (sort por defecto). */
+export function employeeDayLockKey(day: EmployeeDay) {
+  return `employee-day:${day.employeeId}:${day.dateKey}`;
+}
+
+/**
+ * Compara dos persona+día en el mismo orden en que lockEmployeeDays toma los
+ * locks. Quien toma locks persona+día de a uno dentro de una misma
+ * transacción (p. ej. un recorrido por varias jornadas) debe recorrerlas en
+ * este orden para no cruzarse con otra transacción y provocar un deadlock.
+ */
+export function compareEmployeeDays(a: EmployeeDay, b: EmployeeDay) {
+  const keyA = employeeDayLockKey(a);
+  const keyB = employeeDayLockKey(b);
+  return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+}
+
 export async function lockEmployeeDays(db: Pick<PrismaTransactionClient, "$executeRaw">, days: EmployeeDay[]) {
-  const keys = [...new Set(days.map((day) => `employee-day:${day.employeeId}:${day.dateKey}`))].sort();
+  const keys = [...new Set(days.map(employeeDayLockKey))].sort();
   if (!keys.length) return;
   await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM unnest(${keys}::text[]) AS k`;
 }
