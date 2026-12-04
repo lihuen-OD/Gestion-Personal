@@ -43,10 +43,10 @@ import {
 } from "./workedTimeAccounting";
 import {
   argentinaCalendarDate,
+  argentinaCalendarDayOfInstant,
   argentinaDateKey,
   calendarDateKey,
   dayOfMonthFromCalendarDate,
-  dayOfMonthFromInstant,
   formatArgentinaDate,
   periodFromCalendarDate,
   periodFromInstant,
@@ -1879,9 +1879,10 @@ export const timeEntriesRepository = {
             employeeId: shift.employeeId,
             hourConceptId: concept.id,
             workShiftId: shift.id,
-            date: shift.startAt,
-            period: periodFromInstant(shift.startAt),
-            day: dayOfMonthFromInstant(shift.startAt),
+            // Marca del incidente en la fecha de INICIO (día Argentina), no una
+            // imputación de horas: las horas reales se cargan a mano en cada
+            // fecha trabajada (docs/decisions/MANUAL_HOURS_VS_CLOCK_PUNCH.md, "Fecha de las filas de 0 h").
+            ...argentinaCalendarDayOfInstant(shift.startAt),
             hours: 0,
             totalMinutes: 0,
             status: "APROBADO",
@@ -2000,9 +2001,8 @@ export const timeEntriesRepository = {
             employeeId: input.employeeId,
             hourConceptId: previousConcept.id,
             workShiftId: previous.id,
-            date: previous.startAt,
-            period: periodFromInstant(previous.startAt),
-            day: dayOfMonthFromInstant(previous.startAt),
+            // Misma marca que el vencimiento: fecha de inicio en día Argentina.
+            ...argentinaCalendarDayOfInstant(previous.startAt),
             hours: 0,
             totalMinutes: 0,
             status: "APROBADO",

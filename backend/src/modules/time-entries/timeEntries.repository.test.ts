@@ -466,9 +466,27 @@ describe("expireOpenWorkShifts — regresión de atribución de día/período (E
     expect(result.count).toBe(1);
     expect(mockedPrisma.__tx.timeEntry.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ period: "2026-08", day: 14 }),
+        // I1: `date` es la fecha calendario del día de inicio, no el instante
+        // (Prisma guardaría el día UTC: 15/08 con period/day del 14).
+        data: expect.objectContaining({ date: new Date("2026-08-14T00:00:00.000Z"), period: "2026-08", day: 14 }),
       }),
     );
+  });
+
+  it("I1 cambio de mes: 31/08 23:15 ART queda el 31/08 en agosto (no el 01/09 en septiembre) y el período protegido se busca en agosto", async () => {
+    const startAt = new Date("2026-09-01T02:15:00.000Z");
+    mockedPrisma.workShift.findMany.mockResolvedValue([
+      { id: "shift-edge", employeeId: "employee-1", startAt, maxAllowedMinutes: 60, source: "KIOSK", hourConcept: { id: "concept-1", name: "Normal" } },
+    ]);
+    mockedPrisma.__tx.workShift.updateMany.mockResolvedValue({ count: 1 });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({});
+
+    await timeEntriesRepository.expireOpenWorkShifts(new Date("2026-09-01T05:00:00.000Z"));
+
+    const data = (mockedPrisma.__tx.timeEntry.create.mock.calls[0]![0] as { data: Record<string, unknown> }).data;
+    expect(data).toMatchObject({ date: new Date("2026-08-31T00:00:00.000Z"), period: "2026-08", day: 31, hours: 0, totalMinutes: 0, workShiftId: "shift-edge", source: "KIOSK" });
+    // El instante real del ingreso sigue intacto donde corresponde.
+    expect(data.segmentStartAt).toEqual(startAt);
   });
 });
 
@@ -2233,7 +2251,34 @@ describe("rolloverExpiredOpenWorkShift — regresión de atribución de día/per
 
     expect(mockedPrisma.__tx.timeEntry.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ period: "2026-08", day: 14 }),
+        data: expect.objectContaining({ date: new Date("2026-08-14T00:00:00.000Z"), period: "2026-08", day: 14 }),
+      }),
+    );
+  });
+
+  it("I1 cambio de mes: la jornada anterior del 31/08 23:30 ART queda el 31/08 en agosto aunque el nuevo ingreso sea en septiembre", async () => {
+    mockedPrisma.__tx.workShift.findFirst.mockResolvedValue({
+      id: "shift-prev",
+      startAt: new Date("2026-09-01T02:30:00.000Z"),
+      source: "KIOSK",
+      hourConcept: { id: "concept-1", name: "Normal" },
+    });
+    mockedPrisma.__tx.workShift.updateMany.mockResolvedValue({ count: 1 });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({});
+    mockedPrisma.__tx.attendancePunch.create.mockResolvedValue({ id: "punch-1" });
+    mockedPrisma.__tx.workShift.create.mockResolvedValue({ id: "shift-new" });
+
+    await timeEntriesRepository.rolloverExpiredOpenWorkShift({
+      openWorkShiftId: "shift-prev",
+      employeeId: "employee-1",
+      source: "KIOSK" as never,
+      startAt: new Date("2026-09-02T10:00:00.000Z"),
+      missingOutObservation: "Olvido de salida.",
+    });
+
+    expect(mockedPrisma.__tx.timeEntry.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ date: new Date("2026-08-31T00:00:00.000Z"), period: "2026-08", day: 31, workShiftId: "shift-prev" }),
       }),
     );
   });

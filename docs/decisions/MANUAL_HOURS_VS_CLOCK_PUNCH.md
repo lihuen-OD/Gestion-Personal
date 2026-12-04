@@ -170,7 +170,14 @@ Ver `backend/prisma/migrations/20261103180000_add_shift_alert_manual_hours_confl
 ## 11. Límites conocidos
 
 - **Desgloses manuales:** "Usar horas fichadas" no toca los desgloses manuales que se hayan cargado para esa fecha. Si declaraban más minutos que lo fichado, la contabilidad los acota a la base, como siempre, y conviene revisarlos.
-- **Fecha de las filas de 0 h:** el vencimiento y el rollover siguen fechando su fila de 0 h con el instante de ingreso (`date: startAt`). Es previo a esta etapa y no se tocó.
+- **Fecha de las filas de 0 h (corregido 2026-12-04, I1):** el vencimiento y el rollover fechaban su fila de 0 h con el instante de ingreso (`date: startAt`). Prisma guarda el día UTC, así que un ingreso entre las 21:00 y las 23:59 ART quedaba en el día siguiente mientras `period`/`day` seguían en el día de inicio. Ahora ambos caminos usan `argentinaCalendarDayOfInstant(startAt)`, y `date`, `period` y `day` salen del mismo día Argentina.
+  - **Qué representa la fila:** marca el incidente en la **fecha de inicio**. No es una imputación de horas.
+  - **Jornada que cruza la medianoche:** sus horas reales se cargan a mano en cada fecha trabajada. Reemplazar la fila de 0 h corrige el día de inicio, y el día siguiente lleva su propia fila.
+  - **Filas históricas:** el cambio no las toca. Su detección y corrección son un paso aparte que requiere autorización.
+  - **Tests:**
+    - `argentinaTime.test.ts`: ingresos 20:59, 21:00 y 23:15, cambio de mes y cambio de año.
+    - `timeEntries.repository.test.ts`: vencimiento y rollover, con cambio de mes.
+    - `missingExitRowDate.integration.test.ts` (PostgreSQL): vencimiento, rollover con trabajo al día siguiente, cambio de mes, sereno cargado a mano en las dos fechas, noches consecutivas y carga del día siguiente antes de la segunda salida.
 - **Otros bloqueos de la salida:**
   - una fila **automática** en `EN_REVISION` (por ejemplo, una carga del fichador enviada a revisión) sigue bloqueando la salida, igual que antes. Es el mismo defecto de origen, para otra etapa;
   - una novedad aprobada que bloquea el día (`TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY`) también sigue rechazando la salida, con su propio comportamiento previo.
