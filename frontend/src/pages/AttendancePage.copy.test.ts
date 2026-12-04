@@ -34,4 +34,8 @@ describe("AttendancePage — loading real, no EmptyState como loading (Etapa 8R)
     expect(source).toContain('<ErrorState message="No pudimos cargar las jornadas de esta fecha." onRetry={retrySummary} />');
     expect(source).toMatch(/<ErrorState message=\{observationsError\} onRetry=/);
   });
+
+  it("no anida un segundo .page-wrap (AppShell ya lo provee y es el único dueño del scroll)", () => {
+    expect(source).not.toMatch(/className="page-wrap/);
+  });
 });

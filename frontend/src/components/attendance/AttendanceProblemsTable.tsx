@@ -38,26 +38,28 @@ export function AttendanceProblemsTable({ items, filters, focusId, onViewPhoto, 
   if (!items.length) {
     return <EmptyState text="No hay problemas de fichada para los filtros seleccionados." icon={AlertTriangle} />;
   }
+  // `data-label`: en móvil cada fila se muestra como tarjeta (sólo CSS) y la
+  // etiqueta de la columna acompaña a cada dato. Mismo markup y mismas
+  // acciones que en escritorio.
   return (
-    <TableShell minWidth={900}>
+    <TableShell minWidth={720}>
       <table className="attendance-table attendance-review-table">
-        <thead><tr><th>Empleado</th><th>Fecha y hora</th><th>Problema</th><th>Detalle</th><th>Origen</th><th>Acciones</th></tr></thead>
+        <thead><tr><th>Empleado</th><th>Fecha y origen</th><th>Problema</th><th>Detalle</th><th>Acciones</th></tr></thead>
         <tbody>{items.map((item) => {
           const rowId = attendanceObservationId(item);
           const rowClass = rowId === focusId ? "is-focus-row" : undefined;
           if (item.kind === "INACTIVITY") {
             const incident = item.incident;
             return <tr key={rowId} data-observation-id={rowId} className={rowClass}>
-              <td><strong>{attendanceEmployeeName(incident)}</strong><span className="muted-line">Legajo {incident.employee.legajo}</span></td>
-              <td>{formatCalendarDate(incident.operationalDate)}</td>
-              <td><Badge tone={attendanceProblemTone(item)}>Sin actividad registrada</Badge></td>
-              <td><span className="attendance-review-detail">{incident.observation}</span></td>
-              <td>Control automático</td>
-              <td>
-                <RowActions>
-                  <ResolveOrResolved pending={incident.status === "PENDIENTE"} onResolve={() => onResolve("INACTIVITY", incident.id)} />
-                  <IconAction icon={FilePlus2} label="Crear novedad" title="Registrar novedad a partir de esta alerta" onClick={() => onCreateNovelty(buildNoveltyPrefillFromInactivityIncident(incident))} />
-                </RowActions>
+              <td data-label="Empleado"><strong>{attendanceEmployeeName(incident)}</strong><span className="muted-line">Legajo {incident.employee.legajo}</span></td>
+              <td data-label="Fecha y origen"><div><span className="attendance-datetime">{formatCalendarDate(incident.operationalDate)}</span><span className="muted-line">Control automático</span></div></td>
+              <td data-label="Problema"><Badge tone={attendanceProblemTone(item)}>Sin actividad registrada</Badge></td>
+              <td data-label="Detalle"><span className="attendance-review-detail">{incident.observation}</span></td>
+              <td data-label="Acciones">
+                <RowActions
+                  primary={<ResolveOrResolved pending={incident.status === "PENDIENTE"} onResolve={() => onResolve("INACTIVITY", incident.id)} />}
+                  secondary={<IconAction icon={FilePlus2} label="Crear novedad" title="Registrar novedad a partir de esta alerta" onClick={() => onCreateNovelty(buildNoveltyPrefillFromInactivityIncident(incident))} />}
+                />
               </td>
             </tr>;
           }
@@ -67,23 +69,32 @@ export function AttendanceProblemsTable({ items, filters, focusId, onViewPhoto, 
             ? item.shift.observation || (item.shift.status === "FALTA_SALIDA" ? "No se registró la salida" : "Jornada con conflicto")
             : item.punch.observation || faceValidationLabel(item.punch.faceValidationStatus);
           return <tr key={rowId} data-observation-id={rowId} className={rowClass}>
-            <td><strong>{attendanceEmployeeName(record)}</strong><span className="muted-line">Legajo {record.employee.legajo}</span></td>
-            <td>{formatAttendanceDateTime(item.occurredAt)}</td>
-            <td><Badge tone={attendanceProblemTone(item.kind === "SHIFT" ? { kind: "SHIFT", status: item.shift.status } : item)}>{problem}</Badge></td>
-            <td><span className="attendance-review-detail">{detail}</span></td>
-            <td>{attendanceSourceLabel(record.source, item.kind === "SHIFT" ? item.shift.startPunch?.device?.name : item.punch.device?.name)}</td>
-            <td>
-              <RowActions>
-                {/* FALTA_SALIDA: ir a cargar las horas reales del día en la Carga de horas
-                    existente. Sólo navegación — no crea la salida ni resuelve el problema. */}
-                {item.kind === "SHIFT" && item.shift.status === "FALTA_SALIDA" ? (
-                  <RowAction icon={Clock3} label="Cargar horas" title="Cargar las horas reales del día en Carga de horas" emphasis to={buildAttendanceHoursLink(item.shift, filters)} />
-                ) : null}
-                <ResolveOrResolved pending={record.reviewStatus === "PENDIENTE"} onResolve={() => onResolve(item.kind, record.id)} />
-                {item.kind === "SHIFT" ? <IconAction icon={FilePlus2} label="Crear novedad" title="Registrar novedad a partir de esta alerta" onClick={() => onCreateNovelty(buildNoveltyPrefillFromAttendanceShiftProblem(item.shift, problem))} /> : null}
-                {item.kind === "SHIFT" ? <IconAction icon={ListTree} label="Ver tramos" title="Ver tramos de la jornada" onClick={() => onViewSegments(item.shift)} /> : null}
-                {item.kind === "PUNCH" && hasPunchPhoto(item.punch) ? <IconAction icon={Camera} label="Ver foto" title="Ver foto de la fichada" onClick={() => onViewPhoto(item.punch.id)} /> : null}
-              </RowActions>
+            <td data-label="Empleado"><strong>{attendanceEmployeeName(record)}</strong><span className="muted-line">Legajo {record.employee.legajo}</span></td>
+            <td data-label="Fecha y origen">
+              <div>
+                <span className="attendance-datetime">{formatAttendanceDateTime(item.occurredAt)}</span>
+                <span className="muted-line">{attendanceSourceLabel(record.source, item.kind === "SHIFT" ? item.shift.startPunch?.device?.name : item.punch.device?.name)}</span>
+              </div>
+            </td>
+            <td data-label="Problema"><Badge tone={attendanceProblemTone(item.kind === "SHIFT" ? { kind: "SHIFT", status: item.shift.status } : item)}>{problem}</Badge></td>
+            <td data-label="Detalle"><span className="attendance-review-detail">{detail}</span></td>
+            <td data-label="Acciones">
+              <RowActions
+                primary={<>
+                  {/* FALTA_SALIDA: ir a cargar las horas reales del día en la Carga de horas
+                      existente. Sólo navegación — no crea la salida ni resuelve el problema. */}
+                  {item.kind === "SHIFT" && item.shift.status === "FALTA_SALIDA" ? (
+                    <RowAction icon={Clock3} label="Cargar horas" title="Cargar las horas reales del día en Carga de horas" emphasis to={buildAttendanceHoursLink(item.shift, filters)} />
+                  ) : null}
+                  <ResolveOrResolved pending={record.reviewStatus === "PENDIENTE"} onResolve={() => onResolve(item.kind, record.id)} />
+                </>}
+                secondary={item.kind === "SHIFT" ? <>
+                  <IconAction icon={FilePlus2} label="Crear novedad" title="Registrar novedad a partir de esta alerta" onClick={() => onCreateNovelty(buildNoveltyPrefillFromAttendanceShiftProblem(item.shift, problem))} />
+                  <IconAction icon={ListTree} label="Ver tramos" title="Ver tramos de la jornada" onClick={() => onViewSegments(item.shift)} />
+                </> : hasPunchPhoto(item.punch) ? (
+                  <IconAction icon={Camera} label="Ver foto" title="Ver foto de la fichada" onClick={() => onViewPhoto(item.punch.id)} />
+                ) : undefined}
+              />
             </td>
           </tr>;
         })}</tbody>

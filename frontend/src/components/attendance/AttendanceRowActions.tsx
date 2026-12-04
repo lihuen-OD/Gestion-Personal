@@ -21,6 +21,16 @@ export function IconAction({ icon: Icon, label, title, onClick, to }: Omit<Commo
   return <button type="button" className="table-icon-action" title={title ?? label} aria-label={label} onClick={onClick}>{content}</button>;
 }
 
-export function RowActions({ children }: { children: ReactNode }) {
-  return <div className="table-actions attendance-row-actions">{children}</div>;
+/**
+ * Dos grupos que nunca se parten por dentro: las acciones con texto
+ * (`primary`) y las de ícono (`secondary`). Si la columna es angosta, el
+ * grupo de íconos baja entero a la línea siguiente en vez de cortarse al azar.
+ */
+export function RowActions({ primary, secondary }: { primary?: ReactNode; secondary?: ReactNode }) {
+  return (
+    <div className="table-actions attendance-row-actions">
+      {primary ? <div className="attendance-row-actions-group">{primary}</div> : null}
+      {secondary ? <div className="attendance-row-actions-group">{secondary}</div> : null}
+    </div>
+  );
 }

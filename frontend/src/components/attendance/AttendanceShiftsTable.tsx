@@ -72,18 +72,18 @@ export function AttendanceShiftsTable({ variant, items, emptyText, onAction, onV
             <tr key={shift.id}>
               <EmployeeCell shift={shift} />
               <td>
-                {formatAttendanceDateTime(shift.startAt)}
+                <span className="attendance-datetime">{formatAttendanceDateTime(shift.startAt)}</span>
                 <PunchEvidence punch={shift.startPunch} onViewPhoto={onViewPhoto} />
               </td>
               {open ? (
                 <td>{shift.shiftTemplate ? shift.shiftTemplate.name : <em>Sin turno</em>}</td>
               ) : (
                 <td>
-                  {formatAttendanceDateTime(shift.endAt)}
+                  <span className="attendance-datetime">{formatAttendanceDateTime(shift.endAt)}</span>
                   <PunchEvidence punch={shift.endPunch} onViewPhoto={onViewPhoto} />
                 </td>
               )}
-              {open ? <td>{formatAttendanceDateTime(shift.risk?.expectedExitAt)}</td> : <td>{formatDurationMinutes(shift.workedMinutes || shift.totalMinutes)}</td>}
+              {open ? <td><span className="attendance-datetime">{formatAttendanceDateTime(shift.risk?.expectedExitAt)}</span></td> : <td>{formatDurationMinutes(shift.workedMinutes || shift.totalMinutes)}</td>}
               {open ? (
                 <td>{shift.risk ? <Badge tone={openShiftRiskTone(shift.risk.level)}>{openShiftRiskLabel(shift.risk.level)}</Badge> : "-"}</td>
               ) : (
@@ -98,17 +98,15 @@ export function AttendanceShiftsTable({ variant, items, emptyText, onAction, onV
               <td>{attendanceSourceLabel(shift.source, shift.startPunch?.device?.name)}</td>
               {!open && <td><Badge tone={workShiftStatusTone(shift.status)}>{workShiftStatusLabel(shift.status)}</Badge></td>}
               <td>
-                <RowActions>
-                  {shift.status === "ABIERTO" ? (
-                    <>
-                      <RowAction icon={CheckCircle2} label="Cerrar" title="Cerrar jornada" emphasis onClick={() => onAction(shift, "close")} />
-                      <IconAction icon={DoorOpen} label="Olvido de salida" title="Registrar olvido de salida" onClick={() => onAction(shift, "missing")} />
-                    </>
-                  ) : null}
-                  {!open && onViewSegments ? <IconAction icon={ListTree} label="Ver detalle de tramos" onClick={() => onViewSegments(shift)} /> : null}
-                  {shift.status !== "OBSERVADO" ? <IconAction icon={AlertTriangle} label="Marcar como observada" onClick={() => onAction(shift, "observe")} /> : null}
-                  <IconAction icon={Eye} label="Ver carga de horas" to={hoursLoadLink(shift)} />
-                </RowActions>
+                <RowActions
+                  primary={shift.status === "ABIERTO" ? <RowAction icon={CheckCircle2} label="Cerrar" title="Cerrar jornada" emphasis onClick={() => onAction(shift, "close")} /> : undefined}
+                  secondary={<>
+                    {shift.status === "ABIERTO" ? <IconAction icon={DoorOpen} label="Olvido de salida" title="Registrar olvido de salida" onClick={() => onAction(shift, "missing")} /> : null}
+                    {!open && onViewSegments ? <IconAction icon={ListTree} label="Ver detalle de tramos" onClick={() => onViewSegments(shift)} /> : null}
+                    {shift.status !== "OBSERVADO" ? <IconAction icon={AlertTriangle} label="Marcar como observada" onClick={() => onAction(shift, "observe")} /> : null}
+                    <IconAction icon={Eye} label="Ver carga de horas" to={hoursLoadLink(shift)} />
+                  </>}
+                />
               </td>
             </tr>
           ))}

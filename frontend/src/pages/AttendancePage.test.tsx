@@ -730,3 +730,28 @@ describe("AttendancePage — E2 (pestañas con contadores, filtros unificados, e
     expect(screen.getByText(/mostrando 2/)).toBeInTheDocument();
   });
 });
+
+describe("AttendancePage — E3 (tarjetas en móvil y acciones agrupadas)", () => {
+  it("cada celda de Problemas lleva la etiqueta de su columna (la usa la vista de tarjetas) y las acciones van en dos grupos", async () => {
+    vi.mocked(attendanceApiService.getSummary).mockResolvedValue(buildSummary());
+    vi.mocked(attendanceApiService.getObservations).mockResolvedValue({
+      data: [
+        { kind: "SHIFT", occurredAt: "2026-08-27T12:00:00.000Z", shift: buildShift({ id: "shift-fs", status: "FALTA_SALIDA", reviewStatus: "PENDIENTE" }) },
+        { kind: "INACTIVITY", occurredAt: "2026-08-27T00:00:00.000Z", incident: buildInactivityIncident() },
+      ],
+      meta: { total: 2, pageSize: 10, hasMore: false, nextBefore: null },
+    });
+    renderPage();
+    await screen.findByRole("link", { name: "Cargar horas" });
+    const table = document.querySelector("table.attendance-review-table")!;
+    const headers = [...table.querySelectorAll("thead th")].map((th) => th.textContent);
+    for (const row of table.querySelectorAll("tbody tr")) {
+      expect([...row.querySelectorAll("td")].map((td) => td.getAttribute("data-label"))).toEqual(headers);
+    }
+    const firstRowGroups = table.querySelectorAll("tbody tr:first-child .attendance-row-actions-group");
+    expect(firstRowGroups).toHaveLength(2);
+    expect(within(firstRowGroups[0] as HTMLElement).getByRole("link", { name: "Cargar horas" })).toBeInTheDocument();
+    expect(within(firstRowGroups[0] as HTMLElement).getByRole("button", { name: "Resolver" })).toBeInTheDocument();
+    expect(within(firstRowGroups[1] as HTMLElement).getByRole("button", { name: "Crear novedad" })).toBeInTheDocument();
+  });
+});

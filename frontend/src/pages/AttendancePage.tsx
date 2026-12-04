@@ -370,8 +370,10 @@ export function AttendancePage() {
     );
   };
 
+  // Sin `.page-wrap` propio: AppShell ya lo provee y es el único dueño del
+  // scroll vertical (antes había un segundo contenedor de scroll anidado).
   return (
-    <div className="page-wrap attendance-page">
+    <div className="attendance-page">
       <PageHeader
         eyebrow="Asistencia"
         title="Control de asistencia"
