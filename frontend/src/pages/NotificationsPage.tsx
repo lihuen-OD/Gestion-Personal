@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Bell, Check, Eye, FilePlus2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Bell, Check, ChevronDown, ChevronRight, Eye, FilePlus2, User } from "lucide-react";
 import { Link } from "react-router-dom";
 import { PageHeader } from "../components/ui/PageHeader";
 import { Section } from "../components/ui/Section";
@@ -13,6 +13,7 @@ import { NoveltyFromContextModal } from "../components/novelties/NoveltyFromCont
 import { buildNoveltyPrefillFromNotification, type NoveltyPrefillContext } from "../utils/noveltyFromAlert";
 import { TOAST_SUCCESS_MS } from "../utils/toast";
 import { formatDateTime, formatInstantDate } from "../utils/date";
+import { groupNotifications, isGroupPossiblyIncomplete, notificationDayLabel, type NotificationGroup } from "../utils/notificationGroups";
 
 const PAGE_SIZE = 20;
 type StatusFilter = "" | "NO_LEIDA" | "LEIDA";
@@ -33,6 +34,43 @@ function filterParams(filters: Filters): SystemNotificationListParams {
 // "00:00" sugeriría una hora que no existe.
 function notificationDateLabel(item: SystemNotification): string {
   return item.entityType === "AttendanceInactivityIncident" ? formatInstantDate(item.eventAt) : formatDateTime(item.eventAt);
+}
+
+function countLabel(count: number, singular: string, plural: string) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function groupAriaLabel(group: NotificationGroup) {
+  const day = notificationDayLabel(group.dayKey);
+  return group.employee ? `Notificaciones de ${group.employee.lastName}, ${group.employee.firstName} del ${day}` : `Aviso general del ${day}`;
+}
+
+type NotificationRowProps = {
+  item: SystemNotification;
+  onCreateNovelty: (context: NoveltyPrefillContext) => void;
+  onMarkRead: (item: SystemNotification) => void;
+};
+
+function NotificationRow({ item, onCreateNovelty, onMarkRead }: NotificationRowProps) {
+  const employee = item.employee;
+  return <div className={`notification-row ${item.status === "NO_LEIDA" ? "unread" : ""}`}>
+    <div className="notification-icon" aria-hidden="true"><Bell size={17}/></div><div><b>{item.title}</b><p>{item.message}</p><small>{notificationDateLabel(item)}</small></div>
+    {/* Etapa 14G.6: "Ver detalle" antes marcaba como leída como efecto
+        colateral de la navegación (además del botón explícito "Marcar
+        leída", que hacía lo mismo) -- sin ninguna distinción visual
+        entre ambas acciones. Ahora navegar sólo navega; "Marcar leída"
+        sigue siendo la única forma explícita de marcar como leída. */}
+    <div className="notification-actions">
+      {item.link ? <Link className="table-icon-action" title="Ver detalle" aria-label="Ver detalle" to={item.link}><Eye size={14} /><span>Ver detalle</span></Link> : null}
+      {/* Sólo si el backend ya resolvió el empleado para esta
+          notificación (ShiftAlert/WorkShift/Employee/
+          AttendanceInactivityIncident -- los 4 entityType que
+          workforce.service.ts::notifications() enriquece hoy). Sin
+          eso no hay datos suficientes para precargar nada. */}
+      {employee ? <button type="button" className="table-icon-action" title="Crear novedad" aria-label="Crear novedad" onClick={() => onCreateNovelty(buildNoveltyPrefillFromNotification({ ...item, employee }))}><FilePlus2 size={14} /><span>Crear novedad</span></button> : null}
+      {item.status === "NO_LEIDA" ? <button type="button" className="table-link" onClick={() => onMarkRead(item)}><Check size={15}/> Marcar leída</button> : <Badge tone="neutral">Leída</Badge>}
+    </div>
+  </div>;
 }
 
 export function NotificationsPage() {
@@ -62,6 +100,20 @@ export function NotificationsPage() {
   // "Leída" es monótono (no existe "marcar como no leída"): una respuesta
   // pedida antes del POST de lectura nunca revierte lo que ya se marcó acá.
   const readIdsRef = useRef(new Set<string>());
+  // Tarjetas (empleado + día) desplegadas, por clave de grupo: plegadas por
+  // defecto y nunca se limpian, así que sobreviven al refresco silencioso,
+  // a "Cargar más" y a marcar como leída (que reemplazan `items`).
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const groups = useMemo(() => groupNotifications(items), [items]);
+
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const invalidRange = Boolean(filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo);
 
@@ -198,11 +250,13 @@ export function NotificationsPage() {
     }
   };
 
-  const subtitle = status === "loading"
-    ? "Consultando notificaciones..."
-    : filters.status === "NO_LEIDA" ? `${meta.total} sin leer`
+  const totalLabel = filters.status === "NO_LEIDA" ? `${meta.total} sin leer`
     : filters.status === "LEIDA" ? `${meta.total} leídas`
     : `${meta.total} notificaciones`;
+  // El total de grupos no se conoce sin otra consulta: se informa sólo lo cargado.
+  const subtitle = status === "loading"
+    ? "Consultando notificaciones..."
+    : groups.length ? `${totalLabel} · ${countLabel(groups.length, "grupo visible", "grupos visibles")}` : totalLabel;
 
   const hasFilters = Boolean(filters.status || filters.dateFrom || filters.dateTo);
   const emptyText = hasFilters ? "No hay notificaciones para los filtros seleccionados." : "Todavía no hay notificaciones.";
@@ -224,27 +278,37 @@ export function NotificationsPage() {
       <div className="notification-list">
         {status === "loading" ? <LoadingState text="Cargando notificaciones..." /> : null}
         {status === "error" ? <ErrorState message={error} onRetry={() => setRefresh((value) => value + 1)} /> : null}
-        {status === "success" ? items.map((item) => {
-          const employee = item.employee;
-          return <article className={`notification-row ${item.status === "NO_LEIDA" ? "unread" : ""}`} key={item.id}>
-          <div className="notification-icon"><Bell size={17}/></div><div><b>{item.title}</b>{employee ? <span className="notification-person">{employee.lastName}, {employee.firstName} · Legajo {employee.legajo}</span> : null}<p>{item.message}</p><small>{notificationDateLabel(item)}</small></div>
-          {/* Etapa 14G.6: "Ver detalle" antes marcaba como leída como efecto
-              colateral de la navegación (además del botón explícito "Marcar
-              leída", que hacía lo mismo) -- sin ninguna distinción visual
-              entre ambas acciones. Ahora navegar sólo navega; "Marcar leída"
-              sigue siendo la única forma explícita de marcar como leída. */}
-          <div className="notification-actions">
-            {item.link ? <Link className="table-icon-action" title="Ver detalle" aria-label="Ver detalle" to={item.link}><Eye size={14} /><span>Ver detalle</span></Link> : null}
-            {/* Sólo si el backend ya resolvió el empleado para esta
-                notificación (ShiftAlert/WorkShift/Employee/
-                AttendanceInactivityIncident -- los 4 entityType que
-                workforce.service.ts::notifications() enriquece hoy). Sin
-                eso no hay datos suficientes para precargar nada. */}
-            {employee ? <button type="button" className="table-icon-action" title="Crear novedad" aria-label="Crear novedad" onClick={() => setNoveltyContext(buildNoveltyPrefillFromNotification({ ...item, employee }))}><FilePlus2 size={14} /><span>Crear novedad</span></button> : null}
-            {item.status === "NO_LEIDA" ? <button className="table-link" onClick={() => void markRead(item)}><Check size={15}/> Marcar leída</button> : <Badge tone="neutral">Leída</Badge>}
-          </div>
-        </article>;
-        }) : null}
+        {status === "success" && groups.length ? <div className="notification-group-list">{groups.map((group) => {
+          const employee = group.employee;
+          const single = group.items.length === 1;
+          // Una sola notificación se muestra siempre abierta; varias, plegadas
+          // hasta que se despliegan (el encabezado ya dice cuántas faltan leer).
+          const open = single || expandedGroups.has(group.key);
+          const latest = group.items[0]!;
+          const detailId = `notification-group-${group.key}`;
+          return <article className={`notification-group-card${group.unreadCount ? " has-unread" : ""}`} aria-label={groupAriaLabel(group)} key={group.key}>
+            <header className="notification-group-header">
+              <div className="notification-group-identity">
+                <div className="notification-icon" aria-hidden="true">{employee ? <User size={17} /> : <Bell size={17} />}</div>
+                <div><h3>{employee ? `${employee.lastName}, ${employee.firstName}` : "Aviso general"}</h3><span>{employee ? `Legajo ${employee.legajo}` : "Sin legajo asociado"}</span></div>
+              </div>
+              <div className="notification-group-context"><b>{notificationDayLabel(group.dayKey)}</b><span>{countLabel(group.items.length, "notificación", "notificaciones")}</span></div>
+              <div className="notification-group-badges">
+                {group.unreadCount ? <Badge tone="warning">{`${group.unreadCount} sin leer`}</Badge> : !single ? <Badge tone="neutral">Todas leídas</Badge> : null}
+              </div>
+            </header>
+            {!single ? <div className="notification-group-summary">
+              {open
+                ? <span className="notification-group-label">Notificaciones de este día</span>
+                : <div><span className="notification-group-label">Última</span><b>{latest.title}</b><span>{notificationDateLabel(latest)}</span></div>}
+              <button type="button" className="shift-alert-toggle notification-group-toggle" onClick={() => toggleGroup(group.key)} aria-expanded={open} aria-controls={detailId}>
+                {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<span>{open ? "Ocultar" : `Ver ${countLabel(group.items.length, "notificación", "notificaciones")}`}</span>
+              </button>
+            </div> : null}
+            {open ? <div className="notification-group-items" id={detailId}>{group.items.map((item) => <NotificationRow key={item.id} item={item} onCreateNovelty={setNoveltyContext} onMarkRead={(target) => void markRead(target)} />)}</div> : null}
+            {isGroupPossiblyIncomplete(group, items, meta.hasMore) ? <p className="notification-group-note">Puede haber más notificaciones de este día. Cargá más para verlas.</p> : null}
+          </article>;
+        })}</div> : null}
         {status === "success" && !items.length && !invalidRange ? <div className="empty">{emptyText}</div> : null}
       </div>
       {status === "success" && meta.hasMore ? <div className="attendance-load-more"><Button variant="subtle" onClick={() => void loadMore()} loading={loadingMore}>Cargar {Math.min(PAGE_SIZE, meta.total - items.length)} más</Button></div> : null}

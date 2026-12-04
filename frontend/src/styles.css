@@ -240,7 +240,25 @@ tbody tr:hover{background:#f8fbfd}
 .compact-field{display:flex;align-items:center;gap:9px}.compact-field span{font-size:11px;color:var(--color-text-secondary,#64778a)}.compact-field input{min-width:150px;padding:8px 10px}
 .table-actions,.notification-actions{display:flex;align-items:center;gap:12px}.danger-text{color:var(--color-danger,#bd4b55)!important}
 .notification-list{display:grid}.notification-row{display:grid;grid-template-columns:38px minmax(0,1fr) auto;align-items:center;gap:12px;padding:14px 17px;border-bottom:1px solid var(--color-border-light,#edf1f4)}.notification-row.unread{background:#f4fbfb}.notification-icon{width:36px;height:36px;display:grid;place-items:center;border-radius:9px;background:#e7f2f7;color:#34728f}.notification-row b{font-size:13px;color:#243950}.notification-row p{margin:3px 0;color:#5e7083;font-size:12px;white-space:normal}.notification-row small{color:#8a99a8;font-size:10px}
-.notification-person{display:block;margin-top:3px;color:var(--color-primary);font-size:12px;font-weight:800}
+/* Notificaciones agrupadas por empleado y día: misma tarjeta, tokens y
+   cortes responsive que las jornadas de Alertas de turnos
+   (.shift-alert-journey-*), con clases propias para no acoplar ambas
+   pantallas. El borde izquierdo marca pendientes de lectura, no severidad. */
+.notification-group-list{display:grid;gap:12px;padding:16px;background:var(--ds-slate-50)}
+.notification-group-card{overflow:hidden;border:1px solid var(--ds-slate-200);border-left:4px solid var(--ds-slate-300);border-radius:12px;background:#fff;box-shadow:0 4px 12px #0f172a08}
+.notification-group-card.has-unread{border-left-color:var(--ds-amber-600)}
+.notification-group-header{display:grid;grid-template-columns:minmax(220px,1.4fr) minmax(170px,1fr) auto;gap:16px;align-items:center;padding:14px 16px}
+.notification-group-identity{display:flex;align-items:center;gap:12px;min-width:0}.notification-group-identity h3{margin:0;color:var(--ds-slate-900);font-size:15px}
+.notification-group-identity span,.notification-group-context span{display:block;margin-top:3px;color:var(--ds-slate-500);font-size:11px}.notification-group-context b{display:block;color:var(--ds-slate-700);font-size:12px}
+.notification-group-badges{display:flex;justify-content:flex-end;gap:7px}
+.notification-group-summary{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 16px;border-top:1px solid var(--ds-slate-100);background:#fbfdff;color:var(--ds-slate-600);font-size:12px}
+.notification-group-summary>div{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0}.notification-group-summary b{color:var(--ds-slate-800)}
+.notification-group-label{color:var(--ds-slate-500);font-size:10px;font-weight:800;letter-spacing:.05em;text-transform:uppercase}
+.notification-group-card .notification-group-toggle{flex:none;padding:5px 8px;border-radius:7px}.notification-group-card .notification-group-toggle:hover{background:var(--ds-blue-50);text-decoration:none}
+.notification-group-items{border-top:1px solid var(--ds-slate-100)}.notification-group-items .notification-row:last-child{border-bottom:0}
+.notification-group-note{margin:0;padding:8px 16px;border-top:1px solid var(--ds-slate-100);color:var(--ds-slate-500);font-size:11px}
+@media(max-width:980px){.notification-group-header{grid-template-columns:1fr auto}.notification-group-context{grid-column:1;grid-row:2;padding-left:50px}.notification-group-badges{grid-column:2;grid-row:1}}
+@media(max-width:700px){.notification-group-list{padding:10px}.notification-group-header{gap:10px}.notification-group-summary{flex-wrap:wrap}}
 @media(max-width:760px){.bulk-toolbar{align-items:stretch;flex-direction:column}.notification-row{grid-template-columns:38px 1fr}.notification-actions{grid-column:1/-1;padding-left:50px;flex-wrap:wrap}}
 .table-link{white-space:nowrap;color:#116d74}
 .observation-cell{max-width:260px;width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#52677a}

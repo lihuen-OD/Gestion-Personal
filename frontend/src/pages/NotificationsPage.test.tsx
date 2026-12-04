@@ -1188,3 +1188,144 @@ describe("NotificationsPage — caso catch-up 05/10, 04/10, 03/10, 02/10", () =>
     expect(screen.queryByText("Evento B")).not.toBeInTheDocument();
   });
 });
+
+describe("NotificationsPage — vista agrupada por empleado y día", () => {
+  const ana = { id: "emp-ana", legajo: "101", firstName: "Ana", lastName: "Pérez" };
+  const juan = { id: "emp-juan", legajo: "102", firstName: "Juan", lastName: "Gómez" };
+  // 05/10/2026 en Argentina (UTC-3).
+  const anaLate = buildNotification({ id: "ana-late", type: "ALERTA_FICHADA", title: "Llegada tarde", entityType: "ShiftAlert", employee: ana, link: "/alertas-turnos", eventAt: "2026-10-05T11:20:00.000Z", createdAt: "2026-10-05T11:21:00.000Z" });
+  const juanExit = buildNotification({ id: "juan-exit", type: "ALERTA_FICHADA", title: "Salida anticipada de Juan", entityType: "ShiftAlert", employee: juan, eventAt: "2026-10-05T11:00:00.000Z", createdAt: "2026-10-05T11:01:00.000Z" });
+  const anaExit = buildNotification({ id: "ana-exit", type: "ALERTA_FICHADA", title: "Salida anticipada", entityType: "ShiftAlert", employee: ana, status: "LEIDA", eventAt: "2026-10-05T10:00:00.000Z", createdAt: "2026-10-05T10:01:00.000Z" });
+  const closure = buildNotification({ id: "closure", title: "Cierres mensuales recibidos", eventAt: "2026-10-05T09:00:00.000Z", createdAt: "2026-10-05T09:00:00.000Z" });
+  const list = (items: SystemNotification[], meta: Partial<ListResult["meta"]> = {}): ListResult => ({ items, meta: { total: items.length, page: 1, pageSize: 20, hasMore: false, nextCursor: items.at(-1) ? `cursor-${items.at(-1)!.id}` : null, ...meta } });
+  const card = (name: RegExp) => screen.getByRole("article", { name });
+  const anaCard = () => card(/Notificaciones de Pérez, Ana del Lunes 05\/10\/2026/);
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("una tarjeta por empleado y día; con varias notificaciones empieza plegada y destaca cuántas faltan leer", async () => {
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, juanExit, anaExit, closure]));
+    renderPage();
+    await screen.findByText("Pérez, Ana");
+
+    expect(screen.getAllByRole("article").map((article) => article.getAttribute("aria-label"))).toEqual([
+      "Notificaciones de Pérez, Ana del Lunes 05/10/2026",
+      "Notificaciones de Gómez, Juan del Lunes 05/10/2026",
+      "Aviso general del Lunes 05/10/2026",
+    ]);
+    const ana = within(anaCard());
+    expect(ana.getByText("Legajo 101")).toBeInTheDocument();
+    expect(ana.getByText("2 notificaciones")).toBeInTheDocument();
+    expect(ana.getByText("1 sin leer")).toBeInTheDocument();
+    // Plegada: sólo el resumen de la última, sin filas ni acciones.
+    expect(ana.getByRole("button", { name: "Ver 2 notificaciones" })).toHaveAttribute("aria-expanded", "false");
+    expect(ana.queryByRole("button", { name: /Marcar leída/ })).not.toBeInTheDocument();
+    expect(ana.getByText("Llegada tarde")).toBeInTheDocument();
+    expect(ana.queryByText("Salida anticipada")).not.toBeInTheDocument();
+    // Una sola notificación: abierta, con sus acciones.
+    const juanCard = within(card(/Gómez, Juan/));
+    expect(juanCard.queryByRole("button", { name: /Ver .*notificaci/ })).not.toBeInTheDocument();
+    expect(juanCard.getByRole("button", { name: /Marcar leída/ })).toBeInTheDocument();
+    expect(within(card(/Aviso general/)).getByText("Sin legajo asociado")).toBeInTheDocument();
+    expect(screen.getByText("4 notificaciones · 3 grupos visibles")).toBeInTheDocument();
+  });
+
+  it("desplegar muestra cada notificación con Ver detalle, Crear novedad y Marcar leída; plegar las oculta", async () => {
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, anaExit]));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Pérez, Ana");
+
+    await user.click(within(anaCard()).getByRole("button", { name: "Ver 2 notificaciones" }));
+
+    const ana = within(anaCard());
+    const toggle = ana.getByRole("button", { name: "Ocultar" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(document.getElementById(toggle.getAttribute("aria-controls")!)).not.toBeNull();
+    expect(Array.from(document.querySelectorAll(".notification-row b")).map((node) => node.textContent)).toEqual(["Llegada tarde", "Salida anticipada"]);
+    expect(ana.getByRole("link", { name: "Ver detalle" })).toHaveAttribute("href", "/alertas-turnos");
+    expect(ana.getAllByRole("button", { name: "Crear novedad" })).toHaveLength(2);
+    expect(ana.getAllByRole("button", { name: /Marcar leída/ })).toHaveLength(1);
+    expect(ana.getByText("Leída")).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(ana.getByRole("button", { name: "Ver 2 notificaciones" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelectorAll(".notification-row")).toHaveLength(0);
+  });
+
+  it("un grupo partido entre páginas avisa que puede haber más y se completa al cargar más, sin duplicados ni pedidos extra", async () => {
+    vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([anaLate, juanExit], { total: 3, hasMore: true }));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Pérez, Ana");
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(1);
+    expect(within(anaCard()).getByText("Puede haber más notificaciones de este día. Cargá más para verlas.")).toBeInTheDocument();
+    expect(within(anaCard()).getByText("1 notificación")).toBeInTheDocument();
+
+    vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([anaExit], { total: 3, page: 2 }));
+    await user.click(screen.getByRole("button", { name: /Cargar/ }));
+
+    await waitFor(() => expect(within(anaCard()).getByText("2 notificaciones")).toBeInTheDocument());
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
+    expect(screen.getAllByRole("article")).toHaveLength(2);
+    expect(screen.queryByText(/Puede haber más notificaciones/)).not.toBeInTheDocument();
+  });
+
+  it("una notificación nueva del refresco entra en su grupo y la tarjeta desplegada sigue desplegada", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([anaLate, anaExit]));
+    renderPage();
+    await vi.waitFor(() => expect(screen.getByText("Pérez, Ana")).toBeInTheDocument());
+    fireEvent.click(within(anaCard()).getByRole("button", { name: "Ver 2 notificaciones" }));
+
+    const anaNew = buildNotification({ id: "ana-new", title: "Posible olvido de salida", entityType: "ShiftAlert", employee: ana, eventAt: "2026-10-05T20:00:00.000Z", createdAt: "2026-10-05T20:00:00.000Z" });
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaNew, anaLate, anaExit]));
+    await vi.advanceTimersByTimeAsync(NOTIFICATIONS_POLL_INTERVAL_MS);
+
+    await vi.waitFor(() => expect(within(anaCard()).getByText("3 notificaciones")).toBeInTheDocument());
+    expect(within(anaCard()).getByRole("button", { name: "Ocultar" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(anaCard()).getByText("2 sin leer")).toBeInTheDocument();
+    expect(Array.from(document.querySelectorAll(".notification-row b")).map((node) => node.textContent)).toEqual(["Posible olvido de salida", "Llegada tarde", "Salida anticipada"]);
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
+  });
+
+  it("marcar leída actualiza el encabezado del grupo sin plegarlo", async () => {
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, anaExit]));
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Pérez, Ana");
+    await user.click(within(anaCard()).getByRole("button", { name: "Ver 2 notificaciones" }));
+
+    await user.click(within(anaCard()).getByRole("button", { name: /Marcar leída/ }));
+
+    await within(anaCard()).findByText("Todas leídas");
+    expect(within(anaCard()).queryByText(/sin leer/)).not.toBeInTheDocument();
+    expect(within(anaCard()).getByRole("button", { name: "Ocultar" })).toHaveAttribute("aria-expanded", "true");
+    expect(workforceApiService.readNotification).toHaveBeenCalledWith("ana-late");
+  });
+
+  it("con el filtro 'No leídas', marcar leída la saca del grupo y el grupo vacío desaparece", async () => {
+    const anaUnread = { ...anaExit, status: "NO_LEIDA" as const };
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, anaUnread, juanExit]));
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPage();
+    await user.selectOptions(screen.getByLabelText("Estado"), "NO_LEIDA");
+    await screen.findByText("Pérez, Ana");
+    await user.click(within(anaCard()).getByRole("button", { name: "Ver 2 notificaciones" }));
+
+    // Los refrescos que dispara cada lectura ya no la devuelven (filtro server-side).
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaUnread, juanExit]));
+    await user.click(within(anaCard()).getAllByRole("button", { name: /Marcar leída/ })[0]!);
+    await waitFor(() => expect(within(anaCard()).getByText("1 sin leer")).toBeInTheDocument());
+
+    vi.mocked(workforceApiService.notifications).mockResolvedValue(list([juanExit]));
+    await user.click(within(anaCard()).getByRole("button", { name: /Marcar leída/ }));
+
+    await waitFor(() => expect(screen.queryByText("Pérez, Ana")).not.toBeInTheDocument());
+    expect(screen.getByText("Gómez, Juan")).toBeInTheDocument();
+  });
+});
