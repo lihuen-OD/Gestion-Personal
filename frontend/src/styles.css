@@ -3033,6 +3033,9 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-members-table .col-legajo{width:90px}.rotation-members-table .col-crew{width:18%}.rotation-members-table .col-date{width:120px}.rotation-members-table .col-state{width:110px}.rotation-members-table .col-actions{width:130px}
 .table-shell>table.rotation-members-table tbody td{overflow-wrap:normal!important;word-break:normal!important;white-space:normal!important}
 .table-shell>table.rotation-members-table tbody td.col-date,.table-shell>table.rotation-members-table tbody td.col-legajo{white-space:nowrap!important}
+.rotation-members-table .table-icon-action:disabled{color:var(--color-text-disabled)!important;cursor:not-allowed!important;opacity:.7}
+.rotation-members-table .table-icon-action:disabled:hover{background:transparent!important;color:var(--color-text-disabled)!important}
+.rotation-cancel-status{color:var(--color-text-secondary);font-size:12px;font-weight:600;white-space:nowrap}
 .rotation-member-name{margin-right:8px}
 .rotation-members-table .rotation-muted{display:inline;font-size:inherit}
 .rotation-without-fixed{display:grid;gap:6px;margin:0 0 16px!important;padding:12px 16px}

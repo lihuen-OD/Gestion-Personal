@@ -1,5 +1,5 @@
 import { ArrowRightLeft, CalendarX2, Plus, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { DataTable } from "../ui/DataTable";
@@ -16,6 +16,7 @@ import { canCancelMembership, closeRange, describeMemberError, memberMatchesSear
 import { TOAST_SUCCESS_MS } from "../../utils/toast";
 import { RotationAddMembersModal } from "./RotationAddMembersModal";
 import { RotationMemberDateModal, type MemberDateAction } from "./RotationMemberDateModal";
+import { ApiError } from "../../services/api/apiClient";
 
 type Scope = "current" | "history";
 
@@ -38,6 +39,8 @@ export function RotationMembersPanel({ rotation, canEdit, hiddenNote, onChanged 
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
   const [withoutFixed, setWithoutFixed] = useState<ShiftRotationWithoutFixedShift[]>([]);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const cancelInFlightId = useRef<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -76,14 +79,38 @@ export function RotationMembersPanel({ rotation, canEdit, hiddenNote, onChanged 
   };
 
   const cancel = async (member: ShiftRotationMember) => {
-    const ok = await confirmAction(`¿Querés cancelar el alta de ${member.employee} en ${member.crew} (${membershipRangeText(member)})? Todavía no rigió, así que se elimina sin dejar un período en el historial.`, { title: "Cancelar alta", confirmLabel: "Cancelar alta", cancelLabel: "Volver", tone: "danger" });
-    if (!ok) return;
+    // El ref cierra también la ventana previa al primer render deshabilitado:
+    // dos clics sincrónicos no pueden abrir dos confirmaciones ni dos DELETE.
+    if (cancelInFlightId.current !== null) return;
+    cancelInFlightId.current = member.id;
     try {
-      await shiftRotationApiService.cancelMember(rotation.id, member.id);
-      setWithoutFixed([]);
-      done("Alta cancelada.");
-    } catch (reason) {
-      setActionError(describeMemberError(reason, "No pudimos cancelar el alta.").message);
+      const ok = await confirmAction(`¿Querés cancelar el alta de ${member.employee} en ${member.crew} (${membershipRangeText(member)})? Todavía no rigió, así que se elimina sin dejar un período en el historial.`, { title: "Cancelar alta", confirmLabel: "Cancelar alta", cancelLabel: "Volver", tone: "danger" });
+      if (!ok) return;
+
+      setCancellingId(member.id);
+      setActionError("");
+      try {
+        await shiftRotationApiService.cancelMember(rotation.id, member.id);
+        // La confirmación del servidor permite actualizar la fila de inmediato;
+        // `done` conserva la reconciliación posterior de miembros y detalle.
+        setMembers((current) => current?.filter((item) => item.id !== member.id) ?? null);
+        setWithoutFixed([]);
+        done("Alta cancelada.");
+      } catch (reason) {
+        // Una respuesta 4xx confirma que el DELETE fue rechazado. Ante red o
+        // 5xx el resultado puede ser incierto, por lo que se reconcilian ambas
+        // lecturas sin asumir ni anunciar éxito.
+        const uncertain = !(reason instanceof ApiError) || reason.status >= 500;
+        setActionError(describeMemberError(reason, uncertain ? "No pudimos confirmar si el alta se canceló. Actualizamos la información desde el servidor." : "No pudimos cancelar el alta.").message);
+        if (uncertain) {
+          setReload((value) => value + 1);
+          onChanged();
+        }
+      } finally {
+        setCancellingId((current) => current === member.id ? null : current);
+      }
+    } finally {
+      if (cancelInFlightId.current === member.id) cancelInFlightId.current = null;
     }
   };
 
@@ -147,6 +174,7 @@ export function RotationMembersPanel({ rotation, canEdit, hiddenNote, onChanged 
                   const closable = !ended && closeRange(member, todayKey) !== null;
                   const movable = !ended && moveRange(member, todayKey) !== null && crews.some((crew) => crew.status === "ACTIVO" && crew.id !== member.crewId);
                   const cancellable = !ended && canCancelMembership(member, rotation.status, todayKey);
+                  const isCancelling = cancellingId === member.id;
                   return (
                     <tr key={member.id}>
                       <td className="col-legajo">{member.legajo}</td>
@@ -162,19 +190,22 @@ export function RotationMembersPanel({ rotation, canEdit, hiddenNote, onChanged 
                         <td className="col-actions">
                           <div className="table-actions">
                             {movable ? (
-                              <button type="button" className="table-icon-action" title="Cambiar de equipo" aria-label={`Cambiar de equipo a ${member.employee}`} onClick={() => setDateAction({ action: "move", member })}>
+                              <button type="button" className="table-icon-action" title="Cambiar de equipo" aria-label={`Cambiar de equipo a ${member.employee}`} disabled={isCancelling} onClick={() => setDateAction({ action: "move", member })}>
                                 <ArrowRightLeft size={14} /><span>Cambiar de equipo</span>
                               </button>
                             ) : null}
                             {closable && !cancellable ? (
-                              <button type="button" className="table-icon-action danger-link" title="Dar de baja" aria-label={`Dar de baja a ${member.employee}`} onClick={() => setDateAction({ action: "close", member })}>
+                              <button type="button" className="table-icon-action danger-link" title="Dar de baja" aria-label={`Dar de baja a ${member.employee}`} disabled={isCancelling} onClick={() => setDateAction({ action: "close", member })}>
                                 <CalendarX2 size={14} /><span>Dar de baja</span>
                               </button>
                             ) : null}
                             {cancellable ? (
-                              <button type="button" className="table-icon-action danger-link" title="Cancelar alta" aria-label={`Cancelar el alta de ${member.employee}`} onClick={() => void cancel(member)}>
-                                <Undo2 size={14} /><span>Cancelar alta</span>
-                              </button>
+                              <>
+                                <button type="button" className="table-icon-action danger-link" title={isCancelling ? "Cancelando alta" : "Cancelar alta"} aria-label={isCancelling ? `Cancelando el alta de ${member.employee}` : `Cancelar el alta de ${member.employee}`} disabled={isCancelling} onClick={() => void cancel(member)}>
+                                  <Undo2 size={14} /><span>{isCancelling ? "Cancelando…" : "Cancelar alta"}</span>
+                                </button>
+                                {isCancelling ? <span className="rotation-cancel-status" role="status">Cancelando…</span> : null}
+                              </>
                             ) : null}
                           </div>
                         </td>
