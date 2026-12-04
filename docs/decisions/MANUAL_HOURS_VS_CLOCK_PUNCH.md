@@ -93,7 +93,13 @@ El único cambio de esquema es ese valor de enum. Ningún tipo existente describ
 - Si la fila existente es del fichador, responde `409 TIME_ENTRY_CLOCK_HOURS_EXIST`, con mensaje claro. Ese es el caso 3 (ingreso → salida → carga manual posterior).
 - La vía para reemplazar horas ya fichadas sigue siendo la corrección explícita de esa carga: RRHH con motivo, queda `source = ADMIN` y auditoría.
 
-**Vencimiento y rollover:** si la fecha del ingreso tiene horas manuales, la jornada queda `FALTA_SALIDA` sin la fila de 0 h. Esta lectura no toma lock: una carrera sólo podría dejar esa fila de 0 h, que no cambia horas.
+**Vencimiento y rollover:** si la fecha Argentina del ingreso ya tiene una fila de Horas base de ese concepto, cualquiera sea su origen, la jornada queda `FALTA_SALIDA` sin la fila de 0 h. La función es `hasNormalEntryOnStartDate`.
+- **Orígenes que cuentan:** una carga manual, una corrección o la fila del fichador de otra jornada del mismo día.
+- **Qué pasa con la fila existente:** no se toca.
+- **El incidente:** sigue visible y resoluble en Asistencia.
+- **Ajuste de la revisión P2-1 del fix I1 (2026-12-04):** antes sólo se miraban las filas manuales. Con la fecha ya corregida, una segunda jornada sin salida del mismo día sumaba una segunda fila al lado de la fila del fichador.
+- **Concurrencia (segunda revisión del fix I1):** antes de leer, el vencimiento y el rollover toman en la misma transacción el lock persona+día de la fecha de inicio (`lockEmployeeDays`), el mismo que la carga manual y la salida. Una carga manual concurrente de esa fecha queda serializada: o la carga se guarda primero y no se crea la fila de 0 h, o la fila de 0 h se crea primero y la carga responde `TIME_ENTRY_CLOCK_HOURS_EXIST`. Nunca quedan dos filas. El vencimiento procesa varias jornadas en una sola transacción y toma esos locks de a uno: las recorre en el orden de las claves de `lockEmployeeDays` (persona y fecha de inicio, `compareEmployeeDays`), no por hora de inicio, para no cruzarse con otra transacción que tome varios locks (deadlock; tercera revisión).
+- **Resumen del período:** `findPeriodEmployees` cuenta además las jornadas con incidencia que empezaron en el período y no tienen ninguna fila vinculada, en ningún período. Así una `FALTA_SALIDA` sin fila de 0 h sigue apareciendo en el resumen, sin contarse dos veces ni cambiar horas. Una jornada con filas vinculadas en otro mes (dato histórico del caso B) se cuenta sólo por esas filas, en su período, no también en el mes de inicio (tercera revisión).
 
 **Resolución** (`POST /time-entries/manual-hours-conflicts/:id/resolve`):
 
@@ -170,7 +176,16 @@ Ver `backend/prisma/migrations/20261103180000_add_shift_alert_manual_hours_confl
 ## 11. Límites conocidos
 
 - **Desgloses manuales:** "Usar horas fichadas" no toca los desgloses manuales que se hayan cargado para esa fecha. Si declaraban más minutos que lo fichado, la contabilidad los acota a la base, como siempre, y conviene revisarlos.
-- **Fecha de las filas de 0 h:** el vencimiento y el rollover siguen fechando su fila de 0 h con el instante de ingreso (`date: startAt`). Es previo a esta etapa y no se tocó.
+- **Fecha de las filas de 0 h (corregido 2026-12-04, I1):** el vencimiento y el rollover fechaban su fila de 0 h con el instante de ingreso (`date: startAt`). Prisma guarda el día UTC, así que un ingreso entre las 21:00 y las 23:59 ART quedaba en el día siguiente mientras `period`/`day` seguían en el día de inicio. Ahora ambos caminos usan `argentinaCalendarDayOfInstant(startAt)`, y `date`, `period` y `day` salen del mismo día Argentina.
+  - **Qué representa la fila:** marca el incidente en la **fecha de inicio**. No es una imputación de horas.
+  - **Jornada que cruza la medianoche:** sus horas reales se cargan a mano en cada fecha trabajada. Reemplazar la fila de 0 h corrige el día de inicio, y el día siguiente lleva su propia fila.
+  - **Filas históricas:** el cambio no las toca. Su detección y corrección son un paso aparte que requiere autorización.
+  - **Tests:**
+    - `argentinaTime.test.ts`: ingresos 20:59, 21:00 y 23:15, cambio de mes y cambio de año.
+    - `timeEntries.repository.test.ts`: vencimiento y rollover, con cambio de mes. También cubre una fila existente en la fecha de inicio (del fichador, manual o ADMIN): no se crea la fila de 0 h y la existente no cambia.
+    - `missingExitRowDate.integration.test.ts` (PostgreSQL): vencimiento, rollover con trabajo al día siguiente, cambio de mes, sereno cargado a mano en las dos fechas, noches consecutivas y carga del día siguiente antes de la segunda salida.
+      - Revisión P2-1: jornada fichada y segunda jornada sin salida el mismo día (vencimiento y rollover), y carga manual del día. Se verifica que haya una sola fila, sin cambios, y que el incidente se vea y se resuelva en Asistencia.
+      - Revisión P2-2: la suite sólo acepta la base `clock_it_ci_missing_exit_date` y valida la URL y el `current_database()` antes de vaciarla. Las pruebas negativas, sin base, rechazan otra base local `clock_it*`.
 - **Otros bloqueos de la salida:**
   - una fila **automática** en `EN_REVISION` (por ejemplo, una carga del fichador enviada a revisión) sigue bloqueando la salida, igual que antes. Es el mismo defecto de origen, para otra etapa;
   - una novedad aprobada que bloquea el día (`TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY`) también sigue rechazando la salida, con su propio comportamiento previo.

@@ -100,6 +100,20 @@ export function dayOfMonthFromInstant(instant: Date): number {
 }
 
 /**
+ * Día calendario Argentina de un INSTANTE real, en las tres formas que persiste
+ * una fila diaria: `date` (`@db.Date`, medianoche UTC de ese día), `period` y
+ * `day`. Las tres salen de la misma clave, así que nunca divergen.
+ *
+ * Nunca escribir el instante directamente en una columna `@db.Date`: Prisma
+ * guarda el día UTC, que para un ingreso entre las 21:00 y las 23:59 ART es el
+ * día siguiente (hallazgo I1 en el vencimiento sin salida y el rollover).
+ */
+export function argentinaCalendarDayOfInstant(instant: Date): { date: Date; period: string; day: number } {
+  const parts = argentinaDateParts(instant);
+  return { date: argentinaCalendarDate(parts.key), period: parts.key.slice(0, 7), day: parts.day };
+}
+
+/**
  * "YYYY-MM" de una FECHA CALENDARIO ya normalizada (ej. `TimeEntry.date` cargado
  * a mano, o un `segment.date` ya resuelto por `nextArgentinaMidnightUtc`).
  * A propósito NO aplica corrimiento de huso horario: el valor ya representa
