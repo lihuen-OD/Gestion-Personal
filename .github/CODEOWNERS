@@ -1,0 +1,23 @@
+# Propietarios de rutas sensibles. Ver docs/GIT_WORKFLOW.md §6.4.
+#
+# Cubre lo que controla el acceso a las credenciales de Neon Production del
+# environment production-backup: cualquier workflow (cualquiera puede declarar ese
+# environment), los scripts de backup, su runbook, la política que define la
+# excepción y este mismo archivo.
+#
+# Qué aporta hoy, con un solo mantenedor: documenta estas rutas y pide la revisión
+# del responsable cuando un PR de OTRA persona las toca. No bloquea ningún merge.
+#
+# Qué necesita una segunda persona: "Require review from Code Owners" y aprobaciones
+# obligatorias en el ruleset de main. GitHub no deja aprobar el PR propio; activarlos
+# con un solo mantenedor bloquearía sus propios merges. Activarlos al sumar un segundo
+# revisor con escritura.
+
+/.github/workflows/ @lihuen-OD
+/.github/CODEOWNERS @lihuen-OD
+/scripts/backup-neon-to-drive.sh @lihuen-OD
+/scripts/restore-neon-backup.sh @lihuen-OD
+/scripts/test-google-drive-backup-access.sh @lihuen-OD
+/scripts/tests/backup-neon-to-drive.test.sh @lihuen-OD
+/docs/DATABASE_BACKUP_RUNBOOK.md @lihuen-OD
+/docs/GIT_WORKFLOW.md @lihuen-OD

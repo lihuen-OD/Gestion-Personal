@@ -589,6 +589,86 @@ describe("update — flujo de aprobación por rol (Etapa 6L.3)", () => {
   });
 });
 
+// Asistencia → «Cargar horas» de un problema FALTA_SALIDA: la Carga de horas
+// corrige la fila automática de 0 h que dejó el vencimiento (expireOpenWorkShifts)
+// por el mismo update() de siempre. Estos tests fijan que esa corrección queda
+// auditada, no duplica horas y respeta los bloqueos vigentes.
+describe("update — corrección de la fila automática de 0 h de una jornada FALTA_SALIDA", () => {
+  const user = { id: "user-n2", role: "NIVEL_2_SUPERVISION" } as Express.AuthUser;
+  const automaticZero = {
+    id: "entry-auto",
+    employeeId: "employee-1",
+    hourConceptId: "hour-concept-normal",
+    workShiftId: "shift-fs",
+    date: new Date("2026-08-27T00:00:00Z"),
+    period: "2026-08",
+    hours: 0,
+    totalMinutes: 0,
+    status: "APROBADO",
+    source: "KIOSK",
+    createdByUserId: null,
+    observation: "0 h — Falta registrar la salida. La jornada venció y requiere revisión del encargado.",
+    employee: { legajo: "100" },
+  };
+  const corrected = { ...automaticZero, hours: 7, totalMinutes: 420, source: "ADMIN" };
+
+  beforeEach(() => {
+    repo.findById.mockResolvedValue(automaticZero);
+    repo.findHourConceptById.mockResolvedValue({ id: "hour-concept-normal", status: "ACTIVO", systemRole: "NORMAL_BASE" });
+    repo.findBlockingNovelty.mockResolvedValue(null);
+    repo.findDuplicate.mockResolvedValue(null);
+    repo.update.mockResolvedValue(corrected);
+    mockedMonthlyClosureFindUnique.mockResolvedValue(null);
+  });
+
+  it("corrige ESE registro (no crea otro) y lo audita con el antes y el después", async () => {
+    await timeEntriesService.update("entry-auto", { hours: 7 }, user, { ipAddress: "127.0.0.1" } as never);
+
+    expect(repo.update).toHaveBeenCalledWith("entry-auto", automaticZero, { hours: 7 }, user.id);
+    expect(repo.create).not.toHaveBeenCalled();
+    expect(auditService.register).toHaveBeenCalledWith(expect.objectContaining({
+      action: "UPDATE",
+      entity: "TimeEntry",
+      entityId: "entry-auto",
+      before: automaticZero,
+      after: corrected,
+    }));
+  });
+
+  it("el control de duplicados excluye al propio registro (exceptId): corregir nunca suma una segunda fila", async () => {
+    await timeEntriesService.update("entry-auto", { hours: 7 }, user);
+    expect(repo.findDuplicate).toHaveBeenCalledWith("employee-1", "hour-concept-normal", automaticZero.date, "entry-auto");
+  });
+
+  // El código exacto del error (duplicateTimeEntryError) se cubre en
+  // timeEntries.repository.test.ts; este mock del repositorio no lo expone.
+  it("si otra fila del mismo día y concepto existe, se rechaza y no se escribe ni audita", async () => {
+    repo.findDuplicate.mockResolvedValue({ id: "entry-other", source: null });
+    await expect(timeEntriesService.update("entry-auto", { hours: 7 }, user)).rejects.toThrow();
+    expect(repo.update).not.toHaveBeenCalled();
+    expect(auditService.register).not.toHaveBeenCalled();
+  });
+
+  it("período cerrado: PERIOD_CLOSED, sin escribir ni auditar", async () => {
+    mockedMonthlyClosureFindUnique.mockResolvedValue({ status: "CERRADO" });
+    await expect(timeEntriesService.update("entry-auto", { hours: 7 }, user)).rejects.toMatchObject({ statusCode: 409, code: "PERIOD_CLOSED" });
+    expect(repo.update).not.toHaveBeenCalled();
+    expect(auditService.register).not.toHaveBeenCalled();
+  });
+
+  it("día bloqueado por novedad: horas > 0 se rechazan", async () => {
+    repo.findBlockingNovelty.mockResolvedValue({ noveltyType: { code: "VAC", name: "Vacaciones" } });
+    await expect(timeEntriesService.update("entry-auto", { hours: 7 }, user)).rejects.toMatchObject({ code: "TIME_ENTRY_DAY_BLOCKED_BY_NOVELTY" });
+    expect(repo.update).not.toHaveBeenCalled();
+  });
+
+  it("registro CERRADO: sigue sin poder editarse", async () => {
+    repo.findById.mockResolvedValue({ ...automaticZero, status: "CERRADO" });
+    await expect(timeEntriesService.update("entry-auto", { hours: 7 }, user)).rejects.toMatchObject({ code: "TIME_ENTRY_LOCKED" });
+    expect(repo.update).not.toHaveBeenCalled();
+  });
+});
+
 // Etapa 14C.2 (ampliada): create()/update() paralelizan sus validaciones
 // independientes con runValidationsInPriorityOrder (Promise.allSettled), en
 // vez de un await secuencial uno por uno. Estos tests fijan la garantía

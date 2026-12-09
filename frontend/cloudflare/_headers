@@ -1,0 +1,24 @@
+# Headers del admin DEV en Cloudflare Workers Static Assets.
+# scripts/cloudflare-assets.mjs lo copia a dist/_headers antes del deploy.
+# Mismos valores que frontend/netlify.toml (producción); mantener ambos en
+# sincronía. La CSP del admin sigue diferida (ver comentario en netlify.toml).
+# Cloudflare une con coma un header repetido en varias reglas: Cache-Control
+# va sólo en las reglas específicas, nunca en /*.
+
+/*
+  Strict-Transport-Security: max-age=31536000
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# Assets con hash de Vite: nunca cambian de contenido para la misma URL.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# El documento siempre se revalida. Las rutas profundas servidas por el
+# fallback SPA usan el default de Cloudflare (public, max-age=0, must-revalidate).
+/
+  Cache-Control: no-cache
+
+/index.html
+  Cache-Control: no-cache

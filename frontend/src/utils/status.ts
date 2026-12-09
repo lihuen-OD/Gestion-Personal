@@ -48,3 +48,63 @@ export function workShiftStatusLabel(value: string): string {
 export function workShiftStatusTone(value: string): StatusTone {
   return workShiftStatusTones[value] || "neutral";
 }
+
+// Asistencia → Problemas de fichada. Antes vivían como mapas locales de
+// AttendancePage; un único punto de verdad para textos y tonos.
+// Etapa 10E/15M.20: nunca el enum crudo; un status nuevo muestra un texto fijo.
+const attendanceShiftProblemLabels: Record<string, string> = {
+  OBSERVADO: "Jornada observada",
+  FALTA_SALIDA: "Falta registrar la salida",
+  FALTA_INGRESO: "Falta registrar el ingreso",
+  INVALIDO: "Jornada inválida",
+};
+
+export function attendanceShiftProblemLabel(status: string): string {
+  return attendanceShiftProblemLabels[status] || "Problema no identificado";
+}
+
+/**
+ * Tono del problema según lo que falta: un dato faltante que se completa
+ * (salida/ingreso, jornada observada, intento rechazado) es warning; una
+ * jornada inválida o un día sin ninguna actividad es danger.
+ */
+export function attendanceProblemTone(problem: { kind: "SHIFT"; status: string } | { kind: "PUNCH" } | { kind: "INACTIVITY" }): StatusTone {
+  if (problem.kind === "INACTIVITY") return "danger";
+  if (problem.kind === "PUNCH") return "warning";
+  return problem.status === "INVALIDO" ? "danger" : "warning";
+}
+
+const openShiftRiskLabels: Record<string, string> = {
+  NORMAL: "Normal",
+  MISSING_OUT: "Posible olvido de salida",
+  EXPIRED: "Jornada vencida",
+};
+
+const openShiftRiskTones: Record<string, StatusTone> = {
+  NORMAL: "success",
+  MISSING_OUT: "warning",
+  EXPIRED: "danger",
+};
+
+export function openShiftRiskLabel(level: string): string {
+  return openShiftRiskLabels[level] || "Riesgo no identificado";
+}
+
+export function openShiftRiskTone(level: string): StatusTone {
+  return openShiftRiskTones[level] || "neutral";
+}
+
+const faceValidationLabels: Record<string, string> = {
+  VALID: "Rostro válido",
+  NO_FACE: "Sin rostro",
+  MULTIPLE_FACES: "Más de una cara",
+  LOW_LIGHT: "Baja luz",
+  FACE_TOO_SMALL: "Rostro pequeño",
+  CAMERA_ERROR: "Error cámara",
+};
+
+/** Etapa 15M.20: cubre los 6 FaceValidationStatus, con fallback fijo en vez del enum crudo. */
+export function faceValidationLabel(status?: string | null): string {
+  if (!status) return "Sin validación";
+  return faceValidationLabels[status] || "Estado de validación no identificado";
+}

@@ -12,11 +12,11 @@ import { loadNoveltyCoverageForAccounting, noveltyDayItemsView, periodNoveltyCov
 import { dayOffsWithin, loadDayOffAccounting, periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
 import { resolveActiveWorkRegime } from "../work-regimes/workRegimes.service";
 import { createShiftAlert, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
-import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { compareEmployeeDays, lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import {
   calendarDatesOf,
   candidateDateKeys,
-  hasManualNormalEntryOnStartDate,
+  hasNormalEntryOnStartDate,
   MANUAL_HOURS_CONFLICT_ALERT_TYPE,
   MANUAL_HOURS_SHIFT_NOTE,
   manualHoursDateKeys,
@@ -43,10 +43,11 @@ import {
 } from "./workedTimeAccounting";
 import {
   argentinaCalendarDate,
+  argentinaCalendarDayOfInstant,
   argentinaDateKey,
+  argentinaDayRange,
   calendarDateKey,
   dayOfMonthFromCalendarDate,
-  dayOfMonthFromInstant,
   formatArgentinaDate,
   periodFromCalendarDate,
   periodFromInstant,
@@ -728,6 +729,9 @@ function buildPeriodEmployeeWhere(query: TimeEntriesPeriodEmployeesQuery, employ
   };
 }
 
+/** Estados de jornada que cuentan como incidencia en el resumen del período. */
+const INCIDENT_SHIFT_STATUSES = ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"] as const satisfies readonly WorkShiftStatus[];
+
 function resolvePeriodStatus(statuses: string[]) {
   return statusPriority.find((status) => statuses.includes(status)) || "PENDIENTE";
 }
@@ -1124,7 +1128,7 @@ export const timeEntriesRepository = {
     ]);
 
     const employeeIds = employees.map((employee) => employee.id);
-    const [entries, breakdowns, novelties, dayOffs, coverage] = await Promise.all([
+    const [entries, breakdowns, novelties, dayOffs, coverage, incidentShifts] = await Promise.all([
       employeeIds.length
         ? prisma.timeEntry.findMany({
             where: {
@@ -1186,6 +1190,25 @@ export const timeEntriesRepository = {
       // Cobertura de novedades (NOVELTY_COVERAGE_ENGINE.md §12): 1 consulta
       // para toda la página, por (employeeId, period).
       loadNoveltyCoverageForAccounting({ period: query.period, employeeIds }),
+      // Jornadas con incidencia que empezaron en el período (día Argentina) y
+      // que no tienen NINGUNA TimeEntry vinculada, en ningún período. Una
+      // jornada FALTA_SALIDA puede no tener fila propia: el vencimiento y el
+      // rollover no crean la fila de 0 h si la fecha de inicio ya tenía Horas
+      // base (MANUAL_HOURS_VS_CLOCK_PUNCH.md, revisión del fix I1). Una jornada
+      // con filas (aunque estén en otro mes) ya se cuenta por esas filas, en su
+      // período: contarla acá también la sumaría en dos meses. No cambian horas
+      // ni observaciones. 1 consulta por página.
+      employeeIds.length
+        ? prisma.workShift.findMany({
+            where: {
+              employeeId: { in: employeeIds },
+              status: { in: [...INCIDENT_SHIFT_STATUSES] },
+              timeEntries: { none: {} },
+              startAt: { gte: argentinaDayRange(calendarDateKey(start)).startAt, lt: argentinaDayRange(calendarDateKey(end)).startAt },
+            },
+            select: { id: true, employeeId: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: Horas base = TimeEntry
@@ -1206,7 +1229,7 @@ export const timeEntriesRepository = {
     const rulesByEmployeeDay = new Map<string, Map<number, { names: string[]; conflict: boolean }>>();
     for (const entry of entries) {
       const meta = metaByEmployee.get(entry.employeeId) || { incidents: 0, statuses: [] };
-      if (entry.workShift && ["FALTA_SALIDA", "FALTA_INGRESO", "OBSERVADO", "INVALIDO"].includes(entry.workShift.status)) meta.incidents += 1;
+      if (entry.workShift && (INCIDENT_SHIFT_STATUSES as readonly string[]).includes(entry.workShift.status)) meta.incidents += 1;
       meta.statuses.push(entry.status);
       metaByEmployee.set(entry.employeeId, meta);
       if (!isCountedBase(entry) || Number(entry.appliedMultiplier ?? 1) <= 1) continue;
@@ -1218,6 +1241,14 @@ export const timeEntriesRepository = {
       }
       dayMap.set(entry.day, dayRules);
       rulesByEmployeeDay.set(entry.employeeId, dayMap);
+    }
+
+    // Incidencias sin ninguna fila (ver la consulta de arriba): se suman al
+    // conteo por fila de siempre; las que tienen fila ya se contaron por ella.
+    for (const shift of incidentShifts) {
+      const meta = metaByEmployee.get(shift.employeeId) || { incidents: 0, statuses: [] };
+      meta.incidents += 1;
+      metaByEmployee.set(shift.employeeId, meta);
     }
 
     const noveltiesByEmployee = new Map<string, typeof novelties>();
@@ -1857,9 +1888,17 @@ export const timeEntriesRepository = {
     let count = 0;
     const items: Array<{ employeeId: string; workShiftId: string; startAt: Date }> = [];
 
+    // Una sola transacción toma un lock persona+día por jornada, de a uno: se
+    // recorren en el orden de las claves de lockEmployeeDays (persona, fecha de
+    // inicio Argentina), no por startAt, para no cruzarse con otra transacción
+    // que tome varios de esos locks a la vez (deadlock). El sort es estable:
+    // dentro de la misma persona+día se conserva el orden por startAt.
+    const ordered = expired
+      .map((shift, index) => ({ shift, concept: resolvedConcepts[index], lockDay: { employeeId: shift.employeeId, dateKey: argentinaDateKey(shift.startAt) } }))
+      .sort((a, b) => compareEmployeeDays(a.lockDay, b.lockDay));
+
     await prisma.$transaction(async (tx) => {
-      for (const [index, shift] of expired.entries()) {
-        const concept = resolvedConcepts[index];
+      for (const { shift, concept, lockDay } of ordered) {
         if (!concept) continue;
         // D-5: una tarea automática nunca escribe en un período protegido.
         const shiftPeriod = { employeeId: shift.employeeId, period: periodFromInstant(shift.startAt) };
@@ -1869,7 +1908,12 @@ export const timeEntriesRepository = {
           data: { status: WorkShiftStatus.FALTA_SALIDA, totalMinutes: 0, hourConceptId: concept.id, hourConceptName: concept.name, observation: isProtected ? `${observation} ${CLOSED_PERIOD_SHIFT_NOTE}` : observation, closedAt: now },
         });
         if (updated.count !== 1) continue;
-        if (isProtected || await hasManualNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
+        // Mismo lock persona+día que la carga manual (repository.create) y la
+        // salida (closeOpenWorkShift), tomado en ESTA transacción antes de
+        // leer: la comprobación y la creación de la fila de 0 h quedan
+        // serializadas con una carga concurrente de la misma fecha.
+        if (!isProtected) await lockEmployeeDays(tx, [lockDay]);
+        if (isProtected || await hasNormalEntryOnStartDate(tx, { employeeId: shift.employeeId, hourConceptId: concept.id, startAt: shift.startAt })) {
           count += 1;
           items.push({ employeeId: shift.employeeId, workShiftId: shift.id, startAt: shift.startAt });
           continue;
@@ -1879,9 +1923,10 @@ export const timeEntriesRepository = {
             employeeId: shift.employeeId,
             hourConceptId: concept.id,
             workShiftId: shift.id,
-            date: shift.startAt,
-            period: periodFromInstant(shift.startAt),
-            day: dayOfMonthFromInstant(shift.startAt),
+            // Marca del incidente en la fecha de INICIO (día Argentina), no una
+            // imputación de horas: las horas reales se cargan a mano en cada
+            // fecha trabajada (docs/decisions/MANUAL_HOURS_VS_CLOCK_PUNCH.md, "Fecha de las filas de 0 h").
+            ...argentinaCalendarDayOfInstant(shift.startAt),
             hours: 0,
             totalMinutes: 0,
             status: "APROBADO",
@@ -1994,15 +2039,17 @@ export const timeEntriesRepository = {
         },
       });
       if (claimed.count !== 1) throw new Error("WORK_SHIFT_ALREADY_CLOSED");
-      if (previous && previousConcept && !previousProtected && !await hasManualNormalEntryOnStartDate(tx, { employeeId: input.employeeId, hourConceptId: previousConcept.id, startAt: previous.startAt })) {
+      // Lock persona+día de la fecha de inicio (mismo que la carga manual) en
+      // esta transacción antes de leer: comprobación y creación serializadas.
+      if (previous && previousConcept && !previousProtected) await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: argentinaDateKey(previous.startAt) }]);
+      if (previous && previousConcept && !previousProtected && !await hasNormalEntryOnStartDate(tx, { employeeId: input.employeeId, hourConceptId: previousConcept.id, startAt: previous.startAt })) {
         await tx.timeEntry.create({
           data: {
             employeeId: input.employeeId,
             hourConceptId: previousConcept.id,
             workShiftId: previous.id,
-            date: previous.startAt,
-            period: periodFromInstant(previous.startAt),
-            day: dayOfMonthFromInstant(previous.startAt),
+            // Misma marca que el vencimiento: fecha de inicio en día Argentina.
+            ...argentinaCalendarDayOfInstant(previous.startAt),
             hours: 0,
             totalMinutes: 0,
             status: "APROBADO",

@@ -1,0 +1,219 @@
+name: Neon production backup
+
+# Respaldo lógico de PostgreSQL de Neon Production hacia Google Drive.
+#
+# Destino único: el GitHub Environment production-backup. No existe destino de
+# development: este workflow no respalda ninguna otra base, ni por cron ni manualmente.
+#
+# Sólo respalda la base: no incluye fotos ni documentos almacenados fuera de PostgreSQL.
+#
+# Disparadores: schedule y workflow_dispatch. No se dispara en pull requests ni en pushes.
+#
+# El cron inicia desactivado: la variable de REPOSITORIO BACKUPS_ENABLED debe valer
+# exactamente "true". No debe configurarse como variable de environment: se evalúa
+# en el `if` de los jobs, antes de que el environment esté resuelto.
+
+on:
+  schedule:
+    # 08:00 UTC = 05:00 en Argentina (UTC-3, sin horario de verano).
+    # GitHub sólo ejecuta schedules desde la rama predeterminada (main).
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operación a ejecutar
+        required: true
+        default: drive-smoke-test
+        type: choice
+        options:
+          - drive-smoke-test
+          - backup
+      tier:
+        description: Retención lógica del backup manual
+        required: true
+        default: pre-migration
+        type: choice
+        options:
+          - daily
+          - weekly
+          - monthly
+          - pre-migration
+      confirm_production:
+        description: "Sólo para backup: escribí PRODUCTION para confirmar el respaldo de Neon Production"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-database-backup
+  cancel-in-progress: false
+
+jobs:
+  # No usa environment ni secretos. Valida la solicitud antes de que cualquier job
+  # pueda resolver production-backup.
+  #   - schedule: sólo corre si BACKUPS_ENABLED == 'true'. Exige main, pero NO exige
+  #     confirmación: el cron no tiene inputs y una validación de confirm_production
+  #     lo bloquearía siempre.
+  #   - workflow_dispatch: exige main para cualquier operación y, para backup, además
+  #     confirm_production == PRODUCTION.
+  validate-request:
+    name: Validate request
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && vars.BACKUPS_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+
+    steps:
+      - name: Validate event, branch and confirmation
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REF: ${{ github.ref }}
+          OPERATION: ${{ inputs.operation }}
+          CONFIRMATION: ${{ inputs.confirm_production }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$TARGET_REF" != "refs/heads/main" ]]; then
+            echo "::error::Este workflow sólo puede ejecutarse desde main (ref actual: ${TARGET_REF})."
+            exit 1
+          fi
+
+          case "$EVENT_NAME" in
+            schedule)
+              echo "Ejecución programada desde main con BACKUPS_ENABLED=true."
+              ;;
+            workflow_dispatch)
+              case "$OPERATION" in
+                drive-smoke-test)
+                  echo "Prueba de Drive desde main. No usa credenciales de Neon."
+                  ;;
+                backup)
+                  if [[ "$CONFIRMATION" != "PRODUCTION" ]]; then
+                    echo "::error::Para un backup manual de Neon Production escribí PRODUCTION en confirm_production."
+                    exit 1
+                  fi
+                  echo "Backup manual de Production validado: rama main y confirmación explícita."
+                  ;;
+                *)
+                  echo "::error::Operación desconocida: ${OPERATION}"
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::Evento no admitido: ${EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+
+  # Sube un archivo inocuo a la carpeta de Drive de production-backup.
+  # Ningún paso referencia NEON_BACKUP_DATABASE_URL: no abre conexión a ninguna base.
+  drive-smoke-test:
+    name: Validate Google Drive access
+    needs: validate-request
+    if: >-
+      needs.validate-request.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.operation == 'drive-smoke-test' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production-backup
+    permissions:
+      contents: read
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        # Fijada por SHA completo (job con acceso a production-backup). v4.4.0 oficial.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install rclone
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes rclone
+          rclone version
+
+      - name: Upload harmless test file
+        env:
+          GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+        run: bash scripts/test-google-drive-backup-access.sh
+
+  backup:
+    name: Backup Neon Production to Google Drive
+    needs: validate-request
+    # Repite las condiciones de validate-request como defensa en profundidad: si este
+    # `if` es falso, el job se saltea sin resolver el environment ni sus secretos.
+    if: >-
+      needs.validate-request.result == 'success' &&
+      github.ref == 'refs/heads/main' &&
+      (
+        (github.event_name == 'schedule' && vars.BACKUPS_ENABLED == 'true') ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.operation == 'backup' &&
+          inputs.confirm_production == 'PRODUCTION'
+        )
+      )
+    runs-on: ubuntu-latest
+    environment: production-backup
+    permissions:
+      contents: read
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        # Fijada por SHA completo (job con acceso a production-backup). v4.4.0 oficial.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install rclone
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes rclone
+          rclone version
+
+      - name: Select backup tier
+        id: tier
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_TIER: ${{ inputs.tier }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tier="$MANUAL_TIER"
+          elif [[ "$(date -u +%d)" == "01" ]]; then
+            tier="monthly"
+          elif [[ "$(date -u +%u)" == "7" ]]; then
+            tier="weekly"
+          else
+            tier="daily"
+          fi
+          echo "value=${tier}" >> "$GITHUB_OUTPUT"
+
+      - name: Create and upload backup
+        env:
+          BACKUP_DATABASE_URL: ${{ secrets.NEON_BACKUP_DATABASE_URL }}
+          BACKUP_TIER: ${{ steps.tier.outputs.value }}
+          BACKUP_FILE_PREFIX: gestion-personal-production
+          GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          # Imagen oficial library/postgres fijada por digest del índice multiplataforma
+          # (PostgreSQL 18.7 en linux/amd64, verificado el 2026-12-09). Recibe la URL
+          # de Production: nunca usar sólo el tag. Neon ejecuta PostgreSQL 18 y pg_dump
+          # no puede ser de una versión mayor anterior a la del servidor. Para
+          # actualizarla seguir el runbook ("Actualización de dependencias fijadas").
+          PG_DUMP_DOCKER_IMAGE: postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        # El script enmascara cada componente de la URL (usuario, contraseña, host,
+        # endpoint, base) y nunca imprime la salida de error de pg_dump.
+        run: bash scripts/backup-neon-to-drive.sh

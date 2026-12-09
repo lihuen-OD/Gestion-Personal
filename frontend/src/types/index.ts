@@ -100,6 +100,9 @@ export interface EmployeeBlockHistoryRecord {
 export interface TimeEntry {
   id: string; employeeId: string; period: string; day: number; type: string; hours: number; notes?: string; status: TimeStatus;
   date?: string; startTime?: string; endTime?: string; totalMinutes?: number; origin?: "MANUAL" | "BIOTIME" | "CORRECCION_MANUAL" | "NOVEDAD"; createdBy?: string; updatedBy?: string;
+  // Canal que fijó las horas (WorkShiftSource; null = carga manual) y jornada
+  // de origen: distinguen la fila automática de 0 h de un vencimiento sin salida.
+  source?: string | null; workShiftId?: string | null;
   conceptId?: string; isSpecial?: boolean; finnegansCode?: string; exportToFinnegans?: boolean;
   employeeLegajo?: string; employeeName?: string;
   // Etapa 11B: Hora Especial (DoubleHourRule) — deliberadamente separado de

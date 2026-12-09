@@ -263,6 +263,8 @@ export function mapTimeEntryFromApi(item: ApiTimeEntry): TimeEntry {
     date,
     totalMinutes: item.totalMinutes ?? Math.round(hours * 60),
     origin: "MANUAL",
+    source: item.source ?? null,
+    workShiftId: item.workShiftId ?? null,
     startTime: item.segmentStartAt || undefined,
     endTime: item.segmentEndAt || undefined,
     createdBy: item.createdByUserId || undefined,
