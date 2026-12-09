@@ -14,10 +14,9 @@
 #                              imagen oficial (por ejemplo postgres:18-bookworm).
 #                              Si no, se usa el pg_dump del PATH.
 #   BACKUP_FILE_PREFIX         Opcional. Prefijo del archivo generado; por defecto
-#                              gestion-personal-production. El workflow usa
-#                              gestion-personal-development para el environment de
-#                              prueba, así un dump de prueba no se confunde con uno
-#                              de Production.
+#                              gestion-personal-production, que es el que fija el
+#                              workflow. Otro prefijo sólo tiene sentido en pruebas
+#                              locales contra un PostgreSQL desechable.
 #
 # Nunca imprime la URL de la base ni el JSON de la cuenta de servicio.
 

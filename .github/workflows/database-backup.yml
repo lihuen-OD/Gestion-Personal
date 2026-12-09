@@ -1,19 +1,17 @@
-name: Neon database backup
+name: Neon production backup
 
-# Respaldo lógico de PostgreSQL (Neon) hacia Google Drive, con dos destinos
-# separados por GitHub Environment:
-#   - development-backup: Neon de prueba. Es el destino por defecto de las
-#     ejecuciones manuales.
-#   - production-backup: Neon Production. Sólo lo usa el cron y, de forma
-#     excepcional, una ejecución manual desde main con confirmación explícita.
+# Respaldo lógico de PostgreSQL de Neon Production hacia Google Drive.
+#
+# Destino único: el GitHub Environment production-backup. No existe destino de
+# development: este workflow no respalda ninguna otra base, ni por cron ni manualmente.
 #
 # Sólo respalda la base: no incluye fotos ni documentos almacenados fuera de PostgreSQL.
 #
-# No se dispara en pull requests ni en pushes.
+# Disparadores: schedule y workflow_dispatch. No se dispara en pull requests ni en pushes.
 #
 # El cron inicia desactivado: la variable de REPOSITORIO BACKUPS_ENABLED debe valer
 # exactamente "true". No debe configurarse como variable de environment: se evalúa
-# en el `if` del job, antes de que el environment esté resuelto.
+# en el `if` de los jobs, antes de que el environment esté resuelto.
 
 on:
   schedule:
@@ -30,14 +28,6 @@ on:
         options:
           - drive-smoke-test
           - backup
-      target_environment:
-        description: "Destino: development-backup (pruebas) o production-backup (sólo main)"
-        required: true
-        default: development-backup
-        type: choice
-        options:
-          - development-backup
-          - production-backup
       tier:
         description: Retención lógica del backup manual
         required: true
@@ -49,7 +39,7 @@ on:
           - monthly
           - pre-migration
       confirm_production:
-        description: "Escribí PRODUCTION para confirmar un run manual contra Production"
+        description: "Sólo para backup: escribí PRODUCTION para confirmar el respaldo de Neon Production"
         required: false
         default: ""
         type: string
@@ -62,56 +52,87 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Corre en todos los eventos y no usa environment: no recibe secretos.
-  # En schedule no hace nada (el cron siempre apunta a Production y sólo corre
-  # desde la rama predeterminada). En un dispatch manual valida el destino antes
-  # de que cualquier job pueda resolver un environment.
-  validate-target:
-    name: Validate target environment
+  # No usa environment ni secretos. Valida la solicitud antes de que cualquier job
+  # pueda resolver production-backup.
+  #   - schedule: sólo corre si BACKUPS_ENABLED == 'true'. Exige main, pero NO exige
+  #     confirmación: el cron no tiene inputs y una validación de confirm_production
+  #     lo bloquearía siempre.
+  #   - workflow_dispatch: exige main para cualquier operación y, para backup, además
+  #     confirm_production == PRODUCTION.
+  validate-request:
+    name: Validate request
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && vars.BACKUPS_ENABLED == 'true')
     runs-on: ubuntu-latest
+    permissions: {}
     timeout-minutes: 5
 
     steps:
-      - name: Validate manual target
-        if: github.event_name == 'workflow_dispatch'
+      - name: Validate event, branch and confirmation
         shell: bash
         env:
-          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+          EVENT_NAME: ${{ github.event_name }}
           TARGET_REF: ${{ github.ref }}
+          OPERATION: ${{ inputs.operation }}
           CONFIRMATION: ${{ inputs.confirm_production }}
         run: |
-          if [[ "$TARGET_ENVIRONMENT" != "production-backup" ]]; then
-            echo "Destino de prueba: ${TARGET_ENVIRONMENT}. No se usan credenciales de Production."
-            exit 0
-          fi
+          set -Eeuo pipefail
 
           if [[ "$TARGET_REF" != "refs/heads/main" ]]; then
-            echo "::error::Un backup manual de Production sólo puede ejecutarse desde main (ref actual: ${TARGET_REF})."
+            echo "::error::Este workflow sólo puede ejecutarse desde main (ref actual: ${TARGET_REF})."
             exit 1
           fi
 
-          if [[ "$CONFIRMATION" != "PRODUCTION" ]]; then
-            echo "::error::Para confirmar un backup manual de Production, escribí PRODUCTION en confirm_production."
-            exit 1
-          fi
+          case "$EVENT_NAME" in
+            schedule)
+              echo "Ejecución programada desde main con BACKUPS_ENABLED=true."
+              ;;
+            workflow_dispatch)
+              case "$OPERATION" in
+                drive-smoke-test)
+                  echo "Prueba de Drive desde main. No usa credenciales de Neon."
+                  ;;
+                backup)
+                  if [[ "$CONFIRMATION" != "PRODUCTION" ]]; then
+                    echo "::error::Para un backup manual de Neon Production escribí PRODUCTION en confirm_production."
+                    exit 1
+                  fi
+                  echo "Backup manual de Production validado: rama main y confirmación explícita."
+                  ;;
+                *)
+                  echo "::error::Operación desconocida: ${OPERATION}"
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::Evento no admitido: ${EVENT_NAME}"
+              exit 1
+              ;;
+          esac
 
-          echo "Solicitud manual de Production validada: rama main y confirmación explícita."
-
+  # Sube un archivo inocuo a la carpeta de Drive de production-backup.
+  # Ningún paso referencia NEON_BACKUP_DATABASE_URL: no abre conexión a ninguna base.
   drive-smoke-test:
     name: Validate Google Drive access
-    needs: validate-target
+    needs: validate-request
     if: >-
-      needs.validate-target.result == 'success' &&
+      needs.validate-request.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
       inputs.operation == 'drive-smoke-test' &&
-      (inputs.target_environment != 'production-backup' || github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: ${{ inputs.target_environment }}
+    environment: production-backup
+    permissions:
+      contents: read
     timeout-minutes: 10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install rclone
         run: |
@@ -126,28 +147,32 @@ jobs:
         run: bash scripts/test-google-drive-backup-access.sh
 
   backup:
-    name: Backup Neon to Google Drive
-    needs: validate-target
+    name: Backup Neon Production to Google Drive
+    needs: validate-request
+    # Repite las condiciones de validate-request como defensa en profundidad: si este
+    # `if` es falso, el job se saltea sin resolver el environment ni sus secretos.
     if: >-
-      needs.validate-target.result == 'success' &&
+      needs.validate-request.result == 'success' &&
+      github.ref == 'refs/heads/main' &&
       (
         (github.event_name == 'schedule' && vars.BACKUPS_ENABLED == 'true') ||
-        (github.event_name == 'workflow_dispatch' && inputs.operation == 'backup')
-      ) &&
-      (
-        github.event_name == 'schedule' ||
-        inputs.target_environment != 'production-backup' ||
-        github.ref == 'refs/heads/main'
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.operation == 'backup' &&
+          inputs.confirm_production == 'PRODUCTION'
+        )
       )
     runs-on: ubuntu-latest
-    # El cron siempre usa Production. Un dispatch manual usa el environment elegido,
-    # que por defecto es development-backup.
-    environment: ${{ github.event_name == 'schedule' && 'production-backup' || inputs.target_environment }}
+    environment: production-backup
+    permissions:
+      contents: read
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install rclone
         run: |
@@ -158,9 +183,13 @@ jobs:
       - name: Select backup tier
         id: tier
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_TIER: ${{ inputs.tier }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            tier="${{ inputs.tier }}"
+          set -Eeuo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tier="$MANUAL_TIER"
           elif [[ "$(date -u +%d)" == "01" ]]; then
             tier="monthly"
           elif [[ "$(date -u +%u)" == "7" ]]; then
@@ -179,9 +208,7 @@ jobs:
         env:
           BACKUP_DATABASE_URL: ${{ secrets.NEON_BACKUP_DATABASE_URL }}
           BACKUP_TIER: ${{ steps.tier.outputs.value }}
-          # El cron no tiene inputs y usa el prefijo de Production. Una prueba manual
-          # con development-backup genera archivos gestion-personal-development_*.
-          BACKUP_FILE_PREFIX: ${{ inputs.target_environment == 'development-backup' && 'gestion-personal-development' || 'gestion-personal-production' }}
+          BACKUP_FILE_PREFIX: gestion-personal-production
           GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           # Neon ejecuta PostgreSQL 18; pg_dump no puede ser de una versión mayor anterior

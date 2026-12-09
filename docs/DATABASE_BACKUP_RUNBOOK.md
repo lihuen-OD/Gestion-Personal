@@ -3,8 +3,10 @@
 ## Alcance
 
 Este procedimiento respalda diariamente el esquema y los datos PostgreSQL de la base
-de producción de Gestión Personal en Neon hacia una carpeta privada de Google Drive.
+**Neon Production** de Gestión Personal hacia una carpeta privada de Google Drive.
 
+- **Sólo Production.** El workflow no respalda Neon development, demo ni ninguna otra
+  base: ni por cron ni por ejecución manual. No existe un destino de prueba.
 - Sólo se respalda PostgreSQL: **no** incluye fotos, documentos ni ningún otro archivo
   almacenado en Google Drive, Cloudinary u otro storage.
 - No se modifican el backend, el frontend, el fichador, Prisma ni las migraciones.
@@ -14,45 +16,67 @@ de producción de Gestión Personal en Neon hacia una carpeta privada de Google 
 ## Arquitectura
 
 ```text
-Neon PostgreSQL 18
-  production (cron)  ·  development/demo (pruebas manuales)
+Neon Production (PostgreSQL 18)
         │  URL directa, TLS, rol de backup de solo lectura
         ▼
 GitHub Actions — .github/workflows/database-backup.yml
-        │  GitHub Environment: production-backup | development-backup
+        │  GitHub Environment: production-backup (único)
         │  pg_dump 18 (contenedor oficial postgres:18-bookworm)
         │  → SQL plano → gzip -9
         │  → SHA-256
         ▼
 rclone con cuenta de servicio
         ▼
-Google Drive privado: <carpeta raíz configurada en GDRIVE_FOLDER_ID>
+Google Drive privado: carpeta propia de Gestión Personal (GDRIVE_FOLDER_ID)
 ```
 
+La carpeta de Drive es **independiente** de la de Sistema de Seguros: otro
+`GDRIVE_FOLDER_ID`, sin carpetas compartidas entre ambos sistemas.
+
 El cron corre a las **05:00 de Argentina** (`0 8 * * *` UTC; Argentina es UTC-3 todo
-el año) y siempre contra `production-backup`. GitHub sólo ejecuta schedules desde la rama
-predeterminada (`main`) y puede demorar algunos minutos la ejecución programada.
+el año). GitHub sólo ejecuta schedules desde la rama predeterminada (`main`) y puede
+demorar algunos minutos la ejecución programada.
 
 El workflow **no** se dispara en pull requests ni en pushes. Sólo tiene dos entradas:
 
-- `schedule`, únicamente si `BACKUPS_ENABLED` vale exactamente `true`; usa Production.
-- `workflow_dispatch`, para pruebas de Drive y backups manuales; usa
-  `development-backup` por defecto.
+- `schedule`, únicamente si la variable de repositorio `BACKUPS_ENABLED` vale
+  exactamente `true`.
+- `workflow_dispatch`, para la prueba de Drive y para backups manuales excepcionales.
+
+## Jobs del workflow
+
+| Job | Environment | Secretos que usa | Cuándo corre |
+| --- | --- | --- | --- |
+| `validate-request` | ninguno | ninguno (`permissions: {}`) | Todo dispatch; schedule sólo con `BACKUPS_ENABLED=true` |
+| `drive-smoke-test` | `production-backup` | `GDRIVE_SERVICE_ACCOUNT_JSON` | Dispatch con `operation=drive-smoke-test` desde `main` |
+| `backup` | `production-backup` | `NEON_BACKUP_DATABASE_URL`, `GDRIVE_SERVICE_ACCOUNT_JSON` | Schedule habilitado, o dispatch con `operation=backup` desde `main` y `confirm_production=PRODUCTION` |
+
+`validate-request` falla con un error explícito si la rama no es `main` o si un backup
+manual no trae la confirmación. En `schedule` **no** exige confirmación (el cron no tiene
+inputs); exigirla bloquearía el cron en todas las ejecuciones. El job `backup` repite esas
+condiciones en su `if` como defensa en profundidad: si no se cumplen, se saltea sin
+resolver el environment.
+
+Con `BACKUPS_ENABLED` distinto de `true`, el schedule saltea los tres jobs: la ejecución
+aparece en Actions como salteada, sin errores.
 
 ## Controles de seguridad
 
-- Los secretos viven en GitHub Environments separados, nunca en el código ni en variables
-  de repositorio:
-  - `development-backup`: base de prueba (Neon development o demo).
-  - `production-backup`: Neon Production.
-- Las ejecuciones manuales usan `development-backup` por defecto. Un backup manual de
-  Production exige elegir `production-backup`, ejecutar desde `main` y escribir
-  `PRODUCTION` en el campo de confirmación.
-- Cada job valida el destino en un job previo (`validate-target`) que no recibe secretos.
+- Los secretos viven sólo en el GitHub Environment `production-backup`, nunca en el
+  código ni como secretos de repositorio.
+- El environment está restringido a `main` (*Deployment branches*). Una rama de
+  funcionalidad no puede resolver sus secretos aunque modifique el workflow.
+- Cualquier ejecución manual exige `main`. Un backup manual exige además escribir
+  `PRODUCTION` en `confirm_production`.
 - El workflow no se ejecuta en pull requests ni en pushes, por lo que un PR o una rama de
   funcionalidad no recibe secretos.
-- Los environments están restringidos a `main` (*Deployment branches*). Una rama de
-  funcionalidad no puede resolver sus secretos aunque modifique el workflow.
+- Permisos mínimos: `contents: read` a nivel workflow, `permissions: {}` en
+  `validate-request`, y `actions/checkout` con `persist-credentials: false`.
+- Los inputs llegan a los scripts por variables de entorno, no interpolados en el código
+  del paso.
+- `drive-smoke-test` no referencia `NEON_BACKUP_DATABASE_URL` en ningún paso: no la recibe
+  como variable y no abre conexión a ninguna base. Sigue corriendo dentro de
+  `production-backup` (ver "Riesgos y decisiones pendientes").
 - La URL de Neon se enmascara en logs. En GitHub Actions se pasa por archivo al
   contenedor y no aparece en la línea de comandos del runner; en ejecuciones locales sin
   Docker se pasa con `--dbname`, nunca se imprime.
@@ -61,69 +85,99 @@ El workflow **no** se dispara en pull requests ni en pushes. Sólo tiene dos ent
 - La restauración sólo se permite sobre una base llamada `restore_test`, vacía y aislada.
 - El cron permanece desactivado hasta configurar `BACKUPS_ENABLED=true` y los secretos.
 
-> **Decisión pendiente:** `docs/GIT_WORKFLOW.md` §6.3 establece que ningún workflow de
-> GitHub recibe credenciales de producción. Este workflow es una excepción deliberada
-> solicitada para replicar el esquema de Sistema-de-Seguros. Antes de activarlo hay que
-> aceptar y documentar esa excepción, o mover el workflow a un repositorio privado
-> dedicado. La separación de environments, la restricción a `main` y la confirmación
-> manual reducen la exposición, pero no eliminan la excepción.
+## Riesgos y decisiones pendientes
+
+### Contradicción con `docs/GIT_WORKFLOW.md`
+
+`docs/GIT_WORKFLOW.md` establece:
+
+- §5: el CI "nunca usa secretos y nunca toca una base real".
+- §6.1: `ci.yml` es el único workflow, sin secretos.
+- §6.3: "Ningún workflow de GitHub recibe credenciales de producción".
+
+Este workflow recibe la URL de Neon Production y una credencial de Google Drive. **Esa
+excepción no está autorizada.** Este runbook no cambia la política: documenta el conflicto
+para que el responsable decida antes de activar nada. Mientras no haya una decisión
+registrada, no cargar `NEON_BACKUP_DATABASE_URL` en `production-backup` ni poner
+`BACKUPS_ENABLED=true`.
+
+El repositorio es **público**: el código del workflow y sus ejecuciones (logs, nombres de
+jobs, resultados) son visibles para cualquiera. Los secretos no, pero cualquier error que
+los filtre sería público.
+
+| Alternativa | Ventajas | Riesgos y costos |
+| --- | --- | --- |
+| **A. Excepción documentada** en `GIT_WORKFLOW.md` para este workflow, con environment restringido a `main`, *Required reviewers* y rol de solo lectura | Igual a Sistema de Seguros; sin infraestructura nueva | Credenciales de Production dentro de GitHub Actions de un repo público. Quien pueda fusionar en `main` puede cambiar el workflow y exfiltrar la URL; el rol de solo lectura igual permite leer todos los datos personales. Cambia la política vigente |
+| **B. Repositorio privado dedicado** sólo para backups, que contenga estos scripts | Los secretos de Production no quedan en el repo público; la política de este repo se mantiene sin excepciones | Un repositorio más que mantener y versionar en paralelo; también necesita restricción de ramas y revisión |
+| **C. Fuera de GitHub**: cron en infraestructura propia o de producción (por ejemplo un job programado del proveedor que ya tiene las credenciales de Production) | Coherente con §6.3: las credenciales sólo viven en servicios de producción | Requiere otro mecanismo de despliegue, monitoreo y alertas; menos visibilidad del historial |
+| **D. Sólo backups nativos de Neon** (historial/PITR, snapshots) sin export externo | Sin credenciales nuevas fuera de Neon | No es una copia independiente del proveedor: no protege ante pérdida de la cuenta o del proyecto de Neon |
+
+Cualquiera que se elija, el registro de la decisión (quién autoriza, alcance y fecha) debe
+quedar en `GIT_WORKFLOW.md` o en un ADR en `docs/decisions/` antes de la activación.
+
+### Otros riesgos conocidos
+
+- **`drive-smoke-test` corre en `production-backup`.** Ningún paso referencia la URL de
+  Neon, pero el job tiene acceso al contexto de secretos de ese environment: una versión
+  modificada del workflow en `main` podría referenciarla. La restricción a `main` y la
+  revisión de PR mitigan el riesgo. Alternativa de endurecimiento, no aplicada porque el
+  alcance pide un único environment: un environment separado sólo con las credenciales de
+  Drive (duplica la rotación de la cuenta de servicio).
+- **Un backup manual lee y exporta datos personales de Production.** No es destructivo,
+  pero es una operación sensible.
+- **Sin entorno de prueba del workflow.** Al no haber destino development, la primera
+  ejecución real del job `backup` es contra Production. Mitigación: validación local con
+  un PostgreSQL desechable (ver "Validación local sin Production") y backup manual
+  supervisado antes de habilitar el cron.
 
 ## Configuración de GitHub
 
-Se usan dos **GitHub Environments**, con secretos y variables separados:
-
-| Environment | Base | Uso |
-| --- | --- | --- |
-| `development-backup` | Neon development o demo | Pruebas manuales de Drive y de backup. **Destino por defecto.** |
-| `production-backup` | Neon Production | Cron diario y backup manual excepcional desde `main`. |
-
-Nunca cargar la credencial de Production en `development-backup` ni reutilizar el mismo
-rol o la misma carpeta de Drive para ambos destinos.
+Un único **GitHub Environment**: `production-backup`. No crear un environment de
+development para este workflow.
 
 ### Restricción de ramas antes de cargar secretos
 
-Configurar en cada environment, en *Settings → Environments → Deployment branches*,
+Configurar en *Settings → Environments → production-backup → Deployment branches*
 **sólo la rama `main`**. Hacerlo **antes** de cargar cualquier secreto:
 
 1. Crear el environment vacío.
 2. Restringirlo a `main`.
-3. Recién entonces cargar sus secretos y variables.
+3. Recomendado: agregar *Required reviewers*, para que un backup (manual o programado)
+   requiera la aprobación de una persona.
+4. Recién entonces cargar sus secretos y variables.
 
-Mientras un environment no esté restringido, cualquier rama que contenga una versión
+Mientras el environment no esté restringido, cualquier rama que contenga una versión
 modificada del workflow podría ejecutarlo manualmente y recibir sus secretos. En un
-repositorio público esto expone credenciales reales. Si además se exige aprobación manual
-(*Required reviewers*) en `production-backup`, un backup manual de Production queda
-aprobado por una persona, no sólo por quien lo dispara.
+repositorio público esto expone credenciales reales. No ampliar la restricción a ramas
+`feat/*`.
 
-Con ambos environments restringidos a `main`, una ejecución manual desde una rama de
-funcionalidad no resuelve sus secretos y falla. Las pruebas de la fase A se hacen entonces
-desde `main`, una vez integrado el workflow. No ampliar la restricción a ramas `feat/*`.
+> Con *Required reviewers*, cada ejecución del cron queda esperando aprobación. Si se
+> quiere un cron sin intervención, evaluar la aprobación sólo para ejecuciones manuales o
+> aceptar explícitamente el cron sin revisión.
 
-### Secrets
+### Secrets (environment `production-backup`)
 
-| Nombre | `development-backup` | `production-backup` |
-| --- | --- | --- |
-| `GDRIVE_SERVICE_ACCOUNT_JSON` | Cuenta de servicio | Cuenta de servicio |
-| `NEON_BACKUP_DATABASE_URL` | URL directa de la base de prueba | URL directa de Neon Production |
+| Nombre | Valor |
+| --- | --- |
+| `GDRIVE_SERVICE_ACCOUNT_JSON` | JSON de la cuenta de servicio con acceso a la carpeta de Gestión Personal |
+| `NEON_BACKUP_DATABASE_URL` | URL directa de Neon Production con el rol `gp_backup_prod` |
 
 ### Variables
 
 | Nombre | Alcance | Ejemplo | Uso |
 | --- | --- | --- | --- |
-| `GDRIVE_FOLDER_ID` | Por environment | ID de la carpeta, no la URL | Raíz de backups en Drive |
+| `GDRIVE_FOLDER_ID` | Environment `production-backup` | ID de la carpeta, no la URL | Raíz de backups en Drive |
 | `BACKUPS_ENABLED` | **Repositorio** | `false` inicialmente | Habilita el cron sólo cuando vale `true` |
 
 `BACKUPS_ENABLED` **debe** ser una variable de **repositorio** de GitHub Actions
 (*Settings → Secrets and variables → Actions → Variables*, pestaña *Variables*, sin
-environment). Se evalúa en el `if` del job, antes de que el environment esté resuelto. Si
-se crea como variable de environment, el cron no la verá y quedará salteado en silencio.
-
-Las variables de environment (`GDRIVE_FOLDER_ID`) sí se cargan dentro de cada environment,
-con una carpeta de Drive distinta por destino.
+environment). Se evalúa en el `if` de los jobs, antes de que el environment esté resuelto.
+Si se crea como variable de environment, el cron no la verá y quedará salteado en
+silencio.
 
 No reutilizar la `DATABASE_URL` pooled de Render. La URL de backup debe usar el endpoint
-directo de la rama correcta e incluir `sslmode=require`. No debe incluir parámetros de
-Prisma como `schema=`; el script los rechaza porque libpq no los acepta.
+directo de Production e incluir `sslmode=require`. No debe incluir parámetros de Prisma
+como `schema=`; el script los rechaza porque libpq no los acepta.
 
 El workflow fija `pg_dump` en PostgreSQL 18, compatible con la versión mayor de Neon. Al
 actualizar la versión mayor del servidor, actualizar `PG_DUMP_DOCKER_IMAGE`, ejecutar un
@@ -137,7 +191,7 @@ verificarse ni reutilizarse.
 ## Estructura en Drive
 
 ```text
-<GDRIVE_FOLDER_ID>/
+<GDRIVE_FOLDER_ID>/            # carpeta exclusiva de Gestión Personal
 ├── connection-tests/          # archivos de la prueba de acceso
 ├── daily/<timestamp>/         # backup diario (o semanal/mensual según el día)
 ├── weekly/<timestamp>/
@@ -148,76 +202,49 @@ verificarse ni reutilizarse.
 Cada carpeta de backup contiene:
 
 ```text
-# environment production-backup (cron y backup manual de Production)
 gestion-personal-production_<timestamp>.sql.gz
 gestion-personal-production_<timestamp>.sql.gz.sha256
-
-# environment development-backup (pruebas)
-gestion-personal-development_<timestamp>.sql.gz
-gestion-personal-development_<timestamp>.sql.gz.sha256
 ```
 
-Cada environment apunta a su propia carpeta de Drive: los dumps de prueba no se mezclan
-con los de Production. Usar además prefijos distintos evita restaurar por error un dump de
-development creyendo que es de Production.
+El prefijo `gestion-personal-production` lo fija el workflow y distingue estos dumps de
+los de Sistema de Seguros.
 
 El timestamp es UTC (`AAAA-MM-DDTHH-MM-SSZ`). La clasificación diaria/semanal/mensual se
-calcula con la fecha UTC del run: día 1 → `monthly`, domingo → `weekly`, resto → `daily`.
-Los backups manuales usan el `tier` elegido en el dispatch.
+calcula con la fecha UTC del run (a las 08:00 UTC coincide con la fecha de Argentina):
+día 1 → `monthly`, domingo → `weekly`, resto → `daily`. Los backups manuales usan el
+`tier` elegido en el dispatch.
 
 No hay retención automática en esta etapa. La carpeta crece hasta que se implemente una
-poda controlada (ver "Pendientes").
+poda controlada (ver "Limitaciones y pendientes").
 
-## Activación gradual
+## Activación
 
-La activación tiene dos fases independientes. Production no se habilita hasta que la
-fase de prueba esté cerrada y validada.
-
-### Fase A — Pruebas con Neon development
+Precondición: decisión registrada sobre la contradicción con `GIT_WORKFLOW.md` (ver
+"Riesgos y decisiones pendientes") y workflow fusionado en `main` por el flujo normal de
+PR.
 
 1. Confirmar que `BACKUPS_ENABLED=false` como variable de **repositorio**.
-2. Crear el environment `development-backup` y restringirlo a `main`.
-3. Crear una carpeta privada de Drive para pruebas y compartirla con la cuenta de
-   servicio.
-4. Cargar en `development-backup`:
-   - `GDRIVE_SERVICE_ACCOUNT_JSON`
-   - `GDRIVE_FOLDER_ID`
-   - `NEON_BACKUP_DATABASE_URL` con la URL directa de Neon development o demo.
-5. Crear el rol de backup de solo lectura en esa base (ver "Rol de backup en Neon").
-6. Desde *Actions → Neon database backup → Run workflow*, ejecutar `drive-smoke-test` con
-   `target_environment=development-backup` y confirmar el archivo en `connection-tests/`.
-7. Ejecutar `backup` con `target_environment=development-backup` y el `tier` deseado.
-8. Restaurar ese dump en una base vacía `restore_test` y validar Prisma, tablas,
-   secuencias y conteos (ver "Restauración segura").
-9. Comparar los conteos con la base de prueba de origen.
-
-Ningún paso de esta fase usa credenciales ni carpeta de Production.
-
-### Fase B — Activación de Production
-
-1. Crear el environment `production-backup` y restringirlo a `main` **antes** de cargar
-   secretos. Opcional pero recomendado: agregar *Required reviewers*.
-2. Crear la carpeta privada definitiva de Drive y compartirla con la cuenta de servicio de
-   Production.
-3. Crear el rol `gp_backup_prod` en Neon Production (ver abajo).
-4. Cargar `NEON_BACKUP_DATABASE_URL`, `GDRIVE_SERVICE_ACCOUNT_JSON` y `GDRIVE_FOLDER_ID`
-   en `production-backup`. `BACKUPS_ENABLED` sigue en `false` a nivel repositorio.
-5. Desde `main`, ejecutar manualmente `drive-smoke-test` con
-   `target_environment=production-backup` y confirmar el archivo en `connection-tests/`.
-6. Desde `main`, ejecutar manualmente `backup` con
-   `target_environment=production-backup`, `tier=pre-migration` y
+2. Crear el environment `production-backup`, restringirlo a `main` y, opcionalmente,
+   agregar *Required reviewers*, **antes** de cargar secretos.
+3. Crear una carpeta privada de Drive exclusiva para Gestión Personal (distinta de la de
+   Sistema de Seguros) y compartirla con la cuenta de servicio.
+4. Cargar `GDRIVE_SERVICE_ACCOUNT_JSON` y `GDRIVE_FOLDER_ID` en `production-backup`.
+5. Desde `main`, ejecutar `drive-smoke-test` y confirmar el archivo en
+   `connection-tests/`. Este paso todavía no necesita la credencial de Neon.
+6. Crear el rol `gp_backup_prod` en Neon Production (ver abajo) y cargar
+   `NEON_BACKUP_DATABASE_URL` en `production-backup`.
+7. Desde `main`, ejecutar `backup` con `tier=pre-migration` y
    `confirm_production=PRODUCTION`.
-7. Restaurar ese dump en una base aislada `restore_test` y validar conteos.
-8. Recién entonces cambiar la variable de repositorio `BACKUPS_ENABLED=true`.
-9. Verificar la primera ejecución del cron en la pestaña Actions.
+8. Restaurar ese dump en una base aislada `restore_test` y validar conteos (ver
+   "Restauración segura").
+9. Recién entonces cambiar la variable de repositorio `BACKUPS_ENABLED=true`.
+10. Verificar la primera ejecución del cron en la pestaña Actions.
 
 Si cualquiera de los pasos falla, volver `BACKUPS_ENABLED` a `false` antes de continuar.
 
 ### Rol de backup en Neon
 
-Crear un rol dedicado, distinto del rol de la aplicación, sin permisos de escritura. Usar
-un rol por destino: `gp_backup_dev` en la base de prueba y `gp_backup_prod` en Production,
-con contraseñas independientes:
+Crear un rol dedicado, distinto del rol de la aplicación, sin permisos de escritura:
 
 ```sql
 CREATE ROLE gp_backup_prod LOGIN PASSWORD '<contraseña aleatoria>' INHERIT
@@ -228,41 +255,33 @@ ALTER ROLE gp_backup_prod SET default_transaction_read_only = on;
 ```
 
 `INHERIT` es necesario para que `pg_read_all_data` aplique. El rol no debe poder crear,
-modificar ni borrar datos. Repetir el bloque en la base de prueba con `gp_backup_dev` y
-otra contraseña. Guardar cada contraseña en el gestor de secretos y cargarla sólo como
-`NEON_BACKUP_DATABASE_URL` en el environment correspondiente.
+modificar ni borrar datos. Guardar la contraseña en el gestor de secretos y cargarla sólo
+como `NEON_BACKUP_DATABASE_URL` en `production-backup`.
 
 ## Operación manual
 
-Desde *Actions → Neon database backup → Run workflow*:
+Desde *Actions → Neon production backup → Run workflow*, siempre sobre `main`:
 
 | Campo | Valor |
 | --- | --- |
 | `operation` | `drive-smoke-test` (por defecto) o `backup` |
-| `target_environment` | `development-backup` (por defecto) o `production-backup` |
 | `tier` | Sólo para `backup`: `daily`, `weekly`, `monthly` o `pre-migration` |
-| `confirm_production` | Escribir `PRODUCTION` sólo para un backup manual de Production |
+| `confirm_production` | Sólo para `backup`: escribir exactamente `PRODUCTION` |
 
 | Operación | Efecto |
 | --- | --- |
-| `drive-smoke-test` | Sube un archivo inocuo a `connection-tests/` del environment elegido y verifica que exista |
-| `backup` | Ejecuta el backup completo y lo sube al environment elegido con el `tier` indicado |
+| `drive-smoke-test` | Sube un archivo inocuo a `connection-tests/` de la carpeta de Production y verifica que exista. No usa la credencial de Neon |
+| `backup` | Ejecuta el backup completo de Neon Production y lo sube con el `tier` indicado |
 
 Un backup manual no requiere `BACKUPS_ENABLED=true`. La variable sólo controla el cron.
 
 ### Advertencias sobre ejecución manual
 
-- El destino por defecto es `development-backup`. No cambiarlo a Production por costumbre.
-- Un `backup` manual con `target_environment=production-backup` **lee y exporta datos
-  personales de Production**. No es destructivo, pero debe tratarse como operación
-  sensible.
-- Ese backup manual sólo se acepta desde `main` y con `confirm_production=PRODUCTION`. En
-  cualquier otra rama o sin la confirmación, `validate-target` falla antes de resolver el
-  environment.
-- El `drive-smoke-test` no recibe `NEON_BACKUP_DATABASE_URL`: no abre conexión a ninguna
-  base.
-- No ejecutar un backup de Production para "probar" el workflow. Para eso existe
-  `development-backup`.
+- Un `backup` manual **lee y exporta datos personales de Production**. No es destructivo,
+  pero debe tratarse como operación sensible. No ejecutarlo para "probar" el workflow:
+  para eso existe `drive-smoke-test` y la validación local.
+- Desde una rama distinta de `main`, o sin `confirm_production=PRODUCTION`,
+  `validate-request` falla antes de que se resuelva el environment.
 - `BACKUPS_ENABLED=false` **no** bloquea las ejecuciones manuales: sólo desactiva el cron.
 
 ## Restauración segura
@@ -286,9 +305,8 @@ tablas: crear una base vacía dentro del destino o usar un proyecto limpio.
 
 ### 3. Descargar y validar
 
-Descargar el `.sql.gz` y su `.sha256` a la misma carpeta. Los dumps de Production se
-llaman `gestion-personal-production_<timestamp>.sql.gz`; los de prueba,
-`gestion-personal-development_<timestamp>.sql.gz`. Verificar el prefijo antes de
+Descargar el `.sql.gz` y su `.sha256` a la misma carpeta. Verificar que el nombre empiece
+con `gestion-personal-production_` (y no con un prefijo de otro sistema) antes de
 restaurar.
 
 ```bash
@@ -342,19 +360,27 @@ incidente.
 
 ## Validación local sin Production
 
-Las pruebas de desarrollo se hacen contra un PostgreSQL local o un contenedor, nunca
-contra Neon Production:
+Las pruebas de desarrollo de los scripts se hacen sin credenciales reales, nunca contra
+Neon (ni Production ni development) ni contra Drive:
 
 1. `bash -n` sobre los tres scripts.
-2. Validar la sintaxis YAML del workflow.
-3. Generar un dump con un PostgreSQL de prueba (por ejemplo PostgreSQL 18 local) usando
-   el script de backup y un `rclone` simulado o una carpeta local.
-4. Verificar gzip, SHA-256 y que el SQL contenga las tablas sembradas.
-5. Restaurar ese dump en una base vacía `restore_test` y comparar conteos.
-6. Probar fallos: variable faltante, checksum alterado, gzip corrupto, destino no vacío,
-   nombre de base distinto de `restore_test` y `BACKUP_FILE_PREFIX` inválido.
-7. Repetir el backup con `BACKUP_FILE_PREFIX=gestion-personal-development` y confirmar el
-   nombre del archivo.
+2. Validar la sintaxis YAML del workflow y `actionlint`.
+3. Validaciones de entrada de `backup-neon-to-drive.sh` con valores **ficticios**: variable
+   faltante, `BACKUP_TIER` inválido, `BACKUP_FILE_PREFIX` inválido, URL con `-pooler` y
+   URL con `schema=`. El script las rechaza antes de llamar a `pg_dump` o `rclone`. No
+   ejecutarlo con una combinación de valores válida: llegaría a `pg_dump` y a `rclone`.
+4. Restauración: generar un dump de prueba directamente con `pg_dump` 18 contra un
+   PostgreSQL local desechable con datos sembrados (no con el script de backup),
+   comprimirlo con `gzip`, calcular su `.sha256` y restaurarlo con
+   `restore-neon-backup.sh` en una base vacía `restore_test`; comparar conteos.
+5. Probar los fallos de la restauración: checksum alterado, gzip corrupto, destino no
+   vacío y nombre de base distinto de `restore_test`.
+
+El tramo de subida (`rclone` → Drive) **no tiene simulación local**: el script siempre
+genera una configuración `type = drive` y escribe en `backup-drive:`, y el repositorio no
+incluye un mock de `rclone` validado. Ese tramo sólo se verifica con `drive-smoke-test`
+desde `main` y con el primer backup manual supervisado (ver "Activación"). Agregar un mock
+validado de `rclone` queda como pendiente.
 
 ## Limitaciones y pendientes
 
@@ -370,9 +396,3 @@ Esta etapa replica el sistema de Seguros sin agregar:
 - **PITR / restore point de Neon** como complemento para un RPO menor a 24 horas.
 - **Rotación programada** de la clave de la cuenta de servicio y de la contraseña del rol.
 - **Validación profunda post-restore** automatizada (hoy es manual y por muestreo).
-
-Riesgo conocido: el repositorio de Gestion-Personal es público y
-`docs/GIT_WORKFLOW.md` §6.3 prohíbe que un workflow reciba credenciales de producción.
-Mantener los secretos únicamente en cada environment, restringir ambos a `main`, no cargar
-credenciales de Production en `development-backup` y revisar cualquier cambio al workflow
-antes de fusionarlo.
