@@ -130,7 +130,8 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        # Fijada por SHA completo (job con acceso a production-backup). v4.4.0 oficial.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -170,7 +171,8 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        # Fijada por SHA completo (job con acceso a production-backup). v4.4.0 oficial.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -199,11 +201,6 @@ jobs:
           fi
           echo "value=${tier}" >> "$GITHUB_OUTPUT"
 
-      - name: Mask database credential
-        env:
-          DATABASE_CREDENTIAL: ${{ secrets.NEON_BACKUP_DATABASE_URL }}
-        run: echo "::add-mask::${DATABASE_CREDENTIAL}"
-
       - name: Create and upload backup
         env:
           BACKUP_DATABASE_URL: ${{ secrets.NEON_BACKUP_DATABASE_URL }}
@@ -211,8 +208,12 @@ jobs:
           BACKUP_FILE_PREFIX: gestion-personal-production
           GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
-          # Neon ejecuta PostgreSQL 18; pg_dump no puede ser de una versión mayor anterior
-          # a la del servidor. Al actualizar la versión mayor de Neon, actualizar también
-          # esta imagen y validar un backup y una restauración antes de reactivar el cron.
-          PG_DUMP_DOCKER_IMAGE: postgres:18-bookworm
+          # Imagen oficial library/postgres fijada por digest del índice multiplataforma
+          # (PostgreSQL 18.7 en linux/amd64, verificado el 2026-12-09). Recibe la URL
+          # de Production: nunca usar sólo el tag. Neon ejecuta PostgreSQL 18 y pg_dump
+          # no puede ser de una versión mayor anterior a la del servidor. Para
+          # actualizarla seguir el runbook ("Actualización de dependencias fijadas").
+          PG_DUMP_DOCKER_IMAGE: postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        # El script enmascara cada componente de la URL (usuario, contraseña, host,
+        # endpoint, base) y nunca imprime la salida de error de pg_dump.
         run: bash scripts/backup-neon-to-drive.sh

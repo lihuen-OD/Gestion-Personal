@@ -158,7 +158,101 @@ npx tsx scripts/ci/check-migration-history.ts origin/development
 | Staging / QA | `development` | Neon `development` | Deploy manual de un SHA de `development` con **CI result** verde (o auto-deploy, si el equipo lo decide) | Pre-deploy `prisma migrate deploy` con el `DIRECT_URL` de staging |
 | Producción | `main` | Neon de producción | Deploy **manual** de un SHA de `main` con **CI result** verde, sólo después del merge del PR `development → main` | Pre-deploy `prisma migrate deploy` con el `DIRECT_URL` de producción, después de un backup o punto de restore |
 
-Nunca se despliega desde un PR, desde `feat/*` / `fix/*` ni desde un deploy preview. Ningún workflow de GitHub recibe credenciales de producción.
+Nunca se despliega desde un PR, desde `feat/*` / `fix/*` ni desde un deploy preview. Ningún workflow de GitHub recibe credenciales de producción, con la única excepción acotada de §6.4.
+
+### 6.4 Excepción: backup de Neon Production (`database-backup.yml`)
+
+**Decisión (2026-12-09, responsable del repositorio):** se permite que **un único workflow**, `.github/workflows/database-backup.yml`, reciba credenciales de producción a través de **un único GitHub Environment**, `production-backup`, con el solo fin de generar el backup lógico diario de Neon Production y subirlo a Google Drive. Es el mismo mecanismo que usa Sistema de Seguros. El procedimiento operativo está en [DATABASE_BACKUP_RUNBOOK.md](DATABASE_BACKUP_RUNBOOK.md).
+
+Alcance cerrado. La excepción **no** se extiende a:
+
+- `ci.yml` ni a ningún otro workflow, presente o futuro: siguen sin secretos y sin bases reales (§5);
+- deploys, migraciones ni escrituras sobre Production: el workflow sólo lee, con un rol de solo lectura;
+- otros environments, otros secretos ni otras bases (Neon development o demo incluidas).
+
+Ampliar el alcance (otro workflow, otro environment, otro secreto de producción, otro uso) requiere una decisión nueva registrada en esta sección. Reutilizar `production-backup` desde otro workflow está **prohibido**.
+
+**Lo que el environment no protege.** Que `production-backup` admita sólo la rama `main` **no impide por sí solo** que otro workflow que llegue a `main` declare `environment: production-backup` y reciba sus secretos: la política de rama filtra por rama, no por archivo de workflow. Lo mismo vale para un job disparado en el contexto de `main` (por ejemplo `pull_request_target`, `workflow_run`, `schedule` o `workflow_dispatch` de otro archivo). Quien pueda escribir en `main` puede, en la práctica, leer los secretos. Por eso la excepción depende de controlar **qué entra a `main`**, además del environment.
+
+**Diseño: ejecución automática sin intervención humana.** El backup debe correr todos los días a las 05:00 sin que nadie lo apruebe. Por eso `production-backup` **no** usa *Required reviewers*: con esa regla, cada ejecución del cron quedaría esperando aprobación y los días sin aprobación no habría backup. La consecuencia es que el environment no tiene una segunda barrera: entrega sus secretos a cualquier job que corra desde `main` y lo pida. Todo el control recae en **qué entra a `main`** y en la configuración del repositorio.
+
+**Estado verificado de GitHub (2026-12-09, API pública, sin autenticación; ruleset de `main` re-verificado el mismo día tras configurarlo):**
+
+| Control | Estado |
+|---|---|
+| Repositorio | Público, de una cuenta de usuario; rama predeterminada `main` |
+| Ruleset de `main` | `Protect main - production` (id `29103863`), **activo**: `pull_request` con 0 aprobaciones, `required_status_checks` con `CI result`, `non_fast_forward` y `deletion` |
+| Diferencias del ruleset con §7 | No exige rama al día (`strict_required_status_checks_policy: false`); permite merge, squash y rebase (§7 recomienda sólo merge commits) |
+| Lista de bypass del ruleset | **No verificada.** La API pública no devuelve `bypass_actors` (comprobado el 2026-12-09 en `GET /repos/lihuen-OD/Gestion-Personal/rulesets/29103863` sin autenticación). No se asume vacía |
+| Protección o rulesets en `development` | **Ninguno** (§7 sigue pendiente) |
+| `CODEOWNERS` | Se agrega en `.github/CODEOWNERS` con esta excepción; sin efecto obligatorio |
+| `production-backup`: ramas permitidas | Sólo `main` |
+| `production-backup`: *Required reviewers* | No configurado, **por diseño** (cron sin intervención) |
+| `production-backup`: bypass de administradores | Habilitado (`can_admins_bypass: true`) |
+| Colaboradores con escritura | **No verificado** (requiere autenticación) |
+| Permisos de Actions (acciones permitidas, `GITHUB_TOKEN`, PR de forks) | **No verificado** (requiere autenticación) |
+
+**Protecciones de `main` con un solo mantenedor.** GitHub no deja aprobar el PR propio, así que ningún control puede exigir la revisión de una segunda persona. Lo que sí se puede configurar en un repositorio público de cuenta de usuario:
+
+| Control | Dónde | Qué aporta | Qué no aporta |
+|---|---|---|---|
+| PR obligatorio con **0 aprobaciones** | Ruleset de `main` (§7) | Sin push directo: todo cambio queda en un PR revisable y pasa por el CI | No frena a la cuenta del responsable ni a un token suyo: pueden abrir y fusionar su propio PR |
+| `CI result` obligatorio, rama al día | Ruleset de `main` | Nada roto llega a `main` | El CI no evalúa si un workflow pide `production-backup` |
+| Bloquear force-push y borrado | Ruleset de `main` | Historial de `main` inmutable y auditable | — |
+| Sin lista de bypass (o sólo emergencia registrada) | Ruleset de `main` | Las reglas aplican también al administrador | — |
+| Escritura sólo para el responsable | *Settings → Collaborators* | Reduce quién puede llevar un workflow a `main`, es decir, quién puede leer los secretos | — |
+| PR de forks: aprobación para todo colaborador externo | *Settings → Actions → General* | Un PR externo no corre workflows sin que el responsable lo apruebe | Un PR de fork ya no recibe secretos; el riesgo real es `pull_request_target`, que se prohíbe en la revisión |
+| `GITHUB_TOKEN` de solo lectura por defecto y sin permiso para crear o aprobar PR | *Settings → Actions → General* | Un workflow no puede fusionar ni aprobar cambios por sí mismo | — |
+| Acciones permitidas: sólo las de GitHub y las seleccionadas | *Settings → Actions → General* | Limita el código de terceros que puede correr en jobs con secretos | No cubre imágenes Docker (ver P-2) |
+| 2FA en la cuenta; tokens personales mínimos, sin permiso `workflow` salvo necesidad | Cuenta de GitHub | Protege la única identidad que puede cambiar `main` | — |
+
+**`CODEOWNERS`: qué aporta hoy y qué necesita una segunda persona.**
+
+- *Hoy, con un solo mantenedor:* documenta qué rutas controlan el acceso a los secretos (workflows, scripts de backup, el runbook, este documento y el propio `CODEOWNERS`); pide automáticamente la revisión del responsable cuando un PR **de otra persona** toca esas rutas; marca esos archivos como de propietario declarado. **No bloquea nada.**
+- *Necesita una segunda persona:* *Require review from Code Owners* y aprobaciones obligatorias en el ruleset. Si se activan con un solo mantenedor, sus propios PR no pueden fusionarse sin bypass. Activarlos recién cuando haya un segundo revisor con escritura, y entonces subir *Required approvals* a 1.
+
+**Pendientes obligatorios.** Bloquean la activación: no cargar `NEON_BACKUP_DATABASE_URL` ni poner `BACKUPS_ENABLED=true` hasta cerrarlos.
+
+- **P-1. Datos de conexión en logs públicos — implementado en `feat/automatic-database-backups`, sin fusionar.** `scripts/backup-neon-to-drive.sh` registra como secreto (`::add-mask::`) cada componente de la URL (usuario, contraseña, host, endpoint de Neon y base, codificados y decodificados) y nunca imprime la salida de error de `pg_dump` ni del contenedor: sólo una causa genérica y el código de salida. Cubierto por `scripts/tests/backup-neon-to-drive.test.sh`. Se cierra al fusionarse en `main`.
+- **P-2. Dependencias con acceso a secretos — implementado en `feat/automatic-database-backups`, sin fusionar.** `actions/checkout` fijada por SHA completo (`11d5960a326750d5838078e36cf38b85af677262`, v4.4.0) en los dos jobs con environment, e imagen `postgres:18-bookworm` fijada por digest del índice oficial (`sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35`, PostgreSQL 18.7 en `linux/amd64`), verificados el 2026-12-09. El script rechaza una imagen sin digest. Procedimiento de actualización en el runbook. Se cierra al fusionarse en `main`.
+- **P-3. Controles efectivos de GitHub verificados.** Ver "Verificación" abajo. Parcial: reglas del ruleset de `main` verificadas; faltan la lista de bypass del ruleset, el bypass de administradores del environment, colaboradores y permisos de Actions (ver "Registro de verificación").
+
+**Precondiciones de activación.** Mientras alguna no se cumpla, la excepción está aprobada pero **no activada**:
+
+1. Ruleset de `main` con los controles de la tabla anterior (§7), configurado y verificado. Reglas verificadas el 2026-12-09; decidir si se ajustan las dos diferencias con §7.
+2. **Lista de bypass del ruleset `Protect main - production` verificada y registrada** en "Registro de verificación" (abajo). Resultado esperado: vacía. Si tiene algún actor, cada uno debe quedar registrado con su justificación (sólo emergencias) y quien lo tenga puede saltarse el PR y el CI, es decir, llevar a `main` un workflow que lea los secretos. **No cargar credenciales de producción mientras esa fila esté pendiente.**
+3. Escritura limitada al responsable y la configuración de *Settings → Actions → General* de la tabla, verificadas.
+4. `production-backup` restringido sólo a `main` (ya verificado) y bypass de administradores deshabilitado.
+5. P-1 y P-2 fusionados en `main` (implementados en la rama, pendientes de PR).
+6. Revisión explícita, en todo PR, de cualquier cambio en `.github/workflows/`: buscar `production-backup`, `secrets.`, `pull_request_target` y `workflow_run`. Un PR que agregue `production-backup` a un workflow distinto de `database-backup.yml` se rechaza.
+7. Credenciales de mínimo privilegio, protección de logs, rotación y restauración validada según el runbook.
+
+**Verificación.** La configuración **no está lista para producción** hasta registrar en esta sección, con fecha, el resultado de estas comprobaciones:
+
+| Control | Cómo verificarlo |
+|---|---|
+| Ruleset de `main` | `GET /repos/lihuen-OD/Gestion-Personal/rules/branches/main` (público) debe listar `pull_request`, `required_status_checks` con `CI result`, `non_fast_forward` y `deletion` |
+| Bypass del ruleset | Interfaz: *Settings → Rules → Rulesets → Protect main - production → Bypass list*. O consulta **autenticada** con permiso de administración: `GET /repos/lihuen-OD/Gestion-Personal/rulesets/29103863`, campo `bypass_actors` (debe ser `[]`). Sin autenticación ese campo no aparece: su ausencia no prueba que esté vacía |
+| Environment | `GET /repos/lihuen-OD/Gestion-Personal/environments/production-backup` (público): política sólo `main` y `can_admins_bypass: false` |
+| Colaboradores | *Settings → Collaborators*, o `GET /repos/lihuen-OD/Gestion-Personal/collaborators` autenticado |
+| Permisos de Actions | `GET /repos/lihuen-OD/Gestion-Personal/actions/permissions` y `.../actions/permissions/workflow` autenticados, o la pantalla de *Settings → Actions → General* |
+| P-1 y P-2 | Revisión del workflow fusionado en `main` |
+
+**Registro de verificación.** Completar cada fila (fecha, quién verificó, método y resultado) antes de cargar `NEON_BACKUP_DATABASE_URL`. Una fila "pendiente" bloquea la carga de credenciales de producción.
+
+| Control | Fecha | Verificó | Método | Resultado |
+|---|---|---|---|---|
+| Reglas del ruleset de `main` | 2026-12-09 | Claude Code (API pública) | `GET .../rules/branches/main` | `pull_request` (0 aprobaciones), `required_status_checks` (`CI result`), `non_fast_forward`, `deletion`; diferencias con §7 anotadas arriba |
+| Lista de bypass del ruleset | — | — | — | **Pendiente** (requiere interfaz o consulta autenticada) |
+| Environment: sólo `main` | 2026-12-09 | Claude Code (API pública) | `GET .../environments/production-backup` y `.../deployment-branch-policies` | Sólo `main` |
+| Environment: bypass de administradores | — | — | — | **Pendiente**: hoy `can_admins_bypass: true` |
+| Colaboradores con escritura | — | — | — | **Pendiente** |
+| Permisos de Actions | — | — | — | **Pendiente** |
+| P-1 y P-2 en `main` | — | — | — | **Pendiente** (en la rama, sin fusionar) |
+
+Mejora futura, no aplicada (cambia `ci.yml`): un chequeo del CI que falle si un workflow distinto de `database-backup.yml` menciona `production-backup`. Evita errores y frena PR ajenos, pero no protege contra el propio responsable, que también puede editar el chequeo.
+
+Revisión de la excepción: al sumar o quitar mantenedores, ante cualquier incidente de credenciales y, como mínimo, una vez por año.
 
 ## 7. Protección de ramas (configuración manual en GitHub)
 
@@ -182,6 +276,7 @@ Hoy `main` y `development` **no tienen protección ni rulesets** (verificado el 
 ## 8. Pendientes de configuración manual
 
 - **GitHub:** protección de `main` y `development` (§7) y método de merge. Opcional: *Automatically delete head branches*.
+- **GitHub, excepción de backups (§6.4):** ruleset de `main` y su lista de bypass, configuración de *Settings → Actions → General*, bypass de administradores deshabilitado en `production-backup` y revisión de colaboradores con escritura; verificar y registrar cada control. Junto con P-1 y P-2, son precondiciones para cargar la credencial de Neon Production.
 - **Render:**
   - verificar qué rama sigue el servicio de staging, si el auto-deploy está apagado y el pre-deploy;
   - pasar staging a `development` (§6.2–§6.3) y crear o confirmar el servicio de producción sobre `main`, con su propio entorno.
