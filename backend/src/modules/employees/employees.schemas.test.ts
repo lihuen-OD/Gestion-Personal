@@ -109,3 +109,13 @@ describe("updateEmployeeSchema — completar o vaciar datos opcionales", () => {
     expect(updateEmployeeSchema.parse({ cuil: "20-12345678-9" }).cuil).toBe("20-12345678-9");
   });
 });
+
+describe("employeeTimeGridQuerySchema.period — regresión Codex P1", () => {
+  it("acepta períodos válidos dentro del rango admitido", () => {
+    for (const period of ["2026-11", "1900-01", "9998-12"]) expect(employeeTimeGridQuerySchema.safeParse({ period }).success).toBe(true);
+  });
+
+  it("rechaza 9999-12 (fin de mes en el año 10000) y meses inválidos", () => {
+    for (const period of ["9999-12", "2026-13", "2026-00", "1899-12", "10000-01"]) expect(employeeTimeGridQuerySchema.safeParse({ period }).success).toBe(false);
+  });
+});

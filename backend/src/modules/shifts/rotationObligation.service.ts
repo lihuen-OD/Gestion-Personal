@@ -16,7 +16,7 @@
  * francos, convocatorias y regímenes (una cada una) — nunca por empleado ni
  * por día.
  */
-import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, calendarDateKeysBetween, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { workforceService } from "../workforce-management/workforce.service";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftResolution, type RegimePeriod } from "./expectedShiftResolver";
@@ -132,6 +132,9 @@ export async function resolveRotationObligations(
   return result;
 }
 
+/** Tope de días de una consulta de francos de rotación (la grilla pide un mes). */
+const MAX_ROTATION_REST_RANGE_DAYS = 62;
+
 /**
  * Francos de rotación (`isRotationRestDay`) de esas personas en [fromKey,
  * toKey] — sólo para mostrarlos en la grilla horaria. No escribe nada (ningún
@@ -141,9 +144,10 @@ export async function resolveRotationObligations(
  */
 export async function loadRotationRestDayKeys(input: { employeeIds: string[]; fromKey: string; toKey: string }, db: RotationObligationReader = prisma): Promise<Set<string>> {
   const keys = new Set<string>();
-  if (!input.employeeIds.length || input.fromKey > input.toKey) return keys;
-  const dateKeys: string[] = [];
-  for (let key = input.fromKey; key <= input.toKey; key = nextCalendarDateKey(key)) dateKeys.push(key);
+  if (!input.employeeIds.length) return keys;
+  // Iteración acotada (un período de grilla son ≤ 31 días): fechas inválidas o
+  // que no avanzan se rechazan en lugar de iterar sin fin.
+  const dateKeys = calendarDateKeysBetween(input.fromKey, input.toKey, MAX_ROTATION_REST_RANGE_DAYS);
   const obligations = await resolveRotationObligations({ dateKeys, employeeIds: input.employeeIds }, db);
   for (const byDate of obligations.values()) {
     for (const obligation of byDate.values()) if (isRotationRestDay(obligation)) keys.add(`${obligation.employeeId}|${obligation.dateKey}`);
