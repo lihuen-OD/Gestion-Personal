@@ -629,8 +629,10 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     const [alert] = await holder.shiftAlert.findMany({ where: { workShiftId: created.workShift.id, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
 
     await correctBase("superseded", 720);
+    await shift("superseded", at(DATE, "23:15"), at(DATE, "23:45"), "KIOSK");
+    expect(await holder.timeEntry.findUniqueOrThrow({ where: { id: base!.id } })).toMatchObject({ source: "KIOSK", totalMinutes: 750 });
     await expect(m.conflicts.resolve(alert!.id, { decision: "USE_CLOCK" } as never, rrhh, { userId: rrhh.id })).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
-    expect(await baseRows("superseded")).toEqual([720]);
+    expect(await baseRows("superseded")).toEqual([750]);
     expect((await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id } })).baselineMinutes).toBe(720);
 
     const closure = await holder.monthlyTimeClosure.create({ data: { employeeId: employeeId("superseded"), period: PERIOD, status: "CERRADO" } });
@@ -640,7 +642,7 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     expect(await holder.shiftAlert.findUniqueOrThrow({ where: { id: alert!.id } })).toMatchObject({ status: "PENDIENTE" });
     await holder.monthlyTimeClosure.update({ where: { id: closure.id }, data: { status: "ABIERTO" } });
     await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" } as never, rrhh, { userId: rrhh.id });
-    expect(await baseRows("superseded")).toEqual([720]);
+    expect(await baseRows("superseded")).toEqual([750]);
     expect((await reconcile("superseded")).summary.totalDatesNeedingRepair).toBe(0);
   });
 

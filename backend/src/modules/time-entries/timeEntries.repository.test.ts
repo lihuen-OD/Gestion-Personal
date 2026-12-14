@@ -1420,6 +1420,27 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     expect(mockedPrisma.__tx.specialHourRuleApplication.createMany.mock.calls[0]![0].data).toHaveLength(1);
   });
 
+  it("el cierre del fichador suma al total vigente de la fila corregida, incluido lo ya acumulado", async () => {
+    mockedPrisma.__tx.workShift.updateManyAndReturn.mockResolvedValue([{ id: "shift-new" }]);
+    mockedPrisma.__tx.attendancePunch.create.mockResolvedValue({ id: "punch-out" });
+    mockedPrisma.__tx.timeEntry.findMany.mockResolvedValue([{
+      id: "entry-corrected", date: sunday, source: "KIOSK", status: "APROBADO",
+      totalMinutes: 450, actualMinutes: 480, observation: null, accumulationTrackedAt: sunday,
+      manualCorrection: { baselineMinutes: 420, coveredShifts: [{ workShiftId: "shift-covered" }] },
+    }]);
+    const endAt = new Date(sunday.getTime() + 60 * 60_000);
+    await timeEntriesRepository.closeOpenWorkShift({
+      workShiftId: "shift-new", employeeId, source: "KIOSK", endAt, totalMinutes: 60,
+      normalHourConceptId: "concept-normal", normalHourConceptName: "Hora normal",
+      segments: [{ date: sunday, startAt: sunday, endAt, minutes: 60, hours: 1, hourConceptId: "concept-normal", hourConceptName: "Hora normal" }],
+    });
+
+    expect(mockedPrisma.__tx.timeEntry.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "entry-corrected" },
+      data: expect.objectContaining({ totalMinutes: 510, actualMinutes: 510, hours: 8.5 }),
+    }));
+  });
+
   it("Caso I (Etapa 8F) — invariante: totalMinutes/hours/actualMinutes son siempre minutos reales, nunca inflados por appliedMultiplier", async () => {
     mockedPrisma.__tx.attendancePunch.create.mockResolvedValueOnce({ id: "punch-in" }).mockResolvedValueOnce({ id: "punch-out" });
     mockedPrisma.__tx.workShift.create.mockResolvedValue({ id: "shift-i" });

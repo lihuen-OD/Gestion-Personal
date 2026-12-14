@@ -371,17 +371,22 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
   });
 
   it("fila histórica: decidir MANTENER registra el punto de corte; una jornada registrada después acumula sin otra revisión", async () => {
-    const first = await manualThenWork("keepThenWork", 60, (key) => legacyManual("keepThenWork", key, 4));
+    const first = await manualThenWork("keepThenWork", 60, async (key) => {
+      const row = await legacyManual("keepThenWork", key, 7);
+      await holder.timeEntry.update({ where: { id: row.id }, data: { actualMinutes: 480 } });
+    });
     const [alert] = await conflictAlerts(first.workShiftId);
     await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" }, rrhh, { userId: rrhh.id });
 
-    // Jornada nueva cargada por Administración (30 min, antes de la fichada en el reloj, misma fecha).
+    // Jornada nueva cargada por Administración (60 min, antes de la fichada en el reloj, misma fecha).
     const created = await m.timeEntries.createWorkShift({
-      employeeId: employeeId("keepThenWork"), startAt: new Date(first.startAt.getTime() - 40 * MINUTE), endAt: new Date(first.startAt.getTime() - 10 * MINUTE), source: "ADMIN", confirm: true,
+      employeeId: employeeId("keepThenWork"), startAt: new Date(first.startAt.getTime() - 70 * MINUTE), endAt: new Date(first.startAt.getTime() - 10 * MINUTE), source: "ADMIN", confirm: true,
     } as never, rrhh, { userId: rrhh.id }) as unknown as { workShift: { id: string } };
 
-    expect(m.datetime.argentinaDateKey(new Date(first.startAt.getTime() - 40 * MINUTE))).toBe(first.dateKey);
-    expect(await normalRows("keepThenWork")).toEqual([expect.objectContaining({ totalMinutes: 240 + 30 })]);
+    expect(m.datetime.argentinaDateKey(new Date(first.startAt.getTime() - 70 * MINUTE))).toBe(first.dateKey);
+    const rows = await normalRows("keepThenWork");
+    expect(rows).toEqual([expect.objectContaining({ totalMinutes: 480, actualMinutes: 480 })]);
+    expect(Number(rows[0]?.hours)).toBe(8);
     expect(await conflictAlerts(created.workShift.id)).toHaveLength(0);
     expect(await holder.workShift.findUniqueOrThrow({ where: { id: first.workShiftId } })).toMatchObject({ status: "OBSERVADO" }); // la revisada sigue como evidencia
   });

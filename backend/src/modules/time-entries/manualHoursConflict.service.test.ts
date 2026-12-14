@@ -171,6 +171,18 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.markResolved).toHaveBeenCalled();
   });
 
+  it("USAR FICHADA preserva el corte aunque la última escritura haya sido del fichador", async () => {
+    vi.mocked(repository.findNormalEntries).mockResolvedValue([{
+      ...manualRow, status: "APROBADO", source: "KIOSK", manualCorrection: { id: "correction-1" }, accumulationTrackedAt: new Date(),
+    }]);
+
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "USE_CLOCK" }, rrhh))
+      .rejects.toMatchObject({ code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
+    expect(repository.updateEntry).not.toHaveBeenCalled();
+    expect(repository.markResolved).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
   it("período CERRADO: USAR FICHADA → 409 para todos los niveles, también RRHH", async () => {
     vi.mocked(findProtectedClosurePeriods).mockResolvedValue(new Map([["employee-1:2026-10", "CERRADO"]]) as never);
 

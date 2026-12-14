@@ -210,11 +210,11 @@ export const manualHoursConflictService = {
       let rebuilt: RebuiltClosureSnapshot[] = [];
 
       if (input.decision === "USE_CLOCK") {
-        // Una revisión vieja no pisa una corrección posterior: si la fila
-        // manual ya se rige por el punto de corte (se corrigió después de la
-        // alerta), USAR FICHADA reemplazaría un total reconocido y dejaría su
-        // corte desalineado. Se rechaza sin escribir; MANTENER sigue disponible.
-        if (dayKeys.some((dateKey) => rowsOnDate(rows, employeeId, dateKey).manual?.accumulationTrackedAt)) {
+        // Una jornada posterior puede cambiar el origen de la fila sin
+        // quitar su corrección. El corte protege el total en ambos casos.
+        const hasSupersedingCorrection = rows.some((row) => row.manualCorrection)
+          || dayKeys.some((dateKey) => rowsOnDate(rows, employeeId, dateKey).manual?.accumulationTrackedAt);
+        if (hasSupersedingCorrection) {
           throw new AppError(
             "Las horas de ese día se corrigieron después de esta revisión. Mantené la carga vigente o corregila desde la grilla.",
             409,

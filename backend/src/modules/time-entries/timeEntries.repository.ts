@@ -825,18 +825,26 @@ export function clockNormalEntryCreateData(target: ClockNormalEntryTarget) {
   };
 }
 
+type BaseMinutesForAccumulation = {
+  totalMinutes: number;
+  actualMinutes: number | null;
+  manualCorrection?: object | null;
+};
+
+function currentBaseMinutes(existing: BaseMinutesForAccumulation) {
+  // El total de una fila corregida incluye el corte y lo acumulado después.
+  // Sin corte, actualMinutes conserva la reparación de filas infladas de 8F.
+  return existing.manualCorrection ? existing.totalMinutes : existing.actualMinutes ?? existing.totalMinutes;
+}
+
 /**
  * MERGE: otra jornada fichada del mismo día suma sus minutos a la fila
  * automática existente. REPLACE: "Usar horas fichadas" reemplaza el valor que
  * había fijado una persona (la carga anterior queda en la observación y en la
  * auditoría).
  */
-export function clockNormalEntryUpdateData(existing: { actualMinutes: number | null; totalMinutes: number; observation: string | null }, target: ClockNormalEntryTarget, mode: "MERGE" | "REPLACE", replacementNote = "") {
-  // Etapa 8F: ver misma nota en createFromWorkShift — hours/totalMinutes/
-  // actualMinutes son siempre minutos reales, nunca el valor multiplicado por
-  // una Hora Especial, y se recalculan desde actualMinutes para autocorregir
-  // cualquier TimeEntry legado.
-  const nextRealMinutes = (mode === "MERGE" ? existing.actualMinutes ?? existing.totalMinutes : 0) + target.minutes;
+export function clockNormalEntryUpdateData(existing: BaseMinutesForAccumulation & { observation: string | null }, target: ClockNormalEntryTarget, mode: "MERGE" | "REPLACE", replacementNote = "") {
+  const nextRealMinutes = (mode === "MERGE" ? currentBaseMinutes(existing) : 0) + target.minutes;
   const currentObservation = existing.observation ? `${existing.observation}\n` : "";
   return {
     workShiftId: target.workShiftId,
@@ -2416,14 +2424,7 @@ export const timeEntriesRepository = {
         }
 
         if (existing) {
-          // Etapa 8F: hours/totalMinutes/actualMinutes son siempre minutos
-          // reales trabajados, nunca el valor multiplicado por una Hora
-          // Especial (eso se deriva aparte con appliedMultiplier, nunca se
-          // persiste inflado acá). Se recalcula desde actualMinutes, no desde
-          // totalMinutes, para que un TimeEntry legado que haya quedado
-          // inflado antes de esta etapa se autocorrija apenas se le agregue
-          // un nuevo tramo.
-          const nextRealMinutes = (existing.actualMinutes ?? existing.totalMinutes) + segment.minutes;
+          const nextRealMinutes = currentBaseMinutes(existing) + segment.minutes;
           const currentObservation = existing.observation ? `${existing.observation}\n` : "";
           entries.push(await tx.timeEntry.update({
             where: { id: existing.id },
