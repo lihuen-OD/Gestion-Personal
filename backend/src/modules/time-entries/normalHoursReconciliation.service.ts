@@ -19,7 +19,7 @@ import {
 } from "./normalHoursReconciliation";
 import { argentinaCalendarDate, dayOfMonthFromCalendarDate, formatArgentinaDate, periodCalendarBounds, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
-import { expectedBaseMinutes, isLegacyManualBaseRow, manualCorrectionSelect } from "./manualHoursCorrections";
+import { expectedBaseMinutes, isLegacyManualBaseRow, manualCorrectionSelect, reconcilableBaseRowWhere } from "./manualHoursCorrections";
 
 export interface ReconciliationScope {
   legajo?: string;
@@ -258,7 +258,7 @@ async function repairEmployeeDate(
           select: { minutes: true, workShiftId: true },
         }),
         tx.timeEntry.findMany({
-          where: { employeeId: employee.id, hourConceptId: normalConceptId, workShiftId: { not: null }, date },
+          where: { employeeId: employee.id, hourConceptId: normalConceptId, ...reconcilableBaseRowWhere, date },
           select: {
             id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true,
             workShiftId: true, timeSegmentId: true, observation: true, createdAt: true, updatedAt: true,

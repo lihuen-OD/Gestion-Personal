@@ -1,4 +1,4 @@
-import type { WorkShiftSource } from "@prisma/client";
+import type { Prisma, WorkShiftSource } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDayRange, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { isAutomaticTimeEntrySource } from "./workedTimeAccounting";
@@ -101,6 +101,17 @@ export async function recordManualCorrection(
   }
   return { correctionId: correction.id, coveredShiftIds: shiftIds };
 }
+
+/**
+ * Filas de Horas base que la reconciliación 15M.4 analiza: las vinculadas a
+ * una jornada y las que tienen corrección con punto de corte aunque no estén
+ * vinculadas (una carga mientras la jornada estaba abierta: la jornada quedó
+ * contemplada y la fila no se tocó). Una carga histórica sin vínculo ni corte
+ * sigue afuera (la protege el guard de MISSING_TIME_ENTRY).
+ */
+export const reconcilableBaseRowWhere = {
+  OR: [{ workShiftId: { not: null } }, { manualCorrection: { isNot: null } }],
+} satisfies Prisma.TimeEntryWhereInput;
 
 export type BaseRowForAccumulation = {
   source: WorkShiftSource | null;
