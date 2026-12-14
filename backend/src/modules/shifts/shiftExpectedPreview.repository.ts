@@ -14,7 +14,7 @@ const rotationPreviewSelect = {
   crews: { orderBy: [{ sortOrder: "asc" as const }, { code: "asc" as const }], select: { id: true, code: true, name: true, status: true } },
   versions: {
     orderBy: { effectiveFrom: "asc" as const },
-    select: { id: true, effectiveFrom: true, effectiveTo: true, cycleLengthWeeks: true, anchorWeekStart: true },
+    select: { id: true, effectiveFrom: true, effectiveTo: true, cycleLengthWeeks: true, crewCycleWeeks: true, anchorWeekStart: true },
   },
 } satisfies Prisma.ShiftRotationSelect;
 

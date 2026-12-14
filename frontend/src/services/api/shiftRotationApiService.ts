@@ -50,6 +50,7 @@ export type ShiftRotationVersionSummary = {
   effectiveFrom: string;
   effectiveTo: string | null;
   cycleLengthWeeks: number;
+  crewCycleWeeks?: Record<string, number> | null;
   anchorWeekStart: string;
   locked: boolean;
   inEffectToday: boolean;
@@ -132,6 +133,7 @@ export type ShiftRotationVersion = {
   effectiveFrom: string;
   effectiveTo: string | null;
   cycleLengthWeeks: number;
+  crewCycleWeeks?: Record<string, number> | null;
   anchorWeekStart: string;
   locked: boolean;
   updatedAt: string;
@@ -141,7 +143,7 @@ export type ShiftRotationVersion = {
 
 export type ShiftRotationVersionInput = {
   effectiveFrom: string;
-  cycleLengthWeeks: number;
+  crewCycleWeeks: Record<string, number>;
   anchorWeekStart: string;
   days: Array<{ crewId: string; cycleWeekIndex: number; weekday: number; kind: ShiftRotationDayKind; blocks: Array<{ blockIndex: number; shiftTemplateId: string }> }>;
 };

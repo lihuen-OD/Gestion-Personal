@@ -16,7 +16,7 @@ import type {
   ShiftRotationVersionSummary,
 } from "../services/api/shiftRotationApiService";
 import { gridIssueSummary } from "./shiftRotationGrid";
-import { humanizeRotationMessage } from "./shiftRotation";
+import { cycleWeeksForCrew, humanizeRotationMessage } from "./shiftRotation";
 
 /** Máximo de semanas del ciclo y de bloques por día del contrato (MAX_ROTATION_CYCLE_WEEKS, blocks.max(10)). */
 export const MAX_CYCLE_WEEKS = 12;
@@ -29,6 +29,7 @@ export type DraftCell = { kind: "SHIFT"; blocks: DraftBlock[] } | { kind: "REST"
 export type VersionDraft = {
   effectiveFrom: string;
   cycleLengthWeeks: number;
+  crewCycleWeeks?: Record<string, number> | null;
   anchorWeekStart: string;
   /** Clave `equipo|semana|día`; un día ausente está "sin configurar". */
   cells: Record<string, DraftCell>;
@@ -38,14 +39,14 @@ export function draftCellKey(crewId: string, cycleWeekIndex: number, weekday: nu
   return `${crewId}|${cycleWeekIndex}|${weekday}`;
 }
 
-export function draftFromVersion(version: Pick<ShiftRotationVersion, "days" | "cycleLengthWeeks" | "anchorWeekStart" | "effectiveFrom">, overrides: Partial<Omit<VersionDraft, "cells">> = {}): VersionDraft {
+export function draftFromVersion(version: Pick<ShiftRotationVersion, "days" | "cycleLengthWeeks" | "crewCycleWeeks" | "anchorWeekStart" | "effectiveFrom">, overrides: Partial<Omit<VersionDraft, "cells">> = {}): VersionDraft {
   const cells: Record<string, DraftCell> = {};
   for (const day of version.days) {
     cells[draftCellKey(day.crewId, day.cycleWeekIndex, day.weekday)] = day.kind === "REST"
       ? { kind: "REST" }
       : { kind: "SHIFT", blocks: [...day.blocks].sort((a, b) => a.blockIndex - b.blockIndex).map((block) => ({ shiftTemplateId: block.shiftTemplateId, template: block.template })) };
   }
-  return { effectiveFrom: version.effectiveFrom, cycleLengthWeeks: version.cycleLengthWeeks, anchorWeekStart: version.anchorWeekStart, cells, ...overrides };
+  return { effectiveFrom: version.effectiveFrom, cycleLengthWeeks: version.cycleLengthWeeks, crewCycleWeeks: version.crewCycleWeeks, anchorWeekStart: version.anchorWeekStart, cells, ...overrides };
 }
 
 export function emptyDraft(effectiveFrom: string, cycleLengthWeeks = 1): VersionDraft {
@@ -60,13 +61,18 @@ export function setDraftCell(draft: VersionDraft, key: string, cell: DraftCell |
 }
 
 /** Días configurados que se perderían al acortar el ciclo a `weeks` semanas. */
-export function cellsBeyondCycle(draft: VersionDraft, weeks: number) {
-  return Object.keys(draft.cells).filter((key) => Number(key.split("|")[1]) >= weeks).length;
+function cellBeyondCycle(key: string, crewId: string, weeks: number) {
+  const [cellCrewId, week] = key.split("|");
+  return cellCrewId === crewId && Number(week) >= weeks;
 }
 
-export function resizeDraftCycle(draft: VersionDraft, weeks: number): VersionDraft {
-  const cells = Object.fromEntries(Object.entries(draft.cells).filter(([key]) => Number(key.split("|")[1]) < weeks));
-  return { ...draft, cycleLengthWeeks: weeks, cells };
+export function cellsBeyondCycle(draft: VersionDraft, crewId: string, weeks: number) {
+  return Object.keys(draft.cells).filter((key) => cellBeyondCycle(key, crewId, weeks)).length;
+}
+
+export function resizeDraftCycle(draft: VersionDraft, crewId: string, weeks: number): VersionDraft {
+  const cells = Object.fromEntries(Object.entries(draft.cells).filter(([key]) => !cellBeyondCycle(key, crewId, weeks)));
+  return { ...draft, crewCycleWeeks: { ...draft.crewCycleWeeks, [crewId]: weeks }, cells };
 }
 
 /** Días del borrador con la forma de la API, para reutilizar `buildGridModel` de la grilla de lectura. */
@@ -88,19 +94,25 @@ export function draftDays(draft: VersionDraft): ShiftRotationDay[] {
 }
 
 /** Cuerpo de `POST /versions` y `PATCH /versions/:id` (sin `expectedUpdatedAt`). */
-export function draftPayload(draft: VersionDraft) {
+export function draftPayload(draft: VersionDraft, crews: ShiftRotationCrew[]) {
+  const days = draftDays(draft);
+  const crewIds = new Set([
+    ...crews.filter((crew) => crew.status === "ACTIVO").map((crew) => crew.id),
+    ...days.map((day) => day.crewId),
+  ]);
+  const crewCycleWeeks = Object.fromEntries([...crewIds].sort().map((crewId) => [crewId, cycleWeeksForCrew(draft, crewId)]));
   return {
     effectiveFrom: draft.effectiveFrom,
-    cycleLengthWeeks: draft.cycleLengthWeeks,
     anchorWeekStart: draft.anchorWeekStart,
-    days: draftDays(draft)
+    crewCycleWeeks,
+    days: days
       .sort((a, b) => a.crewId.localeCompare(b.crewId) || a.cycleWeekIndex - b.cycleWeekIndex || a.weekday - b.weekday)
       .map((day) => ({ crewId: day.crewId, cycleWeekIndex: day.cycleWeekIndex, weekday: day.weekday, kind: day.kind, blocks: day.blocks.map(({ blockIndex, shiftTemplateId }) => ({ blockIndex, shiftTemplateId })) })),
   };
 }
 
-export function draftsEqual(left: VersionDraft, right: VersionDraft) {
-  return JSON.stringify(draftPayload(left)) === JSON.stringify(draftPayload(right));
+export function draftsEqual(left: VersionDraft, right: VersionDraft, crews: ShiftRotationCrew[]) {
+  return JSON.stringify(draftPayload(left, crews)) === JSON.stringify(draftPayload(right, crews));
 }
 
 /**
@@ -112,7 +124,7 @@ export function missingDaysByCrew(draft: VersionDraft, crews: ShiftRotationCrew[
     .filter((crew) => crew.status === "ACTIVO")
     .map((crew) => {
       let count = 0;
-      for (let week = 0; week < draft.cycleLengthWeeks; week += 1) for (let weekday = 0; weekday < 7; weekday += 1) if (!draft.cells[draftCellKey(crew.id, week, weekday)]) count += 1;
+      for (let week = 0; week < cycleWeeksForCrew(draft, crew.id); week += 1) for (let weekday = 0; weekday < 7; weekday += 1) if (!draft.cells[draftCellKey(crew.id, week, weekday)]) count += 1;
       return { crew, count };
     })
     .filter((entry) => entry.count > 0);

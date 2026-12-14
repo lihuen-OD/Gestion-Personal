@@ -2125,7 +2125,8 @@ model ShiftRotation {
 model ShiftRotationVersion {
   id               String    @id @default(uuid())
   rotationId       String
-  cycleLengthWeeks Int
+  cycleLengthWeeks Int       // Compatibilidad con versiones y clientes anteriores.
+  crewCycleWeeks   Json?
   anchorWeekStart  DateTime  @db.Date
   effectiveFrom    DateTime  @db.Date
   effectiveTo      DateTime? @db.Date
@@ -2195,7 +2196,7 @@ model ShiftRotationCrewMember {
 // bloques) o SHIFT (1..N bloques). Sin fila = MISSING: configuración
 // incompleta, nunca descanso. Que un día SHIFT tenga al menos un bloque lo
 // valida el servicio; que el equipo sea de la misma rotación que la versión y
-// que cycleWeekIndex sea menor que cycleLengthWeeks, también (la base no
+// que cycleWeekIndex sea menor que la longitud del ciclo del equipo, también (la base no
 // puede cruzar tablas). La grilla es parte de su versión: borrar una versión
 // FUTURA (nunca vigente) borra sus días y bloques (Cascade). Escritos a mano
 // en la migración: CHECK de rangos de semana y día.

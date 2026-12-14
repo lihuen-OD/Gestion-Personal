@@ -50,7 +50,12 @@ function IssueMark({ issues }: { issues: string[] }) {
  * color sólo acompaña. Con `onEditCell` cada celda es un botón que abre su
  * editor; sin él la grilla es de sólo lectura.
  */
-export function RotationCycleGrid({ sections, caption, onEditCell }: { sections: GridCrewSection[]; caption: string; onEditCell?: (target: GridCellTarget) => void }) {
+export function RotationCycleGrid({ sections, caption, onEditCell, renderCrewCycle }: {
+  sections: GridCrewSection[];
+  caption: string;
+  onEditCell?: (target: GridCellTarget) => void;
+  renderCrewCycle?: (section: GridCrewSection) => React.ReactNode;
+}) {
   return (
     <TableShell minWidth={880} className={`rotation-grid-shell${onEditCell ? " is-editable" : ""}`}>
       <table className="rotation-grid">
@@ -69,7 +74,9 @@ export function RotationCycleGrid({ sections, caption, onEditCell }: { sections:
                   <span className="rotation-grid-crew-name">{section.name}</span>
                   {section.code ? <span className="rotation-grid-crew-code">Código {section.code}</span> : null}
                   {section.inactive ? <Badge tone="neutral">Inactivo</Badge> : null}
-                  {section.unknown ? <Badge tone="warning">Equipo inexistente</Badge> : null}
+                  {section.unknown ? <Badge tone="warning">Equipo inexistente</Badge> : (
+                    renderCrewCycle ? renderCrewCycle(section) : <span className="rotation-grid-crew-code">{section.weeks.length} {section.weeks.length === 1 ? "semana" : "semanas"}</span>
+                  )}
                 </div>
               </th>
             </tr>

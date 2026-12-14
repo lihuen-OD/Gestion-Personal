@@ -11,7 +11,7 @@ import { workforceApiService, type ShiftTemplate } from "../../services/api/work
 import { confirmAction } from "../../services/appDialog";
 import { argentinaDateKey } from "../../utils/argentinaDateKey";
 import { formatCalendarDate } from "../../utils/date";
-import { rotationCycleLabel, rotationWeekLabel } from "../../utils/shiftRotation";
+import { cycleWeeksForCrew, rotationCycleLabel, rotationWeekLabel } from "../../utils/shiftRotation";
 import { buildGridModel, crewLabel, defaultVersionId, sortVersionsForSelect, versionOptionLabel } from "../../utils/shiftRotationGrid";
 import {
   addDaysKey,
@@ -62,7 +62,7 @@ function dateErrors(draft: VersionDraft, minimum: string) {
 export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { rotation: ShiftRotation; mode: VersionEditorMode; onCancel: () => void; onSaved: (version: ShiftRotationVersion, created: boolean) => void }) {
   const todayKey = argentinaDateKey(new Date());
   const baseId = useId();
-  const ids = { from: `${baseId}-from`, cycle: `${baseId}-cycle`, anchor: `${baseId}-anchor`, source: `${baseId}-source` };
+  const ids = { from: `${baseId}-from`, anchor: `${baseId}-anchor`, source: `${baseId}-source` };
   const creating = mode.kind === "create";
   const minimum = creating
     ? minimumNewVersionStart(rotation.status, rotation.versions, todayKey)
@@ -142,7 +142,7 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
     };
   }, [source, sourceRetry]);
 
-  const dirty = !draftsEqual(draft, baseline) || (creating && draft.effectiveFrom !== baseline.effectiveFrom);
+  const dirty = !draftsEqual(draft, baseline, rotation.crews) || (creating && draft.effectiveFrom !== baseline.effectiveFrom);
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -151,7 +151,7 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
   }, [dirty]);
 
   const eligible = useMemo(() => eligibleTemplates(templates ?? [], rotation.shiftGroup.id), [templates, rotation.shiftGroup.id]);
-  const sections = useMemo(() => buildGridModel({ cycleLengthWeeks: draft.cycleLengthWeeks, days: draftDays(draft), issues: saveError?.cellIssues ?? [] }, rotation.crews), [draft, rotation.crews, saveError]);
+  const sections = useMemo(() => buildGridModel({ ...draft, days: draftDays(draft), issues: saveError?.cellIssues ?? [] }, rotation.crews), [draft, rotation.crews, saveError]);
   const missing = useMemo(() => missingDaysByCrew(draft, rotation.crews), [draft, rotation.crews]);
   const missingTotal = missing.reduce((sum, entry) => sum + entry.count, 0);
   const emptyShiftDays = shiftDaysWithoutBlocks(draft);
@@ -164,15 +164,15 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
 
   const update = (patch: Partial<VersionDraft>) => setDraft((current) => ({ ...current, ...patch }));
 
-  const changeCycle = async (weeks: number) => {
-    const lost = cellsBeyondCycle(draft, weeks);
+  const changeCycle = async (crewId: string, crewName: string, weeks: number) => {
+    const lost = cellsBeyondCycle(draft, crewId, weeks);
     if (lost) {
       const from = rotationWeekLabel(weeks);
-      const to = rotationWeekLabel(draft.cycleLengthWeeks - 1);
-      const ok = await confirmAction(`Al pasar a un ciclo de ${rotationCycleLabel(weeks)} se descartan ${lost} ${lost === 1 ? "día configurado" : "días configurados"} de ${from === to ? `la semana ${from}` : `las semanas ${from} a ${to}`}.`, { title: "Acortar el ciclo", confirmLabel: "Descartar y acortar", tone: "danger" });
+      const to = rotationWeekLabel(cycleWeeksForCrew(draft, crewId) - 1);
+      const ok = await confirmAction(`Al cambiar el ciclo de ${crewName} a ${rotationCycleLabel(weeks)} se descartan ${lost} ${lost === 1 ? "día configurado" : "días configurados"} de ${from === to ? `la semana ${from}` : `las semanas ${from} a ${to}`}.`, { title: "Acortar el ciclo", confirmLabel: "Descartar y acortar", tone: "danger" });
       if (!ok) return;
     }
-    setDraft((current) => resizeDraftCycle(current, weeks));
+    setDraft((current) => resizeDraftCycle(current, crewId, weeks));
   };
 
   const changeSource = async (next: string) => {
@@ -193,8 +193,8 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
     setSaveError(null);
     try {
       const saved = mode.kind === "edit"
-        ? await shiftRotationApiService.updateVersion(rotation.id, mode.version.id, { ...draftPayload(draft), expectedUpdatedAt })
-        : await shiftRotationApiService.createVersion(rotation.id, draftPayload(draft));
+        ? await shiftRotationApiService.updateVersion(rotation.id, mode.version.id, { ...draftPayload(draft, rotation.crews), expectedUpdatedAt })
+        : await shiftRotationApiService.createVersion(rotation.id, draftPayload(draft, rotation.crews));
       onSaved(saved, creating);
     } catch (reason) {
       setSaveError(describeDraftSaveError(reason, rotation.crews));
@@ -248,13 +248,6 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
             <FieldMessages id={ids.from} {...fromMessages} />
           </div>
           <div className="field-stack">
-            <label htmlFor={ids.cycle}>Semanas del ciclo *</label>
-            <select id={ids.cycle} value={draft.cycleLengthWeeks} aria-describedby={`${ids.cycle}-hint`} onChange={(event) => void changeCycle(Number(event.target.value))}>
-              {Array.from({ length: MAX_CYCLE_WEEKS }, (_, index) => index + 1).map((weeks) => <option key={weeks} value={weeks}>{rotationCycleLabel(weeks)}</option>)}
-            </select>
-            <FieldMessages id={ids.cycle} hint="Después de la última semana el ciclo vuelve a la A." />
-          </div>
-          <div className="field-stack">
             <label htmlFor={ids.anchor}>Lunes de la semana A *</label>
             <input id={ids.anchor} type="date" value={draft.anchorWeekStart} aria-invalid={anchorError ? true : undefined} aria-describedby={describedBy(ids.anchor, anchorMessages)} onChange={(event) => update({ anchorWeekStart: event.target.value })} />
             <FieldMessages id={ids.anchor} {...anchorMessages} />
@@ -300,7 +293,16 @@ export function RotationVersionEditor({ rotation, mode, onCancel, onSaved }: { r
         ) : sourceStatus === "error" ? (
           <ErrorState message="No pudimos copiar la versión elegida." onRetry={() => setSourceRetry((value) => value + 1)} />
         ) : sections.length ? (
-          <RotationCycleGrid sections={sections} caption={`${title}: editá cada día con su botón`} onEditCell={templatesStatus === "success" ? setEditingCell : undefined} />
+          <RotationCycleGrid sections={sections} caption={`${title}: editá cada día con su botón`} onEditCell={templatesStatus === "success" ? setEditingCell : undefined}
+            renderCrewCycle={(section) => (
+              <label className="rotation-grid-cycle-selector">
+                <span>Semanas del ciclo</span>
+                <select aria-label={`Semanas del ciclo de ${section.name} (${section.code})`} value={section.weeks.length} disabled={saving} onChange={(event) => void changeCycle(section.crewId, section.name, Number(event.target.value))}>
+                  {Array.from({ length: MAX_CYCLE_WEEKS }, (_, index) => index + 1).map((weeks) => <option key={weeks} value={weeks}>{weeks}</option>)}
+                </select>
+              </label>
+            )}
+          />
         ) : (
           <p className="rotation-editor-empty">La rotación no tiene equipos activos. Agregá un equipo para poder armar la grilla.</p>
         )}

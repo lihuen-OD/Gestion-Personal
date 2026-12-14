@@ -2058,13 +2058,15 @@ Fuente: `docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md` §25.9. Lecturas: RRHH, Su
 | POST | `/rotations/:id/finalize/preview` | Body `{ lastDay }`; devuelve cierres, cancelaciones futuras, transiciones y `confirmationToken` |
 | POST | `/rotations/:id/finalize` | Body `{ lastDay, confirm: true, confirmationToken }`; recalcula bajo lock, token viejo → `ROTATION_FINALIZE_STALE` |
 | POST / PATCH | `/rotations/:id/crews`, `/rotations/:id/crews/:crewId` | Crear/editar equipos; `INACTIVO` sólo si nunca tuvieron membresías |
-| POST | `/rotations/:id/versions` | Crea versión completa `{ effectiveFrom, cycleLengthWeeks, anchorWeekStart, days[] }` y cierra la anterior en X−1 |
+| POST | `/rotations/:id/versions` | Crea versión completa `{ effectiveFrom, anchorWeekStart, crewCycleWeeks?, cycleLengthWeeks?, days[] }` y cierra la anterior en X−1 |
 | GET / PATCH / DELETE | `/rotations/:id/versions/:versionId` | Grilla completa; PATCH/DELETE sólo futuras. PATCH admite `expectedUpdatedAt` y responde `ROTATION_VERSION_STALE` si cambió |
 | GET | `/rotations/:id/members?at=&history=` | Membresías con legajo, equipo y vigencia |
 | POST | `/rotations/:id/crews/:crewId/members` | `{ employeeIds, effectiveFrom, effectiveTo?, closeFixedAssignments? }`; la opción explícita cierra fijos en X−1 dentro de la misma transacción |
 | POST | `/rotations/:id/members/:memberId/close` | `{ lastDay }`; conserva completo ese día, incluidos bloques nocturnos |
 | POST | `/rotations/:id/members/:memberId/move` | `{ toCrewId, effectiveFrom }`; cierre X−1 + alta X atómicos |
 | DELETE | `/rotations/:id/members/:memberId` | Cancela únicamente un alta futura que nunca rigió |
+
+`crewCycleWeeks` asigna de 1 a 12 semanas por ID de equipo en cada versión. Si se envía, debe cubrir a todos los equipos activos y a los equipos con días en la grilla. Vigencia y lunes de semana A se comparten. Las solicitudes anteriores siguen aceptando `cycleLengthWeeks` como única duración. Las versiones con ciclos por equipo requieren `crewCycleWeeks` al editarlas.
 
 Las versiones son contiguas y la grilla se guarda completa: cada día `SHIFT` tiene bloques, cada `REST` no los tiene, todos los turnos están `ACTIVO` y pertenecen al mismo `ShiftGroup`. `DAY_MISSING` es bloqueante para un equipo con miembros. Las escrituras toman lock de la rotación, revalidan el estado, serializan la cobertura por legajo, recalculan Novedades y auditan en la misma transacción. Conflictos de vigencia, `SIN_TURNO`, fijo superpuesto, configuración incompleta y transiciones nocturnas responden 409 con código de dominio. Restricciones reales P2002/P2003, SQLSTATE 23P01/23001 quedan como última defensa y se traducen, nunca se exponen como errores Prisma/PostgreSQL.
 
