@@ -1,6 +1,6 @@
 # Horas cargadas a mano + fichada en la misma jornada
 
-> **Extensión (2026-12-14, [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §3):** el alta manual de jornada (`POST /time-entries/work-shifts`) aplica la misma retención que la salida del fichador —bajo `lockEmployeeDays`— y la reconciliación 15M.4 omite las fechas con Horas base manuales o `ADMIN` (`SKIPPED_MANUAL_HOURS`).
+> **Reemplazado en parte (2026-12-14, [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §2–§4):** una carga o corrección de Horas base escrita desde esa fecha fija el total con las jornadas que ya contempla (con tramos en la fecha o abiertas al guardar) y **las jornadas registradas después se acumulan** sin revisión, sean del fichador o cargadas a mano. La revisión de este documento (§3–§5) queda solo para las filas fijadas por una persona **antes** de esa regla (sin corrección registrada ni `accumulationTrackedAt`); decidir MANTENER o USAR FICHADA registra el punto de corte y desde ahí la fecha acumula. El alta manual de jornada aplica el mismo criterio bajo `lockEmployeeDays`. La reconciliación 15M.4 calcula el esperado de un día corregido como corrección + jornadas no contempladas y omite las filas históricas (`SKIPPED_MANUAL_HOURS`).
 
 **Estado:** implementado en `fix/manual-hours-vs-clock-punch` (2026-11-03). Migración `20261103180000_add_shift_alert_manual_hours_conflict` (un valor de enum, aditiva) validada sólo contra PostgreSQL local desechable. **No aplicada** en Neon `development`, demo ni producción.
 
@@ -93,7 +93,7 @@ El único cambio de esquema es ese valor de enum. Ningún tipo existente describ
 
 - Repite la verificación de duplicado dentro de su transacción, con el mismo lock. Una carga y una salida simultáneas nunca dejan dos filas ni horas sumadas.
 - Si la fila existente es del fichador, responde `409 TIME_ENTRY_CLOCK_HOURS_EXIST`, con mensaje claro. Ese es el caso 3 (ingreso → salida → carga manual posterior).
-- La vía para reemplazar horas ya fichadas sigue siendo la corrección explícita de esa carga: RRHH con motivo, queda `source = ADMIN` y auditoría.
+- La vía para reemplazar horas ya fichadas sigue siendo la corrección explícita de esa carga (cualquier rol con acceso al legajo; queda `source = ADMIN`, auditoría y, desde 2026-12-14, su punto de corte).
 
 **Vencimiento y rollover:** si la fecha Argentina del ingreso ya tiene una fila de Horas base de ese concepto, cualquiera sea su origen, la jornada queda `FALTA_SALIDA` sin la fila de 0 h. La función es `hasNormalEntryOnStartDate`.
 - **Orígenes que cuentan:** una carga manual, una corrección o la fila del fichador de otra jornada del mismo día.

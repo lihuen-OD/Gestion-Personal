@@ -397,3 +397,22 @@ Los del pedido (§14). Además:
 | D11 | Mostrar la evidencia automática en la celda o en el detalle de la grilla | Sí, en el popover y en el modal; no en la celda |
 | D12 | Períodos CERRADO | Sin cambios: se corrigen reabriendo. Los snapshots protegidos no se reconstruyen |
 | D13 | Comentarios desactualizados (RRHH "con motivo" en el período cerrado; desglose "EN_REVISION") | Alinear los comentarios con el código vigente (simplificación operativa), sin cambiar el comportamiento |
+
+## 16. Ajuste definitivo (2026-12-14): punto de corte y acumulación de jornadas nuevas
+
+Revisión de la auditoría de esta rama: la retención de D7 (`608c1f9`) frenaba una segunda jornada legítima cuando la única razón era una corrección previa, y la precedencia "la manual reemplaza a todo lo automático de la clave" perdía jornadas registradas después de corregir. Regla definitiva del negocio, implementada en esta rama (detalle en [`MANUAL_BREAKDOWN_PRECEDENCE.md`](../decisions/MANUAL_BREAKDOWN_PRECEDENCE.md) §1–§4):
+
+- Jornada del fichador y jornada cargada a mano **acumulan**.
+- Una corrección manual del total de una fecha y concepto **fija el valor acumulado hasta ese momento**; las jornadas registradas después se siguen sumando. No bloquea ni alerta por sí sola.
+- Se distingue por operación, no por rol ni por `source ADMIN`. Permisos, roles, alcances, aprobaciones y períodos cerrados no cambian.
+
+| Decisión | Resolución |
+|---|---|
+| D7 (reemplaza la anterior) | Se quita la retención cuando la única razón es una corrección previa. La retención con alerta queda solo para Horas base fijadas por una persona antes de esta regla (sin punto de corte). |
+| D14 | Identidad del corte: `WorkShift.id` (no fecha, minutos, `updatedAt` ni `source`). Tablas `ManualHoursCorrection` y `ManualHoursCorrectionShift`, columna `TimeEntry.accumulationTrackedAt`; migración aditiva sin backfill. |
+| D15 | Jornada abierta al corregir: queda contemplada (evita duplicar una salida olvidada). Jornada registrada después, aunque sea anterior en el reloj: acumula. |
+| D16 | Correcciones de concepto anteriores a la migración: siguen desplazando a todas las automáticas de su clave (conservador). La auditoría de solo lectura lista las ambiguas; repararlas requiere autorización aparte. |
+| D17 | 15M.4: esperado = corrección + jornadas no contempladas; omite filas históricas y días corregidos con más de una fila. |
+| D13 | Hecho: comentario de `update()` (período protegido) y contrato de desgloses en período cerrado alineados con `explicitCorrection: false`. |
+
+Consecuencia a validar con el negocio: una carga anticipada de Horas base (cargada antes de que la persona fiche ese día) ahora acumula con la fichada posterior; antes la fichada quedaba en revisión.

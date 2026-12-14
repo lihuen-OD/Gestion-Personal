@@ -1,7 +1,7 @@
 # Modelo de contabilidad de tiempo trabajado
 
 **Estado:** vigente desde 2026-10-02. La corrección de tratamiento y la eliminación definitiva de conceptos (§14) se agregaron el mismo día, antes de mergear. **Reemplaza** la regla "todo `HourConceptBreakdown` es un desglose que nunca incrementa el total trabajado" (`CONCEPTOS_HORARIOS_ADITIVOS.md`, Etapa 6M) y el cálculo de "Total liquidable" de las Etapas 8F/11A.1/11B/11C (`base + conceptos + (base + conceptos) × (m − 1)`, ejemplo histórico "8 normales + 4 Sereno ×2 = 24").
-> **Precedencia de la corrección manual (2026-12-14):** para una misma persona, fecha y concepto, una fila `HourConceptBreakdown` no automática **reemplaza** a las `AUTOMATIC` (antes se sumaban); un cero manual es explícito y se revoca con una acción aparte. Regla única en `resolveEffectiveBreakdowns`. Ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md).
+> **Precedencia de la corrección manual (2026-12-14):** para una misma persona, fecha y concepto, una fila `HourConceptBreakdown` no automática fija el total hasta que se guardó: reemplaza a las `AUTOMATIC` de las jornadas que contempla (punto de corte por `WorkShift.id`) y las de jornadas registradas después se suman (antes, todas se sumaban). Un cero manual es explícito y se revoca con una acción aparte. Regla única en `resolveEffectiveBreakdowns`. Ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md).
 
 La aplicación no calcula sueldos. Entrega tiempo real, su clasificación por concepto y la equivalencia en horas para liquidación. Tarifas, valores monetarios y diferenciales los resuelve el sistema de liquidación.
 

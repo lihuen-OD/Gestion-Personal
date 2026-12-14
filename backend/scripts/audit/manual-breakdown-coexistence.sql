@@ -5,6 +5,12 @@
 -- corrección MANUAL y filas AUTOMATIC (y que pasarán a computar sólo la
 -- manual al desplegar), las candidatas a compensación/amplificación y las
 -- Horas base fijadas por una persona con `actualMinutes` desalineado.
+-- Además (sección 5), las filas sin punto de corte (anteriores a la migración
+-- 20261214120000_manual_hours_correction_cutoff) que la regla de acumulación
+-- trata con el criterio conservador: corrección de concepto que desplaza
+-- automáticos de jornadas registradas después, Horas base históricas que
+-- retienen jornadas nuevas y cargas anticipadas. Funciona con o sin la
+-- migración aplicada (sin ella, toda fila manual es histórica).
 --
 -- NO ESCRIBE NADA: cada consulta corre dentro de una transacción READ ONLY
 -- que termina en ROLLBACK. No crea tablas, vistas ni funciones.
@@ -151,5 +157,75 @@ WHERE (t."source" IS NULL OR t."source" = 'ADMIN')
   AND (t."actualMinutes" IS NULL OR t."actualMinutes" <> t."totalMinutes")
 GROUP BY t."period"
 ORDER BY t."period";
+
+-- 5. Filas sin punto de corte (MANUAL_BREAKDOWN_PRECEDENCE.md, "Datos históricos").
+SELECT to_regclass('public."ManualHoursCorrection"') IS NOT NULL AS has_cutoff \gset
+
+-- 5a. Correcciones de concepto sin punto de corte con desgloses automáticos de
+--     jornadas creadas DESPUÉS de la última edición de la corrección: con la
+--     regla nueva esas jornadas acumularían; hoy quedan desplazadas. Es la
+--     categoría ambigua (la corrección pudo querer cubrirlas o no).
+\if :has_cutoff
+WITH legacy_manual AS (
+  SELECT m.* FROM "HourConceptBreakdown" m
+  WHERE m."source" = 'MANUAL' AND m."status" <> 'RECHAZADO'
+    AND m."period" BETWEEN :'period_from' AND :'period_to'
+    AND NOT EXISTS (SELECT 1 FROM "ManualHoursCorrection" k WHERE k."breakdownId" = m."id")
+)
+\else
+WITH legacy_manual AS (
+  SELECT m.* FROM "HourConceptBreakdown" m
+  WHERE m."source" = 'MANUAL' AND m."status" <> 'RECHAZADO'
+    AND m."period" BETWEEN :'period_from' AND :'period_to'
+)
+\endif
+SELECT e."legajo",
+       to_char(m."date", 'YYYY-MM-DD')                 AS date,
+       c."code"                                        AS concept_code,
+       m."minutes"                                     AS manual_minutes,
+       m."updatedAt"                                   AS manual_updated_at,
+       SUM(a."minutes")                                AS later_automatic_minutes,
+       COUNT(DISTINCT a."workShiftId")                 AS later_shifts
+FROM legacy_manual m
+JOIN "HourConceptBreakdown" a ON a."source" = 'AUTOMATIC' AND a."status" <> 'RECHAZADO'
+  AND a."employeeId" = m."employeeId" AND a."date" = m."date" AND a."hourConceptId" = m."hourConceptId"
+JOIN "WorkShift" w   ON w."id" = a."workShiftId" AND w."createdAt" > m."updatedAt"
+JOIN "Employee" e    ON e."id" = m."employeeId"
+JOIN "HourConcept" c ON c."id" = m."hourConceptId"
+GROUP BY e."legajo", m."date", c."code", m."minutes", m."updatedAt"
+ORDER BY e."legajo", m."date", c."code";
+
+-- 5b. Horas base históricas fijadas por una persona (sin corrección ni
+--     seguimiento): una jornada nueva queda en revisión. Por período, con
+--     cuántas tienen jornadas creadas después de su última edición (las que
+--     ya generaron o pueden generar revisiones) y cuántas son cargas
+--     anticipadas (fecha posterior al día de su alta, hora Argentina).
+\if :has_cutoff
+WITH legacy_base AS (
+  SELECT t.* FROM "TimeEntry" t
+  JOIN "HourConcept" c ON c."id" = t."hourConceptId" AND c."systemRole" = 'NORMAL_BASE'
+  WHERE (t."source" IS NULL OR t."source" = 'ADMIN') AND t."status" <> 'RECHAZADO'
+    AND t."period" BETWEEN :'period_from' AND :'period_to'
+    AND t."accumulationTrackedAt" IS NULL
+    AND NOT EXISTS (SELECT 1 FROM "ManualHoursCorrection" k WHERE k."timeEntryId" = t."id")
+)
+\else
+WITH legacy_base AS (
+  SELECT t.* FROM "TimeEntry" t
+  JOIN "HourConcept" c ON c."id" = t."hourConceptId" AND c."systemRole" = 'NORMAL_BASE'
+  WHERE (t."source" IS NULL OR t."source" = 'ADMIN') AND t."status" <> 'RECHAZADO'
+    AND t."period" BETWEEN :'period_from' AND :'period_to'
+)
+\endif
+SELECT b."period",
+       COUNT(*)                                                    AS legacy_rows,
+       COUNT(*) FILTER (WHERE EXISTS (
+         SELECT 1 FROM "TimeSegment" s JOIN "WorkShift" w ON w."id" = s."workShiftId"
+         WHERE s."employeeId" = b."employeeId" AND s."date" = b."date" AND w."createdAt" > b."updatedAt"
+       ))                                                          AS with_later_shifts,
+       COUNT(*) FILTER (WHERE b."date" > (b."createdAt" AT TIME ZONE 'America/Argentina/Cordoba')::date) AS preloaded
+FROM legacy_base b
+GROUP BY b."period"
+ORDER BY b."period";
 
 ROLLBACK;

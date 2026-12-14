@@ -1,6 +1,6 @@
 # Etapa 15M.4 — Reconciliación histórica segura de Hora normal desde WorkShift/TimeSegment
 
-> **Cambio (2026-12-14):** dry-run y repair excluyen las fechas con Horas base manuales o `ADMIN` (acción `SKIPPED_MANUAL_HOURS`, sin escrituras): una corrección hecha por una persona nunca se "repara" desde la fichada. Ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §3.
+> **Cambio (2026-12-14):** una fecha con corrección de Horas base registrada se reconcilia contra `baselineMinutes` + tramos `PROCESADO` de las jornadas que la corrección no contempla (`expectedBaseMinutes`): reconciliar nunca pierde la corrección ni vuelve a sumar lo contemplado. Las filas fijadas por una persona antes de esa regla (sin corrección ni `accumulationTrackedAt`) y las fechas corregidas con más de una fila se excluyen (acción `SKIPPED_MANUAL_HOURS`, sin escrituras), también al releer dentro de la transacción. Ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §4.
 
 Fecha: 2026-09-17
 Estado: implementado, testeado, **repair ejecutado contra datos reales para legajo 30/2026-09 con aprobación explícita del usuario**; el resto de los empleados afectados queda pendiente de una corrida separada
