@@ -1,5 +1,7 @@
 # Etapa 15M.4 — Reconciliación histórica segura de Hora normal desde WorkShift/TimeSegment
 
+> **Cambio (2026-12-14):** dry-run y repair excluyen las fechas con Horas base manuales o `ADMIN` (acción `SKIPPED_MANUAL_HOURS`, sin escrituras): una corrección hecha por una persona nunca se "repara" desde la fichada. Ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §3.
+
 Fecha: 2026-09-17
 Estado: implementado, testeado, **repair ejecutado contra datos reales para legajo 30/2026-09 con aprobación explícita del usuario**; el resto de los empleados afectados queda pendiente de una corrida separada
 Continúa: `docs/decisions/ATTENDANCE_TIME_GRID_REAL_DATA_FIX_15M3.md` (diagnóstico + fix de código), `docs/decisions/ATTENDANCE_AUTO_BREAKDOWN_SYNC_15M2.md`

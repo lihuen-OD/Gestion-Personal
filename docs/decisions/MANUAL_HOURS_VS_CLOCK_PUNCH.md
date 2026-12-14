@@ -1,5 +1,7 @@
 # Horas cargadas a mano + fichada en la misma jornada
 
+> **Extensión (2026-12-14, [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §3):** el alta manual de jornada (`POST /time-entries/work-shifts`) aplica la misma retención que la salida del fichador —bajo `lockEmployeeDays`— y la reconciliación 15M.4 omite las fechas con Horas base manuales o `ADMIN` (`SKIPPED_MANUAL_HOURS`).
+
 **Estado:** implementado en `fix/manual-hours-vs-clock-punch` (2026-11-03). Migración `20261103180000_add_shift_alert_manual_hours_conflict` (un valor de enum, aditiva) validada sólo contra PostgreSQL local desechable. **No aplicada** en Neon `development`, demo ni producción.
 
 ## 1. Problema reproducido

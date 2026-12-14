@@ -362,7 +362,8 @@ Además del contrato operativo histórico (`employee`, `entries`, novedades y ca
 - `rows`: Horas base (`role: NORMAL_BASE`) siempre primera; luego un concepto por fila (`role: ADDITIONAL`), primero los `WITHIN_BASE` y después los `ADDITIVE_TO_WORKED_TOTAL`;
 - `rows[].concept`: identidad estable (`id`, `code`, `systemRole`) y presentación (`name`, `kind`, `loadMode`, `status`, `workTreatment`);
 - `rows[].enabled`: `false` para un concepto con horas en el período que hoy no está habilitado para el legajo (se muestra sólo lectura para que la grilla explique el total);
-- `rows[].minutesByDay` y `rows[].totalMinutes`: minutos reales por fila;
+- `rows[].minutesByDay` y `rows[].totalMinutes`: minutos reales **efectivos** por fila (una corrección manual reemplaza al cálculo automático de su día; `docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md`);
+- `rows[].manualMinutesByDay` y `rows[].automaticMinutesByDay` (desde 2026-12-14, sólo filas de concepto adicional): evidencia por día. `manualMinutesByDay[d]` existe —aunque valga 0— si hay corrección vigente; `automaticMinutesByDay[d]` es lo que calculó el sistema, se compute o no;
 - `accounting`: `PeriodAccounting` con `days[day]` — `baseMinutes`, `normalResidualMinutes`, `withinBaseMinutes`, `withinBaseCoveredMinutes`, `withinBaseOverlapMinutes`, `withinBaseExcessMinutes`, `additiveMinutes`, `totalWorkedMinutes`, `settlement { normalMinutes, withinBaseMinutes, additiveMinutes, totalMinutes }`, `concepts[{ hourConceptId, treatment, realMinutes, settlementMinutes }]`, `multiplier` (por día) y `hasSpecialMultiplier` (período);
 - `totalWorkedMinutes`: total real = Horas base + conceptos `ADDITIVE_TO_WORKED_TOTAL` (nunca + `WITHIN_BASE`);
 - `specialHoursByDay[day]`: `{ multiplier, ruleNames, conflict }` sólo para días con multiplicador > 1 (indicador visual; las horas del día viven en `accounting.days`).
@@ -395,7 +396,7 @@ Body de alta/actualización:
 }
 ```
 
-PUT con `minutes = 0` elimina el registro manual. No se expone DELETE porque el módulo `/employees` protege por contrato la ausencia de rutas de borrado HTTP. La API fija `source = MANUAL`; no acepta `source`, `status`, `priority` ni `countsAsWorked` desde el cliente.
+Desde 2026-12-14 (`docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md`) la corrección manual **reemplaza** a las filas `AUTOMATIC` de la misma persona, fecha y concepto (que se conservan como evidencia); antes se sumaban. PUT con `minutes = 0` guarda un **cero explícito** que sobrevive al recálculo; ya no elimina el registro. Para volver al cálculo automático se usa la revocación (abajo). No se expone DELETE porque el módulo `/employees` protege por contrato la ausencia de rutas de borrado HTTP. La API fija `source = MANUAL`; no acepta `source`, `status`, `priority` ni `countsAsWorked` desde el cliente.
 
 Todo N1/N2/N3 autorizado guarda el desglose directamente como efectivo (`APROBADO`). Un mes `CERRADO` rechaza la operación para todos los roles hasta su reapertura.
 
@@ -410,6 +411,14 @@ Tratamiento del concepto (`docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md`), ind
 Período cerrado (`MonthlyTimeClosure` en `ENVIADO`/`APROBADO`/`CORRECCION_PENDIENTE`) — **Etapa 15E**, alineado con `TimeEntry` (`docs/decisions/TIME_CLOSURE_CONSISTENCY_15E.md`): Nivel 2/3 siguen recibiendo `409 PERIOD_CLOSED` sin excepción. RRHH puede corregir directo si manda `observation` no vacío (reutiliza el campo del body, no hay uno nuevo); sin `observation`, responde `400 HOUR_CONCEPT_BREAKDOWN_CORRECTION_REASON_REQUIRED`.
 
 La base garantiza la idempotencia manual mediante el índice único parcial `HourConceptBreakdown_manual_unique` sobre empleado, fecha y concepto con `source = 'MANUAL'`. El índice no aplica a `AUTOMATIC`. Una carrera concurrente se reintenta una vez y, si persiste, responde `409` con código `MANUAL_BREAKDOWN_CONCURRENT_CONFLICT`.
+
+#### Revocar una corrección manual
+
+```http
+POST /api/employees/:id/hour-concept-breakdowns/manual/revoke
+```
+
+Body: `{ "date": "2026-12-05", "hourConceptId": "uuid", "observation": "opcional" }`. Borra la fila `MANUAL` de esa clave y el día vuelve a computar las filas `AUTOMATIC`. Mismos permisos, alcance, guardia de período cerrado, lock persona+día y `409 MANUAL_BREAKDOWN_CONCURRENT_CONFLICT` que el PUT. Audita `DELETE` con el `before`. Idempotente: sin corrección vigente responde `{ "revoked": false }` y no audita.
 
 #### Aprobación de desgloses manuales (retirada)
 
@@ -1572,6 +1581,8 @@ Body:
   "observation": "Observacion"
 }
 ```
+
+Desde 2026-12-14 la duración puede enviarse como `minutes` (entero 0–1440) en lugar de `hours`; se exige exactamente uno de los dos (en `PATCH` ambos son opcionales pero no pueden venir juntos). La UI envía `minutes` para que una carga HH:MM (08:17 = 497) no pase por decimales. `actualMinutes` se escribe igual a `totalMinutes` al crear y al editar.
 
 Reglas:
 
