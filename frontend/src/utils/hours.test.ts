@@ -113,7 +113,8 @@ describe("parseDayDurationInput / formatDayDurationInput — cantidades HH:mm de
     expect(parseDayDurationInput("24:00")).toBe(1440);
     expect(parseDayDurationInput("00:00")).toBeNull();
     expect(parseDayDurationInput("24:01")).toBeNull();
-    expect(parseDayDurationInput("4")).toBeNull();
+    expect(parseDayDurationInput("4")).toBe(240); // horas enteras (parser único, utils/duration.ts)
+    expect(parseDayDurationInput("4.5")).toBeNull();
     expect(parseDayDurationInput("04:60")).toBeNull();
   });
 
