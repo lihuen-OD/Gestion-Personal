@@ -61,10 +61,13 @@ export type AccountingBaseEntry = {
   day: number;
   minutes: number;
   multiplier: number;
-  // Fecha calendario "YYYY-MM-DD" y si las horas vigentes las fijó el fichador
-  // (francos). Sin estos datos la fila nunca se excluye.
+  // Fecha calendario "YYYY-MM-DD" y si a la fila se le pueden descontar los
+  // minutos de jornadas en franco (EMPLOYEE_DAY_OFF.md §7.2): filas del
+  // fichador y filas escritas con la regla de punto de corte, cuyo contenido
+  // es «corrección + jornadas acumuladas» (MANUAL_BREAKDOWN_PRECEDENCE.md).
+  // Sin estos datos la fila nunca se excluye.
   dateKey?: string;
-  automatic?: boolean;
+  dayOffExcludable?: boolean;
 };
 
 export type AccountingBreakdown = {
@@ -646,20 +649,34 @@ export type DayOffExclusionResult = {
 };
 
 /**
- * Única regla de francos sobre la contabilidad: a cada fila AUTOMÁTICA de
- * Horas base se le descuentan los minutos de jornadas en franco de esa fecha
- * (tope: sus propios minutos) y los desgloses AUTOMATIC de una jornada en
- * franco no computan. Lo manual nunca se toca. Sin francos devuelve las mismas
- * filas.
+ * Un desglose AUTOMATIC de una jornada en franco (o, sin jornada, de una
+ * fecha en franco) no computa. Única definición: la usan la contabilidad y la
+ * grilla para el valor efectivo y lo acumulado de un concepto.
+ */
+export function isDayOffExcludedBreakdown(breakdown: Pick<AccountingBreakdown, "employeeId" | "automatic" | "workShiftId" | "dateKey">, index: DayOffAccountingIndex) {
+  if (!breakdown.automatic) return false;
+  return breakdown.workShiftId
+    ? index.excludedWorkShiftIds.has(breakdown.workShiftId)
+    : Boolean(breakdown.dateKey && index.dayOffDates.has(dayOffKey(breakdown.employeeId, breakdown.dateKey)));
+}
+
+/**
+ * Única regla de francos sobre la contabilidad: a cada fila de Horas base
+ * descontable (`dayOffExcludable`) se le descuentan los minutos de jornadas
+ * del fichador en franco de esa fecha (tope: sus propios minutos) y los
+ * desgloses AUTOMATIC de una jornada en franco no computan. El índice ya deja
+ * afuera los tramos que una corrección de Horas base contempla (horas
+ * reconocidas por una persona). Una fila manual anterior a la regla de punto
+ * de corte nunca se toca. Sin francos devuelve las mismas filas.
  */
 export function applyDayOffExclusions(baseEntries: AccountingBaseEntry[], breakdowns: AccountingBreakdown[], index: DayOffAccountingIndex = EMPTY_DAY_OFF_ACCOUNTING): DayOffExclusionResult {
-  if (!index.excludedBaseMinutes.size && !index.dayOffDates.size) return { baseEntries, breakdowns, uncountedBase: [], excludedBreakdowns: [] };
+  if (!index.excludedBaseMinutes.size && !index.dayOffDates.size && !index.excludedWorkShiftIds.size) return { baseEntries, breakdowns, uncountedBase: [], excludedBreakdowns: [] };
 
   const remaining = new Map(index.excludedBaseMinutes);
   const counted: AccountingBaseEntry[] = [];
   const uncountedBase: DayOffExclusionResult["uncountedBase"] = [];
   for (const entry of baseEntries) {
-    const key = entry.automatic && entry.dateKey ? dayOffKey(entry.employeeId, entry.dateKey) : null;
+    const key = entry.dayOffExcludable && entry.dateKey ? dayOffKey(entry.employeeId, entry.dateKey) : null;
     const excluded = key ? Math.min(entry.minutes, remaining.get(key) ?? 0) : 0;
     if (!excluded) {
       counted.push(entry);
@@ -673,10 +690,7 @@ export function applyDayOffExclusions(baseEntries: AccountingBaseEntry[], breakd
   const countedBreakdowns: AccountingBreakdown[] = [];
   const excludedBreakdowns: AccountingBreakdown[] = [];
   for (const breakdown of breakdowns) {
-    const isExcluded = Boolean(breakdown.automatic) && (breakdown.workShiftId
-      ? index.excludedWorkShiftIds.has(breakdown.workShiftId)
-      : Boolean(breakdown.dateKey && index.dayOffDates.has(dayOffKey(breakdown.employeeId, breakdown.dateKey))));
-    (isExcluded ? excludedBreakdowns : countedBreakdowns).push(breakdown);
+    (isDayOffExcludedBreakdown(breakdown, index) ? excludedBreakdowns : countedBreakdowns).push(breakdown);
   }
   return { baseEntries: counted, breakdowns: countedBreakdowns, uncountedBase, excludedBreakdowns };
 }
@@ -759,6 +773,7 @@ export const accountingBaseEntrySelect = {
   hours: true,
   appliedMultiplier: true,
   source: true,
+  accumulationTrackedAt: true,
 } satisfies Prisma.TimeEntrySelect;
 
 export const accountingBreakdownSelect = {
@@ -778,14 +793,17 @@ export const accountingBreakdownSelect = {
 
 type DecimalLike = Prisma.Decimal | number | string | null | undefined;
 
-export function toAccountingBaseEntry(entry: { employeeId: string; day: number; hours: DecimalLike; appliedMultiplier?: DecimalLike; date?: Date; source?: WorkShiftSource | null }): AccountingBaseEntry {
+// `accumulationTrackedAt` es obligatorio a propósito: un select que lo omita
+// trataría una fila acumulativa como manual histórica y dejaría computar
+// horas de franco (EMPLOYEE_DAY_OFF.md §7.2).
+export function toAccountingBaseEntry(entry: { employeeId: string; day: number; hours: DecimalLike; appliedMultiplier?: DecimalLike; date?: Date; source?: WorkShiftSource | null; accumulationTrackedAt: Date | null }): AccountingBaseEntry {
   return {
     employeeId: entry.employeeId,
     day: entry.day,
     minutes: Math.round(Number(entry.hours ?? 0) * 60),
     multiplier: Number(entry.appliedMultiplier ?? 1) || 1,
     ...(entry.date ? { dateKey: calendarDateKey(entry.date) } : {}),
-    automatic: isAutomaticTimeEntrySource(entry.source),
+    dayOffExcludable: isAutomaticTimeEntrySource(entry.source) || Boolean(entry.accumulationTrackedAt),
   };
 }
 

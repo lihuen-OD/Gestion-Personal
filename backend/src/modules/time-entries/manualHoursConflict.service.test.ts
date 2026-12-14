@@ -143,8 +143,10 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.updateShift).toHaveBeenCalledWith(tx, "shift-1", { status: "PROCESADO", observation: "nota previa · Revisión: se usaron las horas fichadas." });
     expect(repository.markResolved).toHaveBeenCalledWith(tx, "alert-1", { userId: supervisor.id, resolutionNote: USE_CLOCK_RESOLUTION_NOTE });
     expect(syncAutomaticHourConceptBreakdownsSafely).toHaveBeenCalledWith("employee-1", "2026-10", undefined, { userId: supervisor.id });
-    expect(repository.findEntryTotalMinutes).toHaveBeenCalledWith(tx, "entry-manual");
-    expect(recordManualCorrection).toHaveBeenCalledWith(tx, { timeEntryId: "entry-manual" }, expect.objectContaining({ dateKey: "2026-10-13" }));
+    // USAR FICHADA no es una corrección: la fila vale lo fichado (ya marcada
+    // como acumulativa) y en un franco esas horas siguen sin computar.
+    expect(repository.findEntryTotalMinutes).not.toHaveBeenCalled();
+    expect(recordManualCorrection).not.toHaveBeenCalled();
   });
 
   it("USAR horas fichadas sin carga en una fecha de la jornada: crea la fila automática de esa fecha", async () => {

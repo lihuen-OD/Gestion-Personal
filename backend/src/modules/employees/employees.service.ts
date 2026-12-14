@@ -22,7 +22,7 @@ import { employeesRepository } from "./employees.repository";
 import { resolveDoubleHourMultipliersByDate } from "../time-entries/timeEntries.repository";
 import { laborHistoryService, mapLaborHistoryPersistenceError, type EmployeeLaborChanges, type RecordedHistoryChange } from "../labor-history/laborHistory.service";
 import { sameIdSet } from "../labor-history/laborHistory.periods";
-import { accountEmployeePeriod, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
+import { accountEmployeePeriod, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
 import { dayOffsWithin, emptyDayOffAccounting, loadDayOffAccounting, type DayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
 import type {
   CreateEmployeeDocumentInput,
@@ -121,6 +121,9 @@ type TimeGridEntry = {
   // Fecha y canal de las horas: deciden si una fila es automática en un franco.
   date?: Date;
   source?: Prisma.TimeEntryGetPayload<{ select: { source: true } }>["source"];
+  // Fila escrita con la regla de punto de corte: descontable en un franco
+  // aunque la última jornada la haya cargado una persona.
+  accumulationTrackedAt: Date | null;
   hours: Prisma.Decimal;
   status: string;
   hourConcept: TimeGridConcept;
@@ -207,14 +210,18 @@ export function buildEmployeeTimeGrid(
 
   // La celda de un concepto muestra su valor efectivo: la corrección MANUAL
   // (aunque sea 0) más lo acumulado por jornadas posteriores a su punto de
-  // corte; sin corrección, la suma de los AUTOMATIC (resolveEffectiveBreakdowns,
-  // misma regla que la contabilidad).
-  const { effective: effectiveBreakdowns } = resolveEffectiveBreakdowns(breakdowns, prismaBreakdownPrecedenceView);
+  // corte; sin corrección, la suma de los AUTOMATIC. Misma regla que la
+  // contabilidad: precedencia (resolveEffectiveBreakdowns) y después francos
+  // (isDayOffExcludedBreakdown). Así el editor abre con lo que computa y
+  // guardarlo sin cambios nunca convierte horas de franco en una corrección.
+  const effectiveBreakdowns = resolveEffectiveBreakdowns(breakdowns, prismaBreakdownPrecedenceView).effective
+    .filter((breakdown) => !isDayOffExcludedBreakdown(toAccountingBreakdown(breakdown), dayOffs));
   const minutesByConcept = new Map<string, Record<string, number>>();
   const conceptsWithHours = new Map<string, TimeGridConcept>();
   // Evidencia por día (sólo presentación): la corrección manual vigente (aunque
-  // sea 0), todo lo que calculó el sistema (se conserva aunque la corrección lo
-  // contemple) y lo que jornadas posteriores a la corrección acumularon encima.
+  // sea 0), todo lo que calculó el sistema (bruto: se conserva aunque la
+  // corrección lo contemple o un franco lo excluya) y lo que jornadas
+  // posteriores a la corrección acumularon encima y computa.
   const manualByConcept = new Map<string, Record<string, number>>();
   const automaticByConcept = new Map<string, Record<string, number>>();
   const accumulatedByConcept = new Map<string, Record<string, number>>();

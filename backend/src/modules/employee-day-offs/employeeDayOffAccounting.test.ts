@@ -78,7 +78,8 @@ describe("loadDayOffAccounting", () => {
     expect(result.excludedBaseMinutes.get(dayOffKey(EMPLOYEE, "2026-11-11"))).toBe(420);
     expect(result.dayOffs[0]).toMatchObject({ activityMinutes: 480 });
     expect(client.manualHoursCorrectionShift.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { workShiftId: { in: ["shift-night"] }, correction: { timeEntryId: { not: null } } },
+      // Sólo correcciones de Horas base (hallazgo 2 de la revisión).
+      where: { workShiftId: { in: ["shift-night"] }, correction: { timeEntry: { is: { hourConcept: { systemRole: "NORMAL_BASE" } } } } },
     }));
   });
 
@@ -129,9 +130,13 @@ describe("periodDayOffUncountedMinutes — agregados SQL (resumen y dashboard)",
     });
 
     await expect(periodDayOffUncountedMinutes("2026-11", {}, client as never)).resolves.toEqual({ baseMinutes: 480, additiveMinutes: 30 });
-    // Sólo filas automáticas (canales del fichador) de las fechas afectadas.
+    // Sólo filas descontables de las fechas afectadas: del fichador o escritas
+    // con la regla de punto de corte (misma definición que dayOffExcludable).
     expect(client.timeEntry.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ period: "2026-11", source: { in: ["PORTAL_DNI", "PUBLIC_CLOCK_PHOTO", "KIOSK", "BIOTIME", "FACIAL"] } }),
+      where: expect.objectContaining({
+        period: "2026-11",
+        AND: [{ OR: [{ source: { in: ["PORTAL_DNI", "PUBLIC_CLOCK_PHOTO", "KIOSK", "BIOTIME", "FACIAL"] } }, { accumulationTrackedAt: { not: null } }] }, { OR: expect.any(Array) }],
+      }),
     }));
   });
 

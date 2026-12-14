@@ -63,7 +63,9 @@ export async function contemplatedShiftIds(
 }
 
 /**
- * Registra (o renueva) el punto de corte de una corrección. Corre dentro de
+ * Registra (o renueva) el punto de corte de una corrección. Sólo para Horas
+ * base (NORMAL_BASE) o filas MANUAL de conceptos: un TimeEntry de un concepto
+ * adicional no acumula jornadas y no lleva punto de corte. Corre dentro de
  * la transacción de la corrección y con el lock persona+día tomado: una
  * salida del fichador concurrente o terminó antes (sus tramos ya están y
  * queda contemplada) o espera y se acumula. Las correcciones sucesivas
@@ -72,7 +74,7 @@ export async function contemplatedShiftIds(
  * mover una fila a otra fecha.
  */
 export async function recordManualCorrection(
-  tx: Pick<PrismaTransactionClient, "workShift" | "manualHoursCorrection" | "manualHoursCorrectionShift">,
+  tx: Pick<PrismaTransactionClient, "workShift" | "timeEntry" | "manualHoursCorrection" | "manualHoursCorrectionShift">,
   target: ManualCorrectionTarget,
   input: { employeeId: string; dateKey: string; baselineMinutes: number | null; now?: Date; resetCoverage?: boolean },
 ) {
@@ -84,6 +86,12 @@ export async function recordManualCorrection(
     update: { baselineMinutes: input.baselineMinutes, correctedAt: now },
     select: { id: true },
   });
+  // Invariante: una fila de Horas base con corrección queda marcada como
+  // acumulativa (contabilidad de francos: `dayOffExcludable`), aunque la
+  // corrección no cambie sus horas (decisión MANTENER de una revisión).
+  if ("timeEntryId" in target) {
+    await tx.timeEntry.updateMany({ where: { id: target.timeEntryId, accumulationTrackedAt: null }, data: { accumulationTrackedAt: now } });
+  }
   if (input.resetCoverage) await tx.manualHoursCorrectionShift.deleteMany({ where: { correctionId: correction.id } });
   if (shiftIds.length) {
     await tx.manualHoursCorrectionShift.createMany({

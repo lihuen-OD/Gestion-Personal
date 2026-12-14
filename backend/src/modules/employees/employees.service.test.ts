@@ -102,7 +102,7 @@ describe("buildEmployeeTimeGrid", () => {
   const normal = { id: "normal", code: "HC-NORMAL", name: "Hora normal", kind: "NORMAL", loadMode: null, status: "ACTIVO", systemRole: "NORMAL_BASE", workTreatment: null } as const;
   const sereno = { id: "sereno", code: "HOR-001", name: "Sereno", kind: "SERENO", loadMode: "BOTH", status: "ACTIVO", systemRole: null, workTreatment: "WITHIN_BASE" } as const;
   const colectivo = { id: "colectivo", code: "HOR-002", name: "Colectivo", kind: "TRANSPORTE", loadMode: "MANUAL", status: "ACTIVO", systemRole: null, workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } as const;
-  const entry = (day: number, hours: number, overrides: Record<string, unknown> = {}) => ({ employeeId: "emp-1", day, hours: hours as never, status: "APROBADO", hourConcept: normal, appliedMultiplier: 1, ...overrides });
+  const entry = (day: number, hours: number, overrides: Record<string, unknown> = {}) => ({ employeeId: "emp-1", day, hours: hours as never, status: "APROBADO", hourConcept: normal, appliedMultiplier: 1, accumulationTrackedAt: null, ...overrides });
   const breakdown = (concept: typeof sereno | typeof colectivo, day: number, minutes: number, multiplier = 1) => ({
     employeeId: "emp-1", day, hourConceptId: concept.id, minutes, appliedMultiplier: multiplier, startAt: null, endAt: null, hourConcept: concept, manualCorrection: null,
   });
@@ -219,6 +219,28 @@ describe("buildEmployeeTimeGrid", () => {
     ]);
     expect(result.rows[1]).toMatchObject({ role: "ADDITIONAL", minutesByDay: { "5": 540 }, totalMinutes: 540 });
     expect(result.accounting.days["5"]).toMatchObject({ baseMinutes: 720, normalResidualMinutes: 180, totalWorkedMinutes: 720 });
+  });
+
+  // Revisión Codex, hallazgo 4: el valor efectivo y lo acumulado de un
+  // concepto son lo que computa después de francos; lo calculado bruto queda
+  // como evidencia. Abrir el editor y guardar sin cambios no reincorpora horas.
+  it("hallazgo 4 — corrección 09:16 + jornada posterior en franco (00:30 calculados): celda 09:16, nada acumulado, evidencia 03:30", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const dayOffs = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set(["shift-franco"]), dayOffDates: new Set<string>(), dayOffs: [] };
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 12)], [
+      { ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const, workShiftId: "shift-1" },
+      { ...breakdown(sereno, 5, 30), date, source: "AUTOMATIC" as const, workShiftId: "shift-franco" },
+      { ...breakdown(sereno, 5, 556), date, source: "MANUAL" as const, workShiftId: null, manualCorrection: { coveredShifts: [{ workShiftId: "shift-1" }] } },
+    ], dayOffs);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: { "5": 556 }, manualMinutesByDay: { "5": 556 }, accumulatedMinutesByDay: {}, automaticMinutesByDay: { "5": 210 }, totalMinutes: 556 });
+    expect(result.accounting.days["5"]!.concepts.find((item) => item.hourConceptId === "sereno")?.realMinutes).toBe(556);
+  });
+
+  it("hallazgo 4 — sin corrección, lo calculado de una jornada en franco no figura como valor efectivo (sólo como evidencia)", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const dayOffs = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set(["shift-franco"]), dayOffDates: new Set<string>(), dayOffs: [] };
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 8)], [{ ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const, workShiftId: "shift-franco" }], dayOffs);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: {}, automaticMinutesByDay: { "5": 180 }, totalMinutes: 0 });
   });
 
   it("precedencia manual: corrección explícita a 0:00 se muestra como 0 y no suma el automático", () => {

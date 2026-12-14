@@ -100,10 +100,12 @@ export async function loadDayOffAccounting(scope: DayOffAccountingScope, db: Db 
   // MANUAL_BREAKDOWN_PRECEDENCE.md: los tramos de una jornada que una
   // corrección de Horas base de esa fecha ya contempla están dentro del total
   // fijado por la persona (horas reconocidas): no se descuentan otra vez.
+  // Sólo correcciones de Horas base (NORMAL_BASE): corregir un concepto nunca
+  // reconoce Horas base de un franco.
   const contemplated = new Set<string>();
   if (shifts.length) {
     const coverage = await db.manualHoursCorrectionShift.findMany({
-      where: { workShiftId: { in: shifts.map((shift) => shift.id) }, correction: { timeEntryId: { not: null } } },
+      where: { workShiftId: { in: shifts.map((shift) => shift.id) }, correction: { timeEntry: { is: { hourConcept: { systemRole: "NORMAL_BASE" } } } } },
       select: { workShiftId: true, correction: { select: { timeEntry: { select: { date: true } } } } },
     });
     for (const item of coverage) {
@@ -167,7 +169,13 @@ export async function periodDayOffUncountedMinutes(period: string, employeeWhere
   const [entries, breakdowns] = await Promise.all([
     baseScopes.length
       ? db.timeEntry.findMany({
-          where: { period, status: { in: ["APROBADO", "EN_REVISION"] }, hourConcept: { systemRole: "NORMAL_BASE" }, source: { in: [...CLOCK_TIME_ENTRY_SOURCES] }, OR: baseScopes },
+          // Mismas filas descontables que `toAccountingBaseEntry`
+          // (dayOffExcludable): del fichador o escritas con la regla de
+          // punto de corte, sin importar quién cargó la última jornada.
+          where: {
+            period, status: { in: ["APROBADO", "EN_REVISION"] }, hourConcept: { systemRole: "NORMAL_BASE" },
+            AND: [{ OR: [{ source: { in: [...CLOCK_TIME_ENTRY_SOURCES] } }, { accumulationTrackedAt: { not: null } }] }, { OR: baseScopes }],
+          },
           select: accountingBaseEntrySelect,
         })
       : Promise.resolve([]),

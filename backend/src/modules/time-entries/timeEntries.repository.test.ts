@@ -36,7 +36,7 @@ vi.mock("../../shared/prisma/client", () => {
     ...historyFrom(txEmployee),
     workShift: { findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), updateManyAndReturn: vi.fn(), create: vi.fn(), update: vi.fn() },
     employeeHourConcept: { findFirst: vi.fn() },
-    timeEntry: { create: vi.fn(), findFirst: vi.fn(), update: vi.fn(), findMany: vi.fn() },
+    timeEntry: { create: vi.fn(), findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findMany: vi.fn() },
     attendancePunch: { create: vi.fn(), findMany: vi.fn(), findFirst: vi.fn() },
     timeSegment: { create: vi.fn() },
     doubleHourRule: { findMany: vi.fn() },
@@ -54,7 +54,7 @@ vi.mock("../../shared/prisma/client", () => {
     // F12-PERF-3: vínculo StorageFile → AttendancePunch dentro de la transacción.
     storageFile: { update: vi.fn() },
     // MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte de las correcciones.
-    manualHoursCorrection: { upsert: vi.fn().mockResolvedValue({ id: "correction-1" }) },
+    manualHoursCorrection: { upsert: vi.fn().mockResolvedValue({ id: "correction-1" }), deleteMany: vi.fn() },
     manualHoursCorrectionShift: { createMany: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
   };
   return {
@@ -113,12 +113,15 @@ vi.mock("../../shared/prisma/client", () => {
   };
 });
 
+// Lo que devuelve create/update con su include: la fila de Horas base.
+const baseConcept = { id: "concept-normal", systemRole: "NORMAL_BASE" };
+
 type TxMocks = {
   $executeRaw: Mock;
   monthlyTimeClosure: { findMany: Mock };
   workShift: { findFirst: Mock; findMany: Mock; updateMany: Mock; updateManyAndReturn: Mock; create: Mock; update: Mock };
   employeeHourConcept: { findFirst: Mock };
-  timeEntry: { create: Mock; findFirst: Mock; update: Mock; findMany: Mock };
+  timeEntry: { create: Mock; findFirst: Mock; update: Mock; updateMany: Mock; findMany: Mock };
   attendancePunch: { create: Mock; findMany: Mock; findFirst: Mock };
   $queryRaw: Mock;
   timeSegment: { create: Mock };
@@ -131,7 +134,7 @@ type TxMocks = {
   novelty: { findMany: Mock };
   employeePositionPeriod: { findMany: Mock };
   storageFile: { update: Mock };
-  manualHoursCorrection: { upsert: Mock };
+  manualHoursCorrection: { upsert: Mock; deleteMany: Mock };
   manualHoursCorrectionShift: { createMany: Mock; deleteMany: Mock };
 };
 
@@ -242,7 +245,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   const input = { employeeId: "employee-1", hourConceptId: "concept-normal", date, hours: 8 } as never;
 
   it("create sin autoApprovedByUserId (Nivel 2/3) crea en BORRADOR sin approvedByUserId/approvedAt", async () => {
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create(input, "user-nivel3");
 
@@ -253,7 +256,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("create con autoApprovedByUserId (RRHH) crea en APROBADO con approvedByUserId/approvedAt", async () => {
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create(input, "user-rrhh", "user-rrhh");
 
@@ -263,7 +266,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("update sin autoApprovedByUserId (Nivel 2/3) no toca el status ni el aprobador", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 6 } as never);
 
@@ -273,7 +276,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("update con autoApprovedByUserId (RRHH) fuerza APROBADO sin importar el status anterior", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 6 } as never, "user-rrhh");
 
@@ -283,7 +286,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("corregir las horas a mano (cualquier rol) fija source ADMIN: la fila pasa a ser horas reconocidas por una persona (EMPLOYEE_DAY_OFF.md §7.1)", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 8 } as never);
 
@@ -297,7 +300,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   // MANUAL_BREAKDOWN_PRECEDENCE.md (punto de corte): cargar o corregir Horas
   // base fija el total hasta ese momento y registra qué jornadas contempla.
   it("create registra la corrección con su punto de corte: valor cargado y jornadas del día (también la abierta)", async () => {
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", totalMinutes: 480 });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", totalMinutes: 480, hourConcept: baseConcept });
     mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-closed" }]).mockResolvedValueOnce([{ id: "shift-open" }]);
 
     await timeEntriesRepository.create(input, "user-nivel3");
@@ -316,7 +319,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("corregir las horas registra una corrección sucesiva: nuevo valor y cobertura acumulada (no se borra la anterior)", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 540 });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 540, hourConcept: baseConcept });
     mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-later" }]).mockResolvedValueOnce([]);
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 9 } as never);
@@ -331,7 +334,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("mover la fila a otra fecha reinicia su cobertura (las jornadas de la fecha vieja no cuentan para la nueva)", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 480 });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 480, hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { date: new Date("2026-08-11T00:00:00Z") } as never);
 
@@ -339,13 +342,36 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("editar sólo la observación no registra corrección ni toca el seguimiento", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 480 });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 480, hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { observation: "nota" } as never);
 
     const call = mockedPrisma.__tx.timeEntry.update.mock.calls[0]![0] as { data: Record<string, unknown> };
     expect(call.data).not.toHaveProperty("accumulationTrackedAt");
     expect(mockedPrisma.__tx.manualHoursCorrection.upsert).not.toHaveBeenCalled();
+  });
+
+  // Revisión Codex, hallazgo 2: sólo una corrección de Horas base reconoce
+  // jornadas (y exime del franco a las que contempla). Cargar o corregir un
+  // concepto adicional no registra corrección ni cobertura.
+  it("hallazgo 2 — create de un concepto adicional no registra corrección ni jornadas contempladas", async () => {
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", totalMinutes: 120, hourConcept: { id: "concept-extra", systemRole: null } });
+    mockedPrisma.__tx.workShift.findMany.mockResolvedValue([{ id: "shift-franco" }]);
+
+    await timeEntriesRepository.create({ ...(input as object), hourConceptId: "concept-extra", hours: 2 } as never, "user-nivel3");
+
+    expect(mockedPrisma.__tx.manualHoursCorrection.upsert).not.toHaveBeenCalled();
+    expect(mockedPrisma.__tx.manualHoursCorrectionShift.createMany).not.toHaveBeenCalled();
+  });
+
+  it("hallazgo 2 — corregir las horas de un concepto adicional no registra corrección y borra la que hubiera quedado de Horas base", async () => {
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 180, hourConcept: { id: "concept-extra", systemRole: null } });
+
+    await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hourConceptId: "concept-extra", hours: 3 } as never);
+
+    expect(mockedPrisma.__tx.manualHoursCorrection.upsert).not.toHaveBeenCalled();
+    expect(mockedPrisma.__tx.manualHoursCorrectionShift.createMany).not.toHaveBeenCalled();
+    expect(mockedPrisma.__tx.manualHoursCorrection.deleteMany).toHaveBeenCalledWith({ where: { timeEntryId: "entry-1" } });
   });
 
   // Asistencia → «Cargar horas» (FALTA_SALIDA): si la grilla quedó vieja y se
@@ -360,7 +386,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("corrección con minutos exactos (08:17): totalMinutes y actualMinutes = 497, sin redondeo por horas decimales", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 497 / 60, minutes: 497 } as never);
 
@@ -371,7 +397,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("alta con minutos exactos: totalMinutes y actualMinutes = minutos pedidos", async () => {
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date, hours: 497 / 60, minutes: 497 } as never, "user-rrhh", "user-rrhh");
 
@@ -380,7 +406,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("editar sólo la observación no cambia el canal de las horas", async () => {
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { observation: "nota" } as never);
 
@@ -389,8 +415,8 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   });
 
   it("create/update piden el registro completo (empleado + concepto) para que el frontend pueda actualizar la celda sin otro request (Etapa 6L.4)", async () => {
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create(input, "user-rrhh", "user-rrhh");
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 6 } as never, "user-rrhh");
@@ -438,7 +464,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("create — sin ninguna regla activa: appliedMultiplier queda en 1, hours/totalMinutes nunca se inflan", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: monday, hours: 8 } as never, "user-1");
 
@@ -448,7 +474,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("create — regla FECHA activa que matchea el día 27 (feriado x2): appliedMultiplier=2, horas reales siguen en 8", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([manualRule({ id: "rule-feriado", recurrenceType: "FECHA", fromDate: holiday, multiplier: 2 })]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -458,7 +484,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("create — regla SEMANAL domingo activa: appliedMultiplier=2 para una carga manual un domingo", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([manualRule({ id: "rule-domingo", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01T00:00:00.000Z"), weekdays: [0], multiplier: 2 })]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: sunday, hours: 8 } as never, "user-1");
 
@@ -468,7 +494,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("create — misma fecha de feriado pero regla con fecha inactiva: no aplica, appliedMultiplier=1", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([manualRule({ id: "rule-feriado-inactivo", recurrenceType: "FECHA", fromDate: holiday, dates: [{ date: holiday, isActive: false }], multiplier: 2 })]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -481,7 +507,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
       manualRule({ id: "rule-feriado-x2", recurrenceType: "FECHA", fromDate: holiday, multiplier: 2 }),
       manualRule({ id: "rule-feriado-x3", recurrenceType: "FECHA", fromDate: holiday, multiplier: 3 }),
     ]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -495,7 +521,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
       manualRule({ id: "feriado-odwyer-panol", companyId: "odwyer", sectorId: "panol", sector: { isLegacy: true }, multiplier: 2 }),
       manualRule({ id: "feriado-tropa", companyId: "tropa", multiplier: 3 }),
     ]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -508,7 +534,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
   it("create — si la base ya excluyó la regla por scope (mock simula 'sin coincidencias'), appliedMultiplier queda en 1", async () => {
     mockedPrisma.employee.findUnique.mockResolvedValue({ sectorId: "panol", costCenterId: null, positionId: null, companies: [] });
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([]); // "Feriado Tropa" no matchea a un empleado de Pañol
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -518,7 +544,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("create — no crea TimeSegment ni SpecialHourRuleApplication (no hay jornada real que partir en tramos)", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([manualRule({ id: "rule-feriado", recurrenceType: "FECHA", fromDate: holiday, multiplier: 2 })]);
-    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.create({ employeeId: "employee-1", hourConceptId: "concept-normal", date: holiday, hours: 8 } as never, "user-1");
 
@@ -528,7 +554,7 @@ describe("carga manual aplica Horas Especiales (Etapa 11A)", () => {
 
   it("update — re-resuelve el multiplicador contra la fecha nueva al editar una carga existente", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([manualRule({ id: "rule-feriado", recurrenceType: "FECHA", fromDate: holiday, multiplier: 2 })]);
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date: monday }, { date: holiday, hours: 8 } as never);
 
@@ -3735,7 +3761,7 @@ describe("timeEntriesRepository — períodos protegidos (D-5)", () => {
   it("update en período CERRADO se rechaza para todos, también RRHH", async () => {
     const before = { employeeId: "employee-1", hourConceptId: "concept-1", date: new Date("2026-09-10T00:00:00.000Z") };
     mockedPrisma.__tx.monthlyTimeClosure.findMany.mockResolvedValue(protectedClosure("2026-09"));
-    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1" });
+    mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", hourConcept: baseConcept });
 
     await expect(timeEntriesRepository.update("entry-1", before, { hours: 7 } as never, null)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
     await expect(timeEntriesRepository.update("entry-1", before, { hours: 7 } as never, "user-rrhh")).rejects.toMatchObject({ code: "PERIOD_CLOSED" });

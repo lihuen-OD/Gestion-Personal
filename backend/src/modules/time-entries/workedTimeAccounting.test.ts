@@ -224,7 +224,7 @@ describe("workedTimeAccounting — fórmulas oficiales", () => {
   });
 
   it("adaptadores Prisma: horas decimales a minutos, multiplicador Decimal, tratamiento obligatorio", () => {
-    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: 3, hours: "7.5", appliedMultiplier: "2.00" })).toEqual({ employeeId: EMPLOYEE, day: 3, minutes: 450, multiplier: 2, automatic: false });
+    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: 3, hours: "7.5", appliedMultiplier: "2.00", accumulationTrackedAt: null })).toEqual({ employeeId: EMPLOYEE, day: 3, minutes: 450, multiplier: 2, dayOffExcludable: false });
     expect(() => toAccountingBreakdown({ employeeId: EMPLOYEE, day: 1, hourConceptId: "x", minutes: 60, hourConcept: { workTreatment: null }, manualCorrection: null })).toThrow();
   });
 });
@@ -236,7 +236,7 @@ describe("workedTimeAccounting — fórmulas oficiales", () => {
 describe("workedTimeAccounting — francos", () => {
   const DATE = "2026-11-05";
   const DAY = 5;
-  const autoBase = (hours: number, overrides: Partial<AccountingBaseEntry> = {}): AccountingBaseEntry => ({ ...base(hours, 1, DAY), dateKey: DATE, automatic: true, ...overrides });
+  const autoBase = (hours: number, overrides: Partial<AccountingBaseEntry> = {}): AccountingBaseEntry => ({ ...base(hours, 1, DAY), dateKey: DATE, dayOffExcludable: true, ...overrides });
   const index = (excluded: Record<string, number>, shifts: string[] = ["shift-franco"]) => ({
     excludedBaseMinutes: new Map(Object.entries(excluded).map(([date, minutes]) => [dayOffKey(EMPLOYEE, date), minutes])),
     excludedWorkShiftIds: new Set(shifts),
@@ -247,7 +247,7 @@ describe("workedTimeAccounting — francos", () => {
     for (const source of ["KIOSK", "PUBLIC_CLOCK_PHOTO", "PORTAL_DNI", "BIOTIME", "FACIAL"] as const) expect(isAutomaticTimeEntrySource(source)).toBe(true);
     expect(isAutomaticTimeEntrySource("ADMIN")).toBe(false);
     expect(isAutomaticTimeEntrySource(null)).toBe(false);
-    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "KIOSK" })).toMatchObject({ dateKey: DATE, automatic: true });
+    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "KIOSK", accumulationTrackedAt: null })).toMatchObject({ dateKey: DATE, dayOffExcludable: true });
   });
 
   it("franco sin actividad → 0 h (no hay filas que contar)", () => {
@@ -265,14 +265,14 @@ describe("workedTimeAccounting — francos", () => {
   });
 
   it("franco con fichada corregida a mano por un responsable (source ADMIN) → computan las horas reconocidas", () => {
-    const period = accountEmployeePeriod([autoBase(8, { automatic: false })], [], index({ [DATE]: 8 * H }));
+    const period = accountEmployeePeriod([autoBase(8, { dayOffExcludable: false })], [], index({ [DATE]: 8 * H }));
 
     expect(period.totalWorkedMinutes).toBe(8 * H);
     expect(period.dayOffUncountedMinutes).toBe(0);
   });
 
   it("franco + carga manual de 6 h sin fichada → 6 h computadas", () => {
-    const period = accountEmployeePeriod([autoBase(6, { automatic: false })], [], index({}, []));
+    const period = accountEmployeePeriod([autoBase(6, { dayOffExcludable: false })], [], index({}, []));
     expect(period.totalWorkedMinutes).toBe(6 * H);
   });
 
@@ -285,6 +285,26 @@ describe("workedTimeAccounting — francos", () => {
     const period = accountEmployeePeriod([autoBase(5)], [], index({ [DATE]: 2 * H }));
     expect(period.totalWorkedMinutes).toBe(3 * H);
     expect(period.dayOffUncountedMinutes).toBe(2 * H);
+  });
+
+  // Revisión Codex, hallazgo 1: corrección de Horas base 05:00 → fichada en
+  // franco 04:00 → jornada cargada a mano 02:00. La última acumulación deja la
+  // fila en ADMIN, pero es una fila acumulativa (accumulationTrackedAt): se le
+  // siguen descontando las horas de la fichada en franco que la corrección no
+  // contempló. El valor reconocido (05:00) y la jornada manual (02:00) computan.
+  it("hallazgo 1 — fila acumulativa en ADMIN (corrección + fichada en franco + jornada manual): la fichada en franco sigue sin computar", () => {
+    const row = toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 11, date: new Date(`${DATE}T00:00:00.000Z`), source: "ADMIN", accumulationTrackedAt: new Date("2026-11-05T12:00:00.000Z") });
+    expect(row).toMatchObject({ minutes: 660, dayOffExcludable: true });
+
+    const period = accountEmployeePeriod([row], [], index({ [DATE]: 4 * H }));
+    expect(period.totalWorkedMinutes).toBe(7 * H);
+    expect(period.dayOffUncountedMinutes).toBe(4 * H);
+  });
+
+  it("hallazgo 1 — una fila manual anterior a la regla (ADMIN sin seguimiento) sigue computando entera (horas reconocidas, sin reinterpretar)", () => {
+    const row = toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "ADMIN", accumulationTrackedAt: null });
+    expect(row.dayOffExcludable).toBe(false);
+    expect(accountEmployeePeriod([row], [], index({ [DATE]: 8 * H })).totalWorkedMinutes).toBe(8 * H);
   });
 
   it("el descuento nunca deja minutos negativos (tope: los minutos de la fila)", () => {
@@ -325,7 +345,7 @@ describe("workedTimeAccounting — francos", () => {
 // misma clave se conservan como evidencia y no computan.
 describe("workedTimeAccounting — precedencia manual de conceptos", () => {
   const DATE = "2026-12-05";
-  const baseOn = (minutes: number, dateKey = DATE): AccountingBaseEntry => ({ employeeId: EMPLOYEE, day: Number(dateKey.slice(8)), minutes, multiplier: 1, dateKey, automatic: false });
+  const baseOn = (minutes: number, dateKey = DATE): AccountingBaseEntry => ({ employeeId: EMPLOYEE, day: Number(dateKey.slice(8)), minutes, multiplier: 1, dateKey, dayOffExcludable: false });
   const row = (hourConceptId: string, treatment: AccountingBreakdown["treatment"], minutes: number, automatic: boolean, dateKey = DATE, interval?: [string, string]): AccountingBreakdown => ({
     employeeId: EMPLOYEE,
     day: Number(dateKey.slice(8)),

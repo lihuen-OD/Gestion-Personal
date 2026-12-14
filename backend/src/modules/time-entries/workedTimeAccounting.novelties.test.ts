@@ -247,7 +247,7 @@ describe("varias novedades el mismo día y agregación del período", () => {
   });
 
   it("la cobertura usa el trabajo que computa después de francos (no las horas automáticas excluidas)", () => {
-    const automatic: AccountingBaseEntry = { ...base(17, 8), dateKey: "2026-11-17", automatic: true };
+    const automatic: AccountingBaseEntry = { ...base(17, 8), dateKey: "2026-11-17", dayOffExcludable: true };
     const dayOffs = { excludedBaseMinutes: new Map([["emp-1|2026-11-17", 480]]), excludedWorkShiftIds: new Set<string>(), dayOffDates: new Set(["emp-1|2026-11-17"]) };
     const period = accountEmployeePeriod([automatic], [], dayOffs, [tramite({ day: 17, dateKey: "2026-11-17" })]);
     expect(period.days["17"]).toMatchObject({ totalWorkedMinutes: 0, noveltyCoveredMinutes: 240, computableMinutes: 240 });

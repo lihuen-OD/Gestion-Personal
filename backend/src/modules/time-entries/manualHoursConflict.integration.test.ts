@@ -211,7 +211,13 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
 
     expect(view).toMatchObject({ status: "RESUELTA", decision: "KEEP_MANUAL", manualMinutes: 480, clockMinutes: 402, differenceMinutes: -78, resolvedByName: "Supervisión IT" });
     expect(await workedMinutes("keep")).toBe(480);
-    expect(await normalRows("keep")).toEqual(rowsBefore);
+    // El valor no cambia. La decisión registra la corrección y la fila pasa a
+    // tener seguimiento (punto de corte): una fichada posterior en franco que
+    // se acumule sobre ella queda excluida (revisión Codex, hallazgo 1).
+    const rowsAfter = await normalRows("keep");
+    expect(rowsAfter[0]!.accumulationTrackedAt).toBeInstanceOf(Date);
+    const withoutTracking = (rows: typeof rowsBefore) => rows.map(({ accumulationTrackedAt: _tracked, updatedAt: _updated, ...rest }) => rest);
+    expect(withoutTracking(rowsAfter)).toEqual(withoutTracking(rowsBefore));
     expect(await holder.workShift.findUniqueOrThrow({ where: { id: workShiftId } })).toMatchObject({ status: "OBSERVADO" });
     expect(await evidence("keep")).toEqual({ punches: 2, photos: 2, shifts: 1, segmentMinutes: 402 });
     const audits = await conflictAudits(alert!.id);

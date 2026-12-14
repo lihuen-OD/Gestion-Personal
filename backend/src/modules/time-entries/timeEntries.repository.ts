@@ -2263,12 +2263,15 @@ export const timeEntriesRepository = {
       },
       include: timeEntryInclude,
     });
-      // MANUAL_BREAKDOWN_PRECEDENCE.md: cargar las horas de una fecha fija su
-      // total (corrección): las jornadas que ya hay ese día —con tramos o
-      // abiertas— quedan contempladas; las posteriores se acumulan encima.
-      await recordManualCorrection(tx, { timeEntryId: created.id }, {
-        employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: created.totalMinutes, now: correctedAt,
-      });
+      // MANUAL_BREAKDOWN_PRECEDENCE.md: cargar las Horas base de una fecha fija
+      // su total (corrección): las jornadas que ya hay ese día —con tramos o
+      // abiertas— quedan contempladas; las posteriores se acumulan encima. Un
+      // concepto adicional cargado como TimeEntry no acumula jornadas.
+      if (created.hourConcept.systemRole === "NORMAL_BASE") {
+        await recordManualCorrection(tx, { timeEntryId: created.id }, {
+          employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: created.totalMinutes, now: correctedAt,
+        });
+      }
       return created;
     });
   },
@@ -2843,13 +2846,18 @@ export const timeEntriesRepository = {
       },
       include: timeEntryInclude,
     });
-      // MANUAL_BREAKDOWN_PRECEDENCE.md: corregir las horas (o mover la fila a
-      // otra fecha) fija el total de esa fecha hasta ahora; renueva el punto de
-      // corte. Editar sólo la observación o la novedad no es una corrección.
+      // MANUAL_BREAKDOWN_PRECEDENCE.md: corregir las Horas base (o mover la
+      // fila a otra fecha) fija el total de esa fecha hasta ahora; renueva el
+      // punto de corte. Editar sólo la observación o la novedad no es una
+      // corrección. Una fila que deja de ser Horas base pierde su corte.
       if (changesHours || movesRow) {
-        await recordManualCorrection(tx, { timeEntryId: id }, {
-          employeeId: before.employeeId, dateKey: calendarDateKey(date), baselineMinutes: updated.totalMinutes, now: correctedAt, resetCoverage: movesRow,
-        });
+        if (updated.hourConcept.systemRole === "NORMAL_BASE") {
+          await recordManualCorrection(tx, { timeEntryId: id }, {
+            employeeId: before.employeeId, dateKey: calendarDateKey(date), baselineMinutes: updated.totalMinutes, now: correctedAt, resetCoverage: movesRow,
+          });
+        } else {
+          await tx.manualHoursCorrection.deleteMany({ where: { timeEntryId: id } });
+        }
       }
       return updated;
     });
