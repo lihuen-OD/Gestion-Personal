@@ -2243,7 +2243,10 @@ export const timeEntriesRepository = {
         period: periodFromCalendarDate(input.date),
         day: dayOfMonthFromCalendarDate(input.date),
         hours: input.hours,
-        totalMinutes: minutesFromHours(input.hours),
+        // HORAS_ESPECIALES_8F.md: actualMinutes es alias exacto de
+        // totalMinutes (minutos reales). Una carga manual también lo cumple.
+        totalMinutes: input.minutes ?? minutesFromHours(input.hours),
+        actualMinutes: input.minutes ?? minutesFromHours(input.hours),
         appliedMultiplier,
         status: autoApprovedByUserId ? "APROBADO" : "BORRADOR",
         observation: input.observation || null,
@@ -2296,7 +2299,7 @@ export const timeEntriesRepository = {
         },
       });
 
-      const workShift = await tx.workShift.create({
+      let workShift = await tx.workShift.create({
         data: {
           employeeId: input.employeeId,
           startPunchId: startPunch.id,
@@ -2313,6 +2316,31 @@ export const timeEntriesRepository = {
           closedAt: input.endAt,
         },
       });
+
+      // MANUAL_HOURS_VS_CLOCK_PUNCH.md + MANUAL_BREAKDOWN_PRECEDENCE.md: el alta
+      // manual de una jornada sigue la MISMA regla que la salida del fichador.
+      // Toma el lock persona+día de las fechas candidatas antes de leer; si
+      // alguna tiene Horas base fijadas por una persona (carga manual o
+      // corrección), la jornada y sus tramos se registran como evidencia, no
+      // se escribe ninguna fila de Horas base y queda en revisión
+      // (ShiftAlert ACTIVIDAD_SOBRE_CARGA_MANUAL). Antes sumaba en silencio
+      // sobre la corrección partiendo de un `actualMinutes` desactualizado.
+      const segmentDateKeys = [...new Set(input.segments.map((segment) => calendarDateKey(segment.date)))];
+      const candidateKeys = candidateDateKeys(segmentDateKeys);
+      await lockEmployeeDays(tx, candidateKeys.map((dateKey) => ({ employeeId: input.employeeId, dateKey })));
+      const existingEntries = await tx.timeEntry.findMany({
+        where: { employeeId: input.employeeId, hourConceptId: input.normalHourConceptId, date: { in: calendarDatesOf(candidateKeys) } },
+        select: { date: true, source: true },
+      });
+      const operationalDateKey = needsOperationalDate(existingEntries, segmentDateKeys) ? await operationalDateKeyForShift(tx, workShift) : null;
+      const heldForManualHours = manualHoursDateKeys(existingEntries, segmentDateKeys, operationalDateKey).length > 0;
+      if (heldForManualHours) {
+        workShift = await tx.workShift.update({
+          where: { id: workShift.id },
+          data: { status: "OBSERVADO", observation: [workShift.observation, MANUAL_HOURS_SHIFT_NOTE].filter(Boolean).join(" · ") },
+        });
+        await createShiftAlert({ employeeId: input.employeeId, workShiftId: workShift.id, type: MANUAL_HOURS_CONFLICT_ALERT_TYPE, actualAt: input.endAt, notify: false, db: tx });
+      }
 
       const entries = [];
       const timeSegments = [];
@@ -2347,6 +2375,9 @@ export const timeEntriesRepository = {
         for (const data of specialHourApplicationRows(timeSegment.id, { matchedRules, winners, conflicting })) {
           await tx.specialHourRuleApplication.create({ data });
         }
+
+        // En revisión: el tramo queda como evidencia, sin Horas base.
+        if (heldForManualHours) continue;
 
         const existing = await tx.timeEntry.findFirst({
           where: {
@@ -2739,6 +2770,7 @@ export const timeEntriesRepository = {
   async update(id: string, before: { employeeId: string; hourConceptId: string; date: Date }, input: UpdateTimeEntryInput, autoApprovedByUserId?: string | null) {
     const date = input.date || before.date;
     const hours = input.hours;
+    const minutes = hours === undefined ? undefined : input.minutes ?? minutesFromHours(hours);
     // Etapa 11A: se re-resuelve el multiplicador contra la fecha efectiva en
     // cada edición manual (mismo criterio "se corrige al tocar la fila" ya
     // usado por el fichador desde 8F, no un recálculo retroactivo masivo) —
@@ -2752,6 +2784,14 @@ export const timeEntriesRepository = {
         { employeeId: before.employeeId, period: periodFromCalendarDate(before.date) },
         { employeeId: before.employeeId, period: periodFromCalendarDate(date) },
       ], { explicitCorrection: false, message: "El período está cerrado. Reabrilo antes de modificar horas." });
+      // MANUAL_HOURS_VS_CLOCK_PUNCH.md: el mismo lock persona+día que la carga,
+      // la salida del fichador y el alta manual de jornadas, para la fecha
+      // anterior y la nueva. Una salida concurrente ve la corrección ya
+      // escrita (y queda en revisión) o la corrección espera a la salida.
+      await lockEmployeeDays(tx, [
+        { employeeId: before.employeeId, dateKey: calendarDateKey(before.date) },
+        { employeeId: before.employeeId, dateKey: calendarDateKey(date) },
+      ]);
       return tx.timeEntry.update({
       where: { id },
       data: {
@@ -2762,7 +2802,10 @@ export const timeEntriesRepository = {
         // haya nacido de una fichada. Así un franco distingue horas
         // automáticas de reconocidas (docs/decisions/EMPLOYEE_DAY_OFF.md §7.1);
         // workShiftId/timeSegmentId conservan el vínculo con la evidencia.
-        ...(hours !== undefined ? { hours, totalMinutes: minutesFromHours(hours), source: "ADMIN" as const } : {}),
+        // actualMinutes acompaña a totalMinutes (alias de minutos reales,
+        // HORAS_ESPECIALES_8F.md): antes quedaba con el valor de la fichada y
+        // el alta manual de jornadas sumaba desde ahí, descartando la corrección.
+        ...(hours !== undefined && minutes !== undefined ? { hours, totalMinutes: minutes, actualMinutes: minutes, source: "ADMIN" as const } : {}),
         appliedMultiplier,
         ...(input.observation !== undefined ? { observation: input.observation || null } : {}),
         ...(autoApprovedByUserId ? { status: "APROBADO", approvedByUserId: autoApprovedByUserId, approvedAt: new Date(), rejectedAt: null } : {}),

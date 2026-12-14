@@ -68,7 +68,7 @@ function segment(overrides: Partial<{ date: Date; minutes: number; workShiftId: 
   };
 }
 
-function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: number; actualMinutes: number | null; hours: number; status: string; workShiftId: string | null; createdAt: Date; updatedAt: Date; observation: string | null }> = {}) {
+function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: number; actualMinutes: number | null; hours: number; status: string; workShiftId: string | null; createdAt: Date; updatedAt: Date; observation: string | null; source: string | null }> = {}) {
   return {
     id: overrides.id ?? "entry-1",
     date: overrides.date ?? day16,
@@ -80,7 +80,7 @@ function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: num
     status: overrides.status ?? "APROBADO",
     workShiftId: overrides.workShiftId === undefined ? "shift-1" : overrides.workShiftId,
     timeSegmentId: "segment-x",
-    source: "PUBLIC_CLOCK_PHOTO",
+    source: overrides.source === undefined ? "PUBLIC_CLOCK_PHOTO" : overrides.source,
     observation: overrides.observation === undefined ? "Generado por fichada." : overrides.observation,
     createdAt: overrides.createdAt ?? new Date("2026-09-16T15:00:00.000Z"),
     updatedAt: overrides.updatedAt ?? new Date("2026-09-16T15:00:00.000Z"),
@@ -141,6 +141,25 @@ describe("normalHoursReconciliationService.dryRun", () => {
     expect(byDate["2026-09-14"]).toBe("DUPLICATE");
     expect(byDate["2026-09-15"]).toBe("DUPLICATE");
     expect(report.summary.DUPLICATE).toBe(2);
+  });
+
+  it("horas base manuales: una fecha con fila ADMIN (corrección de RRHH) no se reconcilia contra los tramos", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 16 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([entryRow({ totalMinutes: 720, source: "ADMIN", workShiftId: null })]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.employees[0]?.dates ?? []).toHaveLength(0);
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("horas base manuales: una fila sin source (carga manual histórica) tampoco se reconcilia", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 16 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([entryRow({ totalMinutes: 720, source: null, workShiftId: null })]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
   });
 
   it("resuelve alcance global (sin legajo) a partir de la actividad de TimeSegment del período", async () => {
@@ -267,6 +286,21 @@ describe("normalHoursReconciliationService.repair", () => {
     expect(report.outcomes).toHaveLength(0); // nunca entra al loop de reparación
     expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
     expect(mockedTx.timeEntry.create).not.toHaveBeenCalled();
+  });
+
+  it("horas base manuales: si la fila fresca pasó a ser manual dentro de la transacción, se salta sin escribir", async () => {
+    const snapshotEntry = entryRow({ id: "entry-1", totalMinutes: 61 });
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 250 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([snapshotEntry]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 250 }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([{ ...snapshotEntry, source: "ADMIN" }]);
+
+    const report = await service.repair({ legajo, period: "2026-09" });
+
+    expect(report.outcomes[0]!.action).toBe("SKIPPED_MANUAL_HOURS");
+    expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
+    expect(mockedTx.timeEntry.create).not.toHaveBeenCalled();
+    expect(mockedAuditRegister).not.toHaveBeenCalled();
   });
 
   it("concurrencia: si updatedAt cambió desde el dry-run, se salta esa fecha sin escribir", async () => {

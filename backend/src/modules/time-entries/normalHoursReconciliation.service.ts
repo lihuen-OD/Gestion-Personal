@@ -19,6 +19,7 @@ import {
 } from "./normalHoursReconciliation";
 import { argentinaCalendarDate, dayOfMonthFromCalendarDate, formatArgentinaDate, periodCalendarBounds, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
+import { isAutomaticTimeEntrySource } from "./workedTimeAccounting";
 
 export interface ReconciliationScope {
   legajo?: string;
@@ -62,6 +63,9 @@ export type RepairAction =
   | "UPDATED_CANONICAL"
   | "RETIRED_DUPLICATES"
   | "SKIPPED_ALREADY_OK"
+  // La fecha tiene Horas base fijadas por una persona (carga manual o
+  // corrección ADMIN): son la fuente de verdad, nunca un dato corrupto a reparar.
+  | "SKIPPED_MANUAL_HOURS"
   | "SKIPPED_CONCURRENT_MODIFICATION"
   | "SKIPPED_UNLINKED_ENTRY_EXISTS"
   // D-5 (ORG_LOCATION_REORGANIZATION.md §18.1): el período está enviado o
@@ -136,6 +140,12 @@ async function analyzeEmployee(
     expectedMinutesByDate.set(key, (expectedMinutesByDate.get(key) ?? 0) + segment.minutes);
   }
 
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: una fecha con Horas base fijadas por una
+  // persona (carga manual o corrección ADMIN, aunque conserve el vínculo con
+  // la jornada fichada) no se reconcilia contra los tramos: la corrección es
+  // el valor definitivo. Mismo criterio único que francos y conflictos
+  // (`isAutomaticTimeEntrySource`).
+  const manualDates = new Set(entries.filter((entry) => !isAutomaticTimeEntrySource(entry.source)).map((entry) => entry.date.getTime()));
   const entriesByDate = new Map<number, NormalEntryRow[]>();
   for (const entry of entries) {
     const key = entry.date.getTime();
@@ -157,6 +167,7 @@ async function analyzeEmployee(
   const dateKeys = new Set<number>([...expectedMinutesByDate.keys(), ...entriesByDate.keys()]);
   const reports: EmployeeDateReport[] = [];
   for (const key of dateKeys) {
+    if (manualDates.has(key)) continue;
     const expectedMinutes = expectedMinutesByDate.get(key) ?? 0;
     const rows = entriesByDate.get(key) ?? [];
     const discrepancy = classifyNormalHoursDiscrepancy(expectedMinutes, rows);
@@ -245,11 +256,20 @@ async function repairEmployeeDate(
         tx.timeEntry.findMany({
           where: { employeeId: employee.id, hourConceptId: normalConceptId, workShiftId: { not: null }, date },
           select: {
-            id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true,
+            id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true,
             workShiftId: true, timeSegmentId: true, observation: true, createdAt: true, updatedAt: true,
           },
         }),
       ]);
+
+      // Re-verificado dentro de la transacción: una corrección manual hecha
+      // después del dry-run nunca se pisa.
+      if (freshRows.some((row) => !isAutomaticTimeEntrySource(row.source))) {
+        return {
+          employeeId: employee.id, legajo: employee.legajo, date: dateReport.date,
+          action: "SKIPPED_MANUAL_HOURS", before: snapshotRows, after: null,
+        } satisfies RepairOutcome;
+      }
 
       const expectedMinutes = freshSegments.reduce((sum, segment) => sum + segment.minutes, 0);
       const freshEntryRows: NormalEntryRow[] = freshRows.map((row) => ({
