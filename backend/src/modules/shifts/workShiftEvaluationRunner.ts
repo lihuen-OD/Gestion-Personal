@@ -295,8 +295,10 @@ export async function recordInformativeShiftAlert(input: { employeeId: string; w
   });
 }
 
-const ROTATION_UNSCHEDULED_REASON: Record<"REST" | "HOLIDAY_NOT_CONVOKED" | "NO_BLOCKS", UnscheduledWorkReason> = {
-  REST: "DESCANSO_ROTACION",
+// Aviso de la actividad en un franco de rotación: informativo, las horas computan.
+const ROTATION_REST_ACTIVITY_MESSAGE = "La persona registró actividad en un día de franco de su rotación. Las horas trabajadas se contabilizan normalmente y no requieren aprobación.";
+
+const ROTATION_UNSCHEDULED_REASON: Record<"HOLIDAY_NOT_CONVOKED" | "NO_BLOCKS", UnscheduledWorkReason> = {
   HOLIDAY_NOT_CONVOKED: "FERIADO_NO_CONVOCADO",
   NO_BLOCKS: "FUERA_DEL_TURNO",
 };
@@ -413,6 +415,16 @@ async function evaluateRotationEntry(employeeId: string, workShiftId: string, ac
     await db.workShift.update({ where: { id: workShiftId }, data: { observation: `Ingreso ${minutesBefore} min antes del turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera de la ventana de asignación; requiere revisión.` } });
     // R4.5: tipo propio (antes TURNO_NO_IDENTIFICADO); mismo aviso inmediato (D3).
     await createShiftAlert({ employeeId, workShiftId, type: "INGRESO_FUERA_DE_VENTANA", actualAt, scheduledAt: entry.nearestBlock.scheduledStartAt, differenceMinutes: -minutesBefore, message, db: options.db });
+    return;
+  }
+  if (entry.kind === "UNSCHEDULED" && entry.reason === "REST") {
+    // Franco de rotación: la fichada y sus horas siguen como siempre (computan,
+    // sin aprobación ni reconocimiento). Una sola ACTIVIDAD_EN_FRANCO por
+    // jornada, con su aviso: si ya existe (reintento) no se toca ni se reavisa.
+    const existing = await db.shiftAlert.findUnique({ where: { workShiftId_type: { workShiftId, type: "ACTIVIDAD_EN_FRANCO" } }, select: { id: true } });
+    if (!existing) {
+      await createShiftAlert({ employeeId, workShiftId, type: "ACTIVIDAD_EN_FRANCO", actualAt, severity: "INFO", message: ROTATION_REST_ACTIVITY_MESSAGE, db: options.db });
+    }
     return;
   }
   if (entry.kind === "UNSCHEDULED") {

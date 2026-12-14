@@ -793,7 +793,12 @@ export function EmployeeHoursPage() {
                 </div>
               ) : null}
             </div>
-            {selectedDayOff ? (
+            {selectedDayOff?.source === "ROTATION" ? (
+              <div className="info-note compact day-off">
+                <b>Franco: descanso de su rotación</b>
+                <p>Si registró actividad, las horas trabajadas computan normalmente; no requieren reconocimiento. La carga y corrección manual siguen las reglas de siempre.</p>
+              </div>
+            ) : selectedDayOff ? (
               <div className="info-note compact day-off">
                 <b>Franco asignado este día</b>
                 <p>

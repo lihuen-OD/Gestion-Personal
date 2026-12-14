@@ -1,6 +1,6 @@
 # Franco por empleado y fecha (`EmployeeDayOff`)
 
-**Estado:** implementado en `feat/francos-carga-horaria` (2026-11-03). Migración `20261103120000_add_employee_day_off` validada sólo contra PostgreSQL local desechable. **No aplicada** en staging, demo ni producción.
+**Estado:** implementado en `feat/francos-carga-horaria` (2026-11-03). **Desde 2026-12-14 (§19) ya no se asignan francos manuales:** el franco es el Descanso de la rotación; lo de abajo describe los francos manuales históricos, que conservan su comportamiento. Migración `20261103120000_add_employee_day_off` validada sólo contra PostgreSQL local desechable. **No aplicada** en staging, demo ni producción.
 
 ## 1. Problema
 
@@ -215,3 +215,22 @@ Ver `backend/prisma/migrations/20261103120000_add_employee_day_off/ROLLBACK.md`.
 - Migración: schema anterior + migración = schema nuevo, rollback de `ROLLBACK.md` → schema anterior, reaplicación limpia ("No difference" en los tres pasos).
 - Frontend: 118 archivos / 1293 tests, `tsc -b`, build.
 - QA visual con la app real (backend y Vite locales contra una base QA desechable, Playwright): 1366, 1440, 1920, tablet 820 y mobile 390 sin scroll horizontal de página ni errores de consola; celda `Franco · 0 h` y `Franco · 6h` (reconocido) en la grilla de período y por legajo, detalle del día, modal (selección múltiple, convocado deshabilitado, guardado con refresco de la grilla sin recargar) y alerta en "Alertas de turnos".
+
+## 19. Franco = Descanso de la rotación (2026-12-14, `feat/unify-rotation-rest-days`)
+
+**Regla vigente.** La única forma de asignar un franco nuevo es el **Descanso** de la grilla de la rotación. "Gestionar francos" (Carga de horas) y su escritura (`PUT /api/employee-day-offs`, `GET /by-date`) se retiraron.
+
+| Situación (día de Descanso de la rotación) | Resultado |
+|---|---|
+| Sin fichada | Grilla `Franco · 0 h`. Sin falta de ingreso ni inactividad (la obligación ya era `ROTATION_REST_DAY` → sin obligación). |
+| Con fichada | La fichada sigue igual y **sus horas computan completas** (sin exclusión, sin aprobación ni reconocimiento). Una `ACTIVIDAD_EN_FRANCO` por jornada, severidad `INFO`, con su notificación ("las horas se contabilizan normalmente y no requieren aprobación"). Reemplaza a la informativa `TRABAJO_NO_PROGRAMADO` que generaba R4.5. |
+| Corrección/carga manual | Reglas de siempre (la grilla muestra lo corregido). |
+
+**Criterio único** (`shifts/rotationEntry.ts::isRotationRestDay`): el motivo `ROTATION_REST_DAY` que el resolver central da a la fecha (WORK_OBLIGATION). Así se respetan vigencias, ciclos por equipo y la precedencia: feriado no convocado, convocatoria (con o sin plantilla), régimen `SIN_TURNO` y franco manual histórico lo preceden. Un día sin configuración (`MISSING`) o contradictorio (`CONFLICT`) nunca es franco. La fecha es la del ingreso, después de la asignación a bloque: un nocturno del día anterior que termina en el descanso queda en su bloque (horas intactas, sin alerta de franco).
+
+**Implementación.**
+- Fichada: `classifyRotationEntry` (puro, en el request, sin consultas nuevas) → `UNSCHEDULED/REST` → la evaluación de ingreso del post-proceso crea `ACTIVIDAD_EN_FRANCO` si no existe (idempotente ante reintentos; nunca reabre una resuelta).
+- Grilla: `rotationObligation.service.ts::loadRotationRestDayKeys` (mismas consultas en lote que la obligación) → `dayOffMarksWithin` agrega la marca `source: "ROTATION"` en `time-grid` y `period-employees`. No escribe ningún registro (nada anticipado) ni toca el índice de exclusión, así que totales, resumen, dashboard, export y cierres ya son coherentes: computan lo trabajado.
+
+**Francos manuales históricos.** Las filas `EmployeeDayOff` se conservan (nunca se borran) con su semántica de §1–§18 (obligación, exclusión de horas automáticas, alerta `ADVERTENCIA`), para no modificar retroactivamente liquidaciones. Se leen por `GET /api/employee-day-offs` y en las grillas con `source: "MANUAL"`. Siguen bloqueando la convocatoria al feriado de ese día (`409 HOLIDAY_WORK_CONFLICTS_DAY_OFF`). Límite: un franco manual futuro cargado antes de este cambio ya no se puede cancelar desde la aplicación.
+

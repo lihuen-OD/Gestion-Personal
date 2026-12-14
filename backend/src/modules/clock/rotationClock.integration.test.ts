@@ -43,6 +43,12 @@ type Modules = {
   prisma: typeof import("../../shared/prisma/client").prisma;
   worker: typeof import("./clockPunchPostProcess.worker");
   repo: typeof import("../time-entries/timeEntries.repository").timeEntriesRepository;
+  employees: typeof import("../employees/employees.service").employeesService;
+  timeEntries: typeof import("../time-entries/timeEntries.service").timeEntriesService;
+  runner: typeof import("../shifts/workShiftEvaluationRunner");
+  rotation: typeof import("../shifts/rotationObligation.service");
+  missing: typeof import("../time-entries/missingEntry.service");
+  inactivity: typeof import("../time-entries/attendanceInactivity.service");
 };
 
 type PunchResult = { status: number; data: Record<string, unknown> | undefined; error: { code: string; message: string; clockGuidance?: Record<string, unknown> } | undefined; requestId: string };
@@ -140,15 +146,21 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     }
     process.env.DATABASE_URL = url;
     delete (globalThis as { prisma?: unknown }).prisma;
-    const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, creds] = await Promise.all([
+    const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, creds, { employeesService }, { timeEntriesService }, runner, rotation, missing, inactivity] = await Promise.all([
       import("../../app"),
       import("../../config/env"),
       import("../../shared/prisma/client"),
       import("./clockPunchPostProcess.worker"),
       import("../time-entries/timeEntries.repository"),
       import("../../shared/security/clockDeviceCredentials"),
+      import("../employees/employees.service"),
+      import("../time-entries/timeEntries.service"),
+      import("../shifts/workShiftEvaluationRunner"),
+      import("../shifts/rotationObligation.service"),
+      import("../time-entries/missingEntry.service"),
+      import("../time-entries/attendanceInactivity.service"),
     ]);
-    m = { env, prisma, worker, repo: timeEntriesRepository };
+    m = { env, prisma, worker, repo: timeEntriesRepository, employees: employeesService, timeEntries: timeEntriesService, runner, rotation, missing, inactivity };
     credentials = creds;
     const [connected] = await prisma.$queryRawUnsafe<Array<{ db: string }>>("SELECT current_database() AS db");
     if (!connected?.db.startsWith("clock_it")) throw new Error(`La app quedó conectada a ${connected?.db}, no a clock_it*: se aborta sin escribir.`);
@@ -438,19 +450,142 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     expect((await alertsOf(shift!.id)).map((alert) => alert.type)).toEqual(["ACTIVIDAD_EN_FRANCO"]);
   });
 
-  it("REST (Carlos viernes A): trabajo no programado informativo (R4.5) — sin bloque, ya RESUELTO, sin avisos y con sus horas reales", async () => {
-    const carlos = employee[PLANTA_EMPLOYEES.CARLOS]!;
+  // ── Franco de rotación: el Descanso de la grilla es el franco (sin registros anticipados) ──
+
+  const carlos = () => employee[PLANTA_EMPLOYEES.CARLOS]!;
+  const rrhhUser = () => ({ id: users.rrhh, role: "NIVEL_1_RRHH" }) as unknown as Express.AuthUser;
+  const novemberGrid = (employeeId: string) => m.employees.getTimeGrid(employeeId, { period: "2026-11", includeDetails: false } as never, rrhhUser());
+  const restAlerts = (employeeId: string) => holder.shiftAlert.findMany({ where: { employeeId, type: "ACTIVIDAD_EN_FRANCO" } });
+  const restDays = async (employeeId: string, fromKey = "2026-11-02", toKey = "2026-11-15") =>
+    [...(await m.rotation.loadRotationRestDayKeys({ employeeIds: [employeeId], fromKey, toKey }))].map((key) => key.split("|")[1]).sort();
+
+  it("descanso sin fichada (Carlos sábado A): Franco con 0 h en la grilla, sin faltas de ingreso ni inactividad y sin ningún registro de franco", async () => {
+    vi.setSystemTime(at(SUN_A, "10:00"));
+    await m.missing.checkMissingEntriesForElapsedDate(SAT_A, at(SUN_A, "10:00"));
+    await m.inactivity.detectAttendanceInactivity(SAT_A);
+    expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: carlos() } })).toBe(0);
+    expect(await holder.employeeDayOff.count()).toBe(0);
+
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["7"]).toEqual({ status: "ACTIVO", source: "ROTATION", notes: null, activityShifts: 0, activityMinutes: 0 });
+    expect(grid.accounting.days["7"]?.totalWorkedMinutes ?? 0).toBe(0);
+  });
+
+  it("descanso con fichada completa de 8 h (Carlos viernes A): se registra normal, computa 8 h, Franco en la grilla y una sola ACTIVIDAD_EN_FRANCO con su aviso", async () => {
     const before = (await noticesFor(users.rrhh)).length;
-    await punch(carlos, "IN", at(FRI_A, "10:00"));
-    expect((await punch(carlos, "OUT", at(FRI_A, "14:00"))).status).toBe(201);
-    await drain(carlos);
-    const [shift] = await shiftsOf(carlos);
-    expect(shift).toMatchObject({ status: "PROCESADO", shiftTemplateId: null, shiftTemplateSource: null, totalMinutes: 240 });
-    expect(await alertsOf(shift!.id)).toEqual([expect.objectContaining({ type: "TRABAJO_NO_PROGRAMADO", severity: "INFO", status: "RESUELTA", resolvedByUserId: null, resolutionNote: "Informativa: trabajo sin turno programado el viernes 06/11/2026 (día de descanso de su rotación). No requiere revisión." })]);
-    expect(await minutesOf(shift!.id)).toBe(240);
-    expect((await noticesFor(users.rrhh)).length).toBe(before);
+    expect((await punch(carlos(), "IN", at(FRI_A, "08:00"))).status).toBe(201);
+    expect((await punch(carlos(), "OUT", at(FRI_A, "16:00"))).status).toBe(201);
+    await drain(carlos());
+    const [shift] = await shiftsOf(carlos());
+    expect(shift).toMatchObject({ status: "PROCESADO", shiftTemplateId: null, shiftTemplateSource: null, totalMinutes: 480 });
+    expect(await alertsOf(shift!.id)).toEqual([expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO", severity: "INFO", status: "PENDIENTE" })]);
+    expect(await minutesOf(shift!.id)).toBe(480);
+    const notices = (await noticesFor(users.rrhh)).slice(before);
+    expect(notices).toEqual([expect.objectContaining({ title: "Actividad registrada en día de franco", message: expect.stringContaining("se contabilizan normalmente") })]);
     const [entryAudit] = await auditAfter(shift!.id);
     expect(entryAudit?.rotationDiagnosis).toMatchObject({ version: 2, kind: "UNSCHEDULED", reason: "REST" });
+
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["6"]).toMatchObject({ source: "ROTATION" });
+    expect(grid.accounting.days["6"]).toMatchObject({ totalWorkedMinutes: 480, dayOffUncountedMinutes: 0 });
+    expect(grid.accounting.dayOffUncountedMinutes).toBe(0);
+  });
+
+  it("descanso con dos jornadas y reintentos: 6 h sin duplicar, una alerta por jornada y ningún aviso extra al reprocesar", async () => {
+    await punch(carlos(), "IN", at(FRI_A, "08:00"));
+    await punch(carlos(), "OUT", at(FRI_A, "10:00"));
+    await punch(carlos(), "IN", at(FRI_A, "14:00"));
+    await punch(carlos(), "OUT", at(FRI_A, "18:00"));
+    await drain(carlos());
+    const shifts = await shiftsOf(carlos());
+    expect(shifts).toHaveLength(2);
+    const notices = (await noticesFor(users.rrhh)).length;
+
+    // Reintento del paso de ingreso (otro worker / reprocesamiento): nada nuevo.
+    const entryAudits = await Promise.all(shifts.map(async (shift) => (await auditAfter(shift.id))[0]?.rotationDiagnosis));
+    for (const [index, shift] of shifts.entries()) {
+      await m.prisma.$transaction((tx) => m.runner.evaluateShiftEntry(carlos(), shift.id, shift.startAt, { db: tx, rotationEntry: entryAudits[index] as never }));
+    }
+    await drain(carlos());
+
+    expect((await restAlerts(carlos())).map((alert) => alert.workShiftId).sort()).toEqual(shifts.map((shift) => shift.id).sort());
+    expect((await noticesFor(users.rrhh)).length).toBe(notices);
+    expect((await minutesOf(shifts[0]!.id)) + (await minutesOf(shifts[1]!.id))).toBe(360);
+    expect((await novemberGrid(carlos())).accounting.days["6"]).toMatchObject({ totalWorkedMinutes: 360, dayOffUncountedMinutes: 0 });
+  });
+
+  it("descanso con corrección manual: la corrección de horas sigue las reglas actuales (motivo, ADMIN) y la grilla muestra lo corregido", async () => {
+    await punch(carlos(), "IN", at(FRI_A, "08:00"));
+    await punch(carlos(), "OUT", at(FRI_A, "12:00"));
+    await drain(carlos());
+    const [entry] = await holder.timeEntry.findMany({ where: { employeeId: carlos() } });
+    await m.timeEntries.update(entry!.id, { hours: 3, observation: "Corrección: trabajó 3 h en su franco" } as never, rrhhUser(), { userId: users.rrhh });
+
+    expect(await holder.timeEntry.findUniqueOrThrow({ where: { id: entry!.id } })).toMatchObject({ source: "ADMIN" });
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["6"]).toMatchObject({ source: "ROTATION" });
+    expect(grid.accounting.days["6"]).toMatchObject({ totalWorkedMinutes: 180, dayOffUncountedMinutes: 0 });
+  });
+
+  it("turno nocturno del jueves (17–03) que termina en el descanso del viernes: conserva sus horas y no genera ACTIVIDAD_EN_FRANCO", async () => {
+    await punch(carlos(), "IN", at(THU_A, "17:00"));
+    expect((await punch(carlos(), "OUT", at(FRI_A, "03:05"))).status).toBe(201);
+    await drain(carlos());
+    const [shift] = await shiftsOf(carlos());
+    expect(shift).toMatchObject({ shiftTemplateSource: "ROTATION", scheduledStartAt: at(THU_A, "17:00"), totalMinutes: 605 });
+    expect(await restAlerts(carlos())).toEqual([]);
+    expect(await minutesOf(shift!.id)).toBe(605);
+    const grid = await novemberGrid(carlos());
+    expect(grid.accounting.days["5"]!.totalWorkedMinutes + grid.accounting.days["6"]!.totalWorkedMinutes).toBe(605);
+  });
+
+  it("ciclos independientes por equipo: un equipo semanal descansa todos los fines de semana y el de dos semanas sólo en su semana", async () => {
+    const version = await holder.shiftRotationVersion.findFirstOrThrow({ where: { rotationId } });
+    const weekly = await holder.shiftRotationCrew.create({ data: { rotationId, code: "SEMANAL", name: "Semanal" } });
+    await holder.shiftRotationVersion.update({ where: { id: version.id }, data: { crewCycleWeeks: { [weekly.id]: 1 } } });
+    for (let weekday = 0; weekday < 7; weekday++) {
+      const rest = weekday === 0 || weekday === 6;
+      const row = await holder.shiftRotationDay.create({ data: { versionId: version.id, crewId: weekly.id, cycleWeekIndex: 0, weekday, kind: rest ? "REST" : "SHIFT" } });
+      if (!rest) await holder.shiftRotationBlock.create({ data: { dayId: row.id, blockIndex: 0, shiftTemplateId: templateId[PLANTA_TEMPLATES.T0715.id]! } });
+    }
+    const weeklyMember = (await holder.employee.create({ data: { legajo: "R44-SEM", cuil: "20-999", dni: "999", firstName: "Prueba", lastName: "semanal" } })).id;
+    await holder.shiftRotationCrewMember.create({ data: { crewId: weekly.id, employeeId: weeklyMember, effectiveFrom: day(PLANTA_ANCHOR) } });
+
+    expect(await restDays(weeklyMember)).toEqual([SAT_A, SUN_A, SAT_B, "2026-11-15"]);
+    expect(await restDays(carlos())).toEqual([FRI_A, SAT_A, SUN_A]);
+    // Lo que ve la grilla de período es lo mismo, para ambos legajos a la vez.
+    const both = await m.rotation.loadRotationRestDayKeys({ employeeIds: [weeklyMember, carlos()], fromKey: "2026-11-02", toKey: "2026-11-15" });
+    expect(both.size).toBe(7);
+  });
+
+  it("feriado convocado en un descanso: rige la convocatoria (bloque, sin franco); feriado no convocado en un descanso: informativa de feriado, sin franco", async () => {
+    for (const date of [MON_B, SAT_B]) {
+      const feriado = await holder.doubleHourRule.create({ data: { name: `Feriado ${date}`, recurrenceType: "FECHA", fromDate: day(date), toDate: day(date), multiplier: 2, kind: "FERIADO", reason: "it" } });
+      await holder.specialHourRuleDate.create({ data: { ruleId: feriado.id, date: day(date) } });
+    }
+    await holder.holidayWorkAssignment.create({ data: { employeeId: jose(), date: day(MON_B), shiftTemplateId: templateId[PLANTA_TEMPLATES.T0715.id]! } });
+    expect(await restDays(jose())).not.toContain(MON_B);
+    expect(await restDays(jose())).not.toContain(SAT_B);
+
+    await punch(jose(), "IN", at(MON_B, "07:05"));
+    await punch(jose(), "OUT", at(MON_B, "15:10"));
+    await punch(jose(), "IN", at(SAT_B, "09:00"));
+    await drain(jose());
+    const [convoked, notConvoked] = await shiftsOf(jose());
+    expect(convoked).toMatchObject({ shiftTemplateSource: "HOLIDAY_CONVOCATION", scheduledStartAt: at(MON_B, "07:00") });
+    expect(await alertsOf(convoked!.id)).toEqual([]);
+    expect((await alertsOf(notConvoked!.id)).map((alert) => alert.type)).toEqual(["TRABAJO_NO_PROGRAMADO"]);
+  });
+
+  it("franco manual histórico en un descanso: conserva su semántica (alerta del paso de francos, horas sin computar) y no duplica la alerta", async () => {
+    await holder.employeeDayOff.create({ data: { employeeId: carlos(), date: day(FRI_A), createdByUserId: users.rrhh } });
+    await punch(carlos(), "IN", at(FRI_A, "08:00"));
+    await punch(carlos(), "OUT", at(FRI_A, "12:00"));
+    await drain(carlos());
+    expect(await restAlerts(carlos())).toEqual([expect.objectContaining({ severity: "ADVERTENCIA" })]);
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["6"]).toMatchObject({ source: "MANUAL", activityShifts: 1, activityMinutes: 240 });
+    expect(grid.accounting.days["6"]).toMatchObject({ totalWorkedMinutes: 0, dayOffUncountedMinutes: 240 });
   });
 
   // ── R4.5 — trabajo no programado y entrada con una jornada sin bloque abierta ──
@@ -594,7 +729,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     expect(entryAudit?.rotationDiagnosis).toMatchObject({ version: 2, kind: "NO_EFFECTIVE_ROTATION" });
   });
 
-  it("R4.5.1 membresía que empieza mañana: hoy rige su turno fijo; desde el primer día de la membresía, la rotación (REST del sábado → informativa)", async () => {
+  it("R4.5.1 membresía que empieza mañana: hoy rige su turno fijo; desde el primer día de la membresía, la rotación (REST del sábado → franco)", async () => {
     const member = await membershipOf(johanna());
     await holder.shiftRotationCrewMember.update({ where: { id: member.id }, data: { effectiveFrom: day(SAT_A) } });
     await giveFixed(johanna(), PLANTA_TEMPLATES.T0717);
@@ -606,7 +741,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     expect(friday).toMatchObject({ status: "PROCESADO", shiftTemplateId: templateId[PLANTA_TEMPLATES.T0717.id], shiftTemplateSource: null, totalMinutes: 600 });
     expect(await alertsOf(friday!.id)).toEqual([]);
     expect(saturday).toMatchObject({ shiftTemplateId: null, shiftTemplateSource: null });
-    expect((await alertsOf(saturday!.id)).map((alert) => [alert.type, alert.status])).toEqual([["TRABAJO_NO_PROGRAMADO", "RESUELTA"]]);
+    expect((await alertsOf(saturday!.id)).map((alert) => [alert.type, alert.status])).toEqual([["ACTIVIDAD_EN_FRANCO", "PENDIENTE"]]);
   });
 
   it("R4.5.1 rotación INACTIVA: sus miembros vuelven al legacy — con turno fijo lo adoptan; sin turno fijo, TURNO_NO_IDENTIFICADO con aviso (nunca fuera de ventana ni informativa)", async () => {

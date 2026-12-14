@@ -139,6 +139,29 @@ export function dayOffsWithin(accounting: DayOffAccounting, from: Date, to: Date
   return accounting.dayOffs.filter((item) => item.dateKey >= fromKey && item.dateKey < toKey);
 }
 
+/**
+ * Franco a mostrar en la grilla horaria. MANUAL: franco histórico cargado
+ * desde Carga de horas (ya no se asignan nuevos), conserva su contabilidad
+ * (§7). ROTATION: descanso de la rotación, sólo marca — sus horas computan
+ * normalmente y nunca entra en el índice de exclusión.
+ */
+export type DayOffMark = Omit<DayOffActivity, "id"> & { source: "MANUAL" | "ROTATION" };
+
+/** Francos manuales del índice más los de rotación (`employeeId|dateKey`) en [from, to). Si coinciden, gana el manual. */
+export function dayOffMarksWithin(accounting: DayOffAccounting, rotationRestKeys: ReadonlySet<string>, from: Date, to: Date): DayOffMark[] {
+  const manual = dayOffsWithin(accounting, from, to);
+  const marks: DayOffMark[] = manual.map(({ id: _id, ...item }) => ({ ...item, source: "MANUAL" }));
+  const manualKeys = new Set(manual.map((item) => dayOffKey(item.employeeId, item.dateKey)));
+  const fromKey = calendarDateKey(from);
+  const toKey = calendarDateKey(to);
+  for (const key of rotationRestKeys) {
+    if (manualKeys.has(key)) continue;
+    const [employeeId, dateKey] = key.split("|") as [string, string];
+    if (dateKey >= fromKey && dateKey < toKey) marks.push({ employeeId, dateKey, notes: null, activityShifts: 0, activityMinutes: 0, source: "ROTATION" });
+  }
+  return marks;
+}
+
 function employeesByDate(keys: Iterable<string>) {
   const byDate = new Map<string, string[]>();
   for (const key of keys) {

@@ -33,7 +33,7 @@ export type FixedEntryClassification =
   /** Sin ninguna asignación HABILITADA vigente: configuración legacy (TURNO_NO_IDENTIFICADO, como siempre). */
   | { kind: "NO_ASSIGNMENTS" };
 
-export type UnscheduledWorkReason = "DIA_NO_PROGRAMADO" | "FERIADO_NO_CONVOCADO" | "DESCANSO_ROTACION" | "FUERA_DEL_TURNO";
+export type UnscheduledWorkReason = "DIA_NO_PROGRAMADO" | "FERIADO_NO_CONVOCADO" | "FUERA_DEL_TURNO";
 
 type AssignmentVigency = { status: string; shiftTemplateId: string; effectiveFrom?: Date; effectiveTo?: Date | null };
 
@@ -115,7 +115,6 @@ const WEEKDAY_NAMES = ["domingo", "lunes", "martes", "miércoles", "jueves", "vi
 const REASON_TEXT: Record<UnscheduledWorkReason, string> = {
   DIA_NO_PROGRAMADO: "día no incluido en su turno asignado",
   FERIADO_NO_CONVOCADO: "feriado sin convocatoria",
-  DESCANSO_ROTACION: "día de descanso de su rotación",
   FUERA_DEL_TURNO: "fuera de los turnos programados del día",
 };
 

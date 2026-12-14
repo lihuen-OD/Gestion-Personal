@@ -23,6 +23,12 @@ vi.mock("../employee-day-offs/employeeDayOffAccounting", async (importOriginal) 
   return { ...actual, loadDayOffAccounting: vi.fn(async () => actual.emptyDayOffAccounting()) };
 });
 
+// Francos de rotación de la grilla: sin rotaciones en este test.
+vi.mock("../shifts/rotationObligation.service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shifts/rotationObligation.service")>()),
+  loadRotationRestDayKeys: vi.fn(async () => new Set<string>()),
+}));
+
 const repo = employeesRepository as unknown as { findOptions: Mock; findTimeGrid: Mock };
 const cargaUser = { id: "user-carga", role: roles.cargaHoraria } as Express.AuthUser;
 const rrhhUser = { id: "user-rrhh", role: roles.rrhh } as Express.AuthUser;

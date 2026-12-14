@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { publicClockGuidance } from "../../shared/errors/clockGuidance";
-import { classifyRotationEntry, classifyRotationExit, isBlockChangeFromUnblockedShift, isRotationBlockShift, type OpenBlockShift } from "./rotationEntry";
+import { classifyRotationEntry, classifyRotationExit, isBlockChangeFromUnblockedShift, isRotationBlockShift, isRotationRestDay, type OpenBlockShift } from "./rotationEntry";
 import type { RotationObligation } from "./rotationObligation.service";
 import { buildExpectedBlock, type ExpectedDayPlan } from "./rotationPlan";
 import type { LoadedRotationTemplate } from "./rotationPlan.loader";
@@ -124,6 +124,19 @@ describe("classifyRotationEntry — motor único y precedencias", () => {
     expect(classifyRotationEntry(at(FRI, "08:00"), new Map([[FRI, obligation(FRI, { kind: "SHIFTS" } as never, "HOLIDAY_NOT_CONVOKED")]]), [])).toMatchObject({ kind: "UNSCHEDULED", reason: "HOLIDAY_NOT_CONVOKED" });
     expect(classifyRotationEntry(at(FRI, "08:00"), new Map([[FRI, obligation(FRI, { kind: "SHIFTS" } as never, "REGIME_SIN_TURNO")]]), [])).toMatchObject({ kind: "UNSCHEDULED", reason: "REGIME_SIN_TURNO" });
     expect(classifyRotationEntry(at(FRI, "08:00"), new Map([[FRI, obligation(FRI, { kind: "REST" } as never, "ROTATION_REST_DAY")]]), [])).toMatchObject({ kind: "UNSCHEDULED", reason: "REST" });
+  });
+
+  it("franco de rotación = sólo el descanso que decide la fecha: REST con convocatoria con plantilla, fuera de su bloque, no es franco", () => {
+    // La convocatoria prevalece (resolución SHIFT, sin motivo): trabajar fuera del bloque convocado es trabajo no programado.
+    expect(classifyRotationEntry(at(FRI, "20:00"), new Map([[FRI, obligation(FRI, { kind: "REST" } as never, null)]]), [])).toEqual({ kind: "UNSCHEDULED", reason: "NO_BLOCKS" });
+  });
+
+  it("isRotationRestDay: descanso explícito sí; día sin configuración, conflicto, franco manual o feriado no", () => {
+    expect(isRotationRestDay(obligation(FRI, { kind: "REST" } as never, "ROTATION_REST_DAY"))).toBe(true);
+    for (const reason of ["ROTATION_DAY_MISSING", "ROTATION_CONFIG_CONFLICT", "DAY_OFF", "HOLIDAY_NOT_CONVOKED", "HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE", null]) {
+      expect(isRotationRestDay(obligation(FRI, { kind: "REST" } as never, reason))).toBe(false);
+    }
+    expect(isRotationRestDay(undefined)).toBe(false);
   });
 });
 

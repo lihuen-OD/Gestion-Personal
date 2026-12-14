@@ -9,7 +9,8 @@ import { failedAttemptResponse } from "./clockAttemptErrorMeta";
 import { assertClosurePeriodsWritable, employeePeriodKey, findProtectedClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
 import { noveltyCoversDay, noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 import { loadNoveltyCoverageForAccounting, noveltyDayItemsView, periodNoveltyCoveredMinutes, type NoveltyDayItemView } from "../novelties/noveltyCoverageAccounting";
-import { dayOffsWithin, loadDayOffAccounting, periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
+import { dayOffMarksWithin, loadDayOffAccounting, periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
+import { loadRotationRestDayKeys } from "../shifts/rotationObligation.service";
 import { resolveActiveWorkRegime } from "../work-regimes/workRegimes.service";
 import { createShiftAlert, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
 import { compareEmployeeDays, lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
@@ -53,6 +54,7 @@ import {
   formatArgentinaDate,
   periodFromCalendarDate,
   periodFromInstant,
+  previousCalendarDateKey,
 } from "../../shared/datetime/argentinaTime";
 import type { CreateTimeEntryInput, employeeRowSortKeys, ListTimeEntriesQuery, TimeEntriesExportQuery, TimeEntriesPeriodEmployeesQuery, timeEntryListSortKeys, UpdateTimeEntryInput } from "./timeEntries.schemas";
 import { CLOCK_SEARCH_MIN_LENGTH } from "./timeEntries.schemas";
@@ -1134,7 +1136,7 @@ export const timeEntriesRepository = {
     ]);
 
     const employeeIds = employees.map((employee) => employee.id);
-    const [entries, breakdowns, novelties, dayOffs, coverage, incidentShifts] = await Promise.all([
+    const [entries, breakdowns, novelties, dayOffs, coverage, incidentShifts, rotationRestKeys] = await Promise.all([
       employeeIds.length
         ? prisma.timeEntry.findMany({
             where: {
@@ -1215,6 +1217,8 @@ export const timeEntriesRepository = {
             select: { id: true, employeeId: true },
           })
         : Promise.resolve([]),
+      // Francos de rotación: sólo marca en la grilla (sus horas computan).
+      loadRotationRestDayKeys({ employeeIds, fromKey: calendarDateKey(start), toKey: previousCalendarDateKey(calendarDateKey(end)) }),
     ]);
 
     // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: Horas base = TimeEntry
@@ -1226,7 +1230,7 @@ export const timeEntriesRepository = {
       && (entry.status === ApprovalStatus.APROBADO || entry.status === ApprovalStatus.EN_REVISION);
     const countedBaseEntries = entries.filter(isCountedBase);
     const accountingByEmployee = accountEmployeePeriods(countedBaseEntries.map(toAccountingBaseEntry), breakdowns.map(toAccountingBreakdown), dayOffs, coverage.coverages);
-    const dayOffsByEmployeeDay = new Map(dayOffsWithin(dayOffs, start, end).map((item) => [`${item.employeeId}:${Number(item.dateKey.slice(8, 10))}`, item]));
+    const dayOffsByEmployeeDay = new Map(dayOffMarksWithin(dayOffs, rotationRestKeys, start, end).map((item) => [`${item.employeeId}:${Number(item.dateKey.slice(8, 10))}`, item]));
 
     const metaByEmployee = new Map<string, { incidents: number; statuses: string[] }>();
     // Nombre de la/las regla(s) ganadora(s) por día (sólo fichador: una carga
@@ -1278,7 +1282,8 @@ export const timeEntriesRepository = {
           novelty: ReturnType<typeof dayNoveltyMark> | null;
           // Franco ACTIVO (EMPLOYEE_DAY_OFF.md §15): `activityMinutes` es lo que
           // registró el fichador esa fecha operativa; lo que computa, la contabilidad.
-          dayOff: { notes: string | null; activityShifts: number; activityMinutes: number } | null;
+          // `source`: MANUAL (histórico) o ROTATION (descanso; sus horas computan).
+          dayOff: { source: "MANUAL" | "ROTATION"; notes: string | null; activityShifts: number; activityMinutes: number } | null;
           specialHourRuleNames: string[];
           specialHourConflict: boolean;
           // NOVELTY_COVERAGE_ENGINE.md §12 (aditivo): trabajo real, cobertura
@@ -1298,7 +1303,7 @@ export const timeEntriesRepository = {
           dailyBreakdown.push({
             day,
             novelty: coveringNovelties.length ? dayNoveltyMark(coveringNovelties) : null,
-            dayOff: dayOff ? { notes: dayOff.notes, activityShifts: dayOff.activityShifts, activityMinutes: dayOff.activityMinutes } : null,
+            dayOff: dayOff ? { source: dayOff.source, notes: dayOff.notes, activityShifts: dayOff.activityShifts, activityMinutes: dayOff.activityMinutes } : null,
             specialHourRuleNames: dayRules?.get(day)?.names ?? [],
             specialHourConflict: dayRules?.get(day)?.conflict ?? false,
             totalWorkedMinutes: dayAccounting?.totalWorkedMinutes ?? 0,

@@ -1,7 +1,7 @@
 /**
- * Francos (docs/decisions/EMPLOYEE_DAY_OFF.md) contra PostgreSQL REAL: fichada real por la app
- * (createApp → /clock/photo-punch), post-proceso durable real, contabilidad real de la grilla y
- * guardados concurrentes reales. Sólo el object storage primario se reemplaza por uno en memoria.
+ * Francos manuales históricos (docs/decisions/EMPLOYEE_DAY_OFF.md §19, sólo lectura) contra
+ * PostgreSQL REAL: fichada real por la app (createApp → /clock/photo-punch), post-proceso durable
+ * real y contabilidad real de la grilla. Los francos se insertan directo (ya no hay escritura). Sólo el object storage primario se reemplaza por uno en memoria.
  *
  * Opt-in: sólo corre con `DAY_OFF_IT_DATABASE_URL` → `localhost`, base `clock_it*` PROPIA con el
  * schema de este commit (migraciones aplicadas con `prisma db execute`, nunca `db push`). VACÍA la
@@ -21,7 +21,7 @@ vi.mock("../../shared/storage/neonObjectStorage.provider", async () => ({
 
 const PHOTO = `data:image/jpeg;base64,${Buffer.alloc(6000, 1).toString("base64")}`;
 const MINUTE = 60_000;
-const EMPLOYEES = ["before", "after", "cancel", "concurrent", "holiday", "outside"] as const;
+const EMPLOYEES = ["before", "concurrent", "holiday", "outside"] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -93,7 +93,6 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
 
   const dayOffAlerts = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId, type: "ACTIVIDAD_EN_FRANCO" } });
   const dayOffNotices = async (workShiftId: string) => holder.systemNotification.findMany({ where: { entityType: "ShiftAlert", entityId: { in: (await dayOffAlerts(workShiftId)).map((alert) => alert.id) } } });
-  const saveDayOff = (key: EmployeeKey, date: string, status: "ACTIVO" | "CANCELADO", user = supervisor) => m.dayOffs.save({ date, employees: [{ employeeId: employeeId(key), status }] }, user, { userId: user.id });
 
   beforeAll(async () => {
     const parsed = new URL(url!);
@@ -190,67 +189,25 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
     expect(await holder.auditLog.count({ where: { entity: "TimeEntry", action: "UPDATE", entityId: { in: entries.map((entry) => entry.id) } } })).toBe(entries.length);
   });
 
-  it("franco creado DESPUÉS de la fichada: las horas dejan de computar en el acto, aparece la alerta y la evidencia no cambia", async () => {
-    const { workShiftId, dateKey } = await workOneHour("after");
-    expect(await gridTotals("after")).toEqual({ worked: 60, uncounted: 0 });
-    const hoursBefore = await holder.timeEntry.findMany({ where: { employeeId: employeeId("after") }, select: { id: true, hours: true, source: true } });
-
-    const result = await saveDayOff("after", dateKey, "ACTIVO");
-
-    expect(result.summary).toMatchObject({ changed: 1, activityAlerts: 1 });
-    expect(await gridTotals("after")).toEqual({ worked: 0, uncounted: 60 });
-    expect(await dayOffAlerts(workShiftId)).toHaveLength(1);
-    expect(await holder.timeEntry.findMany({ where: { employeeId: employeeId("after") }, select: { id: true, hours: true, source: true } })).toEqual(hoursBefore);
-    expect(await holder.auditLog.findFirst({ where: { entity: "EmployeeDayOff", action: "CREATE" }, orderBy: { createdAt: "desc" } })).toMatchObject({ userId: supervisor.id, description: expect.stringContaining("Se asignó franco a Franco after, Prueba · Legajo FR-2") });
-  });
-
-  it("cancelar el franco después: vuelve la contabilidad normal según la fuente y la alerta pendiente se resuelve sin borrarse", async () => {
-    const { workShiftId, dateKey } = await workOneHour("cancel");
-    await saveDayOff("cancel", dateKey, "ACTIVO");
-    expect(await gridTotals("cancel")).toEqual({ worked: 0, uncounted: 60 });
-
-    const result = await saveDayOff("cancel", dateKey, "CANCELADO");
-
-    expect(result.summary).toMatchObject({ changed: 1, resolvedActivityAlerts: 1 });
-    expect(await gridTotals("cancel")).toEqual({ worked: 60, uncounted: 0 });
-    expect(await dayOffAlerts(workShiftId)).toEqual([expect.objectContaining({ status: "RESUELTA", resolutionNote: m.activity.DAY_OFF_CANCELED_ALERT_NOTE })]);
-    expect(await holder.employeeDayOff.findFirstOrThrow({ where: { employeeId: employeeId("cancel") } })).toMatchObject({ status: "CANCELADO" });
-
-    // Reactivarlo reabre esa alerta (no crea otra).
-    await saveDayOff("cancel", dateKey, "ACTIVO");
-    expect(await dayOffAlerts(workShiftId)).toEqual([expect.objectContaining({ status: "PENDIENTE", resolutionNote: null })]);
-  });
-
-  it("dos guardados concurrentes del mismo empleado/fecha: una sola fila, un solo alta auditada, ninguno falla", async () => {
-    const date = "2026-12-15";
-    const results = await Promise.all([saveDayOff("concurrent", date, "ACTIVO"), saveDayOff("concurrent", date, "ACTIVO")]);
-
-    expect(results.map((result) => result.summary.changed).sort()).toEqual([0, 1]);
-    expect(await holder.employeeDayOff.count({ where: { employeeId: employeeId("concurrent") } })).toBe(1);
-    expect(await holder.auditLog.count({ where: { entity: "EmployeeDayOff", description: { contains: "Franco concurrent" } } })).toBe(1);
-  });
-
-  it("franco y convocatoria al feriado del mismo día en paralelo: exactamente uno queda activo, el otro recibe 409", async () => {
+  it("franco histórico ACTIVO y convocatoria al feriado del mismo día: la convocatoria se sigue bloqueando con 409", async () => {
     const date = "2026-12-25";
     // §20: sólo se convoca a un feriado del calendario y con horario resoluble (plantilla explícita).
     const feriado = await holder.doubleHourRule.create({ data: { name: "Navidad", recurrenceType: "FECHA", fromDate: m.datetime.argentinaCalendarDate(date), toDate: m.datetime.argentinaCalendarDate(date), multiplier: 2, kind: "FERIADO", reason: "it" } });
     await holder.specialHourRuleDate.create({ data: { ruleId: feriado.id, date: m.datetime.argentinaCalendarDate(date) } });
     const guardia = await holder.shiftTemplate.create({ data: { code: "GUARDIA-IT", name: "Guardia", startTime: "08:00", endTime: "16:00", expectedMinutes: 480 } });
-    const outcomes = await Promise.allSettled([
-      saveDayOff("holiday", date, "ACTIVO", rrhh),
-      m.holiday.save({ date: m.datetime.argentinaCalendarDate(date), assignments: [{ employeeId: employeeId("holiday"), status: "ACTIVA", shiftTemplateId: guardia.id }] } as never, rrhh),
-    ]);
+    await holder.employeeDayOff.create({ data: { employeeId: employeeId("holiday"), date: m.datetime.argentinaCalendarDate(date), createdByUserId: rrhh.id } });
 
-    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
-    const rejected = outcomes.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult;
-    expect(rejected.reason).toMatchObject({ statusCode: 409 });
-    const active = (await holder.employeeDayOff.count({ where: { employeeId: employeeId("holiday"), status: "ACTIVO" } }))
-      + (await holder.holidayWorkAssignment.count({ where: { employeeId: employeeId("holiday"), status: "ACTIVA" } }));
-    expect(active).toBe(1);
+    await expect(m.holiday.save({ date: m.datetime.argentinaCalendarDate(date), assignments: [{ employeeId: employeeId("holiday"), status: "ACTIVA", shiftTemplateId: guardia.id }] } as never, rrhh)).rejects.toMatchObject({ statusCode: 409 });
+    expect(await holder.holidayWorkAssignment.count({ where: { employeeId: employeeId("holiday"), status: "ACTIVA" } })).toBe(0);
   });
 
-  it("un UUID fuera del alcance de un Nivel 2 → 403 y no se guarda nada del lote", async () => {
-    await expect(m.dayOffs.save({ date: "2026-12-16", employees: [{ employeeId: employeeId("concurrent"), status: "ACTIVO" }, { employeeId: employeeId("outside"), status: "ACTIVO" }] }, supervisor)).rejects.toMatchObject({ statusCode: 403 });
-    expect(await holder.employeeDayOff.count({ where: { date: m.datetime.argentinaCalendarDate("2026-12-16") } })).toBe(0);
+  it("sólo lectura: el listado histórico respeta el alcance y no existe guardado", async () => {
+    const date = m.datetime.argentinaCalendarDate("2026-12-16");
+    await holder.employeeDayOff.createMany({ data: [{ employeeId: employeeId("concurrent"), date }, { employeeId: employeeId("outside"), date }] });
+
+    const listed = await m.dayOffs.list({ period: "2026-12", page: 1, take: 200 }, supervisor);
+    expect(listed.items.map((item) => item.employeeId)).not.toContain(employeeId("outside"));
+    expect(listed.items.map((item) => item.employeeId)).toContain(employeeId("concurrent"));
+    expect("save" in m.dayOffs).toBe(false);
   });
 });

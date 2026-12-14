@@ -45,6 +45,18 @@ export type RotationEntryClassification =
   | { kind: "NO_EFFECTIVE_ROTATION" }
   | { kind: "UNSCHEDULED"; reason: "REST" | "HOLIDAY_NOT_CONVOKED" | "REGIME_SIN_TURNO" | "NO_BLOCKS"; planIssue?: RotationPlanIssue };
 
+/**
+ * Franco de rotación (descanso explícito de la grilla) — criterio ÚNICO para la
+ * fichada y la grilla horaria. Es el motivo que el resolver central
+ * (`resolveExpectedShift`, WORK_OBLIGATION) da a la fecha: lo preceden el
+ * feriado no convocado, la convocatoria (con o sin plantilla), el régimen
+ * SIN_TURNO y el franco manual histórico. Un día sin configuración (MISSING) o
+ * contradictorio (CONFLICT) nunca es franco.
+ */
+export function isRotationRestDay(obligation: Pick<RotationObligation, "resolution"> | undefined): boolean {
+  return obligation?.resolution.reason === "ROTATION_REST_DAY";
+}
+
 function planIssueOf(obligation: RotationObligation | undefined): RotationPlanIssue | undefined {
   const plan = obligation?.plan;
   if (plan?.kind === "MISSING") return { kind: "MISSING", planReason: plan.reason, detail: [] };
@@ -91,7 +103,9 @@ export function classifyRotationEntry(instant: Date, obligationsByDate: Readonly
   if (nextSameDay) return { kind: "OUTSIDE_WINDOW", nearestBlock: nextSameDay, minutesBefore: minutesBetween(nextSameDay.scheduledStartAt, instant) };
   if (reason === "HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE") return { kind: "CONVOKED_WITHOUT_SCHEDULE" };
   if (reason === "REGIME_SIN_TURNO") return { kind: "UNSCHEDULED", reason: "REGIME_SIN_TURNO" };
-  if (obligation?.plan.kind === "REST") return { kind: "UNSCHEDULED", reason: "REST" };
+  // Sólo el descanso que decide la fecha: un REST con convocatoria a feriado
+  // (con o sin plantilla) no es franco.
+  if (isRotationRestDay(obligation)) return { kind: "UNSCHEDULED", reason: "REST" };
   return { kind: "UNSCHEDULED", reason: "NO_BLOCKS" };
 }
 
