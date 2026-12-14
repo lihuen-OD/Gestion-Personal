@@ -406,6 +406,8 @@ Tratamiento del concepto (`docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md`), ind
 
 - `WITHIN_BASE`: exige Horas base registradas ese día (TimeEntry `NORMAL_BASE` no rechazado) — si no hay, `409 WITHIN_BASE_REQUIRES_BASE_HOURS` ("No se puede cargar <Concepto> dentro de la jornada porque no hay horas base registradas para ese día."); la cobertura resultante (unión con los demás conceptos dentro de la jornada de ese día) no puede superar la base: `409 WITHIN_BASE_EXCEEDS_BASE_HOURS`. Nunca se convierte en horas adicionales.
 - `ADDITIVE_TO_WORKED_TOTAL`: puede cargarse sin Horas base.
+- Las validaciones de cobertura corren dentro de la transacción, con el lock persona+día tomado: dos guardados simultáneos de conceptos distintos no superan juntos la base.
+- `expectedMinutes` (opcional): total efectivo que mostraba el editor. Si el valor vigente (precedencia + francos, igual que la celda de la grilla) es otro, `409 MANUAL_BREAKDOWN_STALE` sin escribir; el mensaje informa el total actual.
 - Al guardar (minutes > 0) se congela `appliedMultiplier` con el motor de Hora Especial de esa fecha (mismo criterio que `TimeEntry.appliedMultiplier`).
 
 Período cerrado (`MonthlyTimeClosure` en `ENVIADO`/`APROBADO`/`CORRECCION_PENDIENTE`) — **Etapa 15E**, alineado con `TimeEntry` (`docs/decisions/TIME_CLOSURE_CONSISTENCY_15E.md`): guardar o revocar una corrección responde `409 PERIOD_CLOSED` para todos los niveles, también RRHH (el guard se invoca con `explicitCorrection: false`): hay que reabrir el período antes de corregir. `observation` se guarda como nota de la corrección; no habilita escribir en un período protegido.
