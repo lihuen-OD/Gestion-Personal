@@ -1,7 +1,7 @@
 import { ApprovalStatus, DocumentStatus, EmployeeStatus, LaborMovementType, NoveltyTypeKind, ShiftAlertStatus } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
-import { countedBreakdownStatusWhere } from "../time-entries/workedTimeAccounting";
+import { periodEffectiveAdditiveMinutes } from "../time-entries/effectiveBreakdownTotals";
 import { periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
 import { noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 import { withoutEffectiveTimeResponsibleWhere } from "../employees/employeeAccess";
@@ -112,21 +112,14 @@ export const dashboardRepository = {
         },
         _sum: { hours: true },
       }),
-      prisma.hourConceptBreakdown.aggregate({
-        where: {
-          period,
-          employee: accessWhere,
-          status: countedBreakdownStatusWhere,
-          hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" },
-        },
-        _sum: { minutes: true },
-      }),
+      // Precedencia manual incluida (MANUAL_BREAKDOWN_PRECEDENCE.md).
+      periodEffectiveAdditiveMinutes(period, accessWhere),
       // Horas automáticas de jornadas en franco: no computan (EMPLOYEE_DAY_OFF.md §7).
       periodDayOffUncountedMinutes(period, accessWhere),
     ]);
     return {
       baseHours: Number(base._sum.hours?.toString() || 0) - dayOffUncounted.baseMinutes / 60,
-      additiveMinutes: (additive._sum.minutes ?? 0) - dayOffUncounted.additiveMinutes,
+      additiveMinutes: additive - dayOffUncounted.additiveMinutes,
     };
   },
 

@@ -113,7 +113,7 @@ describe("guarda de la base descartable de la suite I1", () => {
 });
 
 const RACE_EMPLOYEES = ["race1", "race2", "race3", "race4", "race5", "race6"] as const;
-const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "sameDayExpire", "sameDayRollover", "sameDayManual", "heldExpire", "heldRollover", "sumExpire", "sumRollover", "sumManual", "sumZeroRow", "sumCrossMonth", "lockA", "lockB", ...RACE_EMPLOYEES] as const;
+const EMPLOYEES = ["expire", "rollover", "monthEdge", "sereno", "nights", "nightsManualFirst", "nightsLegacyManual", "sameDayExpire", "sameDayRollover", "sameDayManual", "heldExpire", "heldRollover", "sumExpire", "sumRollover", "sumManual", "sumZeroRow", "sumCrossMonth", "lockA", "lockB", ...RACE_EMPLOYEES] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -308,14 +308,35 @@ describe.skipIf(!url)("I1: fila de 0 h de una jornada sin salida, contra Postgre
     expect(await holder.timeEntry.count({ where: { employeeId: employeeId("nights"), date: new Date("2026-09-01T00:00:00.000Z") } })).toBe(1);
   });
 
-  it("noches consecutivas con la carga del día siguiente ANTES de la segunda salida: la salida se acepta, queda en revisión y no escribe horas en ninguna fecha (regla vigente)", async () => {
+  // MANUAL_BREAKDOWN_PRECEDENCE.md (punto de corte): la carga del 01/09 fija
+  // el total con las jornadas que ya existían; la segunda noche se registra
+  // después y acumula su tramo en cada fecha, sin revisión.
+  it("noches consecutivas con la carga del día siguiente ANTES de la segunda salida: la salida se acepta y la segunda noche acumula su tramo sobre la carga (regla vigente)", async () => {
     await openShift("nightsManualFirst", art("2026-08-31 19:00"), 720);
     await m.repository.expireOpenWorkShifts(art("2026-09-01 08:00"));
     expect(await errorCode(manualCreate("nightsManualFirst", "2026-09-01", 7))).toBe("OK");
 
     const second = await workedShift("nightsManualFirst", art("2026-09-01 19:00"), art("2026-09-02 07:00"));
-    expect(second.status).toBe("OBSERVADO");
+    expect(second.status).toBe("PROCESADO");
     expect((await rows("nightsManualFirst")).map(({ date, minutes, byUser }) => ({ date, minutes, byUser }))).toEqual([
+      { date: "2026-08-31", minutes: 0, byUser: false },
+      { date: "2026-09-01", minutes: 420 + 300, byUser: true },
+      { date: "2026-09-02", minutes: 420, byUser: false },
+    ]);
+    expect(await holder.shiftAlert.count({ where: { workShiftId: second.id, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } })).toBe(0);
+  });
+
+  it("noches consecutivas con una carga HISTÓRICA del día siguiente (sin punto de corte): la salida se acepta, queda en revisión y no escribe horas en ninguna fecha", async () => {
+    await openShift("nightsLegacyManual", art("2026-08-31 19:00"), 720);
+    await m.repository.expireOpenWorkShifts(art("2026-09-01 08:00"));
+    expect(await errorCode(manualCreate("nightsLegacyManual", "2026-09-01", 7))).toBe("OK");
+    const legacy = await holder.timeEntry.findFirstOrThrow({ where: { employeeId: employeeId("nightsLegacyManual"), createdByUserId: { not: null } } });
+    await holder.manualHoursCorrection.deleteMany({ where: { timeEntryId: legacy.id } });
+    await holder.timeEntry.update({ where: { id: legacy.id }, data: { accumulationTrackedAt: null } });
+
+    const second = await workedShift("nightsLegacyManual", art("2026-09-01 19:00"), art("2026-09-02 07:00"));
+    expect(second.status).toBe("OBSERVADO");
+    expect((await rows("nightsLegacyManual")).map(({ date, minutes, byUser }) => ({ date, minutes, byUser }))).toEqual([
       { date: "2026-08-31", minutes: 0, byUser: false },
       { date: "2026-09-01", minutes: 420, byUser: true },
     ]);

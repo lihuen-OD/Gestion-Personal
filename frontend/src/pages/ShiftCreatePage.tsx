@@ -4,7 +4,7 @@ import { PageHeader } from "../components/ui/PageHeader";
 import { Section } from "../components/ui/Section";
 import { Button } from "../components/ui/Button";
 import { FormActions } from "../components/ui/FormControls";
-import { emptyShiftTemplate, shiftTemplateFormToInput, ShiftTemplateFormFields } from "../components/shifts/ShiftTemplateFormFields";
+import { emptyShiftTemplate, shiftTemplateDurationError, shiftTemplateFormToInput, ShiftTemplateFormFields } from "../components/shifts/ShiftTemplateFormFields";
 import { useAuth } from "../context/AuthContext";
 import { getUserErrorMessage } from "../services/api/apiClient";
 import { workforceApiService } from "../services/api/workforceApiService";
@@ -42,6 +42,8 @@ export function ShiftCreatePage() {
     setError("");
     if (!value.code.trim() || !value.name.trim()) return setError("Completá código y nombre del turno.");
     if (!isRrhh && !value.shiftGroupId) return setError("Elegí el grupo del turno.");
+    const durationError = shiftTemplateDurationError(value);
+    if (durationError) return setError(durationError);
     try {
       const created = await workforceApiService.createShiftTemplate(shiftTemplateFormToInput(value));
       navigate(`/configuracion/turnos/${created.id}`, { state: { created: true } });

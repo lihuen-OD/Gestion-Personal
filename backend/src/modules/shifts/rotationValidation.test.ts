@@ -54,6 +54,18 @@ describe("validateRotationGrid", () => {
     expect(issues[0]!.message).toContain("al reiniciar el ciclo");
   });
 
+  it("valida los días faltantes, el rango y el reinicio según la duración de cada equipo", () => {
+    const jose = PLANTA_CREWS.JOSE;
+    const johanna = PLANTA_CREWS.JOHANNA;
+    const days = withCell(jose, 0, 1, [PLANTA_TEMPLATES.T0311]);
+    const issues = validate(plantaVersion({ crewCycleWeeks: { [jose]: 1, [johanna]: 3 }, days }));
+    expect(issues.filter((issue) => issue.code === "WEEK_OUT_OF_CYCLE")).toHaveLength(7);
+    expect(issues).toContainEqual(expect.objectContaining({ crewId: jose, relation: "CYCLE_WRAP", cycleWeekIndex: 0, weekday: 1 }));
+    expect(issues.filter((issue) => issue.code === "DAY_MISSING")).toEqual(
+      Array.from({ length: 7 }, (_, weekday) => expect.objectContaining({ crewId: johanna, cycleWeekIndex: 2, weekday })),
+    );
+  });
+
   it("día SHIFT sin bloques, REST con bloques y orden de bloque repetido", () => {
     const days = plantaDays();
     const target = (day: RotationDaySnapshot) => day.crewId === PLANTA_CREWS.JOSE && day.cycleWeekIndex === 0;

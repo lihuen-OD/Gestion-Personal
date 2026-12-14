@@ -1,5 +1,7 @@
 # Etapa 8F — Separar horas reales de horas liquidables en consumidores de Horas Especiales
 
+> **Nota (2026-12-14):** el alias `actualMinutes = totalMinutes` se restituye al crear y editar `TimeEntry`; ver [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §4.
+
 > **Reemplazado parcialmente (2026-10-02) por [`WORKED_TIME_ACCOUNTING_MODEL.md`](WORKED_TIME_ACCOUNTING_MODEL.md).** Sigue vigente que `hours/totalMinutes` son siempre reales y el multiplicador nunca infla lo persistido; el cálculo del equivalente liquidable en el export fue reemplazado por la contabilidad única. Se conserva como registro histórico; no usar como fuente de verdad del cálculo.
 
 Fecha: 2026-08-26

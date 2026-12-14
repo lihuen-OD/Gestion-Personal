@@ -59,16 +59,58 @@ export function applyNormalEntryToRows(rows: EmployeeTimeGridRow[], entry: TimeE
 }
 
 export function applyBreakdownToRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number, minutes: number): EmployeeTimeGridRow[] {
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección fija el total del día hasta
+  // ahora, incluido el 0 explícito; contempla también lo que se había sumado
+  // después de la anterior (deja de figurar como acumulado).
+  return updateBreakdownRow(rows, hourConceptId, (row) => {
+    const key = String(day);
+    const accumulatedMinutesByDay = { ...row.accumulatedMinutesByDay };
+    delete accumulatedMinutesByDay[key];
+    return { minutesByDay: { ...row.minutesByDay, [key]: minutes }, manualMinutesByDay: { ...row.manualMinutesByDay, [key]: minutes }, accumulatedMinutesByDay };
+  });
+}
+
+/**
+ * Volver al cálculo automático: la celda queda vacía hasta que la grilla se
+ * vuelve a pedir (la página refresca después de revocar). Lo que computa sin
+ * corrección lo decide el backend: lo calculado puede no computar (franco).
+ */
+export function revokeBreakdownInRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number): EmployeeTimeGridRow[] {
+  return updateBreakdownRow(rows, hourConceptId, (row) => {
+    const key = String(day);
+    const minutesByDay = { ...row.minutesByDay };
+    const manualMinutesByDay = { ...row.manualMinutesByDay };
+    delete manualMinutesByDay[key];
+    const accumulatedMinutesByDay = { ...row.accumulatedMinutesByDay };
+    delete accumulatedMinutesByDay[key];
+    delete minutesByDay[key];
+    return { minutesByDay, manualMinutesByDay, accumulatedMinutesByDay };
+  });
+}
+
+function updateBreakdownRow(
+  rows: EmployeeTimeGridRow[],
+  hourConceptId: string,
+  patch: (row: EmployeeTimeGridRow) => Pick<EmployeeTimeGridRow, "minutesByDay" | "manualMinutesByDay" | "accumulatedMinutesByDay">,
+): EmployeeTimeGridRow[] {
   return rows.map((row) => {
     if (row.role !== "ADDITIONAL" || row.concept.id !== hourConceptId) return row;
-    const minutesByDay = { ...row.minutesByDay };
-    const key = String(day);
-    if (minutes > 0) {
-      minutesByDay[key] = minutes;
-    } else {
-      delete minutesByDay[key];
-    }
-    const totalMinutes = Object.values(minutesByDay).reduce((sum, value) => sum + value, 0);
-    return { ...row, minutesByDay, totalMinutes };
+    const next = patch(row);
+    const totalMinutes = Object.values(next.minutesByDay).reduce((sum, value) => sum + value, 0);
+    return { ...row, ...next, totalMinutes };
   });
+}
+
+/**
+ * Valor con que abre el editor de un concepto: el total real que computa hoy
+ * (corrección vigente, aunque sea 0, más lo de jornadas posteriores), si no lo
+ * calculado que computa, y vacío si no computa nada. Nunca lo calculado bruto:
+ * en un franco no computa, y guardarlo sin cambios lo volvería una corrección.
+ * Guardar fija ese total.
+ */
+export function breakdownEditorMinutes(row: EmployeeTimeGridRow, day: number): number | null {
+  const key = String(day);
+  if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]! + (row.accumulatedMinutesByDay[key] ?? 0);
+  const counted = row.minutesByDay[key];
+  return counted ? counted : null;
 }

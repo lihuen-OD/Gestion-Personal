@@ -6,6 +6,8 @@ import {
   applyDayOffExclusions,
   dayOffKey,
   isAutomaticTimeEntrySource,
+  prismaBreakdownPrecedenceView,
+  resolveEffectiveBreakdowns,
   toAccountingBaseEntry,
   toAccountingBreakdown,
   withinBaseCoverageMinutes,
@@ -222,8 +224,8 @@ describe("workedTimeAccounting — fórmulas oficiales", () => {
   });
 
   it("adaptadores Prisma: horas decimales a minutos, multiplicador Decimal, tratamiento obligatorio", () => {
-    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: 3, hours: "7.5", appliedMultiplier: "2.00" })).toEqual({ employeeId: EMPLOYEE, day: 3, minutes: 450, multiplier: 2, automatic: false });
-    expect(() => toAccountingBreakdown({ employeeId: EMPLOYEE, day: 1, hourConceptId: "x", minutes: 60, hourConcept: { workTreatment: null } })).toThrow();
+    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: 3, hours: "7.5", appliedMultiplier: "2.00", accumulationTrackedAt: null })).toEqual({ employeeId: EMPLOYEE, day: 3, minutes: 450, multiplier: 2, dayOffExcludable: false });
+    expect(() => toAccountingBreakdown({ employeeId: EMPLOYEE, day: 1, hourConceptId: "x", minutes: 60, hourConcept: { workTreatment: null }, manualCorrection: null })).toThrow();
   });
 });
 
@@ -234,7 +236,7 @@ describe("workedTimeAccounting — fórmulas oficiales", () => {
 describe("workedTimeAccounting — francos", () => {
   const DATE = "2026-11-05";
   const DAY = 5;
-  const autoBase = (hours: number, overrides: Partial<AccountingBaseEntry> = {}): AccountingBaseEntry => ({ ...base(hours, 1, DAY), dateKey: DATE, automatic: true, ...overrides });
+  const autoBase = (hours: number, overrides: Partial<AccountingBaseEntry> = {}): AccountingBaseEntry => ({ ...base(hours, 1, DAY), dateKey: DATE, dayOffExcludable: true, ...overrides });
   const index = (excluded: Record<string, number>, shifts: string[] = ["shift-franco"]) => ({
     excludedBaseMinutes: new Map(Object.entries(excluded).map(([date, minutes]) => [dayOffKey(EMPLOYEE, date), minutes])),
     excludedWorkShiftIds: new Set(shifts),
@@ -245,7 +247,7 @@ describe("workedTimeAccounting — francos", () => {
     for (const source of ["KIOSK", "PUBLIC_CLOCK_PHOTO", "PORTAL_DNI", "BIOTIME", "FACIAL"] as const) expect(isAutomaticTimeEntrySource(source)).toBe(true);
     expect(isAutomaticTimeEntrySource("ADMIN")).toBe(false);
     expect(isAutomaticTimeEntrySource(null)).toBe(false);
-    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "KIOSK" })).toMatchObject({ dateKey: DATE, automatic: true });
+    expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "KIOSK", accumulationTrackedAt: null })).toMatchObject({ dateKey: DATE, dayOffExcludable: true });
   });
 
   it("franco sin actividad → 0 h (no hay filas que contar)", () => {
@@ -263,14 +265,14 @@ describe("workedTimeAccounting — francos", () => {
   });
 
   it("franco con fichada corregida a mano por un responsable (source ADMIN) → computan las horas reconocidas", () => {
-    const period = accountEmployeePeriod([autoBase(8, { automatic: false })], [], index({ [DATE]: 8 * H }));
+    const period = accountEmployeePeriod([autoBase(8, { dayOffExcludable: false })], [], index({ [DATE]: 8 * H }));
 
     expect(period.totalWorkedMinutes).toBe(8 * H);
     expect(period.dayOffUncountedMinutes).toBe(0);
   });
 
   it("franco + carga manual de 6 h sin fichada → 6 h computadas", () => {
-    const period = accountEmployeePeriod([autoBase(6, { automatic: false })], [], index({}, []));
+    const period = accountEmployeePeriod([autoBase(6, { dayOffExcludable: false })], [], index({}, []));
     expect(period.totalWorkedMinutes).toBe(6 * H);
   });
 
@@ -283,6 +285,26 @@ describe("workedTimeAccounting — francos", () => {
     const period = accountEmployeePeriod([autoBase(5)], [], index({ [DATE]: 2 * H }));
     expect(period.totalWorkedMinutes).toBe(3 * H);
     expect(period.dayOffUncountedMinutes).toBe(2 * H);
+  });
+
+  // Revisión Codex, hallazgo 1: corrección de Horas base 05:00 → fichada en
+  // franco 04:00 → jornada cargada a mano 02:00. La última acumulación deja la
+  // fila en ADMIN, pero es una fila acumulativa (accumulationTrackedAt): se le
+  // siguen descontando las horas de la fichada en franco que la corrección no
+  // contempló. El valor reconocido (05:00) y la jornada manual (02:00) computan.
+  it("hallazgo 1 — fila acumulativa en ADMIN (corrección + fichada en franco + jornada manual): la fichada en franco sigue sin computar", () => {
+    const row = toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 11, date: new Date(`${DATE}T00:00:00.000Z`), source: "ADMIN", accumulationTrackedAt: new Date("2026-11-05T12:00:00.000Z") });
+    expect(row).toMatchObject({ minutes: 660, dayOffExcludable: true });
+
+    const period = accountEmployeePeriod([row], [], index({ [DATE]: 4 * H }));
+    expect(period.totalWorkedMinutes).toBe(7 * H);
+    expect(period.dayOffUncountedMinutes).toBe(4 * H);
+  });
+
+  it("hallazgo 1 — una fila manual anterior a la regla (ADMIN sin seguimiento) sigue computando entera (horas reconocidas, sin reinterpretar)", () => {
+    const row = toAccountingBaseEntry({ employeeId: EMPLOYEE, day: DAY, hours: 8, date: new Date(`${DATE}T00:00:00.000Z`), source: "ADMIN", accumulationTrackedAt: null });
+    expect(row.dayOffExcludable).toBe(false);
+    expect(accountEmployeePeriod([row], [], index({ [DATE]: 8 * H })).totalWorkedMinutes).toBe(8 * H);
   });
 
   it("el descuento nunca deja minutos negativos (tope: los minutos de la fila)", () => {
@@ -315,5 +337,153 @@ describe("workedTimeAccounting — francos", () => {
     const result = accountEmployeePeriods([autoBase(8), other], [], index({ [DATE]: 8 * H }));
     expect(result.get(EMPLOYEE)!.totalWorkedMinutes).toBe(0);
     expect(result.get("emp-2")!.totalWorkedMinutes).toBe(8 * H);
+  });
+});
+
+// docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: una corrección MANUAL es el
+// valor definitivo del concepto para esa persona y fecha; los AUTOMATIC de la
+// misma clave se conservan como evidencia y no computan.
+describe("workedTimeAccounting — precedencia manual de conceptos", () => {
+  const DATE = "2026-12-05";
+  const baseOn = (minutes: number, dateKey = DATE): AccountingBaseEntry => ({ employeeId: EMPLOYEE, day: Number(dateKey.slice(8)), minutes, multiplier: 1, dateKey, dayOffExcludable: false });
+  const row = (hourConceptId: string, treatment: AccountingBreakdown["treatment"], minutes: number, automatic: boolean, dateKey = DATE, interval?: [string, string]): AccountingBreakdown => ({
+    employeeId: EMPLOYEE,
+    day: Number(dateKey.slice(8)),
+    hourConceptId,
+    treatment,
+    minutes,
+    multiplier: 1,
+    dateKey,
+    automatic,
+    startAt: interval ? new Date(interval[0]) : null,
+    endAt: interval ? new Date(interval[1]) : null,
+  });
+  const dayOf = (period: ReturnType<typeof accountEmployeePeriod>, dateKey = DATE) => period.days[String(Number(dateKey.slice(8)))]!;
+
+  it("Caso A: base 12:00, Sereno automático 0:16 y manual 9:00 → Sereno 9:00, normales 3:00, total 12:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [
+      row("sereno", "WITHIN_BASE", 16, true, DATE, ["2026-12-05T03:00:00.000Z", "2026-12-05T03:16:00.000Z"]),
+      row("sereno", "WITHIN_BASE", 540, false),
+    ]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(540);
+    expect(day.normalResidualMinutes).toBe(180);
+    expect(day.totalWorkedMinutes).toBe(720);
+  });
+
+  it("Caso B: base 12:00, Sereno automático 3:00 y manual 9:16 → Sereno 9:16, normales 2:44, total 12:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [
+      row("sereno", "WITHIN_BASE", 180, true, DATE, ["2026-12-05T01:00:00.000Z", "2026-12-05T04:00:00.000Z"]),
+      row("sereno", "WITHIN_BASE", 556, false),
+    ]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(556);
+    expect(day.normalResidualMinutes).toBe(164);
+    expect(day.totalWorkedMinutes).toBe(720);
+  });
+
+  it("Caso C: automático 3:00 y corrección manual 0:00 → efectivo 0:00 (cero explícito)", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("sereno", "WITHIN_BASE", 180, true), row("sereno", "WITHIN_BASE", 0, false)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(0);
+    expect(day.normalResidualMinutes).toBe(480);
+  });
+
+  it("Caso D: dos jornadas automáticas sin corrección → se acumulan (4:00 + 5:00 = 9:00)", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [row("sereno", "WITHIN_BASE", 240, true), row("sereno", "WITHIN_BASE", 300, true)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(540);
+  });
+
+  it("ADDITIVE: base 8:00, automático 1:00 y manual 2:00 → concepto 2:00, total 10:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 60, true), row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 120, false)]));
+    expect(concept(day, "colectivo")?.realMinutes).toBe(120);
+    expect(day.additiveMinutes).toBe(120);
+    expect(day.totalWorkedMinutes).toBe(600);
+  });
+
+  it("la corrección sólo afecta su concepto y su fecha", () => {
+    const period = accountEmployeePeriod([baseOn(480), baseOn(480, "2026-12-06")], [
+      row("sereno", "WITHIN_BASE", 120, true),
+      row("sereno", "WITHIN_BASE", 60, false),
+      row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 30, true),
+      row("sereno", "WITHIN_BASE", 90, true, "2026-12-06"),
+    ]);
+    expect(concept(dayOf(period), "sereno")?.realMinutes).toBe(60);
+    expect(concept(dayOf(period), "colectivo")?.realMinutes).toBe(30);
+    expect(concept(dayOf(period, "2026-12-06"), "sereno")?.realMinutes).toBe(90);
+  });
+
+  it("sin la corrección (p. ej. RECHAZADA, filtrada por el consumidor) vuelve a computar el automático", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("sereno", "WITHIN_BASE", 180, true)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(180);
+  });
+
+  it("la corrección manual no se descuenta por franco y el automático desplazado no se cuenta dos veces", () => {
+    const index = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set<string>(), dayOffDates: new Set([dayOffKey(EMPLOYEE, DATE)]) };
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 60, true), row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 90, false)], index));
+    expect(day.additiveMinutes).toBe(90);
+  });
+});
+
+describe("resolveEffectiveBreakdowns", () => {
+  it("separa los automáticos desplazados (evidencia) de los efectivos y no muta la entrada", () => {
+    const rows = [
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true, id: "auto" },
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: false, id: "manual" },
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-11-05", automatic: true, id: "otro-mes" },
+    ];
+    const result = resolveEffectiveBreakdowns(rows);
+    expect(result.effective.map((item) => item.id)).toEqual(["manual", "otro-mes"]);
+    expect(result.superseded.map((item) => item.id)).toEqual(["auto"]);
+    expect(rows).toHaveLength(3);
+  });
+
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte.
+  describe("corrección con punto de corte", () => {
+    const key = { employeeId: "e", hourConceptId: "sereno", day: 5, dateKey: "2026-12-05" };
+    const auto = (id: string, workShiftId: string | null, minutes: number) => ({ ...key, id, automatic: true, workShiftId, minutes });
+    const manual = (minutes: number, covered: string[] | null) => ({ ...key, id: "manual", automatic: false, minutes, coveredShiftIds: covered ? new Set(covered) : null });
+    const total = (rows: Array<{ minutes: number }>) => resolveEffectiveBreakdowns(rows).effective.reduce((sum, row) => sum + row.minutes, 0);
+
+    it("caso D: Sereno automático 03:00, corrección 09:16 y nueva jornada con 00:30 → 09:46", () => {
+      expect(total([auto("a1", "s1", 180), manual(556, ["s1"]), auto("a2", "s2", 30)])).toBe(586);
+    });
+
+    it("caso E: cero explícito; el recálculo de la jornada contemplada sigue en 0 y una jornada nueva suma 02:00", () => {
+      // El recálculo (Motor B) regenera la fila con otro id pero la misma jornada.
+      expect(total([auto("a1-recalculada", "s1", 180), manual(0, ["s1"])])).toBe(0);
+      expect(total([auto("a1-recalculada", "s1", 180), manual(0, ["s1"]), auto("a2", "s2", 120)])).toBe(120);
+    });
+
+    it("caso C: correcciones sucesivas; la segunda contempla también la jornada intermedia", () => {
+      expect(total([auto("a1", "s1", 240), manual(300, ["s1"]), auto("a2", "s2", 180)])).toBe(480);
+      expect(total([auto("a1", "s1", 240), manual(540, ["s1", "s2"]), auto("a2", "s2", 180), auto("a3", "s3", 120)])).toBe(660);
+    });
+
+    it("una AUTOMATIC sin jornada no se ubica respecto del corte: no se cuenta dos veces", () => {
+      expect(total([auto("huérfana", null, 60), manual(300, ["s1"])])).toBe(300);
+    });
+
+    it("corrección anterior a la regla (sin punto de corte): desplaza todo el automático de su clave", () => {
+      expect(total([auto("a1", "s1", 240), manual(300, null), auto("a2", "s2", 180)])).toBe(300);
+    });
+
+    it("sin corrección, varias jornadas se acumulan (caso A de conceptos)", () => {
+      expect(total([auto("a1", "s1", 240), auto("a2", "s2", 300)])).toBe(540);
+    });
+
+    it("el punto de corte es por clave: no afecta a otro concepto ni a otra fecha", () => {
+      const rows = [manual(300, ["s1"]), { ...auto("otro-concepto", "s1", 60), hourConceptId: "colectivo" }, { ...auto("otra-fecha", "s1", 45), dateKey: "2026-12-06", day: 6 }];
+      expect(total(rows)).toBe(405);
+    });
+  });
+
+  it("sin filas manuales devuelve la misma lista", () => {
+    const rows = [{ employeeId: "e", hourConceptId: "c", day: 1, automatic: true }];
+    expect(resolveEffectiveBreakdowns(rows).effective).toBe(rows);
+  });
+
+  it("prismaBreakdownPrecedenceView usa la fecha calendario y el origen", () => {
+    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, date: new Date("2026-12-05T00:00:00.000Z"), source: "AUTOMATIC", workShiftId: "s1", manualCorrection: null }))
+      .toEqual({ employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true, workShiftId: "s1", coveredShiftIds: null });
+    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, source: "MANUAL", manualCorrection: { coveredShifts: [{ workShiftId: "s1" }] } }).coveredShiftIds)
+      .toEqual(new Set(["s1"]));
   });
 });

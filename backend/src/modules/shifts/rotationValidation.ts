@@ -11,7 +11,7 @@
  * la base para snapshots armados a mano. El servicio de R4.6 la llamará al
  * guardar/activar y traducirá los problemas a errores de la API.
  */
-import { MAX_ROTATION_CYCLE_WEEKS, isMondayKey, isValidCycleLength, rotationWeekLabel, templateSchedule, type RotationSnapshot, type RotationTemplateRef, type RotationVersionSnapshot } from "./rotationPlan";
+import { cycleWeeksForCrew, MAX_ROTATION_CYCLE_WEEKS, isMondayKey, isValidCycleLength, rotationWeekLabel, templateSchedule, type RotationSnapshot, type RotationTemplateRef, type RotationVersionSnapshot } from "./rotationPlan";
 
 export type RotationGridIssueCode =
   | "INVALID_CYCLE_LENGTH"
@@ -73,6 +73,13 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
   if (!isMondayKey(version.anchorWeekStart)) error({ code: "INVALID_ANCHOR", message: `La semana ancla ${version.anchorWeekStart} no empieza un lunes.` });
 
   const crewIds = new Set(rotation.crews.map((crew) => crew.id));
+  for (const crewId of Object.keys(version.crewCycleWeeks ?? {})) {
+    if (!crewIds.has(crewId)) {
+      error({ code: "CREW_NOT_IN_ROTATION", crewId, message: "La duración del ciclo corresponde a un equipo ajeno a la rotación." });
+    } else if (!isValidCycleLength(cycleWeeksForCrew(version, crewId))) {
+      error({ code: "INVALID_CYCLE_LENGTH", crewId, message: `El ciclo del equipo debe tener entre 1 y ${MAX_ROTATION_CYCLE_WEEKS} semanas.` });
+    }
+  }
   const seenCells = new Set<string>();
   const timelines = new Map<string, TimelineBlock[]>();
 
@@ -80,8 +87,10 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
     const at = { crewId: day.crewId, cycleWeekIndex: day.cycleWeekIndex, weekday: day.weekday };
     const where = cellLabel(day.cycleWeekIndex, day.weekday);
     if (!crewIds.has(day.crewId)) error({ ...at, code: "CREW_NOT_IN_ROTATION", message: `El día (${where}) es de un equipo que no pertenece a la rotación.` });
-    if (cycleValid && (day.cycleWeekIndex < 0 || day.cycleWeekIndex >= version.cycleLengthWeeks)) {
-      error({ ...at, code: "WEEK_OUT_OF_CYCLE", message: `La semana ${day.cycleWeekIndex} está fuera de un ciclo de ${version.cycleLengthWeeks} semana(s).` });
+    const weeks = cycleWeeksForCrew(version, day.crewId);
+    const weekInCycle = isValidCycleLength(weeks) && Number.isInteger(day.cycleWeekIndex) && day.cycleWeekIndex >= 0 && day.cycleWeekIndex < weeks;
+    if (isValidCycleLength(weeks) && !weekInCycle) {
+      error({ ...at, code: "WEEK_OUT_OF_CYCLE", message: `La semana ${day.cycleWeekIndex} está fuera de un ciclo de ${weeks} semana(s).` });
     }
     if (!Number.isInteger(day.weekday) || day.weekday < 0 || day.weekday > 6) error({ ...at, code: "INVALID_WEEKDAY", message: `Día de semana inválido (${day.weekday}).` });
     const cellKey = `${day.crewId}|${day.cycleWeekIndex}|${day.weekday}`;
@@ -112,7 +121,7 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
         error({ ...blockAt, code: "TEMPLATE_INVALID_TIMES", message: `El turno ${template.code} del ${where} no tiene un horario válido.` });
         continue;
       }
-      if (!cycleValid || day.weekday < 0 || day.weekday > 6) continue;
+      if (!weekInCycle || !Number.isInteger(day.weekday) || day.weekday < 0 || day.weekday > 6) continue;
       const dayPosition = day.cycleWeekIndex * 7 + mondayPosition(day.weekday);
       const start = dayPosition * DAY_MINUTES + schedule.startMinute;
       const list = timelines.get(day.crewId) ?? [];
@@ -124,8 +133,8 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
   // Superposición en la línea de tiempo del ciclo de cada equipo: bloques
   // consecutivos, y el último contra el primero del ciclo siguiente (wrap).
   if (cycleValid) {
-    const cycleMinutes = version.cycleLengthWeeks * 7 * DAY_MINUTES;
     for (const [crewId, blocks] of timelines) {
+      const cycleMinutes = cycleWeeksForCrew(version, crewId) * 7 * DAY_MINUTES;
       const sorted = [...blocks].sort((left, right) => left.start - right.start || left.blockIndex - right.blockIndex);
       const report = (earlier: TimelineBlock, later: TimelineBlock, wrapped: boolean) => {
         const relation = overlapRelation(earlier, later, wrapped);
@@ -154,7 +163,9 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
 
     // Grilla incompleta: cada equipo ACTIVO necesita las semanas × 7 celdas.
     for (const crew of rotation.crews.filter((item) => item.status === "ACTIVO")) {
-      for (let week = 0; week < version.cycleLengthWeeks; week += 1) {
+      const weeks = cycleWeeksForCrew(version, crew.id);
+      if (!isValidCycleLength(weeks)) continue;
+      for (let week = 0; week < weeks; week += 1) {
         for (let weekday = 0; weekday < 7; weekday += 1) {
           if (!seenCells.has(`${crew.id}|${week}|${weekday}`)) {
             issues.push({ severity: "WARNING", code: "DAY_MISSING", crewId: crew.id, cycleWeekIndex: week, weekday, message: `Falta configurar el ${cellLabel(week, weekday)} del equipo ${crew.code}.` });

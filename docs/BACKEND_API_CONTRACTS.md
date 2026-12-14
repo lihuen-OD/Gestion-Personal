@@ -362,7 +362,8 @@ Además del contrato operativo histórico (`employee`, `entries`, novedades y ca
 - `rows`: Horas base (`role: NORMAL_BASE`) siempre primera; luego un concepto por fila (`role: ADDITIONAL`), primero los `WITHIN_BASE` y después los `ADDITIVE_TO_WORKED_TOTAL`;
 - `rows[].concept`: identidad estable (`id`, `code`, `systemRole`) y presentación (`name`, `kind`, `loadMode`, `status`, `workTreatment`);
 - `rows[].enabled`: `false` para un concepto con horas en el período que hoy no está habilitado para el legajo (se muestra sólo lectura para que la grilla explique el total);
-- `rows[].minutesByDay` y `rows[].totalMinutes`: minutos reales por fila;
+- `rows[].minutesByDay` y `rows[].totalMinutes`: minutos reales **efectivos** por fila (una corrección manual fija el total del día hasta que se guardó y se le suman las jornadas registradas después; `docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md`);
+- `rows[].manualMinutesByDay` y `rows[].automaticMinutesByDay` (desde 2026-12-14, sólo filas de concepto adicional): evidencia por día. `manualMinutesByDay[d]` existe —aunque valga 0— si hay corrección vigente; `automaticMinutesByDay[d]` es lo que calculó el sistema para todas las jornadas del día, se compute o no; `accumulatedMinutesByDay[d]` (desde la regla de punto de corte) es la parte de lo calculado que corresponde a jornadas no contempladas por la corrección y se suma a ella (`minutesByDay[d] = manualMinutesByDay[d] + accumulatedMinutesByDay[d]` en días corregidos). `minutesByDay` y `accumulatedMinutesByDay` ya descuentan lo calculado de jornadas en franco (no computa); `automaticMinutesByDay` lo conserva como evidencia bruta (`EMPLOYEE_DAY_OFF.md` §7.2);
 - `accounting`: `PeriodAccounting` con `days[day]` — `baseMinutes`, `normalResidualMinutes`, `withinBaseMinutes`, `withinBaseCoveredMinutes`, `withinBaseOverlapMinutes`, `withinBaseExcessMinutes`, `additiveMinutes`, `totalWorkedMinutes`, `settlement { normalMinutes, withinBaseMinutes, additiveMinutes, totalMinutes }`, `concepts[{ hourConceptId, treatment, realMinutes, settlementMinutes }]`, `multiplier` (por día) y `hasSpecialMultiplier` (período);
 - `totalWorkedMinutes`: total real = Horas base + conceptos `ADDITIVE_TO_WORKED_TOTAL` (nunca + `WITHIN_BASE`);
 - `specialHoursByDay[day]`: `{ multiplier, ruleNames, conflict }` sólo para días con multiplicador > 1 (indicador visual; las horas del día viven en `accounting.days`).
@@ -395,7 +396,7 @@ Body de alta/actualización:
 }
 ```
 
-PUT con `minutes = 0` elimina el registro manual. No se expone DELETE porque el módulo `/employees` protege por contrato la ausencia de rutas de borrado HTTP. La API fija `source = MANUAL`; no acepta `source`, `status`, `priority` ni `countsAsWorked` desde el cliente.
+Desde 2026-12-14 (`docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md`) la corrección manual **fija el total** de la persona, fecha y concepto hasta ese momento: reemplaza a las filas `AUTOMATIC` de las jornadas que contempla (que se conservan como evidencia) y las de jornadas registradas después se suman. Guardar registra el punto de corte (`ManualHoursCorrection` + `ManualHoursCorrectionShift`, jornadas con tramos en la fecha y abiertas al guardar); la auditoría (`after.coveredShiftIds`) deja constancia de las jornadas contempladas. Una corrección anterior a esta regla (sin punto de corte) sigue reemplazando a todas las automáticas de su clave. PUT con `minutes = 0` guarda un **cero explícito** que sobrevive al recálculo; ya no elimina el registro. Para volver al cálculo automático se usa la revocación (abajo). No se expone DELETE porque el módulo `/employees` protege por contrato la ausencia de rutas de borrado HTTP. La API fija `source = MANUAL`; no acepta `source`, `status`, `priority` ni `countsAsWorked` desde el cliente.
 
 Todo N1/N2/N3 autorizado guarda el desglose directamente como efectivo (`APROBADO`). Un mes `CERRADO` rechaza la operación para todos los roles hasta su reapertura.
 
@@ -405,11 +406,22 @@ Tratamiento del concepto (`docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md`), ind
 
 - `WITHIN_BASE`: exige Horas base registradas ese día (TimeEntry `NORMAL_BASE` no rechazado) — si no hay, `409 WITHIN_BASE_REQUIRES_BASE_HOURS` ("No se puede cargar <Concepto> dentro de la jornada porque no hay horas base registradas para ese día."); la cobertura resultante (unión con los demás conceptos dentro de la jornada de ese día) no puede superar la base: `409 WITHIN_BASE_EXCEEDS_BASE_HOURS`. Nunca se convierte en horas adicionales.
 - `ADDITIVE_TO_WORKED_TOTAL`: puede cargarse sin Horas base.
+- Las validaciones de cobertura corren dentro de la transacción, con el lock persona+día tomado: dos guardados simultáneos de conceptos distintos no superan juntos la base.
+- `expectedMinutes` (opcional) verifica el total efectivo que mostraba el editor. `expectedRevision` (opcional para clientes existentes) verifica también las jornadas del corte y la composición del desglose, aun si los minutos coinciden. La grilla entrega la revisión por celda en `editRevisionByDay`. Una diferencia responde `409 MANUAL_BREAKDOWN_STALE` sin escribir. Un recálculo idéntico conserva la revisión.
+- Si el paso de Motor B de una salida de esa fecha aún no se confirmó para ese período, un concepto `BOTH` responde `409 MANUAL_BREAKDOWN_AUTOMATIC_PENDING`, incluso con cero minutos.
 - Al guardar (minutes > 0) se congela `appliedMultiplier` con el motor de Hora Especial de esa fecha (mismo criterio que `TimeEntry.appliedMultiplier`).
 
-Período cerrado (`MonthlyTimeClosure` en `ENVIADO`/`APROBADO`/`CORRECCION_PENDIENTE`) — **Etapa 15E**, alineado con `TimeEntry` (`docs/decisions/TIME_CLOSURE_CONSISTENCY_15E.md`): Nivel 2/3 siguen recibiendo `409 PERIOD_CLOSED` sin excepción. RRHH puede corregir directo si manda `observation` no vacío (reutiliza el campo del body, no hay uno nuevo); sin `observation`, responde `400 HOUR_CONCEPT_BREAKDOWN_CORRECTION_REASON_REQUIRED`.
+Período cerrado (`MonthlyTimeClosure` en `ENVIADO`/`APROBADO`/`CORRECCION_PENDIENTE`) — **Etapa 15E**, alineado con `TimeEntry` (`docs/decisions/TIME_CLOSURE_CONSISTENCY_15E.md`): guardar o revocar una corrección responde `409 PERIOD_CLOSED` para todos los niveles, también RRHH (el guard se invoca con `explicitCorrection: false`): hay que reabrir el período antes de corregir. `observation` se guarda como nota de la corrección; no habilita escribir en un período protegido.
 
 La base garantiza la idempotencia manual mediante el índice único parcial `HourConceptBreakdown_manual_unique` sobre empleado, fecha y concepto con `source = 'MANUAL'`. El índice no aplica a `AUTOMATIC`. Una carrera concurrente se reintenta una vez y, si persiste, responde `409` con código `MANUAL_BREAKDOWN_CONCURRENT_CONFLICT`.
+
+#### Revocar una corrección manual
+
+```http
+POST /api/employees/:id/hour-concept-breakdowns/manual/revoke
+```
+
+Body: `{ "date": "2026-12-05", "hourConceptId": "uuid", "observation": "opcional" }`. Borra la fila `MANUAL` de esa clave y el día vuelve a computar las filas `AUTOMATIC`. Mismos permisos, alcance, guardia de período cerrado, lock persona+día y `409 MANUAL_BREAKDOWN_CONCURRENT_CONFLICT` que el PUT. Si se envía `expectedRevision`, se comprueba antes de eliminar. Para `WITHIN_BASE`, se valida la unión de cobertura que resultaría de restaurar lo automático, en la misma transacción y antes de borrar. Para `BOTH` también se verifica el paso de Motor B. Audita `DELETE` con el `before`. Idempotente: sin corrección vigente responde `{ "revoked": false }` y no audita.
 
 #### Aprobación de desgloses manuales (retirada)
 
@@ -1573,6 +1585,8 @@ Body:
 }
 ```
 
+Desde 2026-12-14 la duración puede enviarse como `minutes` (entero 0–1440) en lugar de `hours`; se exige exactamente uno de los dos (en `PATCH` ambos son opcionales pero no pueden venir juntos). La UI envía `minutes` para que una carga HH:MM (08:17 = 497) no pase por decimales. `actualMinutes` se escribe igual a `totalMinutes` al crear y al editar.
+
 Reglas:
 
 - Una sola fila por persona, fecha y concepto. Si ya existe, `409 TIME_ENTRY_DUPLICATED`; si la existente la fijó el fichador, `409 TIME_ENTRY_CLOCK_HOURS_EXIST` (se corrige esa carga, no se carga otra). La verificación se repite dentro de la transacción con el lock persona+día que también toma la salida del fichador (`docs/decisions/MANUAL_HOURS_VS_CLOCK_PUNCH.md`).
@@ -2044,13 +2058,15 @@ Fuente: `docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md` §25.9. Lecturas: RRHH, Su
 | POST | `/rotations/:id/finalize/preview` | Body `{ lastDay }`; devuelve cierres, cancelaciones futuras, transiciones y `confirmationToken` |
 | POST | `/rotations/:id/finalize` | Body `{ lastDay, confirm: true, confirmationToken }`; recalcula bajo lock, token viejo → `ROTATION_FINALIZE_STALE` |
 | POST / PATCH | `/rotations/:id/crews`, `/rotations/:id/crews/:crewId` | Crear/editar equipos; `INACTIVO` sólo si nunca tuvieron membresías |
-| POST | `/rotations/:id/versions` | Crea versión completa `{ effectiveFrom, cycleLengthWeeks, anchorWeekStart, days[] }` y cierra la anterior en X−1 |
+| POST | `/rotations/:id/versions` | Crea versión completa `{ effectiveFrom, anchorWeekStart, crewCycleWeeks?, cycleLengthWeeks?, days[] }` y cierra la anterior en X−1 |
 | GET / PATCH / DELETE | `/rotations/:id/versions/:versionId` | Grilla completa; PATCH/DELETE sólo futuras. PATCH admite `expectedUpdatedAt` y responde `ROTATION_VERSION_STALE` si cambió |
 | GET | `/rotations/:id/members?at=&history=` | Membresías con legajo, equipo y vigencia |
 | POST | `/rotations/:id/crews/:crewId/members` | `{ employeeIds, effectiveFrom, effectiveTo?, closeFixedAssignments? }`; la opción explícita cierra fijos en X−1 dentro de la misma transacción |
 | POST | `/rotations/:id/members/:memberId/close` | `{ lastDay }`; conserva completo ese día, incluidos bloques nocturnos |
 | POST | `/rotations/:id/members/:memberId/move` | `{ toCrewId, effectiveFrom }`; cierre X−1 + alta X atómicos |
 | DELETE | `/rotations/:id/members/:memberId` | Cancela únicamente un alta futura que nunca rigió |
+
+`crewCycleWeeks` asigna de 1 a 12 semanas por ID de equipo en cada versión. Si se envía, debe cubrir a todos los equipos activos y a los equipos con días en la grilla. Vigencia y lunes de semana A se comparten. Las solicitudes anteriores siguen aceptando `cycleLengthWeeks` como única duración. Las versiones con ciclos por equipo requieren `crewCycleWeeks` al editarlas.
 
 Las versiones son contiguas y la grilla se guarda completa: cada día `SHIFT` tiene bloques, cada `REST` no los tiene, todos los turnos están `ACTIVO` y pertenecen al mismo `ShiftGroup`. `DAY_MISSING` es bloqueante para un equipo con miembros. Las escrituras toman lock de la rotación, revalidan el estado, serializan la cobertura por legajo, recalculan Novedades y auditan en la misma transacción. Conflictos de vigencia, `SIN_TURNO`, fijo superpuesto, configuración incompleta y transiciones nocturnas responden 409 con código de dominio. Restricciones reales P2002/P2003, SQLSTATE 23P01/23001 quedan como última defensa y se traducen, nunca se exponen como errores Prisma/PostgreSQL.
 
@@ -2098,8 +2114,8 @@ POST /api/time-entries/manual-hours-conflicts/:id/resolve
 - `GET`: revisiones pendientes y resueltas cuyas fechas tocan el período. Cada ítem: `{ id, employee: { id, legajo, firstName, lastName }, operationalDate, status: "PENDIENTE" | "RESUELTA", decision: "KEEP_MANUAL" | "USE_CLOCK" | null, resolvedAt, resolvedByName, shift: { id, startAt, endAt, totalMinutes }, days: [{ date, manualMinutes, manualStatus, clockMinutes, countedMinutes }], manualMinutes, clockMinutes, differenceMinutes }`. Una nocturna es un solo ítem con dos `days`. En una resuelta, `manualMinutes`/`clockMinutes` son los que vio quien decidió (auditoría de la decisión) y `countedMinutes`, lo que computa hoy.
 - `POST .../resolve` — body `{ decision: "KEEP_MANUAL" | "USE_CLOCK", correctionReason? }`. Devuelve el ítem actualizado.
   - `USE_CLOCK`: la fila de Horas base de cada fecha pasa a valer lo fichado (`source` del fichador, `APROBADO`); la jornada pasa a `PROCESADO`; snapshots de cierres no protegidos reconstruidos; Motor B después del commit.
-  - `KEEP_MANUAL`: no cambia horas ni la jornada.
-  - Errores: `403 EMPLOYEE_SCOPE_FORBIDDEN` (fuera del alcance), `404 MANUAL_HOURS_CONFLICT_NOT_FOUND`, `409 MANUAL_HOURS_CONFLICT_ALREADY_RESOLVED` (otra decisión ya tomada; repetir la misma no cambia nada), `409 PERIOD_CLOSED` (Nivel 2/3 con `USE_CLOCK` en período enviado/aprobado), `400 MANUAL_HOURS_CORRECTION_REASON_REQUIRED` (RRHH sin motivo en ese caso), `409 SPECIAL_HOUR_SCOPE_HISTORY_MISSING` (motor de Horas Especiales, sin escrituras).
+  - `KEEP_MANUAL`: conserva la cantidad de horas y registra el punto de corte de la carga vigente.
+  - Errores: `403 EMPLOYEE_SCOPE_FORBIDDEN` (fuera del alcance), `404 MANUAL_HOURS_CONFLICT_NOT_FOUND`, `409 MANUAL_HOURS_CONFLICT_ALREADY_RESOLVED` (otra decisión ya tomada; repetir la misma no cambia nada), `409 PERIOD_CLOSED` (cualquiera de las dos decisiones toca un período cerrado, para todos los niveles), `409 SPECIAL_HOUR_SCOPE_HISTORY_MISSING` (motor de Horas Especiales, sin escrituras).
   - Auditoría `ShiftAlert` `UPDATE` en la misma transacción, con empleado, fecha operativa, horas manuales y fichadas por fecha, decisión, usuario y motivo.
 - `POST /api/shifts/alerts/:id/resolve` sobre este tipo → `409 SHIFT_ALERT_REQUIRES_HOURS_DECISION`.
 - La salida del fichador (`/api/clock/photo-punch`) y el cierre manual de RRHH ya no responden `CLOCK_LOCKED_TIME_ENTRY` por una carga manual del día.

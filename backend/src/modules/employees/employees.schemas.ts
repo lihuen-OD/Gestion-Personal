@@ -289,6 +289,19 @@ export const upsertManualHourConceptBreakdownSchema = z.object({
   hourConceptId: z.string().uuid(),
   minutes: z.number().int().min(0).max(1440),
   observation: z.string().trim().max(600).optional().nullable(),
+  // Total efectivo que mostraba el editor al abrirse (opcional): si cambió,
+  // 409 MANUAL_BREAKDOWN_STALE en vez de fijar un corte sobre horas no vistas.
+  expectedMinutes: z.number().int().min(0).max(10080).optional().nullable(),
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+});
+
+// Restaurar el cálculo automático de persona+fecha+concepto (borra la
+// corrección MANUAL; docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md).
+export const revokeManualHourConceptBreakdownSchema = z.object({
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  date: calendarDateKeySchema,
+  hourConceptId: z.string().uuid(),
+  observation: z.string().trim().max(600).optional().nullable(),
 });
 
 export const recalculateAutomaticHourConceptBreakdownsSchema = z.object({
@@ -333,6 +346,7 @@ export type ListEmployeeHistoryQuery = z.infer<typeof listEmployeeHistoryQuerySc
 export type PositionValidationQuery = z.infer<typeof positionValidationQuerySchema>;
 export type EmployeeTimeGridQuery = z.infer<typeof employeeTimeGridQuerySchema>;
 export type UpsertManualHourConceptBreakdownInput = z.infer<typeof upsertManualHourConceptBreakdownSchema>;
+export type RevokeManualHourConceptBreakdownInput = z.infer<typeof revokeManualHourConceptBreakdownSchema>;
 export type WorkLocationEstablishmentSelection = z.infer<typeof workLocationEstablishmentSelectionSchema>;
 export type CreateEmployeeWorkLocationInput = z.infer<typeof createEmployeeWorkLocationSchema>;
 export type ChangeEmployeeWorkLocationInput = z.infer<typeof changeEmployeeWorkLocationSchema>;

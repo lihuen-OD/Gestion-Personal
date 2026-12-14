@@ -11,7 +11,7 @@ import {
   type EmployeeWorkdayContext,
   type WorkdayShiftTemplate,
 } from "./expectedWorkday";
-import { isMondayKey, isValidCycleLength, rotationWeekIndex, rotationWeekLabel, type ExpectedBlock, type RotationConfiguration } from "./rotationPlan";
+import { isMondayKey, cycleWeeksForCrew, isValidCycleLength, rotationWeekIndex, rotationWeekLabel, type ExpectedBlock, type RotationConfiguration } from "./rotationPlan";
 import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
 import { transitionCheck, type ScheduledInterval } from "./shiftRotationReadiness";
 import { shiftExpectedPreviewRepository, type PreviewEmployeeRow, type PreviewMembershipRow, type PreviewRotationRow } from "./shiftExpectedPreview.repository";
@@ -144,8 +144,9 @@ function buildCell(input: {
   const crew = membership ? input.rotation.crews.find((item) => item.id === membership.crewId) ?? null : null;
   const version = membership ? activeVersion(input.rotation, input.dateKey) : null;
   const anchorKey = version ? calendarDateKey(version.anchorWeekStart) : null;
-  const cycleWeekIndex = version && anchorKey && isValidCycleLength(version.cycleLengthWeeks) && isMondayKey(anchorKey)
-    ? rotationWeekIndex(anchorKey, version.cycleLengthWeeks, input.dateKey)
+  const cycleWeeks = version && crew ? cycleWeeksForCrew(version, crew.id) : null;
+  const cycleWeekIndex = cycleWeeks !== null && anchorKey && isValidCycleLength(cycleWeeks) && isMondayKey(anchorKey)
+    ? rotationWeekIndex(anchorKey, cycleWeeks, input.dateKey)
     : null;
   const planningKind = dayPlan?.kind ?? (fixedCandidates.length ? "FIXED_ASSIGNMENT" : "NONE");
 

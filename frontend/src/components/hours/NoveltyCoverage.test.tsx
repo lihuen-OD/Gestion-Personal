@@ -127,7 +127,7 @@ describe("NoveltyCoverage", () => {
     expect(screen.getAllByText(/Máximo permitido: 8 h \(valor de la novedad\)/).length).toBeGreaterThan(0);
     // Arranca en la cobertura actual y no deja pasar el máximo.
     const input = screen.getByDisplayValue("08:00");
-    expect(input).toHaveAttribute("max", "08:00");
+    expect(input).toHaveAccessibleName("Horas base");
     fireEvent.change(input, { target: { value: "09:00" } });
     await user.type(screen.getByLabelText("Nota obligatoria"), "Se presentó a trabajar a la tarde");
     await user.click(screen.getByRole("button", { name: "Guardar resolución" }));
@@ -153,7 +153,7 @@ describe("NoveltyCoverage", () => {
     const user = userEvent.setup();
     renderModal();
     await user.click(await screen.findByText("Indicar horas del día"));
-    expect(screen.getByDisplayValue("08:00")).toHaveAttribute("max", "08:00");
+    expect(screen.getByDisplayValue("08:00")).toHaveAccessibleName("Horas base");
     await user.type(screen.getByLabelText("Nota obligatoria"), "Tenía que trabajar");
     await user.click(screen.getByRole("button", { name: "Guardar resolución" }));
     await waitFor(() => expect(noveltyApiService.resolveCoverageDay).toHaveBeenCalledWith("novelty-1", "2026-11-16", expect.objectContaining({ resolution: "SET_BASE_MINUTES", baseMinutes: 480 })));
@@ -165,7 +165,7 @@ describe("NoveltyCoverage", () => {
     renderModal(counted({ minutes: 90 }));
     await user.click(await screen.findByText("Indicar horas del día"));
     expect(screen.getAllByText(/Máximo permitido: 1 h 30 min \(cantidad cargada\)/).length).toBeGreaterThan(0);
-    expect(screen.getByDisplayValue("01:30")).toHaveAttribute("max", "01:30");
+    expect(screen.getByDisplayValue("01:30")).toHaveAccessibleName("Horas base");
   });
 
   it("un día con resolución manual permite restaurar el cálculo automático", async () => {
@@ -188,7 +188,7 @@ describe("NoveltyCoverage", () => {
     expect(screen.queryByText("Confirmar 0 h de cobertura")).not.toBeInTheDocument();
     expect(screen.queryByText("Restaurar cálculo automático")).not.toBeInTheDocument();
     // Arranca en el máximo del día.
-    expect(screen.getByDisplayValue("08:00")).toHaveAttribute("max", "08:00");
+    expect(screen.getByDisplayValue("08:00")).toHaveAccessibleName("Horas base");
     await user.click(screen.getByRole("button", { name: "Guardar resolución" }));
     expect(screen.getByRole("alert")).toHaveTextContent("nota de al menos 5 caracteres");
     expect(noveltyApiService.resolveCoverageDay).not.toHaveBeenCalled();

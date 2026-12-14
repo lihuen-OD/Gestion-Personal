@@ -1437,6 +1437,12 @@ export const timeEntriesService = {
         audit,
       });
       await notifyClassificationAlerts(result.employee.id, created.workShift.id, classifiedSegments);
+      // MANUAL_HOURS_VS_CLOCK_PUNCH.md: si la fecha tenía horas manuales, el
+      // alta dejó la jornada observada con su revisión; el aviso sale acá,
+      // igual que en el cierre manual. Best-effort: nunca revierte el alta.
+      await notifyManualHoursConflict(created.workShift.id).catch((error: unknown) => {
+        console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, error: error instanceof Error ? error.message : String(error) });
+      });
 
       await auditService.register({
         ...audit,

@@ -1,5 +1,7 @@
 # Etapa 15M.5 — Formato canónico de duración humana en Gestión Horaria
 
+> **Entrada de duraciones (2026-12-14):** este documento fija cómo se **muestran** las duraciones. Cómo se **ingresan** (HH:MM, `parseDurationInput`, `DurationInput`, vacío ≠ 00:00, sin decimales) está en [`MANUAL_BREAKDOWN_PRECEDENCE.md`](MANUAL_BREAKDOWN_PRECEDENCE.md) §5.
+
 Fecha: 2026-09-17
 Estado: implementado y testeado, pendiente de aprobación para commitear
 Continúa: `docs/decisions/ATTENDANCE_NORMAL_HOURS_RECONCILIATION_15M4.md` (15M.4/15M.4B — los mismos casos reales, legajo 29 y 30, sirven de regresión acá)

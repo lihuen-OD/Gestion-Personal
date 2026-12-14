@@ -294,6 +294,12 @@ async function resolveHourConceptId(entry: Pick<TimeEntry, "conceptId" | "type">
   return concept.id;
 }
 
+function durationBody(entry: Partial<Pick<TimeEntry, "hours" | "totalMinutes">>) {
+  if (entry.totalMinutes !== undefined) return { minutes: entry.totalMinutes };
+  if (entry.hours !== undefined) return { hours: entry.hours };
+  return {};
+}
+
 export const timeEntryApiService = {
   async list(filters: { period?: string; employeeId?: string; status?: TimeStatus; search?: string; costCenterId?: string; page?: number; take?: number; sort?: SortState<TimeEntryListSortKey> } = {}) {
     const params = new URLSearchParams();
@@ -397,7 +403,9 @@ export const timeEntryApiService = {
         employeeId: entry.employeeId,
         hourConceptId: await resolveHourConceptId(entry),
         date: dateFromEntry(entry),
-        hours: entry.hours,
+        // Minutos exactos cuando el llamador los tiene (HH:MM → 08:17 = 497);
+        // horas decimales sólo por compatibilidad (MANUAL_BREAKDOWN_PRECEDENCE.md).
+        ...durationBody(entry),
         observation: entry.notes || null,
       },
     });
@@ -409,7 +417,7 @@ export const timeEntryApiService = {
     const body: Record<string, unknown> = {};
     if (entry.conceptId || entry.type) body.hourConceptId = await resolveHourConceptId({ conceptId: entry.conceptId, type: entry.type || "Hora normal" });
     if (entry.period && entry.day) body.date = dateFromEntry(entry as Pick<TimeEntry, "period" | "day" | "date">);
-    if (entry.hours !== undefined) body.hours = entry.hours;
+    Object.assign(body, durationBody(entry));
     if (entry.notes !== undefined) body.observation = entry.notes || null;
     const response = await apiRequest<ApiItemResponse>(`/time-entries/${id}`, { method: "PATCH", body });
     await invalidateTimeEntryDependentCaches("time entry updated");

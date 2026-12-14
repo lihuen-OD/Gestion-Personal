@@ -19,6 +19,7 @@ vi.mock("./manualHoursConflict.repository", () => ({
     findNormalEntries: vi.fn(),
     findNormalHourConceptId: vi.fn(),
     updateEntry: vi.fn(),
+    findEntryTotalMinutes: vi.fn(async () => 480),
     createEntry: vi.fn(),
     updateShift: vi.fn(),
     markResolved: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock("./timeEntries.repository", async (importOriginal) => ({
   resolveSpecialHourRulesByDate: vi.fn(),
 }));
 vi.mock("./timeEntries.service", () => ({ syncAutomaticHourConceptBreakdownsSafely: vi.fn() }));
+vi.mock("./manualHoursCorrections", async (importOriginal) => ({ ...(await importOriginal<object>()), recordManualCorrection: vi.fn(async () => ({ correctionId: "correction-1", coveredShiftIds: [] })) }));
 vi.mock("../employee-day-offs/employeeDayLock", () => ({ lockEmployeeDays: vi.fn() }));
 vi.mock("../../shared/monthlyClosure/closurePeriodGuard", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../shared/monthlyClosure/closurePeriodGuard")>()),
@@ -48,6 +50,7 @@ import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { KEEP_MANUAL_RESOLUTION_NOTE, USE_CLOCK_RESOLUTION_NOTE } from "./manualHoursConflict";
 import { manualHoursConflictRepository as repository } from "./manualHoursConflict.repository";
 import { manualHoursConflictService } from "./manualHoursConflict.service";
+import { recordManualCorrection } from "./manualHoursCorrections";
 import { resolveSpecialHourRulesByDate } from "./timeEntries.repository";
 import { syncAutomaticHourConceptBreakdownsSafely } from "./timeEntries.service";
 
@@ -117,6 +120,9 @@ describe("manualHoursConflictService.resolve", () => {
       after: expect.objectContaining({ decision: "KEEP_MANUAL" }),
     }));
     expect(syncAutomaticHourConceptBreakdownsSafely).not.toHaveBeenCalled();
+    // La decisión deja el total vigente como corrección con punto de corte:
+    // la jornada revisada queda contemplada y las siguientes se suman.
+    expect(recordManualCorrection).toHaveBeenCalledWith(tx, { timeEntryId: "entry-manual" }, expect.objectContaining({ employeeId: "employee-1", dateKey: "2026-10-13", baselineMinutes: 480 }));
   });
 
   it("USAR horas fichadas: reemplaza el valor de la carga manual por lo fichado, procesa la jornada y recalcula Motor B después del commit", async () => {
@@ -137,6 +143,10 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.updateShift).toHaveBeenCalledWith(tx, "shift-1", { status: "PROCESADO", observation: "nota previa · Revisión: se usaron las horas fichadas." });
     expect(repository.markResolved).toHaveBeenCalledWith(tx, "alert-1", { userId: supervisor.id, resolutionNote: USE_CLOCK_RESOLUTION_NOTE });
     expect(syncAutomaticHourConceptBreakdownsSafely).toHaveBeenCalledWith("employee-1", "2026-10", undefined, { userId: supervisor.id });
+    // USAR FICHADA no es una corrección: la fila vale lo fichado (ya marcada
+    // como acumulativa) y en un franco esas horas siguen sin computar.
+    expect(repository.findEntryTotalMinutes).not.toHaveBeenCalled();
+    expect(recordManualCorrection).not.toHaveBeenCalled();
   });
 
   it("USAR horas fichadas sin carga en una fecha de la jornada: crea la fila automática de esa fecha", async () => {
@@ -145,6 +155,32 @@ describe("manualHoursConflictService.resolve", () => {
     await manualHoursConflictService.resolve("alert-1", { decision: "USE_CLOCK" }, rrhh);
 
     expect(repository.createEntry).toHaveBeenCalledWith(tx, expect.objectContaining({ employeeId: "employee-1", totalMinutes: 402, source: "KIOSK", status: "APROBADO" }));
+  });
+
+  // Revisión Codex adversarial: una revisión vieja no pisa una corrección
+  // posterior (la fila ya se rige por el punto de corte).
+  it("USAR FICHADA sobre una fila corregida después de la alerta → 409 MANUAL_HOURS_CONFLICT_SUPERSEDED sin escribir; MANTENER sigue permitido", async () => {
+    vi.mocked(repository.findNormalEntries).mockResolvedValue([{ ...manualRow, source: "ADMIN", accumulationTrackedAt: new Date("2026-10-14T12:00:00.000Z") }] as never);
+
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "USE_CLOCK" }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
+    expect(repository.updateEntry).not.toHaveBeenCalled();
+    expect(repository.createEntry).not.toHaveBeenCalled();
+    expect(repository.markResolved).not.toHaveBeenCalled();
+
+    await manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, rrhh);
+    expect(repository.markResolved).toHaveBeenCalled();
+  });
+
+  it("USAR FICHADA preserva el corte aunque la última escritura haya sido del fichador", async () => {
+    vi.mocked(repository.findNormalEntries).mockResolvedValue([{
+      ...manualRow, status: "APROBADO", source: "KIOSK", manualCorrection: { id: "correction-1" }, accumulationTrackedAt: new Date(),
+    }]);
+
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "USE_CLOCK" }, rrhh))
+      .rejects.toMatchObject({ code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
+    expect(repository.updateEntry).not.toHaveBeenCalled();
+    expect(repository.markResolved).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
   });
 
   it("período CERRADO: USAR FICHADA → 409 para todos los niveles, también RRHH", async () => {
@@ -156,11 +192,12 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.createEntry).not.toHaveBeenCalled();
   });
 
-  it("MANTENER también se permite en un período protegido (no cambia horas)", async () => {
+  it("MANTENER en un período protegido falla sin registrar un corte ni resolver la alerta", async () => {
     vi.mocked(findProtectedClosurePeriods).mockResolvedValue(new Map([["employee-1:2026-10", "CERRADO"]]) as never);
 
-    await expect(manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, supervisor)).resolves.toBeDefined();
-    expect(findProtectedClosurePeriods).not.toHaveBeenCalled();
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, supervisor)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+    expect(repository.markResolved).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
   });
 
   it("idempotencia: la misma decisión repetida no escribe ni audita; otra decisión sobre una revisión resuelta → 409", async () => {

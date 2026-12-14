@@ -66,7 +66,7 @@ describe("alta de versión", () => {
     expect(screen.getByLabelText("Lunes de la semana A *")).toHaveValue("2026-11-30");
     await user.click(screen.getByRole("button", { name: "Guardar versión" }));
     const payload = vi.mocked(shiftRotationApiService.createVersion).mock.calls[0]![1];
-    expect(payload).toMatchObject({ effectiveFrom: "2026-12-01", cycleLengthWeeks: 1, anchorWeekStart: "2026-11-30" });
+    expect(payload).toMatchObject({ effectiveFrom: "2026-12-01", crewCycleWeeks: { "crew-a": 1, "crew-b": 1 }, anchorWeekStart: "2026-11-30" });
     expect(payload.days).toHaveLength(14);
     expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "v2" }), true);
   });
@@ -112,9 +112,19 @@ describe("alta de versión", () => {
     const user = userEvent.setup();
     render(<RotationVersionEditor rotation={ROTATION} mode={{ kind: "create" }} onCancel={vi.fn()} onSaved={vi.fn()} />);
     await screen.findByText("Todos los días están configurados.");
-    await user.selectOptions(screen.getByLabelText("Semanas del ciclo *"), "1");
-    expect(confirmAction).toHaveBeenCalledWith(expect.stringContaining("Al pasar a un ciclo de 1 semana se descartan 14 días configurados de la semana B"), expect.anything());
-    expect(screen.getByLabelText("Semanas del ciclo *")).toHaveValue("2");
+    await user.selectOptions(screen.getByLabelText("Semanas del ciclo de Equipo A (A)"), "1");
+    expect(confirmAction).toHaveBeenCalledWith(expect.stringContaining("Al cambiar el ciclo de Equipo A a 1 semana se descartan 7 días configurados de la semana B"), expect.anything());
+    expect(screen.getByLabelText("Semanas del ciclo de Equipo A (A)")).toHaveValue("2");
+    vi.mocked(confirmAction).mockResolvedValueOnce(true);
+    await user.selectOptions(screen.getByLabelText("Semanas del ciclo de Equipo A (A)"), "1");
+    expect(screen.queryByRole("button", { name: /^Equipo A, semana B/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Equipo B, semana B, lunes/ })).toBeInTheDocument();
+    expect(screen.getByLabelText("Semanas del ciclo de Equipo B (B)")).toHaveValue("2");
+
+    await user.click(screen.getByRole("button", { name: "Guardar versión" }));
+    const payload = vi.mocked(shiftRotationApiService.createVersion).mock.calls[0]?.[1];
+    expect(payload?.crewCycleWeeks).toEqual({ "crew-a": 1, "crew-b": 2 });
+    expect(payload?.days).toHaveLength(21);
   });
 
   it("un lunes mal elegido se avisa en el campo y bloquea el guardado", async () => {

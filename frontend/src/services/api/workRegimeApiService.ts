@@ -1,4 +1,5 @@
 import { apiRequest } from "./apiClient";
+import { formatDurationInput, parseDurationInput } from "../../utils/duration";
 import { collectAllPages } from "./listQuery";
 import { cachePolicies, cachedData, invalidateCacheFamily, NOVELTY_COVERAGE_DERIVED_CACHE_FAMILIES } from "../cache";
 import { associatedEmployeesQuery, mapAssociatedEmployeeFromApi, type ApiAssociatedEmployee } from "./associatedEmployeeMapper";
@@ -65,17 +66,22 @@ export function mapWorkRegimeFromApi(item: ApiWorkRegime): WorkRegime {
   };
 }
 
-// Etapa 10D: el backend guarda/valida extendedShiftAlertMinutes en minutos
-// (consistencia con ShiftTemplate y con totalMinutes, que es lo que compara
-// la lógica de negocio) — la UI lo edita en horas enteras, más natural para
-// RRHH que pensar en minutos. La conversión vive acá para no duplicarla si
-// otro componente además de WorkRegimesPage necesita mostrarla/editarla.
-export function extendedShiftAlertMinutesToHours(minutes: number | null): number | "" {
-  return minutes === null ? "" : Math.round(minutes / 60);
+// Etapa 10D: el backend guarda/valida extendedShiftAlertMinutes en minutos.
+// La UI lo edita como duración HH:MM (MANUAL_BREAKDOWN_PRECEDENCE.md
+// §Duraciones): antes se editaba en horas enteras y un umbral de 90 min se
+// mostraba como 2 h y se volvía a guardar como 120 (pérdida silenciosa).
+export const EXTENDED_SHIFT_ALERT_LIMITS = { minMinutes: 0, maxMinutes: 24 * 60 } as const;
+
+export function extendedShiftAlertMinutesToInput(minutes: number | null): string {
+  return formatDurationInput(minutes);
 }
 
-export function extendedShiftAlertHoursToMinutes(hours: number | ""): number | null {
-  return hours === "" ? null : Math.round(hours * 60);
+/** HH:MM -> minutos; vacío -> null (sin umbral); inválido -> mensaje. */
+export function extendedShiftAlertInputToMinutes(text: string): { minutes: number | null } | { error: string } {
+  const result = parseDurationInput(text, EXTENDED_SHIFT_ALERT_LIMITS);
+  if (result.kind === "empty") return { minutes: null };
+  if (result.kind === "invalid") return { error: `Alerta de jornada extendida: ${result.message}` };
+  return { minutes: result.minutes };
 }
 
 type ApiWorkRegimeEmployeeAssociation = {

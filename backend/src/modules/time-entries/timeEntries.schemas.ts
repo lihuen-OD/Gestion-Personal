@@ -55,20 +55,47 @@ export const timeEntriesPeriodEmployeesQuerySchema = z.object({
   ...sortQueryShape(employeeRowSortKeys),
 });
 
+// Duración de Horas base: `minutes` (entero, unidad canónica; lo que envía el
+// campo HH:MM) o `hours` decimal (compatibilidad). Nunca las dos. Se
+// normalizan a ambos campos: `minutes` exacto y `hours = minutes / 60`, así
+// 8:17 llega como 497 minutos sin pasar por un decimal redondeado
+// (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md §Duraciones).
+const timeEntryMinutesSchema = z.number().int().min(0).max(24 * 60);
+const timeEntryHoursSchema = z.coerce.number().min(0).max(24);
+
+function exactlyOneDuration(value: { hours?: number; minutes?: number }, ctx: z.RefinementCtx, required: boolean) {
+  const sent = Number(value.hours !== undefined) + Number(value.minutes !== undefined);
+  if (sent > 1 || (required && sent === 0)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["minutes"], message: "Send exactly one of hours or minutes" });
+  }
+}
+
+function normalizedDuration(value: { hours?: number; minutes?: number }) {
+  if (value.minutes !== undefined) return { hours: value.minutes / 60, minutes: value.minutes };
+  if (value.hours !== undefined) return { hours: value.hours, minutes: Math.round(value.hours * 60) };
+  return {};
+}
+
 export const createTimeEntrySchema = z.object({
   employeeId: z.string().uuid(),
   hourConceptId: z.string().uuid(),
   date: z.coerce.date(),
-  hours: z.coerce.number().min(0).max(24),
+  hours: timeEntryHoursSchema.optional(),
+  minutes: timeEntryMinutesSchema.optional(),
   observation: z.string().trim().max(800).optional().nullable(),
-});
+})
+  .superRefine((value, ctx) => exactlyOneDuration(value, ctx, true))
+  .transform(({ hours, minutes, ...rest }) => ({ ...rest, ...(normalizedDuration({ hours, minutes }) as { hours: number; minutes: number }) }));
 
 export const updateTimeEntrySchema = z.object({
   hourConceptId: z.string().uuid().optional(),
   date: z.coerce.date().optional(),
-  hours: z.coerce.number().min(0).max(24).optional(),
+  hours: timeEntryHoursSchema.optional(),
+  minutes: timeEntryMinutesSchema.optional(),
   observation: z.string().trim().max(800).optional().nullable(),
-});
+})
+  .superRefine((value, ctx) => exactlyOneDuration(value, ctx, false))
+  .transform(({ hours, minutes, ...rest }) => ({ ...rest, ...normalizedDuration({ hours, minutes }) }));
 
 export const timeEntriesExportQuerySchema = z.object({
   period: z.string().regex(/^\d{4}-\d{2}$/),
@@ -171,8 +198,10 @@ export type AttendanceSummaryQuery = z.infer<typeof attendanceSummaryQuerySchema
 export type AttendanceObservationsQuery = z.infer<typeof attendanceObservationsQuerySchema>;
 export type ResolveAttendanceObservationInput = z.infer<typeof resolveAttendanceObservationSchema>;
 export type TimeEntriesPeriodEmployeesQuery = z.infer<typeof timeEntriesPeriodEmployeesQuerySchema>;
-export type CreateTimeEntryInput = z.infer<typeof createTimeEntrySchema>;
-export type UpdateTimeEntryInput = z.infer<typeof updateTimeEntrySchema>;
+// `minutes` es opcional para los llamadores internos que siguen pasando horas
+// decimales; el repositorio lo deriva con el mismo redondeo que el schema.
+export type CreateTimeEntryInput = Omit<z.infer<typeof createTimeEntrySchema>, "minutes"> & { minutes?: number };
+export type UpdateTimeEntryInput = Omit<z.infer<typeof updateTimeEntrySchema>, "minutes" | "hours"> & { hours?: number; minutes?: number };
 export type TimeEntriesExportQuery = z.infer<typeof timeEntriesExportQuerySchema>;
 export type PreviewWorkShiftInput = z.infer<typeof previewWorkShiftSchema>;
 export type CreateWorkShiftInput = z.infer<typeof createWorkShiftSchema>;

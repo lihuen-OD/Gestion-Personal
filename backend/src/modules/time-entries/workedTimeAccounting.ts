@@ -27,6 +27,12 @@ import { AppError } from "../../shared/errors/AppError";
  *   normalResidual  = max(0, base - cobertura(WITHIN_BASE))
  *   equivalencia    = normal×m + Σ WITHIN_BASE×m + Σ ADDITIVE×m
  *
+ * Precedencia manual con punto de corte: una corrección MANUAL fija el valor
+ * del concepto para esa persona y fecha hasta ese momento; los desgloses
+ * AUTOMATIC de jornadas que esa corrección contempla no computan y los de
+ * jornadas posteriores se acumulan encima (`resolveEffectiveBreakdowns`,
+ * aplicada una sola vez en `accountEmployeePeriods`).
+ *
  * Cobertura WITHIN_BASE = unión de los intervalos reales (desgloses
  * AUTOMATIC, que persisten startAt/endAt) + minutos de desgloses sin
  * intervalo (MANUAL: distribución declarada, sin posición en la jornada).
@@ -55,10 +61,13 @@ export type AccountingBaseEntry = {
   day: number;
   minutes: number;
   multiplier: number;
-  // Fecha calendario "YYYY-MM-DD" y si las horas vigentes las fijó el fichador
-  // (francos). Sin estos datos la fila nunca se excluye.
+  // Fecha calendario "YYYY-MM-DD" y si a la fila se le pueden descontar los
+  // minutos de jornadas en franco (EMPLOYEE_DAY_OFF.md §7.2): filas del
+  // fichador y filas escritas con la regla de punto de corte, cuyo contenido
+  // es «corrección + jornadas acumuladas» (MANUAL_BREAKDOWN_PRECEDENCE.md).
+  // Sin estos datos la fila nunca se excluye.
   dateKey?: string;
-  automatic?: boolean;
+  dayOffExcludable?: boolean;
 };
 
 export type AccountingBreakdown = {
@@ -73,6 +82,9 @@ export type AccountingBreakdown = {
   dateKey?: string;
   automatic?: boolean;
   workShiftId?: string | null;
+  // Sólo filas MANUAL: jornadas que la corrección contempla (punto de corte).
+  // null = corrección anterior a la regla, sin punto de corte registrado.
+  coveredShiftIds?: ReadonlySet<string> | null;
 };
 
 export type ConceptAccounting = {
@@ -502,6 +514,106 @@ function addDay(period: PeriodAccounting, day: DayAccounting, dateKeyOfDay?: str
  * `employee-day-offs/employeeDayOffAccounting.ts::loadDayOffAccounting`.
  * Claves `employeeId|YYYY-MM-DD` (fecha calendario).
  */
+/**
+ * Precedencia manual de conceptos con punto de corte
+ * (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md). Única implementación.
+ *
+ * Para cada clave persona+fecha+concepto con una fila MANUAL contada:
+ *  - la MANUAL es el total fijado por la persona al corregir;
+ *  - una AUTOMATIC de una jornada que esa corrección contempla
+ *    (`coveredShiftIds`) queda desplazada: es evidencia, no computa;
+ *  - una AUTOMATIC de cualquier otra jornada (posterior a la corrección) se
+ *    acumula encima;
+ *  - una AUTOMATIC sin jornada (vínculo perdido) no se puede ubicar respecto
+ *    del corte: queda desplazada (nunca se cuenta dos veces);
+ *  - una MANUAL anterior a la regla (`coveredShiftIds` null/ausente: sin punto
+ *    de corte registrado) desplaza a todas las AUTOMATIC de la clave, el
+ *    criterio conservador para datos históricos.
+ * Sin MANUAL, las AUTOMATIC se acumulan (varias jornadas del mismo día).
+ *
+ * Recibe las filas YA filtradas por el criterio de estado de cada consumidor:
+ * una MANUAL RECHAZADA no llega y por lo tanto no desplaza nada; una MANUAL
+ * pendiente desplaza sólo en los consumidores que la cuentan. Una MANUAL de 0
+ * minutos es un cero explícito y desplaza igual.
+ */
+export type BreakdownPrecedenceView = {
+  employeeId: string;
+  hourConceptId: string;
+  day: number;
+  dateKey?: string;
+  automatic?: boolean;
+  workShiftId?: string | null;
+  coveredShiftIds?: ReadonlySet<string> | null;
+};
+
+export function breakdownPrecedenceKey(row: BreakdownPrecedenceView) {
+  return `${row.employeeId}|${row.dateKey ?? `day:${row.day}`}|${row.hourConceptId}`;
+}
+
+export function resolveEffectiveBreakdowns<T>(rows: T[], view: (row: T) => BreakdownPrecedenceView = (row) => row as unknown as BreakdownPrecedenceView) {
+  const corrections = new Map<string, ReadonlySet<string> | null>();
+  for (const row of rows) {
+    const item = view(row);
+    if (!item.automatic) corrections.set(breakdownPrecedenceKey(item), item.coveredShiftIds ?? null);
+  }
+  if (!corrections.size) return { effective: rows, superseded: [] as T[] };
+  const effective: T[] = [];
+  const superseded: T[] = [];
+  for (const row of rows) {
+    const item = view(row);
+    const key = breakdownPrecedenceKey(item);
+    const isSuperseded = Boolean(item.automatic) && corrections.has(key) && (() => {
+      const covered = corrections.get(key);
+      return !covered || !item.workShiftId || covered.has(item.workShiftId);
+    })();
+    (isSuperseded ? superseded : effective).push(row);
+  }
+  return { effective, superseded };
+}
+
+/** Vista de precedencia de una fila Prisma de HourConceptBreakdown (con `date` y `source`). */
+export function prismaBreakdownPrecedenceView(row: PrismaBreakdownPrecedenceRow): BreakdownPrecedenceView {
+  return {
+    employeeId: row.employeeId,
+    hourConceptId: row.hourConceptId,
+    day: row.day,
+    ...(row.date ? { dateKey: calendarDateKey(row.date) } : {}),
+    automatic: row.source === "AUTOMATIC",
+    workShiftId: row.workShiftId ?? null,
+    coveredShiftIds: correctionCoverage(row.manualCorrection),
+  };
+}
+
+/**
+ * Lo mínimo de una fila de HourConceptBreakdown para la precedencia. Las
+ * consultas usan `breakdownPrecedenceSelect` (o `accountingBreakdownSelect`,
+ * que lo incluye): `manualCorrection` es obligatorio en el tipo para que
+ * ninguna lectura olvide el punto de corte.
+ */
+export type PrismaBreakdownPrecedenceRow = {
+  employeeId: string;
+  hourConceptId: string;
+  day: number;
+  date?: Date;
+  source?: HourConceptBreakdownSource | null;
+  workShiftId?: string | null;
+  manualCorrection: { coveredShifts: Array<{ workShiftId: string }> } | null;
+};
+
+export const breakdownPrecedenceSelect = {
+  employeeId: true,
+  hourConceptId: true,
+  day: true,
+  date: true,
+  source: true,
+  workShiftId: true,
+  manualCorrection: { select: { coveredShifts: { select: { workShiftId: true } } } },
+} satisfies Prisma.HourConceptBreakdownSelect;
+
+export function correctionCoverage(correction: { coveredShifts: Array<{ workShiftId: string }> } | null | undefined): ReadonlySet<string> | null {
+  return correction ? new Set(correction.coveredShifts.map((item) => item.workShiftId)) : null;
+}
+
 export type DayOffAccountingIndex = {
   // Minutos de tramos de jornadas del fichador cuya fecha operativa tiene
   // franco activo, por la fecha calendario del tramo (una noche en franco
@@ -537,20 +649,34 @@ export type DayOffExclusionResult = {
 };
 
 /**
- * Única regla de francos sobre la contabilidad: a cada fila AUTOMÁTICA de
- * Horas base se le descuentan los minutos de jornadas en franco de esa fecha
- * (tope: sus propios minutos) y los desgloses AUTOMATIC de una jornada en
- * franco no computan. Lo manual nunca se toca. Sin francos devuelve las mismas
- * filas.
+ * Un desglose AUTOMATIC de una jornada en franco (o, sin jornada, de una
+ * fecha en franco) no computa. Única definición: la usan la contabilidad y la
+ * grilla para el valor efectivo y lo acumulado de un concepto.
+ */
+export function isDayOffExcludedBreakdown(breakdown: Pick<AccountingBreakdown, "employeeId" | "automatic" | "workShiftId" | "dateKey">, index: DayOffAccountingIndex) {
+  if (!breakdown.automatic) return false;
+  return breakdown.workShiftId
+    ? index.excludedWorkShiftIds.has(breakdown.workShiftId)
+    : Boolean(breakdown.dateKey && index.dayOffDates.has(dayOffKey(breakdown.employeeId, breakdown.dateKey)));
+}
+
+/**
+ * Única regla de francos sobre la contabilidad: a cada fila de Horas base
+ * descontable (`dayOffExcludable`) se le descuentan los minutos de jornadas
+ * del fichador en franco de esa fecha (tope: sus propios minutos) y los
+ * desgloses AUTOMATIC de una jornada en franco no computan. El índice ya deja
+ * afuera los tramos que una corrección de Horas base contempla (horas
+ * reconocidas por una persona). Una fila manual anterior a la regla de punto
+ * de corte nunca se toca. Sin francos devuelve las mismas filas.
  */
 export function applyDayOffExclusions(baseEntries: AccountingBaseEntry[], breakdowns: AccountingBreakdown[], index: DayOffAccountingIndex = EMPTY_DAY_OFF_ACCOUNTING): DayOffExclusionResult {
-  if (!index.excludedBaseMinutes.size && !index.dayOffDates.size) return { baseEntries, breakdowns, uncountedBase: [], excludedBreakdowns: [] };
+  if (!index.excludedBaseMinutes.size && !index.dayOffDates.size && !index.excludedWorkShiftIds.size) return { baseEntries, breakdowns, uncountedBase: [], excludedBreakdowns: [] };
 
   const remaining = new Map(index.excludedBaseMinutes);
   const counted: AccountingBaseEntry[] = [];
   const uncountedBase: DayOffExclusionResult["uncountedBase"] = [];
   for (const entry of baseEntries) {
-    const key = entry.automatic && entry.dateKey ? dayOffKey(entry.employeeId, entry.dateKey) : null;
+    const key = entry.dayOffExcludable && entry.dateKey ? dayOffKey(entry.employeeId, entry.dateKey) : null;
     const excluded = key ? Math.min(entry.minutes, remaining.get(key) ?? 0) : 0;
     if (!excluded) {
       counted.push(entry);
@@ -564,10 +690,7 @@ export function applyDayOffExclusions(baseEntries: AccountingBaseEntry[], breakd
   const countedBreakdowns: AccountingBreakdown[] = [];
   const excludedBreakdowns: AccountingBreakdown[] = [];
   for (const breakdown of breakdowns) {
-    const isExcluded = Boolean(breakdown.automatic) && (breakdown.workShiftId
-      ? index.excludedWorkShiftIds.has(breakdown.workShiftId)
-      : Boolean(breakdown.dateKey && index.dayOffDates.has(dayOffKey(breakdown.employeeId, breakdown.dateKey))));
-    (isExcluded ? excludedBreakdowns : countedBreakdowns).push(breakdown);
+    (isDayOffExcludedBreakdown(breakdown, index) ? excludedBreakdowns : countedBreakdowns).push(breakdown);
   }
   return { baseEntries: counted, breakdowns: countedBreakdowns, uncountedBase, excludedBreakdowns };
 }
@@ -584,7 +707,9 @@ export function accountEmployeePeriods(
   dayOffs: DayOffAccountingIndex = EMPTY_DAY_OFF_ACCOUNTING,
   noveltyCoverages: AccountingNoveltyCoverage[] = [],
 ) {
-  const applied = applyDayOffExclusions(baseEntries, breakdowns, dayOffs);
+  // Precedencia manual antes que francos: el franco sólo excluye AUTOMATIC, así
+  // que una AUTOMATIC ya desplazada por una corrección no se descuenta dos veces.
+  const applied = applyDayOffExclusions(baseEntries, resolveEffectiveBreakdowns(breakdowns).effective, dayOffs);
   type Bucket = { base: AccountingBaseEntry[]; breakdowns: AccountingBreakdown[]; uncounted: number; coverages: AccountingNoveltyCoverage[]; dateKey?: string };
   const grouped = new Map<string, Map<number, Bucket>>();
   const bucket = (employeeId: string, day: number) => {
@@ -648,6 +773,7 @@ export const accountingBaseEntrySelect = {
   hours: true,
   appliedMultiplier: true,
   source: true,
+  accumulationTrackedAt: true,
 } satisfies Prisma.TimeEntrySelect;
 
 export const accountingBreakdownSelect = {
@@ -662,18 +788,22 @@ export const accountingBreakdownSelect = {
   startAt: true,
   endAt: true,
   hourConcept: { select: { workTreatment: true } },
+  manualCorrection: breakdownPrecedenceSelect.manualCorrection,
 } satisfies Prisma.HourConceptBreakdownSelect;
 
 type DecimalLike = Prisma.Decimal | number | string | null | undefined;
 
-export function toAccountingBaseEntry(entry: { employeeId: string; day: number; hours: DecimalLike; appliedMultiplier?: DecimalLike; date?: Date; source?: WorkShiftSource | null }): AccountingBaseEntry {
+// `accumulationTrackedAt` es obligatorio a propósito: un select que lo omita
+// trataría una fila acumulativa como manual histórica y dejaría computar
+// horas de franco (EMPLOYEE_DAY_OFF.md §7.2).
+export function toAccountingBaseEntry(entry: { employeeId: string; day: number; hours: DecimalLike; appliedMultiplier?: DecimalLike; date?: Date; source?: WorkShiftSource | null; accumulationTrackedAt: Date | null }): AccountingBaseEntry {
   return {
     employeeId: entry.employeeId,
     day: entry.day,
     minutes: Math.round(Number(entry.hours ?? 0) * 60),
     multiplier: Number(entry.appliedMultiplier ?? 1) || 1,
     ...(entry.date ? { dateKey: calendarDateKey(entry.date) } : {}),
-    automatic: isAutomaticTimeEntrySource(entry.source),
+    dayOffExcludable: isAutomaticTimeEntrySource(entry.source) || Boolean(entry.accumulationTrackedAt),
   };
 }
 
@@ -689,6 +819,7 @@ export function toAccountingBreakdown(breakdown: {
   source?: HourConceptBreakdownSource;
   workShiftId?: string | null;
   hourConcept: { workTreatment: WorkTreatment | null };
+  manualCorrection: { coveredShifts: Array<{ workShiftId: string }> } | null;
 }): AccountingBreakdown {
   // El CHECK HourConcept_work_treatment_check garantiza que todo concepto
   // adicional tiene tratamiento; si faltara, es un dato corrupto — nunca se
@@ -708,6 +839,7 @@ export function toAccountingBreakdown(breakdown: {
     ...(breakdown.date ? { dateKey: calendarDateKey(breakdown.date) } : {}),
     automatic: breakdown.source === "AUTOMATIC",
     workShiftId: breakdown.workShiftId ?? null,
+    ...(breakdown.source === "AUTOMATIC" ? {} : { coveredShiftIds: correctionCoverage(breakdown.manualCorrection) }),
   };
 }
 

@@ -31,9 +31,11 @@ vi.mock("./employees.repository", () => ({
     findEmployeeForManualBreakdown: vi.fn(),
     findHourConceptForManualBreakdown: vi.fn(),
     findWithinBaseDayContext: vi.fn(),
+    findConceptEditState: vi.fn(),
     isHourConceptEnabled: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
+    revokeManualHourConceptBreakdown: vi.fn(),
     findLaborAuditSnapshot: vi.fn(),
     createLaborMovement: vi.fn(),
   },
@@ -60,9 +62,11 @@ const repo = employeesRepository as unknown as {
   findEmployeeForManualBreakdown: Mock;
   findHourConceptForManualBreakdown: Mock;
   findWithinBaseDayContext: Mock;
+  findConceptEditState: Mock;
   isHourConceptEnabled: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
+  revokeManualHourConceptBreakdown: Mock;
   findLaborAuditSnapshot: Mock;
   createLaborMovement: Mock;
 };
@@ -100,9 +104,9 @@ describe("buildEmployeeTimeGrid", () => {
   const normal = { id: "normal", code: "HC-NORMAL", name: "Hora normal", kind: "NORMAL", loadMode: null, status: "ACTIVO", systemRole: "NORMAL_BASE", workTreatment: null } as const;
   const sereno = { id: "sereno", code: "HOR-001", name: "Sereno", kind: "SERENO", loadMode: "BOTH", status: "ACTIVO", systemRole: null, workTreatment: "WITHIN_BASE" } as const;
   const colectivo = { id: "colectivo", code: "HOR-002", name: "Colectivo", kind: "TRANSPORTE", loadMode: "MANUAL", status: "ACTIVO", systemRole: null, workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } as const;
-  const entry = (day: number, hours: number, overrides: Record<string, unknown> = {}) => ({ employeeId: "emp-1", day, hours: hours as never, status: "APROBADO", hourConcept: normal, appliedMultiplier: 1, ...overrides });
+  const entry = (day: number, hours: number, overrides: Record<string, unknown> = {}) => ({ employeeId: "emp-1", day, hours: hours as never, status: "APROBADO", hourConcept: normal, appliedMultiplier: 1, accumulationTrackedAt: null, ...overrides });
   const breakdown = (concept: typeof sereno | typeof colectivo, day: number, minutes: number, multiplier = 1) => ({
-    employeeId: "emp-1", day, hourConceptId: concept.id, minutes, appliedMultiplier: multiplier, startAt: null, endAt: null, hourConcept: concept,
+    employeeId: "emp-1", day, hourConceptId: concept.id, minutes, appliedMultiplier: multiplier, startAt: null, endAt: null, hourConcept: concept, manualCorrection: null,
   });
 
   // docs/decisions/EMPLOYEE_DAY_OFF.md §7 y §15: la grilla no recalcula nada
@@ -205,6 +209,52 @@ describe("buildEmployeeTimeGrid", () => {
     expect(result.totalWorkedMinutes).toBe(570);
   });
 
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md — incidente real (legajo 378,
+  // datos sintéticos): Sereno automático 0:16 de la jornada nocturna anterior +
+  // corrección manual 9:00 sobre base 12:00. La celda y la contabilidad
+  // muestran 9:00 (nunca 9:16) y la fila automática queda como evidencia.
+  it("precedencia manual (caso 378): base 12:00, Sereno automático 0:16 + manual 9:00 → celda 9:00, normales 3:00, total 12:00", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 12)], [
+      { ...breakdown(sereno, 5, 16), date, source: "AUTOMATIC" as const, startAt: new Date("2026-12-05T03:00:00.000Z"), endAt: new Date("2026-12-05T03:16:00.000Z") },
+      { ...breakdown(sereno, 5, 540), date, source: "MANUAL" as const },
+    ]);
+    expect(result.rows[1]).toMatchObject({ role: "ADDITIONAL", minutesByDay: { "5": 540 }, totalMinutes: 540 });
+    expect(result.accounting.days["5"]).toMatchObject({ baseMinutes: 720, normalResidualMinutes: 180, totalWorkedMinutes: 720 });
+  });
+
+  // Revisión Codex, hallazgo 4: el valor efectivo y lo acumulado de un
+  // concepto son lo que computa después de francos; lo calculado bruto queda
+  // como evidencia. Abrir el editor y guardar sin cambios no reincorpora horas.
+  it("hallazgo 4 — corrección 09:16 + jornada posterior en franco (00:30 calculados): celda 09:16, nada acumulado, evidencia 03:30", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const dayOffs = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set(["shift-franco"]), dayOffDates: new Set<string>(), dayOffs: [] };
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 12)], [
+      { ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const, workShiftId: "shift-1" },
+      { ...breakdown(sereno, 5, 30), date, source: "AUTOMATIC" as const, workShiftId: "shift-franco" },
+      { ...breakdown(sereno, 5, 556), date, source: "MANUAL" as const, workShiftId: null, manualCorrection: { coveredShifts: [{ workShiftId: "shift-1" }] } },
+    ], dayOffs);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: { "5": 556 }, manualMinutesByDay: { "5": 556 }, accumulatedMinutesByDay: {}, automaticMinutesByDay: { "5": 210 }, totalMinutes: 556 });
+    expect(result.accounting.days["5"]!.concepts.find((item) => item.hourConceptId === "sereno")?.realMinutes).toBe(556);
+  });
+
+  it("hallazgo 4 — sin corrección, lo calculado de una jornada en franco no figura como valor efectivo (sólo como evidencia)", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const dayOffs = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set(["shift-franco"]), dayOffDates: new Set<string>(), dayOffs: [] };
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 8)], [{ ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const, workShiftId: "shift-franco" }], dayOffs);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: {}, automaticMinutesByDay: { "5": 180 }, totalMinutes: 0 });
+  });
+
+  it("precedencia manual: corrección explícita a 0:00 se muestra como 0 y no suma el automático", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 8)], [
+      { ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const },
+      { ...breakdown(sereno, 5, 0), date, source: "MANUAL" as const },
+    ]);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: { "5": 0 }, totalMinutes: 0 });
+    expect(result.accounting.days["5"]).toMatchObject({ normalResidualMinutes: 480 });
+  });
+
   // Etapa 15M.2 encadenada con el modelo nuevo: el desglose automático
   // dentro de la jornada nunca infla el total y persiste su intervalo real.
   it("Motor B -> grilla: 07:50-11:59 (249 min) con concepto automático 09:00-11:00 → base 249, Horas normales 129, total 249 (nunca 369)", () => {
@@ -231,8 +281,14 @@ describe("employeesService manual hour concept breakdowns", () => {
     repo.findHourConceptForManualBreakdown.mockResolvedValue(concept);
     repo.isHourConceptEnabled.mockResolvedValue(true);
     repo.findMonthlyClosure.mockResolvedValue(null);
-    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 120, status: "BORRADOR", source: "MANUAL" }, deleted: 0, operation: "CREATE" });
+    // Como el repositorio real: las validaciones del día corren dentro de la
+    // transacción, con el lock tomado, antes de escribir.
+    repo.saveManualHourConceptBreakdown.mockImplementation(async (saveInput: { validate?: (tx: unknown) => Promise<void> }) => {
+      await saveInput.validate?.(txStub);
+      return { item: { id: "breakdown-1", minutes: 120, status: "BORRADOR", source: "MANUAL" }, deleted: 0, operation: "CREATE" };
+    });
   });
+  const txStub = { tx: true };
 
   // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md — semántica explícita,
   // nunca deducida de loadMode.
@@ -260,7 +316,6 @@ describe("employeesService manual hour concept breakdowns", () => {
         code: "WITHIN_BASE_REQUIRES_BASE_HOURS",
         message: "No se puede cargar Sereno dentro de la jornada porque no hay horas base registradas para ese día.",
       });
-      expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
     });
 
     it("Sereno no puede superar la base junto con los demás conceptos dentro de la jornada (unión de cobertura)", async () => {
@@ -270,7 +325,30 @@ describe("employeesService manual hour concept breakdowns", () => {
         withinBaseBreakdowns: [{ minutes: 420, startAt: new Date("2026-08-12T10:00:00.000Z"), endAt: new Date("2026-08-12T17:00:00.000Z") }],
       });
       await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "WITHIN_BASE_EXCEEDS_BASE_HOURS" });
-      expect(repo.findWithinBaseDayContext).toHaveBeenCalledWith("emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId);
+      // Revisión Codex adversarial: se valida con la transacción del guardado
+      // (después del lock), no antes; dos guardados simultáneos se serializan.
+      expect(repo.findWithinBaseDayContext).toHaveBeenCalledWith("emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId, txStub);
+    });
+
+    it("grilla desactualizada: si el total cambió desde que se abrió el editor, 409 MANUAL_BREAKDOWN_STALE sin escribir", async () => {
+      repo.findConceptEditState.mockResolvedValue({ minutes: 90, revision: "new" });
+      await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_BREAKDOWN_STALE" });
+      expect(repo.findConceptEditState).toHaveBeenCalledWith(txStub, "emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId, undefined);
+      expect(auditService.register as unknown as Mock).not.toHaveBeenCalled();
+    });
+
+    it("la misma cantidad con otra composición se rechaza dentro de la transacción", async () => {
+      repo.findConceptEditState.mockResolvedValue({ minutes: 60, revision: "new" });
+      await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", {
+        ...input, minutes: 60, expectedMinutes: 60, expectedRevision: "old",
+      }, rrhhUser)).rejects.toMatchObject({ code: "MANUAL_BREAKDOWN_STALE" });
+      expect(auditService.register).not.toHaveBeenCalled();
+    });
+
+    it("grilla vigente: el total que vio el editor coincide y se guarda", async () => {
+      repo.findConceptEditState.mockResolvedValue({ minutes: 60, revision: "current" });
+      await employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser);
+      expect(auditService.register as unknown as Mock).toHaveBeenCalled();
     });
 
     it("Sereno dentro de la base se guarda", async () => {
@@ -280,9 +358,9 @@ describe("employeesService manual hour concept breakdowns", () => {
       expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ minutes: 180, appliedMultiplier: 1 }));
     });
 
-    it("borrar (0 minutos) un concepto dentro de la jornada no exige base", async () => {
+    it("corregir a 0:00 (cero explícito) un concepto dentro de la jornada no exige base", async () => {
       repo.findHourConceptForManualBreakdown.mockResolvedValue(serenoConcept);
-      repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: null, deleted: 1, operation: "DELETE" });
+      repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 0 }, before: null, operation: "CREATE" });
       await employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser);
       expect(repo.findWithinBaseDayContext).not.toHaveBeenCalled();
       expect(mockedResolveMultipliers).not.toHaveBeenCalled();
@@ -326,10 +404,48 @@ describe("employeesService manual hour concept breakdowns", () => {
     expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 
-  it("minutes cero usa el mismo comando idempotente para eliminar", async () => {
-    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: null, deleted: 1, operation: "DELETE" });
-    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser)).resolves.toBeNull();
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: 0 minutos es un cero
+  // explícito que se persiste (antes borraba la corrección y volvía en silencio
+  // al valor automático).
+  it("minutes cero se guarda como corrección explícita a 0:00 (no borra)", async () => {
+    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 0, source: "MANUAL", status: "APROBADO" }, before: { id: "breakdown-1", minutes: 180 }, operation: "UPDATE" });
+    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser)).resolves.toMatchObject({ minutes: 0 });
     expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ minutes: 0 }));
+    expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+  });
+
+  describe("restaurar el cálculo automático (revocar la corrección manual)", () => {
+    it("borra la corrección con las mismas validaciones y audita el valor anterior", async () => {
+      repo.revokeManualHourConceptBreakdown.mockResolvedValue({ removed: [{ id: "breakdown-1", minutes: 540 }] });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId, observation: "Vuelve a lo fichado" }, rrhhUser)).resolves.toEqual({ revoked: true });
+      expect(repo.revokeManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ employeeId: "emp-1", hourConceptId: input.hourConceptId, date: new Date("2026-08-12T00:00:00.000Z"), period: "2026-08" }));
+      expect(auditService.register).toHaveBeenCalledWith(expect.objectContaining({
+        action: "DELETE",
+        entity: "HourConceptBreakdown",
+        entityId: "breakdown-1",
+        before: { id: "breakdown-1", minutes: 540 },
+        description: expect.stringContaining("Motivo: Vuelve a lo fichado"),
+      }));
+    });
+
+    it("sin corrección vigente es idempotente: no audita", async () => {
+      (auditService.register as unknown as Mock).mockClear();
+      repo.revokeManualHourConceptBreakdown.mockResolvedValue({ removed: [] });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).resolves.toEqual({ revoked: false });
+      expect(auditService.register).not.toHaveBeenCalled();
+    });
+
+    it("respeta el cierre del período (PERIOD_CLOSED) antes de escribir", async () => {
+      repo.findMonthlyClosure.mockResolvedValueOnce({ id: "closure-1", status: "CERRADO" });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+      expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+    });
+
+    it("respeta el alcance del empleado (404 fuera de alcance)", async () => {
+      repo.findEmployeeForManualBreakdown.mockResolvedValueOnce(null);
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-9", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).rejects.toMatchObject({ code: "EMPLOYEE_NOT_FOUND" });
+      expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["P2002", "P2034"])("reintenta una carrera concurrente %s y actualiza sin duplicar", async (code) => {
@@ -731,20 +847,24 @@ describe("employeesService — auditoría del desglose manual con identidad huma
 
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, input, rrhhUser);
 
-    expect(audited()).toEqual(["Se guardó y aplicó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30."]);
+    expect(audited()).toEqual(["Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 1 h."]);
     expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledTimes(1);
   });
 
-  it("edición por Nivel 2 y eliminación (0 minutos) tampoco exponen el UUID", async () => {
-    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, deleted: 0, operation: "UPDATE" });
+  it("edición por Nivel 2, cero explícito y restauración del automático tampoco exponen el UUID", async () => {
+    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, before: { id: "breakdown-1", minutes: 30 }, operation: "UPDATE" });
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, input, nivel2User);
-    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: null, deleted: 1, operation: "DELETE" });
+    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, before: { id: "breakdown-1", minutes: 60 }, operation: "UPDATE" });
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, { ...input, minutes: 0 }, rrhhUser);
+    repo.revokeManualHourConceptBreakdown.mockResolvedValueOnce({ removed: [{ id: "breakdown-1", minutes: 0 }] });
+    await employeesService.revokeManualHourConceptBreakdown(employeeUuid, { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser);
 
     expect(audited()).toEqual([
-      "Se guardó y aplicó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30.",
-      "Se eliminó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30.",
+      "Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 1 h (antes 30 min).",
+      "Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 0 h (antes 1 h).",
+      "Se restauró el cálculo automático de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30 (se quitó la corrección manual de 0 h).",
     ]);
+    expect(audited().join(" ")).not.toContain(employeeUuid);
   });
 });
 

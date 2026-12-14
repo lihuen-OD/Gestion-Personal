@@ -7,7 +7,7 @@ import { ErrorState } from "../components/ui/ErrorState";
 import { Tabs } from "../components/ui/Tabs";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
-import { ShiftTemplateFormFields, shiftTemplateFormToInput, shiftTemplateToFormValue, type ShiftTemplateFormValue } from "../components/shifts/ShiftTemplateFormFields";
+import { ShiftTemplateFormFields, shiftTemplateDurationError, shiftTemplateFormToInput, shiftTemplateToFormValue, type ShiftTemplateFormValue } from "../components/shifts/ShiftTemplateFormFields";
 import { ShiftEmployeesPanel } from "../components/shifts/ShiftEmployeesPanel";
 import { useAuth } from "../context/AuthContext";
 import { getUserErrorMessage } from "../services/api/apiClient";
@@ -68,6 +68,8 @@ export function ShiftDetailPage() {
   const { isRunning: isSaving, run: save } = useAsyncAction(async () => {
     if (!id || !value) return;
     if (!value.code.trim() || !value.name.trim()) return setNotice("Completá código y nombre del turno.");
+    const durationError = shiftTemplateDurationError(value);
+    if (durationError) return setNotice(durationError);
     try {
       const saved = await workforceApiService.updateShiftTemplate(id, shiftTemplateFormToInput(value));
       setSource(saved);
