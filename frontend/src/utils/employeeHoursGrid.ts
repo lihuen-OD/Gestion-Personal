@@ -70,7 +70,11 @@ export function applyBreakdownToRows(rows: EmployeeTimeGridRow[], hourConceptId:
   });
 }
 
-/** Volver al cálculo automático: el día vuelve a mostrar lo que calculó el sistema (o queda vacío). */
+/**
+ * Volver al cálculo automático: la celda queda vacía hasta que la grilla se
+ * vuelve a pedir (la página refresca después de revocar). Lo que computa sin
+ * corrección lo decide el backend: lo calculado puede no computar (franco).
+ */
 export function revokeBreakdownInRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number): EmployeeTimeGridRow[] {
   return updateBreakdownRow(rows, hourConceptId, (row) => {
     const key = String(day);
@@ -79,10 +83,7 @@ export function revokeBreakdownInRows(rows: EmployeeTimeGridRow[], hourConceptId
     delete manualMinutesByDay[key];
     const accumulatedMinutesByDay = { ...row.accumulatedMinutesByDay };
     delete accumulatedMinutesByDay[key];
-    // Sin corrección computa lo calculado de todas las jornadas del día.
-    const automatic = row.automaticMinutesByDay[key];
-    if (automatic) minutesByDay[key] = automatic;
-    else delete minutesByDay[key];
+    delete minutesByDay[key];
     return { minutesByDay, manualMinutesByDay, accumulatedMinutesByDay };
   });
 }
@@ -103,11 +104,13 @@ function updateBreakdownRow(
 /**
  * Valor con que abre el editor de un concepto: el total real que computa hoy
  * (corrección vigente, aunque sea 0, más lo de jornadas posteriores), si no lo
- * que calculó el sistema, y vacío si no hay nada. Guardar fija ese total.
+ * calculado que computa, y vacío si no computa nada. Nunca lo calculado bruto:
+ * en un franco no computa, y guardarlo sin cambios lo volvería una corrección.
+ * Guardar fija ese total.
  */
 export function breakdownEditorMinutes(row: EmployeeTimeGridRow, day: number): number | null {
   const key = String(day);
   if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]! + (row.accumulatedMinutesByDay[key] ?? 0);
-  const automatic = row.automaticMinutesByDay[key];
-  return automatic ? automatic : null;
+  const counted = row.minutesByDay[key];
+  return counted ? counted : null;
 }

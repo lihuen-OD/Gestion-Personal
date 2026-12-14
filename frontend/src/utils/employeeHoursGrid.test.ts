@@ -150,13 +150,14 @@ describe("applyBreakdownToRows — la carga manual de un concepto actualiza sól
     expect(row.totalMinutes).toBe(0);
   });
 
-  it("volver al cálculo automático muestra lo que calculó el sistema, o vacía el día si no calculó nada", () => {
+  it("volver al cálculo automático vacía el día hasta el refresco: lo que computa sin corrección lo decide el backend (puede ser un franco)", () => {
     const withBoth: EmployeeTimeGridRow[] = [rows[0]!, { ...rows[1]!, minutesByDay: { "12": 540, "13": 30 }, totalMinutes: 570, manualMinutesByDay: { "12": 540, "13": 30 }, automaticMinutesByDay: { "12": 16 } }];
     const restored = revokeBreakdownInRows(revokeBreakdownInRows(withBoth, "colectivo", 12), "colectivo", 13);
     const row = restored.find((item) => item.concept.id === "colectivo")!;
-    expect(row.minutesByDay).toEqual({ "12": 16 });
+    expect(row.minutesByDay).toEqual({});
     expect(row.manualMinutesByDay).toEqual({});
-    expect(row.totalMinutes).toBe(16);
+    expect(row.automaticMinutesByDay).toEqual({ "12": 16 }); // evidencia intacta
+    expect(row.totalMinutes).toBe(0);
   });
 
   it("una corrección nueva contempla lo acumulado después de la anterior: deja de figurar como acumulado", () => {
@@ -164,7 +165,7 @@ describe("applyBreakdownToRows — la carga manual de un concepto actualiza sól
     const row = applyBreakdownToRows(withAccumulated, "colectivo", 12, 600).find((item) => item.concept.id === "colectivo")!;
     expect(row).toMatchObject({ minutesByDay: { "12": 600 }, manualMinutesByDay: { "12": 600 }, accumulatedMinutesByDay: {}, totalMinutes: 600 });
     const restored = revokeBreakdownInRows(withAccumulated, "colectivo", 12).find((item) => item.concept.id === "colectivo")!;
-    expect(restored).toMatchObject({ minutesByDay: { "12": 210 }, manualMinutesByDay: {}, accumulatedMinutesByDay: {}, totalMinutes: 210 });
+    expect(restored).toMatchObject({ minutesByDay: {}, manualMinutesByDay: {}, accumulatedMinutesByDay: {}, totalMinutes: 0 });
   });
 
   it("nunca toca la fila de Horas base (los totales llegan del backend)", () => {
@@ -185,5 +186,12 @@ describe("breakdownEditorMinutes — valor con que abre el editor de un concepto
   it("con jornadas registradas después de la corrección abre con el total que computa hoy (caso D: 09:16 + 00:30 = 09:46)", () => {
     expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 586 }, manualMinutesByDay: { "5": 556 }, automaticMinutesByDay: { "5": 210 }, accumulatedMinutesByDay: { "5": 30 } }, 5)).toBe(586);
     expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 120 }, manualMinutesByDay: { "5": 0 }, automaticMinutesByDay: { "5": 300 }, accumulatedMinutesByDay: { "5": 120 } }, 5)).toBe(120);
+  });
+
+  it("hallazgo 4 — en un franco abre con lo que computa, nunca con lo calculado bruto: abrir y guardar sin cambios no reincorpora horas excluidas", () => {
+    // Sin corrección: 03:00 calculadas en una jornada en franco → no computan.
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: {}, manualMinutesByDay: {}, automaticMinutesByDay: { "5": 180 } }, 5)).toBeNull();
+    // Corrección 09:16 y una jornada posterior en franco (00:30 calculados, no computan): abre en 09:16.
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 556 }, manualMinutesByDay: { "5": 556 }, automaticMinutesByDay: { "5": 210 }, accumulatedMinutesByDay: {} }, 5)).toBe(556);
   });
 });

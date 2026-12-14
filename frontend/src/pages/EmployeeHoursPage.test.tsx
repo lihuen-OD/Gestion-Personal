@@ -1289,13 +1289,15 @@ describe("EmployeeHoursPage — corrección manual de un concepto (precedencia s
     expect(employeeApiService.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 
-  it("volver al cálculo automático llama a la acción auditada y la celda vuelve a mostrar el automático", async () => {
+  it("volver al cálculo automático llama a la acción auditada y la celda muestra lo que computa según la grilla refrescada", async () => {
     vi.mocked(employeeApiService.revokeManualHourConceptBreakdown).mockResolvedValueOnce({ revoked: true });
     const { user } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 540 }, { "5": 16 }));
+    // El refresco posterior trae lo que computa sin corrección (backend).
+    vi.mocked(employeeApiService.getTimeGrid).mockReset().mockResolvedValue(gridWithSerenoCorrection({}, { "5": 16 }));
     await user.click(screen.getByRole("button", { name: "Volver al cálculo automático" }));
     await waitFor(() => expect(employeeApiService.revokeManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", { date: "2026-08-05", hourConceptId: "sereno", observation: null }));
     await waitFor(() => expect(screen.queryByText(/Cargar Sereno/i)).not.toBeInTheDocument());
-    expect(dayCellText(rowFor("Sereno"), 4)).toBe("16m");
+    await waitFor(() => expect(dayCellText(rowFor("Sereno"), 4)).toBe("16m"));
     expect(employeeApiService.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 });
