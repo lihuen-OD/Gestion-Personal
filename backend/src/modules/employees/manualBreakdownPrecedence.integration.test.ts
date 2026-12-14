@@ -18,7 +18,15 @@ const DAY = "5";
 // 08:00 → 20:00 hora Argentina (UTC-3): 12:00 de Horas base.
 const SHIFT_START = new Date(`${DATE}T11:00:00.000Z`);
 const SHIFT_END = new Date(`${DATE}T23:00:00.000Z`);
-const EMPLOYEES = ["caseA", "caseB", "caseC", "caseD", "caseE", "held", "closed", "race", "additive"] as const;
+const EMPLOYEES = [
+  "caseA", "caseB", "caseC", "caseD", "caseE", "held", "closed", "race", "additive",
+  // Regla de acumulación con punto de corte (MANUAL_BREAKDOWN_PRECEDENCE.md).
+  "adminTwice", "mixed", "accB", "accC", "accD", "accE", "accEConcept", "openAtCorrection", "late",
+  "revokeAcc", "rejected", "midnight", "month", "raceBase",
+] as const;
+// Empleados con el Sereno de dos franjas (17–20 y 21–23 h): permite una
+// jornada posterior que vuelva a generar Sereno sin solaparse con la primera.
+const SERENO_TWO_WINDOWS: readonly EmployeeKey[] = ["accD", "accEConcept", "revokeAcc"];
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -26,6 +34,9 @@ type Modules = {
   employees: typeof import("./employees.service").employeesService;
   timeEntries: typeof import("../time-entries/timeEntries.service").timeEntriesService;
   automatic: typeof import("./automaticHourConceptBreakdowns.service").automaticHourConceptBreakdownsService;
+  repository: typeof import("../time-entries/timeEntries.repository").timeEntriesRepository;
+  reconciliation: typeof import("../time-entries/normalHoursReconciliation.service").normalHoursReconciliationService;
+  conflicts: typeof import("../time-entries/manualHoursConflict.service").manualHoursConflictService;
 };
 
 describe.skipIf(!url)("Corrección manual por concepto: precedencia contra PostgreSQL local", () => {
@@ -33,7 +44,8 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
   let holder: PrismaClient;
   let rrhh: Express.AuthUser;
   const ids: Record<string, string> = {};
-  const concepts: Record<"normal" | "serenoShort" | "serenoLong" | "colectivo", string> = { normal: "", serenoShort: "", serenoLong: "", colectivo: "" };
+  const concepts: Record<"normal" | "serenoShort" | "serenoLong" | "serenoTwo" | "colectivo", string> = { normal: "", serenoShort: "", serenoLong: "", serenoTwo: "", colectivo: "" };
+  const legajos: Record<string, string> = {};
   const employeeId = (key: EmployeeKey) => ids[key]!;
 
   // Las Horas base de una jornada nacen en BORRADOR y la grilla computa las
@@ -53,10 +65,21 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     (await holder.hourConceptBreakdown.findMany({ where: { employeeId: employeeId(key), hourConceptId } }))
       .sort((a, b) => a.source.localeCompare(b.source));
 
-  async function day(key: EmployeeKey) {
-    const grid = await m.employees.getTimeGrid(employeeId(key), { period: PERIOD, includeDetails: false } as never, rrhh);
+  const at = (dateKey: string, hhmm: string) => new Date(`${dateKey}T${hhmm}:00.000-03:00`);
+  const baseRows = async (key: EmployeeKey, dateKey = DATE) =>
+    (await holder.timeEntry.findMany({ where: { employeeId: employeeId(key), hourConceptId: concepts.normal, date: new Date(`${dateKey}T00:00:00.000Z`) } })).map((row) => row.totalMinutes);
+  async function correctBase(key: EmployeeKey, minutes: number, dateKey = DATE) {
+    const [row] = await holder.timeEntry.findMany({ where: { employeeId: employeeId(key), hourConceptId: concepts.normal, date: new Date(`${dateKey}T00:00:00.000Z`) } });
+    await m.timeEntries.update(row!.id, { minutes, hours: minutes / 60 }, rrhh, { userId: rrhh.id });
+    return row!.id;
+  }
+  const reconcile = (key: EmployeeKey, period = PERIOD) => m.reconciliation.dryRun({ legajo: legajos[key]!, period });
+  const alerts = (key: EmployeeKey) => holder.shiftAlert.count({ where: { employeeId: employeeId(key), type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
+
+  async function day(key: EmployeeKey, period = PERIOD, dayOfMonth = DAY) {
+    const grid = await m.employees.getTimeGrid(employeeId(key), { period, includeDetails: false } as never, rrhh);
     const accounting = (grid as unknown as { accounting: import("../time-entries/workedTimeAccounting").PeriodAccounting }).accounting;
-    const dayAccounting = accounting.days[DAY];
+    const dayAccounting = accounting.days[dayOfMonth];
     const concept = (hourConceptId: string) => dayAccounting?.concepts.find((item) => item.hourConceptId === hourConceptId)?.realMinutes ?? 0;
     return {
       base: dayAccounting?.baseMinutes ?? 0,
@@ -74,13 +97,19 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     }
     process.env.DATABASE_URL = url;
     delete (globalThis as { prisma?: unknown }).prisma;
-    const [{ prisma }, { employeesService }, { timeEntriesService }, { automaticHourConceptBreakdownsService }] = await Promise.all([
+    const [{ prisma }, { employeesService }, { timeEntriesService }, { automaticHourConceptBreakdownsService }, { timeEntriesRepository }, { normalHoursReconciliationService }, { manualHoursConflictService }] = await Promise.all([
       import("../../shared/prisma/client"),
       import("./employees.service"),
       import("../time-entries/timeEntries.service"),
       import("./automaticHourConceptBreakdowns.service"),
+      import("../time-entries/timeEntries.repository"),
+      import("../time-entries/normalHoursReconciliation.service"),
+      import("../time-entries/manualHoursConflict.service"),
     ]);
-    m = { prisma, employees: employeesService, timeEntries: timeEntriesService, automatic: automaticHourConceptBreakdownsService };
+    m = {
+      prisma, employees: employeesService, timeEntries: timeEntriesService, automatic: automaticHourConceptBreakdownsService,
+      repository: timeEntriesRepository, reconciliation: normalHoursReconciliationService, conflicts: manualHoursConflictService,
+    };
     const [connected] = await prisma.$queryRawUnsafe<Array<{ db: string }>>("SELECT current_database() AS db");
     if (!connected?.db.startsWith("clock_it")) throw new Error(`La app quedó conectada a ${connected?.db}, no a clock_it*: se aborta sin escribir.`);
     holder = new PrismaClient({ datasourceUrl: url });
@@ -97,6 +126,10 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     await holder.hourConceptRule.create({ data: { hourConceptId: serenoLong.id, startTime: "17:00", endTime: "20:00" } });
     const colectivo = await holder.hourConcept.create({ data: { code: "HC-COLECTIVO", name: "Colectivo", kind: "TRANSPORTE", loadMode: "BOTH", workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } });
     await holder.hourConceptRule.create({ data: { hourConceptId: colectivo.id, startTime: "19:00", endTime: "20:00" } });
+    const serenoTwo = await holder.hourConcept.create({ data: { code: "HC-SERENO-2F", name: "Sereno dos franjas", kind: "SERENO", loadMode: "BOTH", workTreatment: "WITHIN_BASE" } });
+    await holder.hourConceptRule.create({ data: { hourConceptId: serenoTwo.id, startTime: "17:00", endTime: "20:00" } });
+    await holder.hourConceptRule.create({ data: { hourConceptId: serenoTwo.id, startTime: "21:00", endTime: "23:00" } });
+    concepts.serenoTwo = serenoTwo.id;
     concepts.serenoShort = serenoShort.id;
     concepts.serenoLong = serenoLong.id;
     concepts.colectivo = colectivo.id;
@@ -106,8 +139,13 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     for (const [index, key] of EMPLOYEES.entries()) {
       const employee = await holder.employee.create({ data: { legajo: `MP-${index + 1}`, cuil: `20-7${index + 1}`, dni: `7${index + 1}000000`, firstName: "Prueba", lastName: `Precedencia ${key}` } });
       ids[key] = employee.id;
+      legajos[key] = employee.legajo;
       await holder.employeeHourConcept.create({ data: { employeeId: employee.id, hourConceptId: concepts.normal } });
-      const extra = key === "caseA" ? concepts.serenoShort : key === "additive" ? concepts.colectivo : key === "caseD" || key === "caseE" ? null : concepts.serenoLong;
+      const extra = key === "caseA" ? concepts.serenoShort
+        : key === "additive" ? concepts.colectivo
+        : SERENO_TWO_WINDOWS.includes(key) ? concepts.serenoTwo
+        : key === "caseD" || key === "caseE" ? null
+        : concepts.serenoLong;
       if (extra) await holder.employeeHourConcept.create({ data: { employeeId: employee.id, hourConceptId: extra } });
     }
   }, 60_000);
@@ -190,20 +228,35 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     expect(await day("caseE")).toMatchObject({ base: 556, total: 556 });
   });
 
-  it("D7: alta manual de jornada sobre Horas base corregidas por RRHH → no suma; jornada en revisión y la corrección queda intacta", async () => {
+  it("fila manual anterior a la regla (sin punto de corte ni seguimiento): la jornada nueva queda en revisión; decidir MANTENER registra la corrección y la jornada siguiente ya acumula", async () => {
     await shift("held", SHIFT_START, SHIFT_END);
     const [base] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("held") } });
     await m.timeEntries.update(base!.id, { minutes: 600, hours: 10 }, rrhh, { userId: rrhh.id });
+    // Simula la fila histórica: escrita antes de esta migración (sin corrección ni accumulationTrackedAt).
+    await holder.manualHoursCorrection.deleteMany({ where: { timeEntryId: base!.id } });
+    await holder.timeEntry.update({ where: { id: base!.id }, data: { accumulationTrackedAt: null } });
 
-    const created = await shift("held", new Date(`${DATE}T23:30:00.000Z`), new Date("2026-12-06T02:00:00.000Z"), "ADMIN");
+    const created = await shift("held", at(DATE, "20:30"), at(DATE, "23:00"), "ADMIN");
 
     const rows = await holder.timeEntry.findMany({ where: { employeeId: employeeId("held") } });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ totalMinutes: 600, source: "ADMIN" });
     expect(await holder.workShift.findUniqueOrThrow({ where: { id: created.workShift.id } })).toMatchObject({ status: "OBSERVADO" });
-    expect(await holder.shiftAlert.findMany({ where: { workShiftId: created.workShift.id, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } })).toHaveLength(1);
+    const [alert] = await holder.shiftAlert.findMany({ where: { workShiftId: created.workShift.id, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
+    expect(alert).toBeDefined();
     expect(await holder.timeSegment.count({ where: { workShiftId: created.workShift.id } })).toBeGreaterThan(0);
     expect((await day("held")).base).toBe(600);
+    // 15M.4 no reinterpreta la fila histórica.
+    expect((await reconcile("held")).summary.totalDatesNeedingRepair).toBe(0);
+
+    await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" } as never, rrhh, { userId: rrhh.id });
+    const correction = await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id }, include: { coveredShifts: true } });
+    expect(correction.baselineMinutes).toBe(600);
+    expect(correction.coveredShifts.map((item) => item.workShiftId)).toContain(created.workShift.id);
+
+    await shift("held", at(DATE, "23:15"), at(DATE, "23:45"), "ADMIN");
+    expect(await baseRows("held")).toEqual([600 + 30]);
+    expect(await holder.shiftAlert.count({ where: { employeeId: employeeId("held"), type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } })).toBe(1);
   });
 
   it("ADDITIVE: la corrección también reemplaza al automático (Colectivo 01:00 automático, manual 00:30 → total 12:30)", async () => {
@@ -241,5 +294,194 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     expect(manualRows).toHaveLength(1);
     expect(values).toContain(manualRows[0]!.minutes);
     expect((await day("race")).concept(concepts.serenoLong)).toBe(manualRows[0]!.minutes);
+  });
+  // ── Regla de acumulación con punto de corte (MANUAL_BREAKDOWN_PRECEDENCE.md) ──
+  // Una jornada (fichador o manual) acumula; una corrección fija el total
+  // hasta ese momento y las jornadas que todavía no contemplaba se suman.
+
+  it("acumulación A: dos jornadas ADMIN del mismo día (04:00 + 05:00) → 09:00, sin retención ni alerta", async () => {
+    await shift("adminTwice", at(DATE, "08:00"), at(DATE, "12:00"), "ADMIN");
+    await shift("adminTwice", at(DATE, "14:00"), at(DATE, "19:00"), "ADMIN");
+
+    expect(await baseRows("adminTwice")).toEqual([540]);
+    expect(await alerts("adminTwice")).toBe(0);
+    expect(await holder.workShift.count({ where: { employeeId: employeeId("adminTwice"), status: "OBSERVADO" } })).toBe(0);
+    expect(await day("adminTwice")).toMatchObject({ base: 540, total: 540 });
+    expect((await reconcile("adminTwice")).summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("acumulación A: fichador + jornada ADMIN (y al revés por la salida del fichador) → 09:00", async () => {
+    await shift("mixed", at(DATE, "08:00"), at(DATE, "12:00"), "ADMIN");
+    const open = await m.repository.createOpenWorkShift({ employeeId: employeeId("mixed"), source: "KIOSK", startAt: at(DATE, "14:00") });
+    await m.timeEntries.closeWorkShiftManually(open.id, { endAt: at(DATE, "19:00"), reason: "Cierre de prueba" }, rrhh, { userId: rrhh.id });
+
+    expect(await baseRows("mixed")).toEqual([540]);
+    expect(await alerts("mixed")).toBe(0);
+  });
+
+  it("acumulación B: automático 04:00 → corrección 05:00 → jornada nueva 03:00 = 08:00, sin conflicto", async () => {
+    await shift("accB", at(DATE, "08:00"), at(DATE, "12:00"));
+    await correctBase("accB", 300);
+    await shift("accB", at(DATE, "14:00"), at(DATE, "17:00"), "ADMIN");
+
+    expect(await baseRows("accB")).toEqual([480]);
+    expect(await alerts("accB")).toBe(0);
+    expect(await day("accB")).toMatchObject({ base: 480, total: 480 });
+  });
+
+  it("acumulación C + F: correcciones sucesivas (05:00, +03:00, 09:00, +02:00 = 11:00); recalcular y reconciliar no duplica ni pierde la corrección", async () => {
+    await shift("accC", at(DATE, "06:00"), at(DATE, "10:00"));
+    const rowId = await correctBase("accC", 300);
+    await shift("accC", at(DATE, "11:00"), at(DATE, "14:00"));
+    expect(await baseRows("accC")).toEqual([480]);
+
+    await correctBase("accC", 540);
+    // Reintento idéntico: no duplica cobertura ni cambia el valor.
+    await correctBase("accC", 540);
+    await shift("accC", at(DATE, "15:00"), at(DATE, "17:00"), "ADMIN");
+    expect(await baseRows("accC")).toEqual([660]);
+
+    const correction = await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: rowId }, include: { coveredShifts: true } });
+    expect(correction.baselineMinutes).toBe(540);
+    expect(correction.coveredShifts).toHaveLength(2); // las dos jornadas anteriores a la última corrección
+
+    await recalculate("accC");
+    await recalculate("accC");
+    expect((await reconcile("accC")).summary.totalDatesNeedingRepair).toBe(0);
+    await m.reconciliation.repair({ legajo: legajos.accC!, period: PERIOD });
+    expect(await baseRows("accC")).toEqual([660]);
+    expect(await day("accC")).toMatchObject({ base: 660, total: 660 });
+    expect(await alerts("accC")).toBe(0);
+  });
+
+  it("acumulación D: Sereno automático 03:00 → corrección 09:16 → jornada nueva con 00:30 de Sereno → 09:46 (lo automático anterior no vuelve a contar)", async () => {
+    await shift("accD", SHIFT_START, SHIFT_END);
+    await saveManual("accD", concepts.serenoTwo, 556);
+    await shift("accD", at(DATE, "21:00"), at(DATE, "21:30"), "ADMIN");
+
+    const result = await day("accD");
+    expect(result.concept(concepts.serenoTwo)).toBe(586);
+    expect(result).toMatchObject({ base: 750, normal: 164, total: 750 });
+    const row = result.rows.find((item) => item.concept.id === concepts.serenoTwo)!;
+    expect(row.manualMinutesByDay?.[DAY]).toBe(556);
+    expect((row as { accumulatedMinutesByDay?: Record<string, number> }).accumulatedMinutesByDay?.[DAY]).toBe(30);
+
+    // Recalcular regenera los automáticos (ids nuevos) sin cambiar el efectivo.
+    await recalculate("accD");
+    await recalculate("accD");
+    expect((await day("accD")).concept(concepts.serenoTwo)).toBe(586);
+    expect((await breakdowns("accD", concepts.serenoTwo)).filter((item) => item.source === "MANUAL").map((item) => item.minutes)).toEqual([556]);
+  });
+
+  it("acumulación E: corrección a 00:00 sobrevive al recálculo; una jornada nueva de 02:00 deja 02:00 (Horas base)", async () => {
+    await shift("accE", at(DATE, "08:00"), at(DATE, "11:00"));
+    await correctBase("accE", 0);
+    await recalculate("accE");
+    expect((await reconcile("accE")).summary.totalDatesNeedingRepair).toBe(0);
+    expect(await baseRows("accE")).toEqual([0]);
+
+    await shift("accE", at(DATE, "13:00"), at(DATE, "15:00"), "ADMIN");
+    expect(await baseRows("accE")).toEqual([120]);
+    expect(await day("accE")).toMatchObject({ base: 120, total: 120 });
+  });
+
+  it("acumulación E (concepto): Sereno 03:00 → corrección 00:00 → recálculo 00:00 → jornada con 01:00 de Sereno → 01:00", async () => {
+    await shift("accEConcept", SHIFT_START, SHIFT_END);
+    await saveManual("accEConcept", concepts.serenoTwo, 0);
+    await recalculate("accEConcept");
+    expect((await day("accEConcept")).concept(concepts.serenoTwo)).toBe(0);
+
+    await shift("accEConcept", at(DATE, "21:00"), at(DATE, "22:00"), "ADMIN");
+    expect((await day("accEConcept")).concept(concepts.serenoTwo)).toBe(60);
+  });
+
+  it("jornada abierta al corregir: la corrección la contempla; su salida no vuelve a sumar ni genera alerta; una jornada posterior sí suma", async () => {
+    await shift("openAtCorrection", at(DATE, "06:00"), at(DATE, "10:00"));
+    const open = await m.repository.createOpenWorkShift({ employeeId: employeeId("openAtCorrection"), source: "KIOSK", startAt: at(DATE, "11:00") });
+    const rowId = await correctBase("openAtCorrection", 600);
+    const correction = await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: rowId }, include: { coveredShifts: true } });
+    expect(correction.coveredShifts.map((item) => item.workShiftId)).toContain(open.id);
+
+    await m.timeEntries.closeWorkShiftManually(open.id, { endAt: at(DATE, "15:00"), reason: "Salida de prueba" }, rrhh, { userId: rrhh.id });
+    expect(await baseRows("openAtCorrection")).toEqual([600]);
+    expect(await holder.timeSegment.count({ where: { workShiftId: open.id } })).toBeGreaterThan(0); // evidencia
+    expect(await alerts("openAtCorrection")).toBe(0);
+    expect((await reconcile("openAtCorrection")).summary.totalDatesNeedingRepair).toBe(0);
+
+    await shift("openAtCorrection", at(DATE, "16:00"), at(DATE, "17:00"), "ADMIN");
+    expect(await baseRows("openAtCorrection")).toEqual([660]);
+  });
+
+  it("registro tardío: una jornada anterior en el reloj pero registrada después de la corrección es nueva y suma", async () => {
+    await shift("late", at(DATE, "12:00"), at(DATE, "16:00"));
+    await correctBase("late", 300);
+    await shift("late", at(DATE, "07:00"), at(DATE, "09:00"), "ADMIN");
+
+    expect(await baseRows("late")).toEqual([420]);
+    expect(await alerts("late")).toBe(0);
+  });
+
+  it("revocar la corrección por concepto restaura lo automático de TODAS las jornadas sin duplicar (03:00 + 00:30)", async () => {
+    await shift("revokeAcc", SHIFT_START, SHIFT_END);
+    await saveManual("revokeAcc", concepts.serenoTwo, 556);
+    await shift("revokeAcc", at(DATE, "21:00"), at(DATE, "21:30"), "ADMIN");
+    expect((await day("revokeAcc")).concept(concepts.serenoTwo)).toBe(586);
+
+    await revoke("revokeAcc", concepts.serenoTwo);
+    expect((await day("revokeAcc")).concept(concepts.serenoTwo)).toBe(210);
+    expect(await holder.manualHoursCorrection.count({ where: { breakdown: { employeeId: employeeId("revokeAcc") } } })).toBe(0);
+  });
+
+  it("corrección por concepto RECHAZADA no desplaza nada: rige lo automático; APROBADA sí", async () => {
+    await shift("rejected", SHIFT_START, SHIFT_END);
+    await saveManual("rejected", concepts.serenoLong, 60);
+    expect((await day("rejected")).concept(concepts.serenoLong)).toBe(60);
+
+    await holder.hourConceptBreakdown.updateMany({ where: { employeeId: employeeId("rejected"), source: "MANUAL" }, data: { status: "RECHAZADO" } });
+    expect((await day("rejected")).concept(concepts.serenoLong)).toBe(180);
+  });
+
+  it("jornada que cruza medianoche después de una corrección: suma en cada fecha sólo su tramo", async () => {
+    await shift("midnight", at(DATE, "08:00"), at(DATE, "12:00"));
+    await correctBase("midnight", 300);
+    await shift("midnight", at(DATE, "22:00"), at("2026-12-06", "02:00"), "ADMIN");
+
+    expect(await baseRows("midnight")).toEqual([420]);
+    expect(await baseRows("midnight", "2026-12-06")).toEqual([120]);
+    expect((await reconcile("midnight")).summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("jornada que cruza de mes después de una corrección: el 31/12 acumula su tramo y el 01/01 nace con el suyo", async () => {
+    await shift("month", at("2026-12-31", "08:00"), at("2026-12-31", "12:00"));
+    await correctBase("month", 300, "2026-12-31");
+    await shift("month", at("2026-12-31", "22:00"), at("2027-01-01", "03:00"), "ADMIN");
+
+    expect(await baseRows("month", "2026-12-31")).toEqual([420]);
+    expect(await baseRows("month", "2027-01-01")).toEqual([180]);
+    expect((await day("month", "2027-01", "1")).base).toBe(180);
+  });
+
+  it("concurrencia: correcciones y jornadas nuevas en paralelo sobre la misma fecha dejan una sola fila igual a «corrección + jornadas no contempladas»", async () => {
+    await shift("raceBase", at(DATE, "06:00"), at(DATE, "10:00"));
+    const [row] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("raceBase") } });
+
+    const outcomes = await Promise.allSettled([
+      m.timeEntries.update(row!.id, { minutes: 300, hours: 5 }, rrhh, { userId: rrhh.id }),
+      m.timeEntries.createWorkShift({ employeeId: employeeId("raceBase"), startAt: at(DATE, "11:00"), endAt: at(DATE, "13:00"), source: "ADMIN", confirm: true } as never, rrhh, { userId: rrhh.id }),
+      m.timeEntries.update(row!.id, { minutes: 360, hours: 6 }, rrhh, { userId: rrhh.id }),
+      m.timeEntries.createWorkShift({ employeeId: employeeId("raceBase"), startAt: at(DATE, "14:00"), endAt: at(DATE, "15:00"), source: "ADMIN", confirm: true } as never, rrhh, { userId: rrhh.id }),
+    ]);
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") expect(outcome.reason).toMatchObject({ statusCode: 409 });
+    }
+    await holder.timeEntry.updateMany({ where: { employeeId: employeeId("raceBase"), status: "BORRADOR" }, data: { status: "APROBADO" } });
+
+    const rows = await holder.timeEntry.findMany({ where: { employeeId: employeeId("raceBase") }, include: { manualCorrection: { include: { coveredShifts: true } } } });
+    expect(rows).toHaveLength(1);
+    const covered = new Set(rows[0]!.manualCorrection!.coveredShifts.map((item) => item.workShiftId));
+    const segments = await holder.timeSegment.findMany({ where: { workShift: { employeeId: employeeId("raceBase") } } });
+    const expected = rows[0]!.manualCorrection!.baselineMinutes! + segments.filter((item) => !covered.has(item.workShiftId)).reduce((sum, item) => sum + item.minutes, 0);
+    expect(rows[0]!.totalMinutes).toBe(expected);
+    expect(await alerts("raceBase")).toBe(0);
   });
 });
