@@ -23,10 +23,12 @@ const EMPLOYEES = [
   // Regla de acumulación con punto de corte (MANUAL_BREAKDOWN_PRECEDENCE.md).
   "adminTwice", "mixed", "accB", "accC", "accD", "accE", "accEConcept", "openAtCorrection", "late",
   "revokeAcc", "rejected", "midnight", "month", "raceBase",
+  // Revisión Codex (hallazgos 1–4): francos y conciliación sobre filas con punto de corte.
+  "francoAdmin", "francoOrderAdmin", "francoOrderKiosk", "francoConcept", "francoRecognized", "unlinked", "francoEditor",
 ] as const;
 // Empleados con el Sereno de dos franjas (17–20 y 21–23 h): permite una
 // jornada posterior que vuelva a generar Sereno sin solaparse con la primera.
-const SERENO_TWO_WINDOWS: readonly EmployeeKey[] = ["accD", "accEConcept", "revokeAcc"];
+const SERENO_TWO_WINDOWS: readonly EmployeeKey[] = ["accD", "accEConcept", "revokeAcc", "francoEditor"];
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -75,6 +77,17 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
   }
   const reconcile = (key: EmployeeKey, period = PERIOD) => m.reconciliation.dryRun({ legajo: legajos[key]!, period });
   const alerts = (key: EmployeeKey) => holder.shiftAlert.count({ where: { employeeId: employeeId(key), type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
+
+  const franco = (key: EmployeeKey, dateKey = DATE) =>
+    holder.employeeDayOff.create({ data: { employeeId: employeeId(key), date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO" } });
+  // Camino SQL del resumen de Carga de horas y del dashboard: suma de filas
+  // computables menos lo que el franco deja sin computar.
+  async function sqlCountedBase(key: EmployeeKey) {
+    const { periodDayOffUncountedMinutes } = await import("../employee-day-offs/employeeDayOffAccounting");
+    const rows = await holder.timeEntry.findMany({ where: { employeeId: employeeId(key), hourConceptId: concepts.normal, period: PERIOD, status: { in: ["APROBADO", "EN_REVISION"] } } });
+    const uncounted = await periodDayOffUncountedMinutes(PERIOD, { id: employeeId(key) });
+    return rows.reduce((sum, row) => sum + row.totalMinutes, 0) - uncounted.baseMinutes;
+  }
 
   async function day(key: EmployeeKey, period = PERIOD, dayOfMonth = DAY) {
     const grid = await m.employees.getTimeGrid(employeeId(key), { period, includeDetails: false } as never, rrhh);
@@ -483,5 +496,122 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     const expected = rows[0]!.manualCorrection!.baselineMinutes! + segments.filter((item) => !covered.has(item.workShiftId)).reduce((sum, item) => sum + item.minutes, 0);
     expect(rows[0]!.totalMinutes).toBe(expected);
     expect(await alerts("raceBase")).toBe(0);
+  });
+
+  // ── Revisión Codex: francos y conciliación con el punto de corte ──
+  // EMPLOYEE_DAY_OFF.md §7.2 + MANUAL_BREAKDOWN_PRECEDENCE.md: lo que computa
+  // no depende de quién cargó la última jornada de la fila.
+
+  it("hallazgo 1 — franco: corrección 05:00 → fichada en franco 02:00 → jornada ADMIN 01:00 = 06:00 computables (la fila pasa a ADMIN y la fichada sigue excluida)", async () => {
+    await franco("francoAdmin");
+    await shift("francoAdmin", at(DATE, "08:00"), at(DATE, "12:00"));
+    expect((await day("francoAdmin")).base).toBe(0);
+    await correctBase("francoAdmin", 300);
+    expect((await day("francoAdmin")).base).toBe(300);
+    await shift("francoAdmin", at(DATE, "13:00"), at(DATE, "15:00"));
+    expect((await day("francoAdmin")).base).toBe(300);
+    await shift("francoAdmin", at(DATE, "16:00"), at(DATE, "17:00"), "ADMIN");
+
+    const [row] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("francoAdmin"), hourConceptId: concepts.normal } });
+    expect(row).toMatchObject({ totalMinutes: 480, source: "ADMIN" }); // evidencia completa en la fila
+    expect(await day("francoAdmin")).toMatchObject({ base: 360, total: 360 });
+    expect(await sqlCountedBase("francoAdmin")).toBe(360);
+    expect((await reconcile("francoAdmin")).summary.totalDatesNeedingRepair).toBe(0);
+
+    await recalculate("francoAdmin");
+    await recalculate("francoAdmin");
+    await m.reconciliation.repair({ legajo: legajos.francoAdmin!, period: PERIOD });
+    expect(await baseRows("francoAdmin")).toEqual([480]);
+    expect(await day("francoAdmin")).toMatchObject({ base: 360, total: 360 });
+  });
+
+  it("hallazgo 1 — franco, orden ADMIN → fichada → ADMIN: computa sólo lo ADMIN en cada paso (02:00, 02:00, 03:00)", async () => {
+    await franco("francoOrderAdmin");
+    await shift("francoOrderAdmin", at(DATE, "08:00"), at(DATE, "10:00"), "ADMIN");
+    expect((await day("francoOrderAdmin")).base).toBe(120);
+    await shift("francoOrderAdmin", at(DATE, "11:00"), at(DATE, "13:00"));
+    expect((await day("francoOrderAdmin")).base).toBe(120);
+    await shift("francoOrderAdmin", at(DATE, "14:00"), at(DATE, "15:00"), "ADMIN");
+    expect(await baseRows("francoOrderAdmin")).toEqual([300]);
+    expect((await day("francoOrderAdmin")).base).toBe(180);
+    expect(await sqlCountedBase("francoOrderAdmin")).toBe(180);
+  });
+
+  it("hallazgo 1 — franco, orden fichada → ADMIN: la fila queda ADMIN y la fichada sigue sin computar (02:00 de 04:00)", async () => {
+    await franco("francoOrderKiosk");
+    await shift("francoOrderKiosk", at(DATE, "08:00"), at(DATE, "10:00"));
+    expect((await day("francoOrderKiosk")).base).toBe(0);
+    await shift("francoOrderKiosk", at(DATE, "11:00"), at(DATE, "13:00"), "ADMIN");
+    const [row] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("francoOrderKiosk"), hourConceptId: concepts.normal } });
+    expect(row).toMatchObject({ totalMinutes: 240, source: "ADMIN" });
+    expect((await day("francoOrderKiosk")).base).toBe(120);
+    expect(await sqlCountedBase("francoOrderKiosk")).toBe(120);
+  });
+
+  it("hallazgo 2 — franco: cargar y corregir un concepto adicional no registra corrección ni reconoce las Horas base excluidas", async () => {
+    await franco("francoConcept");
+    await shift("francoConcept", at(DATE, "08:00"), at(DATE, "12:00"));
+    const created = await m.timeEntries.create({ employeeId: employeeId("francoConcept"), hourConceptId: concepts.serenoLong, date: new Date(`${DATE}T00:00:00.000Z`), hours: 1, minutes: 60 } as never, rrhh, { userId: rrhh.id });
+    expect(await holder.manualHoursCorrection.count({ where: { timeEntryId: (created as { id: string }).id } })).toBe(0);
+    expect((await day("francoConcept")).base).toBe(0);
+
+    await m.timeEntries.update((created as { id: string }).id, { minutes: 90, hours: 1.5 }, rrhh, { userId: rrhh.id });
+    expect(await holder.manualHoursCorrection.count({ where: { timeEntryId: (created as { id: string }).id } })).toBe(0);
+    expect((await day("francoConcept")).base).toBe(0);
+    expect(await sqlCountedBase("francoConcept")).toBe(0);
+  });
+
+  it("hallazgo 2 — franco: una corrección de Horas base sí reconoce explícitamente las horas de la fichada en franco", async () => {
+    await franco("francoRecognized");
+    await shift("francoRecognized", at(DATE, "08:00"), at(DATE, "12:00"));
+    expect((await day("francoRecognized")).base).toBe(0);
+    await correctBase("francoRecognized", 240);
+    expect(await day("francoRecognized")).toMatchObject({ base: 240, total: 240 });
+    expect(await sqlCountedBase("francoRecognized")).toBe(240);
+  });
+
+  it("hallazgo 3 — carga manual con la jornada abierta: la fila queda sin workShiftId; conciliar da OK y reparar no escribe ni crea otra fila", async () => {
+    const open = await m.repository.createOpenWorkShift({ employeeId: employeeId("unlinked"), source: "KIOSK", startAt: at(DATE, "08:00") });
+    await m.timeEntries.create({ employeeId: employeeId("unlinked"), hourConceptId: concepts.normal, date: new Date(`${DATE}T00:00:00.000Z`), hours: 5, minutes: 300 } as never, rrhh, { userId: rrhh.id });
+    await m.timeEntries.closeWorkShiftManually(open.id, { endAt: at(DATE, "12:00"), reason: "Salida de prueba" }, rrhh, { userId: rrhh.id });
+
+    const [row] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("unlinked"), hourConceptId: concepts.normal }, include: { manualCorrection: { include: { coveredShifts: true } } } });
+    expect(row).toMatchObject({ totalMinutes: 300, workShiftId: null });
+    expect(row!.manualCorrection!.coveredShifts.map((item) => item.workShiftId)).toContain(open.id);
+    expect((await reconcile("unlinked")).summary.totalDatesNeedingRepair).toBe(0);
+
+    await m.reconciliation.repair({ legajo: legajos.unlinked!, period: PERIOD });
+    const after = await holder.timeEntry.findMany({ where: { employeeId: employeeId("unlinked"), hourConceptId: concepts.normal } });
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ id: row!.id, totalMinutes: 300, updatedAt: row!.updatedAt });
+
+    // Una jornada posterior se suma y la conciliación sigue en OK.
+    await shift("unlinked", at(DATE, "14:00"), at(DATE, "15:00"), "ADMIN");
+    expect(await baseRows("unlinked")).toEqual([360]);
+    expect((await reconcile("unlinked")).summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("hallazgo 4 — franco: Sereno corregido 09:16 + fichada posterior con 00:30 de Sereno → celda 09:16 sin acumulado; abrir y guardar sin cambios deja 09:16", async () => {
+    await franco("francoEditor");
+    await shift("francoEditor", SHIFT_START, SHIFT_END, "ADMIN");
+    await saveManual("francoEditor", concepts.serenoTwo, 556);
+    await shift("francoEditor", at(DATE, "21:00"), at(DATE, "21:30"));
+
+    const before = await day("francoEditor");
+    const row = before.rows.find((item) => item.concept.id === concepts.serenoTwo)! as { minutesByDay: Record<string, number>; manualMinutesByDay?: Record<string, number>; accumulatedMinutesByDay?: Record<string, number>; automaticMinutesByDay?: Record<string, number> };
+    expect(row.minutesByDay[DAY]).toBe(556);
+    expect(row.manualMinutesByDay?.[DAY]).toBe(556);
+    expect(row.accumulatedMinutesByDay?.[DAY]).toBeUndefined();
+    expect(row.automaticMinutesByDay?.[DAY]).toBe(210); // evidencia bruta intacta
+    expect(before.concept(concepts.serenoTwo)).toBe(556);
+    expect(before.base).toBe(720);
+
+    // El editor abre con lo que computa (minutesByDay) y se guarda igual.
+    await saveManual("francoEditor", concepts.serenoTwo, row.minutesByDay[DAY]!);
+    await recalculate("francoEditor");
+    const after = await day("francoEditor");
+    expect(after.concept(concepts.serenoTwo)).toBe(556);
+    expect((after.rows.find((item) => item.concept.id === concepts.serenoTwo) as { accumulatedMinutesByDay?: Record<string, number> }).accumulatedMinutesByDay?.[DAY]).toBeUndefined();
+    expect((await breakdowns("francoEditor", concepts.serenoTwo)).filter((item) => item.source === "MANUAL").map((item) => item.minutes)).toEqual([556]);
   });
 });
