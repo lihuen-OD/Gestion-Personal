@@ -1,11 +1,14 @@
+import { AppError } from "../../shared/errors/AppError";
+import { lockAutomaticBreakdowns } from "./automaticHourConceptBreakdowns.repository";
+import { conceptEditRevision, conceptEditSelect } from "./manualBreakdownRevision";
 import { ApprovalStatus, EmployeeStatus, Prisma, type LaborMovementType } from "@prisma/client";
 import { employeeStructureWhere, workLocationNotEndedWhere, workLocationOnDateWhere } from "../../shared/prisma/employeeStructureWhere";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { assertClosurePeriodsWritable } from "../../shared/monthlyClosure/closurePeriodGuard";
 import { resolveOrderBy, type SortOrderByMap } from "../../shared/validation/listSort";
-import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, calendarDateKey, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
-import { recordManualCorrection } from "../time-entries/manualHoursCorrections";
+import { contemplatedShiftIds, contemplatedShiftIdsByDate, recordManualCorrection } from "../time-entries/manualHoursCorrections";
 import { employeeReferenceSelect } from "../../shared/audit/employeeReference";
 import { withoutEffectiveTimeResponsibleWhere } from "./employeeAccess";
 import type {
@@ -26,7 +29,7 @@ import type {
   UpsertEmployeeTransportInput,
 } from "./employees.schemas";
 import type { employeeListSortKeys } from "./employees.schemas";
-import { accountingBreakdownSelect, breakdownPrecedenceSelect, countedBreakdownStatusWhere, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBreakdown } from "../time-entries/workedTimeAccounting";
+import { breakdownPrecedenceSelect, countedBreakdownStatusWhere, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBreakdown } from "../time-entries/workedTimeAccounting";
 import { loadDayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
 import { noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 
@@ -1252,7 +1255,8 @@ export const employeesRepository = {
 
   async findTimeGrid(id: string, query: EmployeeTimeGridQuery, accessWhere: Prisma.EmployeeWhereInput) {
     const { start, end } = periodRange(query.period);
-    const [employee, entries, novelties, catalogs, observedShifts, observedPunches, normalConcept, breakdowns] = await Promise.all([
+    const calendarBounds = periodCalendarBounds(query.period);
+    const [employee, entries, novelties, catalogs, observedShifts, observedPunches, normalConcept, breakdowns, contemplatedByDate] = await Promise.all([
       prisma.employee.findFirst({
         where: { AND: [{ id }, accessWhere] },
         select: query.includeDetails ? timeGridEmployeeSelect : timeGridCoreEmployeeSelect,
@@ -1306,9 +1310,10 @@ export const employeesRepository = {
         // El concepto viaja completo para poder mostrar también conceptos
         // con horas en el período que hoy ya no están habilitados (si no, la
         // grilla no sumaría lo mismo que el total).
-        select: { ...accountingBreakdownSelect, date: true, status: true, hourConcept: { select: timeGridConceptSelect } },
+        select: { ...conceptEditSelect, hourConcept: { select: timeGridConceptSelect } },
         orderBy: [{ date: "asc" }, { createdAt: "asc" }],
       }),
+      contemplatedShiftIdsByDate(prisma, id, calendarDateKey(calendarBounds.start), calendarDateKey(calendarBounds.end)),
     ]);
     if (!employee) return null;
 
@@ -1320,6 +1325,7 @@ export const employeesRepository = {
       hourConcepts: catalogs?.hourConcepts ?? [],
       normalConcept,
       breakdowns,
+      contemplatedByDate,
       attendanceIssues: observedShifts + observedPunches,
     };
   },
@@ -1342,10 +1348,11 @@ export const employeesRepository = {
   // filas del concepto que se está guardando: la corrección MANUAL reemplaza
   // a su propia MANUAL anterior y desplaza a sus AUTOMATIC
   // (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md). Entre los demás conceptos
-  // se aplica la misma precedencia. 2 consultas, siempre.
+  // se aplica la misma precedencia. Al revocar, se proyecta el estado sin
+  // la fila manual de ese concepto y se incluyen sus filas automáticas.
   // Con `db` = la transacción del guardado (después del lock persona+día):
   // dos guardados simultáneos validan contra el estado ya serializado.
-  async findWithinBaseDayContext(employeeId: string, date: Date, replacingHourConceptId: string, db: Pick<PrismaTransactionClient, "timeEntry" | "hourConceptBreakdown"> = prisma) {
+  async findWithinBaseDayContext(employeeId: string, date: Date, replacingHourConceptId: string, db: Pick<PrismaTransactionClient, "timeEntry" | "hourConceptBreakdown"> = prisma, restoringAutomatic = false) {
     const [base, others] = await Promise.all([
       db.timeEntry.aggregate({
         where: { employeeId, date, status: { not: ApprovalStatus.RECHAZADO }, hourConcept: { systemRole: "NORMAL_BASE" } },
@@ -1357,7 +1364,9 @@ export const employeesRepository = {
           date,
           status: countedBreakdownStatusWhere,
           hourConcept: { workTreatment: "WITHIN_BASE" },
-          hourConceptId: { not: replacingHourConceptId },
+          ...(restoringAutomatic
+            ? { NOT: { hourConceptId: replacingHourConceptId, source: "MANUAL" as const } }
+            : { hourConceptId: { not: replacingHourConceptId } }),
         },
         select: { ...breakdownPrecedenceSelect, minutes: true, startAt: true, endAt: true },
       }),
@@ -1371,14 +1380,17 @@ export const employeesRepository = {
   // Valor efectivo hoy de persona+fecha+concepto con la misma regla que la
   // celda de la grilla (precedencia con punto de corte + francos): permite
   // rechazar un guardado hecho sobre una grilla desactualizada.
-  async findEffectiveConceptMinutes(db: PrismaTransactionClient, employeeId: string, date: Date, hourConceptId: string) {
-    const [rows, dayOffs] = await Promise.all([
-      db.hourConceptBreakdown.findMany({ where: { employeeId, date, hourConceptId, status: countedBreakdownStatusWhere }, select: accountingBreakdownSelect }),
-      loadDayOffAccounting({ employeeIds: [employeeId], from: date, to: new Date(date.getTime() + 24 * 60 * 60 * 1000) }, db),
+  async findConceptEditState(db: PrismaTransactionClient, employeeId: string, date: Date, hourConceptId: string, shiftIds?: string[]) {
+    const dateKey = calendarDateKey(date);
+    const [rows, dayOffs, currentShiftIds] = await Promise.all([
+      db.hourConceptBreakdown.findMany({ where: { employeeId, date, hourConceptId, status: countedBreakdownStatusWhere }, select: conceptEditSelect }),
+      loadDayOffAccounting({ employeeIds: [employeeId], from: date, to: argentinaCalendarDate(nextCalendarDateKey(dateKey)) }, db),
+      shiftIds ?? contemplatedShiftIds(db, { employeeId, dateKey, now: new Date() }),
     ]);
-    return resolveEffectiveBreakdowns(rows.map(toAccountingBreakdown)).effective
+    const minutes = resolveEffectiveBreakdowns(rows.map(toAccountingBreakdown)).effective
       .filter((breakdown) => !isDayOffExcludedBreakdown(breakdown, dayOffs))
       .reduce((sum, breakdown) => sum + breakdown.minutes, 0);
+    return { minutes, revision: conceptEditRevision(rows, dayOffs, currentShiftIds) };
   },
 
   async isHourConceptEnabled(employeeId: string, hourConceptId: string) {
@@ -1403,7 +1415,7 @@ export const employeesRepository = {
   // un CERO EXPLÍCITO; volver al cálculo automático es una acción aparte
   // (`revokeManualHourConceptBreakdown`).
   // Toma el lock persona+día (el mismo de la carga de Horas base, la salida del
-  // fichador y los francos) además del aislamiento Serializable.
+  // fichador y los francos) y serializa las escrituras del Motor B por período.
   saveManualHourConceptBreakdown(input: {
     employeeId: string;
     hourConceptId: string;
@@ -1417,18 +1429,18 @@ export const employeesRepository = {
     approvedByUserId?: string | null;
     // Validaciones que dependen del estado del día: corren con el lock tomado
     // (y otra vez en el reintento), nunca antes de la transacción.
-    validate?: (tx: PrismaTransactionClient) => Promise<void>;
+    validate?: (tx: PrismaTransactionClient, shiftIds: string[]) => Promise<void>;
+    requiresAutomaticBreakdowns?: boolean;
   }) {
     return prisma.$transaction(async (tx) => {
-      await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {
-        explicitCorrection: false,
-        message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
-      });
-      await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
-      await input.validate?.(tx);
+      await lockManualBreakdownDay(tx, input);
+      if (input.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
+      const dateKey = calendarDateKey(input.date);
+      const approvedAt = new Date();
+      const shiftIds = await contemplatedShiftIds(tx, { employeeId: input.employeeId, dateKey, now: approvedAt });
+      await input.validate?.(tx, shiftIds);
       const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
       const status = "APROBADO";
-      const approvedAt = new Date();
       const existing = await tx.hourConceptBreakdown.findFirst({ where, orderBy: { createdAt: "asc" } });
       if (existing) {
         const item = await tx.hourConceptBreakdown.update({
@@ -1445,7 +1457,7 @@ export const employeesRepository = {
           },
         });
         await tx.hourConceptBreakdown.deleteMany({ where: { ...where, id: { not: existing.id } } });
-        const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: null, now: approvedAt });
+        const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey, baselineMinutes: null, now: approvedAt, shiftIds });
         return { item, before: existing, operation: "UPDATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
       }
       const item = await tx.hourConceptBreakdown.create({
@@ -1464,9 +1476,9 @@ export const employeesRepository = {
           ...(input.approvedByUserId ? { approvedByUserId: input.approvedByUserId, approvedAt } : {}),
         },
       });
-      const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: null, now: approvedAt });
+      const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey, baselineMinutes: null, now: approvedAt, shiftIds });
       return { item, before: null, operation: "CREATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   },
 
   // Restaurar el cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md): borra la
@@ -1474,19 +1486,19 @@ export const employeesRepository = {
   // corte. Las filas AUTOMATIC (evidencia) no se tocan y vuelven a computar
   // todas, una sola vez cada una. Idempotente: sin corrección no escribe
   // nada (`removed: []`). Mismas garantías que el guardado: cierre, lock
-  // persona+día y Serializable.
-  revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string }) {
+  // persona+día y exclusión mutua con el Motor B.
+  revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string; validate?: (tx: PrismaTransactionClient) => Promise<void>; requiresAutomaticBreakdowns?: boolean }) {
     return prisma.$transaction(async (tx) => {
-      await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {
-        explicitCorrection: false,
-        message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
-      });
-      await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
+      await lockManualBreakdownDay(tx, input);
       const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
       const removed = await tx.hourConceptBreakdown.findMany({ where, orderBy: { createdAt: "asc" } });
-      if (removed.length) await tx.hourConceptBreakdown.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
+      if (removed.length) {
+        if (input.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
+        await input.validate?.(tx);
+        await tx.hourConceptBreakdown.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
+      }
       return { removed };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   },
 
   findLaborAuditSnapshot(id: string) {
@@ -1874,3 +1886,31 @@ export const employeesRepository = {
     });
   },
 };
+
+type ManualBreakdownDay = { employeeId: string; period: string; date: Date };
+
+async function lockManualBreakdownDay(tx: PrismaTransactionClient, input: ManualBreakdownDay) {
+  await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {
+    message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
+  });
+  await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
+  // Compartido con el reemplazo del Motor B. ReadCommitted relee el estado
+  // después de esperar los locks, incluidos los pasos ya confirmados.
+  await lockAutomaticBreakdowns(tx, input.employeeId, input.period);
+}
+
+async function assertAutomaticBreakdownsReady(tx: PrismaTransactionClient, { employeeId, period, date }: ManualBreakdownDay) {
+  const pending = await tx.clockPunchPostProcessJob.findFirst({
+    where: {
+      employeeId,
+      kind: "EXIT",
+      periods: { has: period },
+      NOT: { stepsCompleted: { has: `breakdowns:${period}` } },
+      workShift: { timeSegments: { some: { date } } },
+    },
+    select: { id: true },
+  });
+  if (pending) {
+    throw new AppError("Todavía se está procesando el cálculo automático de esa fecha. Actualizá la grilla cuando termine.", 409, "MANUAL_BREAKDOWN_AUTOMATIC_PENDING");
+  }
+}

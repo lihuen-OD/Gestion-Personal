@@ -84,7 +84,7 @@ describe("manual HourConceptBreakdown persistence", () => {
     expect(tx.hourConceptBreakdown.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("toma el lock persona+día después del guard de cierre y devuelve el valor anterior", async () => {
+  it("toma los locks de cierre, día y Motor B en orden y devuelve el valor anterior", async () => {
     const existing = { id: "breakdown-1", minutes: 540 };
     const tx = {
       ...closureGuardMocks(),
@@ -97,8 +97,11 @@ describe("manual HourConceptBreakdown persistence", () => {
     };
     (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
     await expect(employeesRepository.saveManualHourConceptBreakdown({ ...base, minutes: 556 })).resolves.toMatchObject({ before: existing, operation: "UPDATE" });
-    const lockSql = tx.$executeRaw.mock.calls.map((call) => (call[1] as string[] | undefined)?.join(","));
-    expect(lockSql.at(-1)).toBe("employee-day:employee-1:2026-08-12");
+    expect(tx.$executeRaw.mock.calls.map(([, key]) => key)).toEqual([
+      ["closure:employee-1:2026-08"],
+      ["employee-day:employee-1:2026-08-12"],
+      "automatic-breakdowns:employee-1:2026-08",
+    ]);
   });
 
   // MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte.

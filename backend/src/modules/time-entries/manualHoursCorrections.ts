@@ -1,5 +1,5 @@
 import type { Prisma, WorkShiftSource } from "@prisma/client";
-import { argentinaCalendarDate, argentinaDayRange, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, argentinaDateKey, argentinaDayRange, calendarDateKey, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { isAutomaticTimeEntrySource } from "./workedTimeAccounting";
 
@@ -62,6 +62,44 @@ export async function contemplatedShiftIds(
   return [...new Set([...withSegments, ...open].map((shift) => shift.id))].sort();
 }
 
+export async function contemplatedShiftIdsByDate(
+  db: Pick<PrismaTransactionClient, "timeSegment" | "workShift">,
+  employeeId: string,
+  from: string,
+  until: string,
+  now = new Date(),
+): Promise<Map<string, string[]>> {
+  const [segments, open] = await Promise.all([
+    db.timeSegment.findMany({
+      where: { employeeId, date: { gte: argentinaCalendarDate(from), lt: argentinaCalendarDate(until) } },
+      select: { date: true, workShiftId: true },
+      distinct: ["date", "workShiftId"],
+    }),
+    db.workShift.findMany({
+      where: {
+        employeeId,
+        endAt: null,
+        startAt: { gte: argentinaDayRange(previousCalendarDateKey(from)).startAt, lt: argentinaDayRange(until).startAt, lte: now },
+      },
+      select: { id: true, startAt: true },
+    }),
+  ]);
+  const byDate = new Map<string, Set<string>>();
+  function add(dateKey: string, shiftId: string) {
+    if (dateKey < from || dateKey >= until) return;
+    const ids = byDate.get(dateKey) ?? new Set<string>();
+    ids.add(shiftId);
+    byDate.set(dateKey, ids);
+  }
+  for (const segment of segments) add(calendarDateKey(segment.date), segment.workShiftId);
+  for (const shift of open) {
+    const dateKey = argentinaDateKey(shift.startAt);
+    add(dateKey, shift.id);
+    add(nextCalendarDateKey(dateKey), shift.id);
+  }
+  return new Map([...byDate].map(([dateKey, ids]) => [dateKey, [...ids].sort()]));
+}
+
 /**
  * Registra (o renueva) el punto de corte de una corrección. Sólo para Horas
  * base (NORMAL_BASE) o filas MANUAL de conceptos: un TimeEntry de un concepto
@@ -76,10 +114,10 @@ export async function contemplatedShiftIds(
 export async function recordManualCorrection(
   tx: Pick<PrismaTransactionClient, "workShift" | "timeEntry" | "manualHoursCorrection" | "manualHoursCorrectionShift">,
   target: ManualCorrectionTarget,
-  input: { employeeId: string; dateKey: string; baselineMinutes: number | null; now?: Date; resetCoverage?: boolean },
+  input: { employeeId: string; dateKey: string; baselineMinutes: number | null; now?: Date; resetCoverage?: boolean; shiftIds?: string[] },
 ) {
   const now = input.now ?? new Date();
-  const shiftIds = await contemplatedShiftIds(tx, { employeeId: input.employeeId, dateKey: input.dateKey, now });
+  const shiftIds = input.shiftIds ?? await contemplatedShiftIds(tx, { employeeId: input.employeeId, dateKey: input.dateKey, now });
   const correction = await tx.manualHoursCorrection.upsert({
     where: target,
     create: { ...target, baselineMinutes: input.baselineMinutes, correctedAt: now },

@@ -292,11 +292,13 @@ export const upsertManualHourConceptBreakdownSchema = z.object({
   // Total efectivo que mostraba el editor al abrirse (opcional): si cambió,
   // 409 MANUAL_BREAKDOWN_STALE en vez de fijar un corte sobre horas no vistas.
   expectedMinutes: z.number().int().min(0).max(10080).optional().nullable(),
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
 // Restaurar el cálculo automático de persona+fecha+concepto (borra la
 // corrección MANUAL; docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md).
 export const revokeManualHourConceptBreakdownSchema = z.object({
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   date: calendarDateKeySchema,
   hourConceptId: z.string().uuid(),
   observation: z.string().trim().max(600).optional().nullable(),

@@ -31,7 +31,7 @@ vi.mock("./employees.repository", () => ({
     findEmployeeForManualBreakdown: vi.fn(),
     findHourConceptForManualBreakdown: vi.fn(),
     findWithinBaseDayContext: vi.fn(),
-    findEffectiveConceptMinutes: vi.fn(),
+    findConceptEditState: vi.fn(),
     isHourConceptEnabled: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
@@ -62,7 +62,7 @@ const repo = employeesRepository as unknown as {
   findEmployeeForManualBreakdown: Mock;
   findHourConceptForManualBreakdown: Mock;
   findWithinBaseDayContext: Mock;
-  findEffectiveConceptMinutes: Mock;
+  findConceptEditState: Mock;
   isHourConceptEnabled: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
@@ -331,14 +331,22 @@ describe("employeesService manual hour concept breakdowns", () => {
     });
 
     it("grilla desactualizada: si el total cambió desde que se abrió el editor, 409 MANUAL_BREAKDOWN_STALE sin escribir", async () => {
-      repo.findEffectiveConceptMinutes.mockResolvedValue(90);
+      repo.findConceptEditState.mockResolvedValue({ minutes: 90, revision: "new" });
       await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_BREAKDOWN_STALE" });
-      expect(repo.findEffectiveConceptMinutes).toHaveBeenCalledWith(txStub, "emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId);
+      expect(repo.findConceptEditState).toHaveBeenCalledWith(txStub, "emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId, undefined);
       expect(auditService.register as unknown as Mock).not.toHaveBeenCalled();
     });
 
+    it("la misma cantidad con otra composición se rechaza dentro de la transacción", async () => {
+      repo.findConceptEditState.mockResolvedValue({ minutes: 60, revision: "new" });
+      await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", {
+        ...input, minutes: 60, expectedMinutes: 60, expectedRevision: "old",
+      }, rrhhUser)).rejects.toMatchObject({ code: "MANUAL_BREAKDOWN_STALE" });
+      expect(auditService.register).not.toHaveBeenCalled();
+    });
+
     it("grilla vigente: el total que vio el editor coincide y se guarda", async () => {
-      repo.findEffectiveConceptMinutes.mockResolvedValue(60);
+      repo.findConceptEditState.mockResolvedValue({ minutes: 60, revision: "current" });
       await employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser);
       expect(auditService.register as unknown as Mock).toHaveBeenCalled();
     });
@@ -410,7 +418,7 @@ describe("employeesService manual hour concept breakdowns", () => {
     it("borra la corrección con las mismas validaciones y audita el valor anterior", async () => {
       repo.revokeManualHourConceptBreakdown.mockResolvedValue({ removed: [{ id: "breakdown-1", minutes: 540 }] });
       await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId, observation: "Vuelve a lo fichado" }, rrhhUser)).resolves.toEqual({ revoked: true });
-      expect(repo.revokeManualHourConceptBreakdown).toHaveBeenCalledWith({ employeeId: "emp-1", hourConceptId: input.hourConceptId, date: new Date("2026-08-12T00:00:00.000Z"), period: "2026-08" });
+      expect(repo.revokeManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ employeeId: "emp-1", hourConceptId: input.hourConceptId, date: new Date("2026-08-12T00:00:00.000Z"), period: "2026-08" }));
       expect(auditService.register).toHaveBeenCalledWith(expect.objectContaining({
         action: "DELETE",
         entity: "HourConceptBreakdown",

@@ -183,6 +183,7 @@ export const manualHoursConflictService = {
       const alert = (await repository.findConflict(id, tx))!;
       const { operationalDateKey, dayKeys, segmentsByDate } = shiftDays(alert.workShift);
       const employeeId = alert.employee.id;
+      const pairs = [...new Set(dayKeys.map((dateKey) => dateKey.slice(0, 7)))].map((period) => ({ employeeId, period }));
       // El mismo lock persona+día que la salida y la carga manual: la
       // decisión ve el estado final de esas fechas y dos decisiones
       // simultáneas sobre la misma revisión se serializan.
@@ -194,19 +195,21 @@ export const manualHoursConflictService = {
         throw new AppError("Esta revisión ya fue resuelta.", 409, "MANUAL_HOURS_CONFLICT_ALREADY_RESOLVED");
       }
 
+      const protectedPeriods = await findProtectedClosurePeriods(tx, pairs);
+      if (protectedPeriods.size) {
+        throw new ProtectedClosurePeriodError(
+          pairs.flatMap((pair) => {
+            const status = protectedPeriods.get(employeePeriodKey(pair));
+            return status ? [{ ...pair, status }] : [];
+          }),
+          "El período está cerrado. Reabrilo antes de resolver la revisión de horas.",
+        );
+      }
       const rows = await repository.findNormalEntries([{ employeeId, dateKeys: dayKeys }], tx);
       const before = toManualHoursConflictView({ ...alert, status: "PENDIENTE" }, rows);
-      const pairs = periodsOf(before).map((period) => ({ employeeId, period }));
       let rebuilt: RebuiltClosureSnapshot[] = [];
 
       if (input.decision === "USE_CLOCK") {
-        const protectedPeriods = await findProtectedClosurePeriods(tx, pairs);
-        if (protectedPeriods.size) {
-          throw new ProtectedClosurePeriodError(
-            [...protectedPeriods.entries()].map(([key, status]) => ({ employeeId, period: key.split(":")[1]!, status })),
-            "El período está cerrado. Reabrilo antes de usar las horas fichadas.",
-          );
-        }
         // Una revisión vieja no pisa una corrección posterior: si la fila
         // manual ya se rige por el punto de corte (se corrigió después de la
         // alerta), USAR FICHADA reemplazaría un total reconocido y dejaría su
@@ -248,13 +251,12 @@ export const manualHoursConflictService = {
           }
         }
         // La jornada pasa a computar como cualquier fichada procesada (Motor
-        // B la toma después del commit); en un período protegido sigue
-        // observada, como una salida que cae en uno.
+        // B la toma después del commit).
         await repository.updateShift(tx, alert.workShift.id, {
-          status: protectedPeriods.size ? "OBSERVADO" : "PROCESADO",
+          status: "PROCESADO",
           observation: [alert.workShift.observation, "Revisión: se usaron las horas fichadas."].filter(Boolean).join(" · "),
         });
-        const closures = (await findClosuresForEmployeePeriods(tx, pairs)).filter((closure) => !protectedPeriods.has(employeePeriodKey(closure)));
+        const closures = await findClosuresForEmployeePeriods(tx, pairs);
         rebuilt = await rebuildClosureSnapshots(tx, closures, { reason: "MANUAL_HOURS_CONFLICT_RESOLVED", date: operationalDateKey });
       }
 

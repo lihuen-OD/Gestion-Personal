@@ -26,7 +26,7 @@ const EMPLOYEES = [
   // Revisión Codex (hallazgos 1–4): francos y conciliación sobre filas con punto de corte.
   "francoAdmin", "francoOrderAdmin", "francoOrderKiosk", "francoConcept", "francoRecognized", "unlinked", "francoEditor",
   // Revisión Codex adversarial: revisión vieja, grilla desactualizada y carrera WITHIN_BASE.
-  "superseded", "stale", "withinRace",
+  "superseded", "stale", "withinRace", "pendingMotorB", "revokeWithin", "sameMinutes",
 ] as const;
 // Empleados con el Sereno de dos franjas (17–20 y 21–23 h): permite una
 // jornada posterior que vuelva a generar Sereno sin solaparse con la primera.
@@ -101,7 +101,7 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
       normal: dayAccounting?.settlement.normalMinutes ?? 0,
       total: dayAccounting?.totalWorkedMinutes ?? 0,
       concept,
-      rows: (grid as unknown as { rows: Array<{ concept: { id: string }; minutesByDay: Record<string, number>; manualMinutesByDay?: Record<string, number>; automaticMinutesByDay?: Record<string, number> }> }).rows,
+      rows: (grid as unknown as { rows: Array<{ concept: { id: string }; minutesByDay: Record<string, number>; manualMinutesByDay?: Record<string, number>; automaticMinutesByDay?: Record<string, number>; editRevisionByDay: Record<string, string> }> }).rows,
     };
   }
 
@@ -633,6 +633,12 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     expect(await baseRows("superseded")).toEqual([720]);
     expect((await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id } })).baselineMinutes).toBe(720);
 
+    const closure = await holder.monthlyTimeClosure.create({ data: { employeeId: employeeId("superseded"), period: PERIOD, status: "CERRADO" } });
+    const before = await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id } });
+    await expect(m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" } as never, rrhh)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+    expect(await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id } })).toEqual(before);
+    expect(await holder.shiftAlert.findUniqueOrThrow({ where: { id: alert!.id } })).toMatchObject({ status: "PENDIENTE" });
+    await holder.monthlyTimeClosure.update({ where: { id: closure.id }, data: { status: "ABIERTO" } });
     await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" } as never, rrhh, { userId: rrhh.id });
     expect(await baseRows("superseded")).toEqual([720]);
     expect((await reconcile("superseded")).summary.totalDatesNeedingRepair).toBe(0);
@@ -651,6 +657,58 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
 
     await save(210);
     expect((await day("stale")).concept(concepts.serenoTwo)).toBe(180);
+  });
+
+  it("Motor B pendiente impide cubrir una salida ya registrada, incluso si el job quedó en FAILED", async () => {
+    const employee = employeeId("pendingMotorB");
+    const { workShift } = await shift("pendingMotorB", SHIFT_START, SHIFT_END);
+    // Reproduce el estado confirmado por la salida: horas y tramos ya
+    // existen, y todavía falta el paso durable del Motor B.
+    await holder.hourConceptBreakdown.deleteMany({ where: { employeeId: employee, source: "AUTOMATIC" } });
+    const punch = await holder.attendancePunch.create({ data: { employeeId: employee, timestamp: SHIFT_END, type: "SALIDA", source: "KIOSK" } });
+    const job = await holder.clockPunchPostProcessJob.create({ data: {
+      employeeId: employee, workShiftId: workShift.id, attendancePunchId: punch.id, kind: "EXIT",
+      status: "FAILED", periods: [PERIOD], payload: {},
+    } });
+    await expect(saveManual("pendingMotorB", concepts.serenoLong, 0)).rejects.toMatchObject({ code: "MANUAL_BREAKDOWN_AUTOMATIC_PENDING" });
+    expect(await breakdowns("pendingMotorB", concepts.serenoLong)).toEqual([]);
+
+    await m.automatic.recalculateForEmployeePeriod({ employeeId: employee, period: PERIOD, withinTransaction: async (tx) => {
+      await tx.clockPunchPostProcessJob.update({ where: { id: job.id }, data: { stepsCompleted: [`breakdowns:${PERIOD}`] } });
+    } });
+    expect((await day("pendingMotorB")).concept(concepts.serenoLong)).toBe(180);
+    await saveManual("pendingMotorB", concepts.serenoLong, 120);
+    expect((await day("pendingMotorB")).concept(concepts.serenoLong)).toBe(120);
+  });
+
+  it("revocar WITHIN_BASE conserva la corrección si lo automático excede la base", async () => {
+    await shift("revokeWithin", SHIFT_START, SHIFT_END);
+    await correctBase("revokeWithin", 120);
+    const correction = await saveManual("revokeWithin", concepts.serenoLong, 60);
+    await expect(revoke("revokeWithin", concepts.serenoLong)).rejects.toMatchObject({ code: "WITHIN_BASE_EXCEEDS_BASE_HOURS" });
+    expect(await holder.manualHoursCorrection.findUnique({ where: { breakdownId: correction.id } })).toBeTruthy();
+    expect((await day("revokeWithin")).concept(concepts.serenoLong)).toBe(60);
+    await correctBase("revokeWithin", 180);
+    await expect(revoke("revokeWithin", concepts.serenoLong)).resolves.toEqual({ revoked: true });
+    expect((await day("revokeWithin")).concept(concepts.serenoLong)).toBe(180);
+  });
+
+  it("la revisión de grilla resiste un recálculo idéntico y detecta otra jornada aunque Sereno siga en 03:00", async () => {
+    const key = "sameMinutes";
+    const hourConceptId = concepts.serenoLong;
+    const cell = async () => (await day(key)).rows.find((row) => row.concept.id === hourConceptId)!;
+    await shift(key, SHIFT_START, SHIFT_END);
+    const before = await cell();
+    await recalculate(key);
+    expect((await cell()).editRevisionByDay[DAY]).toBe(before.editRevisionByDay[DAY]);
+    await shift(key, at(DATE, "21:00"), at(DATE, "21:30"), "ADMIN");
+    const after = await cell();
+    expect(after.minutesByDay[DAY]).toBe(before.minutesByDay[DAY]);
+    const save = (expectedRevision: string) => m.employees.upsertManualHourConceptBreakdown(employeeId(key), {
+      date: DATE, hourConceptId, minutes: 60, expectedMinutes: 180, expectedRevision,
+    }, rrhh);
+    await expect(save(before.editRevisionByDay[DAY]!)).rejects.toMatchObject({ code: "MANUAL_BREAKDOWN_STALE" });
+    await expect(save(after.editRevisionByDay[DAY]!)).resolves.toMatchObject({ minutes: 60 });
   });
 
   it("carrera WITHIN_BASE: dos conceptos dentro de la jornada guardados a la vez no superan juntos las Horas base", async () => {

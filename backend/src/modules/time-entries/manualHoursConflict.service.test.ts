@@ -180,11 +180,12 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.createEntry).not.toHaveBeenCalled();
   });
 
-  it("MANTENER también se permite en un período protegido (no cambia horas)", async () => {
+  it("MANTENER en un período protegido falla sin registrar un corte ni resolver la alerta", async () => {
     vi.mocked(findProtectedClosurePeriods).mockResolvedValue(new Map([["employee-1:2026-10", "CERRADO"]]) as never);
 
-    await expect(manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, supervisor)).resolves.toBeDefined();
-    expect(findProtectedClosurePeriods).not.toHaveBeenCalled();
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, supervisor)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+    expect(repository.markResolved).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
   });
 
   it("idempotencia: la misma decisión repetida no escribe ni audita; otra decisión sobre una revisión resuelta → 409", async () => {
