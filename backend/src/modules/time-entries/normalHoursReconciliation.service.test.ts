@@ -391,6 +391,24 @@ describe("normalHoursReconciliationService.repair", () => {
     }
   });
 
+  // Revisión Codex adversarial: repair toma el lock persona+día antes de
+  // releer, así una salida o corrección no confirma entre relectura y UPDATE.
+  it("repair toma el lock persona+día antes de releer tramos y filas", async () => {
+    const snapshot = { ...entryRow({ id: "entry-1", totalMinutes: 61 }), accumulationTrackedAt: null, manualCorrection: null };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 250 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([snapshot]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 250, workShiftId: "shift-1" }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([snapshot]);
+    const executeRaw = (prisma as unknown as { __tx: { $executeRaw: Mock } }).__tx.$executeRaw;
+
+    await service.repair({ legajo, period: "2026-09" });
+
+    const lockCall = executeRaw.mock.calls.findIndex((call) => String(call[0]).includes("pg_advisory_xact_lock"));
+    expect(lockCall).toBeGreaterThanOrEqual(0);
+    expect(executeRaw.mock.invocationCallOrder[lockCall]!).toBeLessThan(mockedTx.timeSegment.findMany.mock.invocationCallOrder[0]!);
+    expect(executeRaw.mock.calls[lockCall]![1]).toEqual(["employee-day:employee-30:2026-09-16"]);
+  });
+
   it("corrección con más de una fila en la fecha: no se elige cuál conserva la corrección, se salta sin escribir", async () => {
     const corrected = { ...entryRow({ id: "entry-1", totalMinutes: 300, source: "ADMIN", workShiftId: null }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: { baselineMinutes: 300, coveredShifts: [] } };
     const other = { ...entryRow({ id: "entry-2", totalMinutes: 60 }), accumulationTrackedAt: null, manualCorrection: null };

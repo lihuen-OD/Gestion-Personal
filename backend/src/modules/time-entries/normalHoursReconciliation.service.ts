@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { findProtectedClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
+import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import type { ApprovalStatus } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { AppError } from "../../shared/errors/AppError";
@@ -245,6 +246,10 @@ async function repairEmployeeDate(
 
   try {
     return await prisma.$transaction(async (tx) => {
+      // El mismo lock persona+día (y el mismo orden: antes del cierre) que la
+      // salida, la carga/corrección manual y la revisión: ninguna puede
+      // confirmar entre la relectura y el UPDATE de abajo.
+      await lockEmployeeDays(tx, [{ employeeId: employee.id, dateKey: dateReport.date }]);
       const protectedPeriods = await findProtectedClosurePeriods(tx, [{ employeeId: employee.id, period: periodFromCalendarDate(date) }]);
       if (protectedPeriods.size) {
         return {

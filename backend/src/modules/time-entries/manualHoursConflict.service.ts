@@ -207,6 +207,17 @@ export const manualHoursConflictService = {
             "El período está cerrado. Reabrilo antes de usar las horas fichadas.",
           );
         }
+        // Una revisión vieja no pisa una corrección posterior: si la fila
+        // manual ya se rige por el punto de corte (se corrigió después de la
+        // alerta), USAR FICHADA reemplazaría un total reconocido y dejaría su
+        // corte desalineado. Se rechaza sin escribir; MANTENER sigue disponible.
+        if (dayKeys.some((dateKey) => rowsOnDate(rows, employeeId, dateKey).manual?.accumulationTrackedAt)) {
+          throw new AppError(
+            "Las horas de ese día se corrigieron después de esta revisión. Mantené la carga vigente o corregila desde la grilla.",
+            409,
+            "MANUAL_HOURS_CONFLICT_SUPERSEDED",
+          );
+        }
         const normalHourConceptId = alert.workShift.hourConceptId ?? await repository.findNormalHourConceptId(tx);
         // El mismo motor de Horas Especiales que la salida (puede responder
         // SPECIAL_HOUR_SCOPE_HISTORY_MISSING: nada se escribe).

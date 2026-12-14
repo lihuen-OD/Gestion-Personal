@@ -47,9 +47,12 @@ export type NormalEntryRow = {
   status: ApprovalStatus;
   source: WorkShiftSource | null;
   observation: string | null;
+  // Con valor: la fila ya se rige por el punto de corte (corrección o
+  // acumulación posterior a la regla), no es la carga histórica revisada.
+  accumulationTrackedAt?: Date | null;
 };
 
-const normalEntrySelect = { id: true, employeeId: true, date: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true, observation: true } as const;
+const normalEntrySelect = { id: true, employeeId: true, date: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true, observation: true, accumulationTrackedAt: true } as const;
 
 export const manualHoursConflictRepository = {
   findConflicts(where: Prisma.ShiftAlertWhereInput, db: Pick<Db, "shiftAlert"> = prisma): Promise<ManualHoursConflictRow[]> {

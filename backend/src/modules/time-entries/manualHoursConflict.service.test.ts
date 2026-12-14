@@ -157,6 +157,20 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.createEntry).toHaveBeenCalledWith(tx, expect.objectContaining({ employeeId: "employee-1", totalMinutes: 402, source: "KIOSK", status: "APROBADO" }));
   });
 
+  // Revisión Codex adversarial: una revisión vieja no pisa una corrección
+  // posterior (la fila ya se rige por el punto de corte).
+  it("USAR FICHADA sobre una fila corregida después de la alerta → 409 MANUAL_HOURS_CONFLICT_SUPERSEDED sin escribir; MANTENER sigue permitido", async () => {
+    vi.mocked(repository.findNormalEntries).mockResolvedValue([{ ...manualRow, source: "ADMIN", accumulationTrackedAt: new Date("2026-10-14T12:00:00.000Z") }] as never);
+
+    await expect(manualHoursConflictService.resolve("alert-1", { decision: "USE_CLOCK" }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
+    expect(repository.updateEntry).not.toHaveBeenCalled();
+    expect(repository.createEntry).not.toHaveBeenCalled();
+    expect(repository.markResolved).not.toHaveBeenCalled();
+
+    await manualHoursConflictService.resolve("alert-1", { decision: "KEEP_MANUAL" }, rrhh);
+    expect(repository.markResolved).toHaveBeenCalled();
+  });
+
   it("período CERRADO: USAR FICHADA → 409 para todos los niveles, también RRHH", async () => {
     vi.mocked(findProtectedClosurePeriods).mockResolvedValue(new Map([["employee-1:2026-10", "CERRADO"]]) as never);
 
