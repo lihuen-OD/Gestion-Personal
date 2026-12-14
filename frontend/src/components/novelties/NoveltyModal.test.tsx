@@ -304,7 +304,7 @@ describe("NoveltyModal — Etapa 8: adaptación según el Tipo", () => {
     renderModal([legacy]);
 
     const hours = await screen.findByLabelText("Cantidad de horas informativa");
-    expect(screen.getByText("Este valor es sólo un dato adicional. No cubre horas ni suma al total.")).toBeInTheDocument();
+    expect(screen.getByText("Horas y minutos (HH:MM). Este valor es sólo un dato adicional: no cubre horas ni suma al total.")).toBeInTheDocument();
     expect(screen.queryByLabelText(/Duración/)).not.toBeInTheDocument();
     await userEvent.type(hours, "2");
     await userEvent.click(screen.getByRole("button", { name: "Guardar novedad" }));

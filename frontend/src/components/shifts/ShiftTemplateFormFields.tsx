@@ -2,6 +2,8 @@ import type { ShiftTemplate } from "../../services/api/workforceApiService";
 import { useId } from "react";
 import type { ShiftGroupOption } from "../../utils/shiftGroups";
 import { describedBy, FieldMessages } from "../ui/FieldMessages";
+import { DurationInput } from "../ui/DurationInput";
+import { durationInputMinutes, formatDurationInput, parseDurationInput, type DurationLimits } from "../../utils/duration";
 
 export type ShiftTemplateFormValue = {
   code: string;
@@ -16,10 +18,12 @@ export type ShiftTemplateFormValue = {
   entryToleranceAfterMinutes: number;
   exitToleranceBeforeMinutes: number;
   exitToleranceAfterMinutes: number;
-  minimumMinutesForCompliance: number | "";
-  maximumInformativeMinutes: number | "";
-  missingOutAlertAfterMinutes: number | "";
-  absoluteOpenShiftLimitMinutes: number;
+  // Duraciones como texto HH:MM (DurationInput; MANUAL_BREAKDOWN_PRECEDENCE.md
+  // §Duraciones). Vacío = sin definir. Las tolerancias siguen en minutos.
+  minimumMinutesForCompliance: string;
+  maximumInformativeMinutes: string;
+  missingOutAlertAfterMinutes: string;
+  absoluteOpenShiftLimitMinutes: string;
   status: "ACTIVO" | "INACTIVO";
 };
 
@@ -39,7 +43,7 @@ export function emptyShiftTemplate(): ShiftTemplateFormValue {
     minimumMinutesForCompliance: "",
     maximumInformativeMinutes: "",
     missingOutAlertAfterMinutes: "",
-    absoluteOpenShiftLimitMinutes: 1200,
+    absoluteOpenShiftLimitMinutes: formatDurationInput(1200),
     status: "ACTIVO",
   };
 }
@@ -57,10 +61,10 @@ export function shiftTemplateToFormValue(item: ShiftTemplate): ShiftTemplateForm
     entryToleranceAfterMinutes: item.entryToleranceAfterMinutes,
     exitToleranceBeforeMinutes: item.exitToleranceBeforeMinutes,
     exitToleranceAfterMinutes: item.exitToleranceAfterMinutes,
-    minimumMinutesForCompliance: item.minimumMinutesForCompliance ?? "",
-    maximumInformativeMinutes: item.maximumInformativeMinutes ?? "",
-    missingOutAlertAfterMinutes: item.missingOutAlertAfterMinutes ?? "",
-    absoluteOpenShiftLimitMinutes: item.absoluteOpenShiftLimitMinutes,
+    minimumMinutesForCompliance: formatDurationInput(item.minimumMinutesForCompliance ?? null),
+    maximumInformativeMinutes: formatDurationInput(item.maximumInformativeMinutes ?? null),
+    missingOutAlertAfterMinutes: formatDurationInput(item.missingOutAlertAfterMinutes ?? null),
+    absoluteOpenShiftLimitMinutes: formatDurationInput(item.absoluteOpenShiftLimitMinutes),
     status: (item.status as "ACTIVO" | "INACTIVO") || "ACTIVO",
   };
 }
@@ -78,12 +82,38 @@ export function shiftTemplateFormToInput(value: ShiftTemplateFormValue) {
     entryToleranceAfterMinutes: Number(value.entryToleranceAfterMinutes),
     exitToleranceBeforeMinutes: Number(value.exitToleranceBeforeMinutes),
     exitToleranceAfterMinutes: Number(value.exitToleranceAfterMinutes),
-    minimumMinutesForCompliance: value.minimumMinutesForCompliance === "" ? null : Number(value.minimumMinutesForCompliance),
-    maximumInformativeMinutes: value.maximumInformativeMinutes === "" ? null : Number(value.maximumInformativeMinutes),
-    missingOutAlertAfterMinutes: value.missingOutAlertAfterMinutes === "" ? null : Number(value.missingOutAlertAfterMinutes),
-    absoluteOpenShiftLimitMinutes: Number(value.absoluteOpenShiftLimitMinutes),
+    minimumMinutesForCompliance: durationInputMinutes(value.minimumMinutesForCompliance, SHIFT_TEMPLATE_DURATION_LIMITS.minimumMinutesForCompliance),
+    maximumInformativeMinutes: durationInputMinutes(value.maximumInformativeMinutes, SHIFT_TEMPLATE_DURATION_LIMITS.maximumInformativeMinutes),
+    missingOutAlertAfterMinutes: durationInputMinutes(value.missingOutAlertAfterMinutes, SHIFT_TEMPLATE_DURATION_LIMITS.missingOutAlertAfterMinutes),
+    // Validado antes por shiftTemplateDurationError (obligatorio).
+    absoluteOpenShiftLimitMinutes: durationInputMinutes(value.absoluteOpenShiftLimitMinutes, SHIFT_TEMPLATE_DURATION_LIMITS.absoluteOpenShiftLimitMinutes) ?? Number.NaN,
     status: value.status,
   };
+}
+
+// Mismos rangos que valida el backend (workforce schemas).
+export const SHIFT_TEMPLATE_DURATION_LIMITS = {
+  minimumMinutesForCompliance: { minMinutes: 0, maxMinutes: 1440 },
+  maximumInformativeMinutes: { minMinutes: 0, maxMinutes: 1440 },
+  missingOutAlertAfterMinutes: { minMinutes: 0, maxMinutes: 600 },
+  absoluteOpenShiftLimitMinutes: { minMinutes: 60, maxMinutes: 1440 },
+} as const satisfies Record<string, DurationLimits>;
+
+const SHIFT_TEMPLATE_DURATION_LABELS: Record<keyof typeof SHIFT_TEMPLATE_DURATION_LIMITS, string> = {
+  minimumMinutesForCompliance: "Mínimo informativo",
+  maximumInformativeMinutes: "Máximo informativo",
+  missingOutAlertAfterMinutes: "Alerta de olvido de salida",
+  absoluteOpenShiftLimitMinutes: "Límite absoluto de jornada abierta",
+};
+
+/** Primer error de las duraciones del turno (para mostrar antes de enviar), o null. */
+export function shiftTemplateDurationError(value: ShiftTemplateFormValue): string | null {
+  for (const key of Object.keys(SHIFT_TEMPLATE_DURATION_LIMITS) as Array<keyof typeof SHIFT_TEMPLATE_DURATION_LIMITS>) {
+    const result = parseDurationInput(value[key], SHIFT_TEMPLATE_DURATION_LIMITS[key]);
+    if (result.kind === "invalid") return `${SHIFT_TEMPLATE_DURATION_LABELS[key]}: ${result.message}`;
+    if (result.kind === "empty" && key === "absoluteOpenShiftLimitMinutes") return `${SHIFT_TEMPLATE_DURATION_LABELS[key]}: completá la duración.`;
+  }
+  return null;
 }
 
 function minutesOfDay(time: string) {
@@ -156,10 +186,10 @@ export function ShiftTemplateFormFields({ value, onChange, disabled, groupField 
       </div>
 
       <div className="form-grid">
-        <label className="field"><span>Mínimo informativo (min)</span><input type="number" min={0} max={1440} disabled={disabled} value={value.minimumMinutesForCompliance} placeholder="Sin definir" onChange={(e) => set({ minimumMinutesForCompliance: e.target.value === "" ? "" : Number(e.target.value) })} /></label>
-        <label className="field"><span>Máximo informativo (min)</span><input type="number" min={0} max={1440} disabled={disabled} value={value.maximumInformativeMinutes} placeholder="Sin definir" onChange={(e) => set({ maximumInformativeMinutes: e.target.value === "" ? "" : Number(e.target.value) })} /></label>
-        <label className="field"><span>Alerta de olvido de salida (min tras salida esperada)</span><input type="number" min={0} max={600} disabled={disabled} value={value.missingOutAlertAfterMinutes} placeholder="Sin definir" onChange={(e) => set({ missingOutAlertAfterMinutes: e.target.value === "" ? "" : Number(e.target.value) })} /></label>
-        <label className="field"><span>Límite absoluto de jornada abierta (min)</span><input type="number" min={60} max={1440} required disabled={disabled} value={value.absoluteOpenShiftLimitMinutes} onChange={(e) => set({ absoluteOpenShiftLimitMinutes: Number(e.target.value) })} /></label>
+        <DurationInput className="field" label="Mínimo informativo" placeholder="Sin definir" hint="HH:MM. Vacío: sin definir." disabled={disabled} {...SHIFT_TEMPLATE_DURATION_LIMITS.minimumMinutesForCompliance} value={value.minimumMinutesForCompliance} onChange={(next) => set({ minimumMinutesForCompliance: next })} />
+        <DurationInput className="field" label="Máximo informativo" placeholder="Sin definir" hint="HH:MM. Vacío: sin definir." disabled={disabled} {...SHIFT_TEMPLATE_DURATION_LIMITS.maximumInformativeMinutes} value={value.maximumInformativeMinutes} onChange={(next) => set({ maximumInformativeMinutes: next })} />
+        <DurationInput className="field" label="Alerta de olvido de salida" placeholder="Sin definir" hint="Tiempo tras la salida esperada (HH:MM, hasta 10:00). Vacío: sin definir." disabled={disabled} {...SHIFT_TEMPLATE_DURATION_LIMITS.missingOutAlertAfterMinutes} value={value.missingOutAlertAfterMinutes} onChange={(next) => set({ missingOutAlertAfterMinutes: next })} />
+        <DurationInput className="field" label="Límite absoluto de jornada abierta" required hint="HH:MM, entre 01:00 y 24:00." disabled={disabled} {...SHIFT_TEMPLATE_DURATION_LIMITS.absoluteOpenShiftLimitMinutes} value={value.absoluteOpenShiftLimitMinutes} onChange={(next) => set({ absoluteOpenShiftLimitMinutes: next })} />
       </div>
     </div>
   );

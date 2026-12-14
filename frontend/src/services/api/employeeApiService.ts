@@ -157,6 +157,8 @@ type ApiTimeGridResponse = {
       enabled: boolean;
       minutesByDay: Record<string, number>;
       totalMinutes: number;
+      manualMinutesByDay?: Record<string, number>;
+      automaticMinutesByDay?: Record<string, number>;
     }>;
     accounting: PeriodAccounting;
     attendanceIssues: number;
@@ -188,8 +190,14 @@ export type EmployeeTimeGridRow = {
   concept: HourConcept;
   role: "NORMAL_BASE" | "ADDITIONAL";
   enabled: boolean;
+  // Valor efectivo por día (la corrección manual reemplaza al cálculo
+  // automático; docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md).
   minutesByDay: Record<string, number>;
   totalMinutes: number;
+  // Días con corrección manual vigente (incluye 0 explícito) y minutos que
+  // calculó el sistema (evidencia, aunque no computen). Vacíos en Horas base.
+  manualMinutesByDay: Record<string, number>;
+  automaticMinutesByDay: Record<string, number>;
 };
 
 export type EmployeeTimeGrid = {
@@ -830,7 +838,7 @@ export const employeeApiService = {
       novelties: response.data.novelties.map(mapNoveltyFromApi),
       noveltyTypes: response.data.noveltyTypes.map(mapNoveltyTypeFromApi),
       hourConcepts: response.data.hourConcepts.map(mapHourConceptFromApi),
-      rows: response.data.rows.map((row) => ({ ...row, concept: mapHourConceptFromApi(row.concept) })),
+      rows: response.data.rows.map((row) => ({ ...row, manualMinutesByDay: row.manualMinutesByDay ?? {}, automaticMinutesByDay: row.automaticMinutesByDay ?? {}, concept: mapHourConceptFromApi(row.concept) })),
       accounting: response.data.accounting,
       attendanceIssues: response.data.attendanceIssues || 0,
       specialHoursByDay: response.data.specialHoursByDay || {},
@@ -848,6 +856,16 @@ export const employeeApiService = {
       body: input,
     });
     await invalidateHourConceptBreakdownDependentCaches("manual hour concept breakdown saved");
+    return response.data;
+  },
+  // Volver al cálculo automático: quita la corrección manual de esa
+  // persona, fecha y concepto (acción auditada, distinta de guardar 0).
+  async revokeManualHourConceptBreakdown(employeeId: string, input: { date: string; hourConceptId: string; observation?: string | null }) {
+    const response = await apiRequest<{ data: { revoked: boolean } }>(`/employees/${employeeId}/hour-concept-breakdowns/manual/revoke`, {
+      method: "POST",
+      body: input,
+    });
+    await invalidateHourConceptBreakdownDependentCaches("manual hour concept breakdown revoked");
     return response.data;
   },
   async recalculateAutomaticHourConceptBreakdowns(employeeId: string, period: string) {

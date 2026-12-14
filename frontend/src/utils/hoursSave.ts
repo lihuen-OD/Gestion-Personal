@@ -1,5 +1,6 @@
 import { ApiError } from "../services/api/apiClient";
 import type { TimeEntry, TimeStatus } from "../types";
+import { DAY_DURATION_MAX_MINUTES, parseDurationInput } from "./duration";
 
 // Guardado de la carga horaria manual, compartido por la grilla de Carga de
 // horas (EmployeeHoursPage) y la corrección desde Asistencia
@@ -55,23 +56,27 @@ export function manualBreakdownSaveErrorMessage(error: unknown) {
   return "No pudimos guardar la carga del concepto. Intentá nuevamente.";
 }
 
-// Horas ingresadas a mano: no vacías y dentro de un día (mismo rango que el
-// modal de conceptos adicionales). Sólo se exige en el contexto «problema de
-// fichada», donde el campo arranca vacío en vez de con una sugerencia.
-export function isExplicitHours(value: string) {
-  if (!value.trim()) return false;
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric >= 0 && numeric <= 24;
+// Horas base escritas como duración HH:MM (DurationInput): minutos exactos
+// entre 00:00 y 24:00. Vacío no es cero: para registrar cero se escribe 00:00.
+export const BASE_HOURS_LIMITS = { minMinutes: 0, maxMinutes: DAY_DURATION_MAX_MINUTES } as const;
+
+/** Minutos de Horas base escritos, o un mensaje para mostrar si falta o es inválido. */
+export function baseHoursMinutes(text: string): { minutes: number } | { error: string } {
+  const result = parseDurationInput(text, BASE_HOURS_LIMITS);
+  if (result.kind === "value") return { minutes: result.minutes };
+  if (result.kind === "empty") return { error: "Ingresá las horas trabajadas (HH:MM). Para registrar cero, escribí 00:00." };
+  return { error: result.message };
 }
 
-/** Payload de Horas base (carga manual) tal como lo arma la grilla. */
-export function baseHoursPayload(input: { employeeId: string; period: string; day: number; conceptId?: string; conceptName: string; hours: number; notes: string; status: TimeStatus }) {
+/** Payload de Horas base (carga manual) tal como lo arma la grilla: minutos exactos. */
+export function baseHoursPayload(input: { employeeId: string; period: string; day: number; conceptId?: string; conceptName: string; minutes: number; notes: string; status: TimeStatus }) {
   return {
     employeeId: input.employeeId,
     period: input.period,
     day: input.day,
     type: input.conceptName,
-    hours: input.hours,
+    hours: input.minutes / 60,
+    totalMinutes: input.minutes,
     notes: input.notes,
     status: input.status,
     conceptId: input.conceptId,

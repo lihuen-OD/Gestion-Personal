@@ -59,16 +59,48 @@ export function applyNormalEntryToRows(rows: EmployeeTimeGridRow[], entry: TimeE
 }
 
 export function applyBreakdownToRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number, minutes: number): EmployeeTimeGridRow[] {
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección manual es el valor efectivo
+  // del día, incluido el 0 explícito (no borra la celda ni vuelve al automático).
+  return updateBreakdownRow(rows, hourConceptId, (row) => {
+    const key = String(day);
+    return { minutesByDay: { ...row.minutesByDay, [key]: minutes }, manualMinutesByDay: { ...row.manualMinutesByDay, [key]: minutes } };
+  });
+}
+
+/** Volver al cálculo automático: el día vuelve a mostrar lo que calculó el sistema (o queda vacío). */
+export function revokeBreakdownInRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number): EmployeeTimeGridRow[] {
+  return updateBreakdownRow(rows, hourConceptId, (row) => {
+    const key = String(day);
+    const minutesByDay = { ...row.minutesByDay };
+    const manualMinutesByDay = { ...row.manualMinutesByDay };
+    delete manualMinutesByDay[key];
+    const automatic = row.automaticMinutesByDay[key];
+    if (automatic) minutesByDay[key] = automatic;
+    else delete minutesByDay[key];
+    return { minutesByDay, manualMinutesByDay };
+  });
+}
+
+function updateBreakdownRow(
+  rows: EmployeeTimeGridRow[],
+  hourConceptId: string,
+  patch: (row: EmployeeTimeGridRow) => Pick<EmployeeTimeGridRow, "minutesByDay" | "manualMinutesByDay">,
+): EmployeeTimeGridRow[] {
   return rows.map((row) => {
     if (row.role !== "ADDITIONAL" || row.concept.id !== hourConceptId) return row;
-    const minutesByDay = { ...row.minutesByDay };
-    const key = String(day);
-    if (minutes > 0) {
-      minutesByDay[key] = minutes;
-    } else {
-      delete minutesByDay[key];
-    }
-    const totalMinutes = Object.values(minutesByDay).reduce((sum, value) => sum + value, 0);
-    return { ...row, minutesByDay, totalMinutes };
+    const next = patch(row);
+    const totalMinutes = Object.values(next.minutesByDay).reduce((sum, value) => sum + value, 0);
+    return { ...row, ...next, totalMinutes };
   });
+}
+
+/**
+ * Valor con que abre el editor de un concepto: la corrección vigente (aunque
+ * sea 0), si no lo que calculó el sistema, y vacío si no hay nada.
+ */
+export function breakdownEditorMinutes(row: EmployeeTimeGridRow, day: number): number | null {
+  const key = String(day);
+  if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]!;
+  const automatic = row.automaticMinutesByDay[key];
+  return automatic ? automatic : null;
 }

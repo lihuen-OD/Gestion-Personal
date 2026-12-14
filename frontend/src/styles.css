@@ -2704,7 +2704,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .novelty-type-editor label>small.field-hint,.novelty-type-editor label>small.field-error{display:block}
 .coverage-section-body{display:grid;gap:18px}
 .coverage-duration-field{max-width:240px}
-.coverage-duration-field input{font-variant-numeric:tabular-nums}
+.coverage-duration-field input,.duration-field input{font-variant-numeric:tabular-nums}
 .coverage-weekdays{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 14px;border:1px solid var(--ds-slate-200,#e2e8f0);border-radius:var(--radius-lg);background:var(--ds-slate-50,#f8fafc)}
 .coverage-weekday{position:relative;display:inline-grid;place-items:center;min-width:52px;height:36px;padding:0 10px;border:1px solid var(--ds-slate-300,#cbd5e1);border-radius:999px;background:#fff;color:var(--color-text-secondary);font-size:12px;font-weight:700;cursor:pointer}
 .coverage-weekday input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
@@ -2784,7 +2784,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .novelty-load-fields textarea{min-height:72px}
 .novelty-load-dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .novelty-load-dates input{width:100%}
-.novelty-load-duration{max-width:200px;font-variant-numeric:tabular-nums}
+.novelty-load-duration{max-width:200px;font-variant-numeric:tabular-nums}.novelty-load-duration-field{max-width:240px}
 .novelty-load-quantity-note{margin:0;padding:10px 12px;border-left:3px solid var(--color-primary);border-radius:var(--radius-md);background:var(--color-primary-subtle);color:var(--color-text-secondary);font-size:13px;line-height:1.45}
 .novelty-load-fields .info-note.compact{margin:0;padding:10px 12px;font-size:12px;line-height:1.5}
 .novelty-load-document{display:grid;gap:8px}
@@ -2820,7 +2820,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .context-novelty-card .novelty-type-load-summary,.context-novelty-card .novelty-load-fields,.context-novelty-card .novelty-preview{margin:0 0 12px}
 .context-novelty-card .novelty-preview{position:static}
 @media(max-width:900px){.novelty-load-layout{grid-template-columns:minmax(0,1fr)}.novelty-preview{position:static}}
-@media(max-width:520px){.novelty-load-dates{grid-template-columns:minmax(0,1fr)}.novelty-load-duration{max-width:none}}
+@media(max-width:520px){.novelty-load-dates{grid-template-columns:minmax(0,1fr)}.novelty-load-duration{max-width:none}.novelty-load-duration-field{max-width:none}}
 /* Usuarios y roles: selector múltiple compartido (MultiOptionSelector: responsables de carga supervisados y grupos de turnos de un Nivel 2) y ayuda del empleado vinculado. Reusa .people-search. */
 .multi-option-select-head{display:grid;gap:4px}
 .multi-option-select-head b{color:var(--color-text-primary,#203648);font-size:13px}
@@ -3260,3 +3260,9 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .missing-exit-hours-table .muted-line{display:block;margin-top:3px;font-size:11px;font-weight:500;white-space:normal}
 .missing-exit-hours-table input{width:100%;max-width:140px}
 @media(max-width:640px){.missing-exit-hours-summary{grid-template-columns:1fr}.missing-exit-hours-table tbody th{min-width:110px}}
+/* Corrección manual por concepto (MANUAL_BREAKDOWN_PRECEDENCE.md): la acción
+   de volver al cálculo automático se separa de Cancelar/Guardar. */
+.form-actions .form-actions-start{margin-right:auto}
+.manual-breakdown-evidence{display:grid;gap:4px}
+.manual-breakdown-evidence p{margin:0}
+@media(max-width:720px){.form-actions .form-actions-start{margin-right:0;flex-basis:100%}}

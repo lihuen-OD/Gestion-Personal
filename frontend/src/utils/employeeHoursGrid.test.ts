@@ -4,6 +4,8 @@ import type { TimeEntry } from "../types";
 import {
   applyBreakdownToRows,
   applyNormalEntryToRows,
+  breakdownEditorMinutes,
+  revokeBreakdownInRows,
   groupTimeGridRows,
   hourConceptLoadModeLabel,
   isManualBreakdownEditable,
@@ -24,9 +26,9 @@ const concept = (
 
 describe("presentación de la grilla por tratamiento (docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md)", () => {
   const rows: EmployeeTimeGridRow[] = [
-    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480 },
-    { concept: concept("sereno", "AUTOMATIC", null), role: "ADDITIONAL", enabled: true, minutesByDay: { "1": 360 }, totalMinutes: 360 },
-    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0 },
+    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480, manualMinutesByDay: {}, automaticMinutesByDay: {} },
+    { concept: concept("sereno", "AUTOMATIC", null), role: "ADDITIONAL", enabled: true, minutesByDay: { "1": 360 }, totalMinutes: 360, manualMinutesByDay: {}, automaticMinutesByDay: {} },
+    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {} },
   ];
 
   it("muestra los modos oficiales sin depender del nombre visible", () => {
@@ -96,8 +98,8 @@ describe("upsertTimeEntry — actualización local tras guardar (Etapa 6L.4)", (
 
 describe("applyNormalEntryToRows — la celda de Horas base se actualiza sin refetch (Etapa 6L.4)", () => {
   const rows: EmployeeTimeGridRow[] = [
-    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480 },
-    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0 },
+    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480, manualMinutesByDay: {}, automaticMinutesByDay: {} },
+    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {} },
   ];
 
   it("un entry Aprobado suma sus minutos al día y al total", () => {
@@ -127,8 +129,8 @@ describe("applyNormalEntryToRows — la celda de Horas base se actualiza sin ref
 
 describe("applyBreakdownToRows — la carga manual de un concepto actualiza sólo su fila (Etapa 6L.4)", () => {
   const rows: EmployeeTimeGridRow[] = [
-    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480 },
-    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0 },
+    { concept: concept("normal", null, "NORMAL_BASE"), role: "NORMAL_BASE", enabled: true, minutesByDay: { "1": 480 }, totalMinutes: 480, manualMinutesByDay: {}, automaticMinutesByDay: {} },
+    { concept: concept("colectivo", "MANUAL", null, "ADDITIVE_TO_WORKED_TOTAL"), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {} },
   ];
 
   it("agrega minutos al día del concepto adicional correspondiente", () => {
@@ -138,16 +140,37 @@ describe("applyBreakdownToRows — la carga manual de un concepto actualiza sól
     expect(row.totalMinutes).toBe(120);
   });
 
-  it("minutos en 0 elimina el día (coincide con la semántica de borrado del backend)", () => {
-    const withDay = applyBreakdownToRows(rows, "colectivo", 12, 120);
-    const cleared = applyBreakdownToRows(withDay, "colectivo", 12, 0);
+  it("0 es un valor explícito: la celda queda en 0 y no vuelve al cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md)", () => {
+    const withAutomatic: EmployeeTimeGridRow[] = [rows[0]!, { ...rows[1]!, minutesByDay: { "12": 180 }, totalMinutes: 180, automaticMinutesByDay: { "12": 180 } }];
+    const cleared = applyBreakdownToRows(withAutomatic, "colectivo", 12, 0);
     const row = cleared.find((item) => item.concept.id === "colectivo")!;
-    expect(row.minutesByDay["12"]).toBeUndefined();
+    expect(row.minutesByDay["12"]).toBe(0);
+    expect(row.manualMinutesByDay["12"]).toBe(0);
+    expect(row.automaticMinutesByDay["12"]).toBe(180);
     expect(row.totalMinutes).toBe(0);
+  });
+
+  it("volver al cálculo automático muestra lo que calculó el sistema, o vacía el día si no calculó nada", () => {
+    const withBoth: EmployeeTimeGridRow[] = [rows[0]!, { ...rows[1]!, minutesByDay: { "12": 540, "13": 30 }, totalMinutes: 570, manualMinutesByDay: { "12": 540, "13": 30 }, automaticMinutesByDay: { "12": 16 } }];
+    const restored = revokeBreakdownInRows(revokeBreakdownInRows(withBoth, "colectivo", 12), "colectivo", 13);
+    const row = restored.find((item) => item.concept.id === "colectivo")!;
+    expect(row.minutesByDay).toEqual({ "12": 16 });
+    expect(row.manualMinutesByDay).toEqual({});
+    expect(row.totalMinutes).toBe(16);
   });
 
   it("nunca toca la fila de Horas base (los totales llegan del backend)", () => {
     const result = applyBreakdownToRows(rows, "colectivo", 12, 120);
     expect(result.find((row) => row.role === "NORMAL_BASE")).toEqual(rows[0]);
+  });
+});
+
+describe("breakdownEditorMinutes — valor con que abre el editor de un concepto", () => {
+  const base = { concept: concept("sereno", "BOTH", null), role: "ADDITIONAL" as const, enabled: true, totalMinutes: 0 };
+  it("la corrección vigente (incluido 0), si no el automático, si no vacío", () => {
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 540 }, manualMinutesByDay: { "5": 540 }, automaticMinutesByDay: { "5": 16 } }, 5)).toBe(540);
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 0 }, manualMinutesByDay: { "5": 0 }, automaticMinutesByDay: { "5": 180 } }, 5)).toBe(0);
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: { "5": 16 }, manualMinutesByDay: {}, automaticMinutesByDay: { "5": 16 } }, 5)).toBe(16);
+    expect(breakdownEditorMinutes({ ...base, minutesByDay: {}, manualMinutesByDay: {}, automaticMinutesByDay: {} }, 5)).toBeNull();
   });
 });

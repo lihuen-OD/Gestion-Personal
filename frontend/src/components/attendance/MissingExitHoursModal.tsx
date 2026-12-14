@@ -6,12 +6,14 @@ import { timeEntryApiService } from "../../services/api/timeEntryApiService";
 import type { TimeEntry } from "../../types";
 import { buildAttendanceHoursLink, missingExitDayState, nextCalendarDateKey, type AttendanceReturnFilters, type MissingExitDayState } from "../../utils/attendanceHoursLink";
 import { argentinaDateKey } from "../../utils/argentinaDateKey";
-import { hourConceptLoadModeLabel, isManualBreakdownEditable } from "../../utils/employeeHoursGrid";
+import { breakdownEditorMinutes, hourConceptLoadModeLabel, isManualBreakdownEditable } from "../../utils/employeeHoursGrid";
 import { formatDurationMinutes, hoursDecimalToMinutes } from "../../utils/hours";
-import { baseHoursPayload, isExplicitHours, manualBreakdownSaveErrorMessage, timeEntrySaveErrorMessage } from "../../utils/hoursSave";
+import { DAY_DURATION_MAX_MINUTES, formatDurationInput, normalizeDurationInput } from "../../utils/duration";
+import { baseHoursMinutes, baseHoursPayload, manualBreakdownSaveErrorMessage, timeEntrySaveErrorMessage } from "../../utils/hoursSave";
 import { getWeekdayAbbr } from "../../utils/period";
 import { formatTimeEntryObservation } from "../../utils/userFacingText";
 import { Button } from "../ui/Button";
+import { DurationInput } from "../ui/DurationInput";
 import { Modal } from "../ui/Modal";
 import { attendanceEmployeeName, formatAttendanceDateTime } from "./attendanceFormat";
 
@@ -32,7 +34,7 @@ type ConceptLine = {
   kind: "base" | "manual" | "automatic";
 };
 
-/** Valor persistido de cada campo editable (clave `fecha:concepto`), como texto de horas decimales. */
+/** Valor de cada campo editable (clave `fecha:concepto`), como duración HH:MM (DurationInput). */
 type Values = Record<string, string>;
 
 const fieldKey = (dateKey: string, conceptId: string) => `${dateKey}:${conceptId}`;
@@ -51,10 +53,6 @@ function baseStateText(state: MissingExitDayState) {
   if (state.kind === "none") return "Sin horas cargadas";
   if (state.kind === "automatic-zero") return "Registro automático de 0 h (vencimiento)";
   return `Cargadas: ${formatDurationMinutes(state.entry.totalMinutes ?? hoursDecimalToMinutes(state.entry.hours))}`;
-}
-
-function decimalHours(minutes: number) {
-  return minutes ? String(Math.round((minutes / 60) * 100) / 100) : "";
 }
 
 export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
@@ -107,10 +105,11 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
               const entry = entryFor(grid, column.day, row);
               const state = missingExitDayState(entry, shift.id);
               // Sin sugerencia: vacío si no hay carga o si es el 0 h automático; el valor real si una persona ya cargó.
-              nextBaseline[fieldKey(column.dateKey, row.concept.id)] = state.kind === "loaded" ? String(state.entry.hours) : "";
+              nextBaseline[fieldKey(column.dateKey, row.concept.id)] = state.kind === "loaded" ? formatDurationInput(state.entry.totalMinutes ?? hoursDecimalToMinutes(state.entry.hours)) : "";
               nextIds[column.dateKey] = entry?.id ?? null;
             } else if (isManualBreakdownEditable(row)) {
-              nextBaseline[fieldKey(column.dateKey, row.concept.id)] = decimalHours(row.minutesByDay[String(column.day)] ?? 0);
+              // Corrección vigente (aunque sea 0), si no lo calculado por el sistema, si no vacío.
+              nextBaseline[fieldKey(column.dateKey, row.concept.id)] = formatDurationInput(breakdownEditorMinutes(row, column.day));
             }
           }
         }
@@ -147,7 +146,8 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
     return row ? entryFor(grids[column.period], column.day, row) : undefined;
   };
   const isLocked = (column: DateColumn) => !timeEntryApiService.canEdit(baseEntryOf(column));
-  const dirtyKeys = Object.keys(values).filter((key) => values[key]!.trim() !== (baseline[key] ?? "").trim());
+  // "8" y "08:00" son el mismo valor: se compara la forma canónica.
+  const dirtyKeys = Object.keys(values).filter((key) => normalizeDurationInput(values[key]!.trim()) !== normalizeDurationInput((baseline[key] ?? "").trim()));
 
   const setValue = (key: string, value: string) => {
     setValues((current) => ({ ...current, [key]: value }));
@@ -156,8 +156,12 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
 
   async function save() {
     if (!baseRow || !dirtyKeys.length || saving) return;
-    const invalid = dirtyKeys.find((key) => !isExplicitHours(values[key]!));
-    if (invalid) return setError("Ingresá horas entre 0 y 24 en cada campo modificado (formato decimal, ej.: 7.5).");
+    const minutesByKey: Record<string, number> = {};
+    for (const key of dirtyKeys) {
+      const parsed = baseHoursMinutes(values[key]!);
+      if ("error" in parsed) return setError(`Revisá los campos modificados: ${parsed.error}`);
+      minutesByKey[key] = parsed.minutes;
+    }
     setSaving(true);
     setError("");
     try {
@@ -173,7 +177,7 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
           let saved: TimeEntry | undefined;
           try {
             saved = await timeEntryApiService.save(
-              baseHoursPayload({ employeeId: shift.employeeId, period: column.period, day: column.day, conceptId: baseRow.concept.id, conceptName: baseRow.concept.name, hours: Number(values[baseKey]), notes: notes.trim() || keptNotes, status: "Aprobado" }),
+              baseHoursPayload({ employeeId: shift.employeeId, period: column.period, day: column.day, conceptId: baseRow.concept.id, conceptName: baseRow.concept.name, minutes: minutesByKey[baseKey]!, notes: notes.trim() || keptNotes, status: "Aprobado" }),
               { knownExistingId: baseEntryIds[column.dateKey] ?? null },
             );
           } catch (saveError) {
@@ -191,7 +195,7 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
             await employeeApiService.saveManualHourConceptBreakdown(shift.employeeId, {
               date: column.dateKey,
               hourConceptId: line.conceptId,
-              minutes: Math.round(Number(values[key]) * 60),
+              minutes: minutesByKey[key]!,
               observation: notes.trim() || null,
             });
           } catch (saveError) {
@@ -248,7 +252,7 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
               <b>Cargá las horas reales en cada fecha trabajada</b>
               <p>
                 No se registra ninguna fichada de salida ni se sugieren horas. Si la jornada siguió después de la medianoche, cargá cada parte en su fecha
-                {crossesMonth ? "; cada fecha se guarda en su propio período." : "."} Dejá vacío lo que no corresponda.
+                {crossesMonth ? "; cada fecha se guarda en su propio período." : "."} Escribí horas y minutos (por ejemplo 07:30; para cero, 00:00) y dejá vacío lo que no corresponda.
               </p>
             </div>
             <div className="table-shell missing-exit-hours-table-shell">
@@ -272,17 +276,15 @@ export function MissingExitHoursModal({ shift, filters, onClose, onResolved }: {
                         const state = line.kind === "base" ? missingExitDayState(baseEntryOf(column), shift.id) : undefined;
                         return (
                           <td key={key}>
-                            <input
-                              type="number"
-                              inputMode="decimal"
-                              min="0"
-                              max="24"
-                              step="0.5"
+                            <DurationInput
+                              hideLabel
+                              hint={null}
+                              label={`${line.label}, ${column.label} (horas y minutos)`}
                               placeholder="—"
-                              aria-label={`${line.label}, ${column.label} (horas)`}
+                              maxMinutes={DAY_DURATION_MAX_MINUTES}
                               value={values[key] ?? ""}
                               disabled={locked || saving}
-                              onChange={(event) => setValue(key, event.target.value)}
+                              onChange={(next) => setValue(key, next)}
                             />
                             {locked ? <span className="muted-line">Carga cerrada</span> : state ? <span className="muted-line">{baseStateText(state)}</span> : null}
                           </td>

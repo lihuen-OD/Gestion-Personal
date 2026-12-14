@@ -82,7 +82,7 @@ export function gridRows(days: DayAccounting[]): EmployeeTimeGridRow[] {
   const byDay = (pick: (day: DayAccounting) => number) =>
     Object.fromEntries(days.filter((day) => pick(day) > 0).map((day) => [String(day.day), pick(day)]));
   const row = (concept: EmployeeTimeGridRow["concept"], role: EmployeeTimeGridRow["role"], minutesByDay: Record<string, number>): EmployeeTimeGridRow => ({
-    concept, role, enabled: true, minutesByDay, totalMinutes: Object.values(minutesByDay).reduce((t, m) => t + m, 0),
+    concept, role, enabled: true, minutesByDay, totalMinutes: Object.values(minutesByDay).reduce((t, m) => t + m, 0), manualMinutesByDay: {}, automaticMinutesByDay: {},
   });
   return [
     row(normalConcept, "NORMAL_BASE", byDay((day) => day.baseMinutes)),
