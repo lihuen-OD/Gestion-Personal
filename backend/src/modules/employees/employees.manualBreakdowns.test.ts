@@ -64,12 +64,60 @@ describe("manual HourConceptBreakdown persistence", () => {
     }));
   });
 
-  it("minutes cero elimina todos los registros MANUAL del día", async () => {
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md
+  it("minutes cero persiste un cero explícito (no borra la corrección)", async () => {
     const tx = {
-      ...closureGuardMocks(), hourConceptBreakdown: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) } };
+      ...closureGuardMocks(),
+      hourConceptBreakdown: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 0, source: "MANUAL" }),
+        deleteMany: vi.fn(),
+      },
+    };
     (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
-    await expect(employeesRepository.saveManualHourConceptBreakdown({ ...base, minutes: 0 })).resolves.toMatchObject({ item: null, deleted: 1, operation: "DELETE" });
-    expect(tx.hourConceptBreakdown.deleteMany).toHaveBeenCalledWith({ where: expect.objectContaining({ source: "MANUAL" }) });
+    await expect(employeesRepository.saveManualHourConceptBreakdown({ ...base, minutes: 0 })).resolves.toMatchObject({ item: { minutes: 0 }, before: null, operation: "CREATE" });
+    expect(tx.hourConceptBreakdown.create).toHaveBeenCalledWith({ data: expect.objectContaining({ minutes: 0, source: "MANUAL" }) });
+    expect(tx.hourConceptBreakdown.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("toma el lock persona+día después del guard de cierre y devuelve el valor anterior", async () => {
+    const existing = { id: "breakdown-1", minutes: 540 };
+    const tx = {
+      ...closureGuardMocks(),
+      hourConceptBreakdown: {
+        findFirst: vi.fn().mockResolvedValue(existing),
+        update: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 556 }),
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+    await expect(employeesRepository.saveManualHourConceptBreakdown({ ...base, minutes: 556 })).resolves.toMatchObject({ before: existing, operation: "UPDATE" });
+    const lockSql = tx.$executeRaw.mock.calls.map((call) => (call[1] as string[] | undefined)?.join(","));
+    expect(lockSql.at(-1)).toBe("employee-day:employee-1:2026-08-12");
+  });
+
+  it("revocar borra sólo las filas MANUAL de la clave (las AUTOMATIC quedan como evidencia) y es idempotente", async () => {
+    const manual = [{ id: "breakdown-1", minutes: 0, source: "MANUAL" }];
+    const tx = {
+      ...closureGuardMocks(),
+      hourConceptBreakdown: { findMany: vi.fn().mockResolvedValueOnce(manual).mockResolvedValueOnce([]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+    const input = { employeeId: "employee-1", hourConceptId: base.hourConceptId, date: base.date, period: "2026-08" };
+
+    await expect(employeesRepository.revokeManualHourConceptBreakdown(input)).resolves.toEqual({ removed: manual });
+    expect(tx.hourConceptBreakdown.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ source: "MANUAL", hourConceptId: base.hourConceptId, date: base.date }) }));
+    expect(tx.hourConceptBreakdown.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["breakdown-1"] } } });
+
+    await expect(employeesRepository.revokeManualHourConceptBreakdown(input)).resolves.toEqual({ removed: [] });
+    expect(tx.hourConceptBreakdown.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("revocar respeta el período protegido", async () => {
+    const tx = { ...closureGuardMocks([{ employeeId: "employee-1", period: "2026-08", status: "CERRADO" }]), hourConceptBreakdown: { findMany: vi.fn(), deleteMany: vi.fn() } };
+    (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+    await expect(employeesRepository.revokeManualHourConceptBreakdown({ employeeId: "employee-1", hourConceptId: base.hourConceptId, date: base.date, period: "2026-08" })).rejects.toBeTruthy();
+    expect(tx.hourConceptBreakdown.deleteMany).not.toHaveBeenCalled();
   });
 
   it("valida fecha real y límites de 0 a 1440 minutos", () => {

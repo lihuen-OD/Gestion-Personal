@@ -47,6 +47,13 @@ describe("employee detail route security", () => {
     expect(invoke(authorizationFor(employeesRouter, "/:id/hour-concept-breakdowns/manual"), roles.cargaHoraria)).toBeUndefined();
   });
 
+  // Restaurar el cálculo automático: mismos roles que corregir (no se amplían
+  // permisos; MANUAL_BREAKDOWN_PRECEDENCE.md).
+  it("restaurar el cálculo automático usa los mismos roles que la corrección manual", () => {
+    const handler = authorizationFor(employeesRouter, "/:id/hour-concept-breakdowns/manual/revoke");
+    for (const role of [roles.rrhh, roles.supervision, roles.cargaHoraria]) expect(invoke(handler, role)).toBeUndefined();
+  });
+
   it("Nivel 3 puede recalcular breakdowns automáticos sujeto al scope del servicio", () => {
     expect(invoke(authorizationFor(employeesRouter, "/:id/hour-concept-breakdowns/recalculate-automatic"), roles.cargaHoraria)).toBeUndefined();
   });

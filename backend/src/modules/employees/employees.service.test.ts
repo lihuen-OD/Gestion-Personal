@@ -34,6 +34,7 @@ vi.mock("./employees.repository", () => ({
     isHourConceptEnabled: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
+    revokeManualHourConceptBreakdown: vi.fn(),
     findLaborAuditSnapshot: vi.fn(),
     createLaborMovement: vi.fn(),
   },
@@ -63,6 +64,7 @@ const repo = employeesRepository as unknown as {
   isHourConceptEnabled: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
+  revokeManualHourConceptBreakdown: Mock;
   findLaborAuditSnapshot: Mock;
   createLaborMovement: Mock;
 };
@@ -304,9 +306,9 @@ describe("employeesService manual hour concept breakdowns", () => {
       expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ minutes: 180, appliedMultiplier: 1 }));
     });
 
-    it("borrar (0 minutos) un concepto dentro de la jornada no exige base", async () => {
+    it("corregir a 0:00 (cero explícito) un concepto dentro de la jornada no exige base", async () => {
       repo.findHourConceptForManualBreakdown.mockResolvedValue(serenoConcept);
-      repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: null, deleted: 1, operation: "DELETE" });
+      repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 0 }, before: null, operation: "CREATE" });
       await employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser);
       expect(repo.findWithinBaseDayContext).not.toHaveBeenCalled();
       expect(mockedResolveMultipliers).not.toHaveBeenCalled();
@@ -350,10 +352,48 @@ describe("employeesService manual hour concept breakdowns", () => {
     expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 
-  it("minutes cero usa el mismo comando idempotente para eliminar", async () => {
-    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: null, deleted: 1, operation: "DELETE" });
-    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser)).resolves.toBeNull();
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: 0 minutos es un cero
+  // explícito que se persiste (antes borraba la corrección y volvía en silencio
+  // al valor automático).
+  it("minutes cero se guarda como corrección explícita a 0:00 (no borra)", async () => {
+    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 0, source: "MANUAL", status: "APROBADO" }, before: { id: "breakdown-1", minutes: 180 }, operation: "UPDATE" });
+    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 0 }, rrhhUser)).resolves.toMatchObject({ minutes: 0 });
     expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledWith(expect.objectContaining({ minutes: 0 }));
+    expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+  });
+
+  describe("restaurar el cálculo automático (revocar la corrección manual)", () => {
+    it("borra la corrección con las mismas validaciones y audita el valor anterior", async () => {
+      repo.revokeManualHourConceptBreakdown.mockResolvedValue({ removed: [{ id: "breakdown-1", minutes: 540 }] });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId, observation: "Vuelve a lo fichado" }, rrhhUser)).resolves.toEqual({ revoked: true });
+      expect(repo.revokeManualHourConceptBreakdown).toHaveBeenCalledWith({ employeeId: "emp-1", hourConceptId: input.hourConceptId, date: new Date("2026-08-12T00:00:00.000Z"), period: "2026-08" });
+      expect(auditService.register).toHaveBeenCalledWith(expect.objectContaining({
+        action: "DELETE",
+        entity: "HourConceptBreakdown",
+        entityId: "breakdown-1",
+        before: { id: "breakdown-1", minutes: 540 },
+        description: expect.stringContaining("Motivo: Vuelve a lo fichado"),
+      }));
+    });
+
+    it("sin corrección vigente es idempotente: no audita", async () => {
+      (auditService.register as unknown as Mock).mockClear();
+      repo.revokeManualHourConceptBreakdown.mockResolvedValue({ removed: [] });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).resolves.toEqual({ revoked: false });
+      expect(auditService.register).not.toHaveBeenCalled();
+    });
+
+    it("respeta el cierre del período (PERIOD_CLOSED) antes de escribir", async () => {
+      repo.findMonthlyClosure.mockResolvedValueOnce({ id: "closure-1", status: "CERRADO" });
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+      expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+    });
+
+    it("respeta el alcance del empleado (404 fuera de alcance)", async () => {
+      repo.findEmployeeForManualBreakdown.mockResolvedValueOnce(null);
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-9", { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser)).rejects.toMatchObject({ code: "EMPLOYEE_NOT_FOUND" });
+      expect(repo.revokeManualHourConceptBreakdown).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["P2002", "P2034"])("reintenta una carrera concurrente %s y actualiza sin duplicar", async (code) => {
@@ -755,20 +795,24 @@ describe("employeesService — auditoría del desglose manual con identidad huma
 
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, input, rrhhUser);
 
-    expect(audited()).toEqual(["Se guardó y aplicó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30."]);
+    expect(audited()).toEqual(["Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 1 h."]);
     expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledTimes(1);
   });
 
-  it("edición por Nivel 2 y eliminación (0 minutos) tampoco exponen el UUID", async () => {
-    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, deleted: 0, operation: "UPDATE" });
+  it("edición por Nivel 2, cero explícito y restauración del automático tampoco exponen el UUID", async () => {
+    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, before: { id: "breakdown-1", minutes: 30 }, operation: "UPDATE" });
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, input, nivel2User);
-    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: null, deleted: 1, operation: "DELETE" });
+    repo.saveManualHourConceptBreakdown.mockResolvedValueOnce({ item: { id: "breakdown-1" }, before: { id: "breakdown-1", minutes: 60 }, operation: "UPDATE" });
     await employeesService.upsertManualHourConceptBreakdown(employeeUuid, { ...input, minutes: 0 }, rrhhUser);
+    repo.revokeManualHourConceptBreakdown.mockResolvedValueOnce({ removed: [{ id: "breakdown-1", minutes: 0 }] });
+    await employeesService.revokeManualHourConceptBreakdown(employeeUuid, { date: input.date, hourConceptId: input.hourConceptId }, rrhhUser);
 
     expect(audited()).toEqual([
-      "Se guardó y aplicó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30.",
-      "Se eliminó el desglose manual Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30.",
+      "Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 1 h (antes 30 min).",
+      "Se guardó la corrección manual de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30: 0 h (antes 1 h).",
+      "Se restauró el cálculo automático de Colectivo del 03/10/2026 para Pérez, Juan · Legajo 30 (se quitó la corrección manual de 0 h).",
     ]);
+    expect(audited().join(" ")).not.toContain(employeeUuid);
   });
 });
 

@@ -3,7 +3,8 @@ import { employeeStructureWhere, workLocationNotEndedWhere, workLocationOnDateWh
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { assertClosurePeriodsWritable } from "../../shared/monthlyClosure/closurePeriodGuard";
 import { resolveOrderBy, type SortOrderByMap } from "../../shared/validation/listSort";
-import { argentinaCalendarDate, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { employeeReferenceSelect } from "../../shared/audit/employeeReference";
 import { withoutEffectiveTimeResponsibleWhere } from "./employeeAccess";
 import type {
@@ -1377,11 +1378,13 @@ export const employeesRepository = {
     });
   },
 
-  // Etapa 6L.3: approvedByUserId != null => lo cargó RRHH, aplica directo en
-  // APROBADO. Sin ese id (Nivel 2/3) el desglose manual queda EN_REVISION —
-  // no hay una acción separada de "enviar a revisión" para desgloses (a
-  // diferencia de TimeEntry), así que el único guardado ya deja la fila
-  // pendiente para que RRHH la vea en la bandeja.
+  // Corrección manual de un concepto (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md):
+  // es el valor definitivo de persona+fecha+concepto y queda APROBADO al
+  // guardarse (simplificación operativa: sin circuito de aprobación). Una
+  // corrección a 0 minutos es un CERO EXPLÍCITO y se persiste como tal; volver
+  // al cálculo automático es una acción aparte (`revokeManualHourConceptBreakdown`).
+  // Toma el lock persona+día (el mismo de la carga de Horas base, la salida del
+  // fichador y los francos) además del aislamiento Serializable.
   saveManualHourConceptBreakdown(input: {
     employeeId: string;
     hourConceptId: string;
@@ -1399,11 +1402,8 @@ export const employeesRepository = {
         explicitCorrection: false,
         message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
       });
+      await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
       const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
-      if (input.minutes === 0) {
-        const deleted = await tx.hourConceptBreakdown.deleteMany({ where });
-        return { item: null, deleted: deleted.count, operation: "DELETE" as const };
-      }
       const status = "APROBADO";
       const approvedAt = new Date();
       const existing = await tx.hourConceptBreakdown.findFirst({ where, orderBy: { createdAt: "asc" } });
@@ -1422,7 +1422,7 @@ export const employeesRepository = {
           },
         });
         await tx.hourConceptBreakdown.deleteMany({ where: { ...where, id: { not: existing.id } } });
-        return { item, deleted: 0, operation: "UPDATE" as const };
+        return { item, before: existing, operation: "UPDATE" as const };
       }
       const item = await tx.hourConceptBreakdown.create({
         data: {
@@ -1440,7 +1440,26 @@ export const employeesRepository = {
           ...(input.approvedByUserId ? { approvedByUserId: input.approvedByUserId, approvedAt } : {}),
         },
       });
-      return { item, deleted: 0, operation: "CREATE" as const };
+      return { item, before: null, operation: "CREATE" as const };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  },
+
+  // Restaurar el cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md): borra la
+  // corrección MANUAL de persona+fecha+concepto. Las filas AUTOMATIC (evidencia)
+  // no se tocan y vuelven a computar. Idempotente: sin corrección no escribe
+  // nada (`removed: []`). Mismas garantías que el guardado: cierre, lock
+  // persona+día y Serializable.
+  revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string }) {
+    return prisma.$transaction(async (tx) => {
+      await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {
+        explicitCorrection: false,
+        message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
+      });
+      await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
+      const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
+      const removed = await tx.hourConceptBreakdown.findMany({ where, orderBy: { createdAt: "asc" } });
+      if (removed.length) await tx.hourConceptBreakdown.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
+      return { removed };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   },
 
