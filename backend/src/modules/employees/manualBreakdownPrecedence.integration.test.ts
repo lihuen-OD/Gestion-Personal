@@ -25,10 +25,12 @@ const EMPLOYEES = [
   "revokeAcc", "rejected", "midnight", "month", "raceBase",
   // Revisión Codex (hallazgos 1–4): francos y conciliación sobre filas con punto de corte.
   "francoAdmin", "francoOrderAdmin", "francoOrderKiosk", "francoConcept", "francoRecognized", "unlinked", "francoEditor",
+  // Revisión Codex adversarial: revisión vieja, grilla desactualizada y carrera WITHIN_BASE.
+  "superseded", "stale", "withinRace",
 ] as const;
 // Empleados con el Sereno de dos franjas (17–20 y 21–23 h): permite una
 // jornada posterior que vuelva a generar Sereno sin solaparse con la primera.
-const SERENO_TWO_WINDOWS: readonly EmployeeKey[] = ["accD", "accEConcept", "revokeAcc", "francoEditor"];
+const SERENO_TWO_WINDOWS: readonly EmployeeKey[] = ["accD", "accEConcept", "revokeAcc", "francoEditor", "stale"];
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -613,5 +615,54 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
     expect(after.concept(concepts.serenoTwo)).toBe(556);
     expect((after.rows.find((item) => item.concept.id === concepts.serenoTwo) as { accumulatedMinutesByDay?: Record<string, number> }).accumulatedMinutesByDay?.[DAY]).toBeUndefined();
     expect((await breakdowns("francoEditor", concepts.serenoTwo)).filter((item) => item.source === "MANUAL").map((item) => item.minutes)).toEqual([556]);
+  });
+
+  // ── Revisión Codex adversarial ──
+
+  it("revisión vieja: corregir Horas base después de la alerta y luego USAR FICHADA → 409 sin pisar la corrección; MANTENER la conserva", async () => {
+    await shift("superseded", SHIFT_START, SHIFT_END);
+    const [base] = await holder.timeEntry.findMany({ where: { employeeId: employeeId("superseded") } });
+    await m.timeEntries.update(base!.id, { minutes: 600, hours: 10 }, rrhh, { userId: rrhh.id });
+    await holder.manualHoursCorrection.deleteMany({ where: { timeEntryId: base!.id } });
+    await holder.timeEntry.update({ where: { id: base!.id }, data: { accumulationTrackedAt: null } });
+    const created = await shift("superseded", at(DATE, "20:30"), at(DATE, "23:00"), "ADMIN");
+    const [alert] = await holder.shiftAlert.findMany({ where: { workShiftId: created.workShift.id, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
+
+    await correctBase("superseded", 720);
+    await expect(m.conflicts.resolve(alert!.id, { decision: "USE_CLOCK" } as never, rrhh, { userId: rrhh.id })).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_HOURS_CONFLICT_SUPERSEDED" });
+    expect(await baseRows("superseded")).toEqual([720]);
+    expect((await holder.manualHoursCorrection.findUniqueOrThrow({ where: { timeEntryId: base!.id } })).baselineMinutes).toBe(720);
+
+    await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" } as never, rrhh, { userId: rrhh.id });
+    expect(await baseRows("superseded")).toEqual([720]);
+    expect((await reconcile("superseded")).summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("grilla desactualizada: si entró una jornada desde que se abrió el editor, guardar el total visto → 409 sin escribir; con el total vigente se guarda", async () => {
+    await shift("stale", SHIFT_START, SHIFT_END);
+    const seen = (await day("stale")).concept(concepts.serenoTwo);
+    expect(seen).toBe(180);
+    await shift("stale", at(DATE, "21:00"), at(DATE, "21:30"), "ADMIN");
+
+    const save = (expectedMinutes: number) => m.employees.upsertManualHourConceptBreakdown(employeeId("stale"), { date: DATE, hourConceptId: concepts.serenoTwo, minutes: seen, expectedMinutes }, rrhh, { userId: rrhh.id });
+    await expect(save(seen)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_BREAKDOWN_STALE" });
+    expect((await breakdowns("stale", concepts.serenoTwo)).filter((item) => item.source === "MANUAL")).toHaveLength(0);
+    expect((await day("stale")).concept(concepts.serenoTwo)).toBe(210);
+
+    await save(210);
+    expect((await day("stale")).concept(concepts.serenoTwo)).toBe(180);
+  });
+
+  it("carrera WITHIN_BASE: dos conceptos dentro de la jornada guardados a la vez no superan juntos las Horas base", async () => {
+    await holder.employeeHourConcept.create({ data: { employeeId: employeeId("withinRace"), hourConceptId: concepts.serenoShort } });
+    await shift("withinRace", at(DATE, "08:00"), at(DATE, "16:00"));
+    const save = (hourConceptId: string) => m.employees.upsertManualHourConceptBreakdown(employeeId("withinRace"), { date: DATE, hourConceptId, minutes: 300 }, rrhh, { userId: rrhh.id });
+
+    const outcomes = await Promise.allSettled([save(concepts.serenoLong), save(concepts.serenoShort)]);
+
+    expect(outcomes.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    const [rejected] = outcomes.filter((item): item is PromiseRejectedResult => item.status === "rejected");
+    expect(rejected!.reason).toMatchObject({ statusCode: 409 });
+    expect(await holder.hourConceptBreakdown.count({ where: { employeeId: employeeId("withinRace"), source: "MANUAL" } })).toBe(1);
   });
 });

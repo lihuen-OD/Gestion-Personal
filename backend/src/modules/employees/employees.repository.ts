@@ -26,7 +26,8 @@ import type {
   UpsertEmployeeTransportInput,
 } from "./employees.schemas";
 import type { employeeListSortKeys } from "./employees.schemas";
-import { accountingBreakdownSelect, breakdownPrecedenceSelect, countedBreakdownStatusWhere, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns } from "../time-entries/workedTimeAccounting";
+import { accountingBreakdownSelect, breakdownPrecedenceSelect, countedBreakdownStatusWhere, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBreakdown } from "../time-entries/workedTimeAccounting";
+import { loadDayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
 import { noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 
 const employeeOptionSelect = {
@@ -1342,13 +1343,15 @@ export const employeesRepository = {
   // a su propia MANUAL anterior y desplaza a sus AUTOMATIC
   // (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md). Entre los demás conceptos
   // se aplica la misma precedencia. 2 consultas, siempre.
-  async findWithinBaseDayContext(employeeId: string, date: Date, replacingHourConceptId: string) {
+  // Con `db` = la transacción del guardado (después del lock persona+día):
+  // dos guardados simultáneos validan contra el estado ya serializado.
+  async findWithinBaseDayContext(employeeId: string, date: Date, replacingHourConceptId: string, db: Pick<PrismaTransactionClient, "timeEntry" | "hourConceptBreakdown"> = prisma) {
     const [base, others] = await Promise.all([
-      prisma.timeEntry.aggregate({
+      db.timeEntry.aggregate({
         where: { employeeId, date, status: { not: ApprovalStatus.RECHAZADO }, hourConcept: { systemRole: "NORMAL_BASE" } },
         _sum: { hours: true },
       }),
-      prisma.hourConceptBreakdown.findMany({
+      db.hourConceptBreakdown.findMany({
         where: {
           employeeId,
           date,
@@ -1363,6 +1366,19 @@ export const employeesRepository = {
       baseMinutes: Math.round(Number(base._sum.hours ?? 0) * 60),
       withinBaseBreakdowns: resolveEffectiveBreakdowns(others, prismaBreakdownPrecedenceView).effective,
     };
+  },
+
+  // Valor efectivo hoy de persona+fecha+concepto con la misma regla que la
+  // celda de la grilla (precedencia con punto de corte + francos): permite
+  // rechazar un guardado hecho sobre una grilla desactualizada.
+  async findEffectiveConceptMinutes(db: PrismaTransactionClient, employeeId: string, date: Date, hourConceptId: string) {
+    const [rows, dayOffs] = await Promise.all([
+      db.hourConceptBreakdown.findMany({ where: { employeeId, date, hourConceptId, status: countedBreakdownStatusWhere }, select: accountingBreakdownSelect }),
+      loadDayOffAccounting({ employeeIds: [employeeId], from: date, to: new Date(date.getTime() + 24 * 60 * 60 * 1000) }, db),
+    ]);
+    return resolveEffectiveBreakdowns(rows.map(toAccountingBreakdown)).effective
+      .filter((breakdown) => !isDayOffExcludedBreakdown(breakdown, dayOffs))
+      .reduce((sum, breakdown) => sum + breakdown.minutes, 0);
   },
 
   async isHourConceptEnabled(employeeId: string, hourConceptId: string) {
@@ -1399,6 +1415,9 @@ export const employeesRepository = {
     observation?: string | null;
     createdByUserId?: string | null;
     approvedByUserId?: string | null;
+    // Validaciones que dependen del estado del día: corren con el lock tomado
+    // (y otra vez en el reintento), nunca antes de la transacción.
+    validate?: (tx: PrismaTransactionClient) => Promise<void>;
   }) {
     return prisma.$transaction(async (tx) => {
       await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {
@@ -1406,6 +1425,7 @@ export const employeesRepository = {
         message: "El período está cerrado. Reabrilo antes de modificar conceptos horarios.",
       });
       await lockEmployeeDays(tx, [{ employeeId: input.employeeId, dateKey: calendarDateKey(input.date) }]);
+      await input.validate?.(tx);
       const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
       const status = "APROBADO";
       const approvedAt = new Date();

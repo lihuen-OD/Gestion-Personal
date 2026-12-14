@@ -289,6 +289,9 @@ export const upsertManualHourConceptBreakdownSchema = z.object({
   hourConceptId: z.string().uuid(),
   minutes: z.number().int().min(0).max(1440),
   observation: z.string().trim().max(600).optional().nullable(),
+  // Total efectivo que mostraba el editor al abrirse (opcional): si cambió,
+  // 409 MANUAL_BREAKDOWN_STALE en vez de fijar un corte sobre horas no vistas.
+  expectedMinutes: z.number().int().min(0).max(10080).optional().nullable(),
 });
 
 // Restaurar el cálculo automático de persona+fecha+concepto (borra la

@@ -229,6 +229,8 @@ export type ManualHourConceptBreakdownInput = {
   hourConceptId: string;
   minutes: number;
   observation?: string | null;
+  // Total que mostraba el editor (control de grilla desactualizada).
+  expectedMinutes?: number;
 };
 
 export type RecalculateAutomaticHourConceptBreakdownsResult = {

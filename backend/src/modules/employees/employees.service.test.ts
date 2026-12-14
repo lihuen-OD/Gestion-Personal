@@ -31,6 +31,7 @@ vi.mock("./employees.repository", () => ({
     findEmployeeForManualBreakdown: vi.fn(),
     findHourConceptForManualBreakdown: vi.fn(),
     findWithinBaseDayContext: vi.fn(),
+    findEffectiveConceptMinutes: vi.fn(),
     isHourConceptEnabled: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
@@ -61,6 +62,7 @@ const repo = employeesRepository as unknown as {
   findEmployeeForManualBreakdown: Mock;
   findHourConceptForManualBreakdown: Mock;
   findWithinBaseDayContext: Mock;
+  findEffectiveConceptMinutes: Mock;
   isHourConceptEnabled: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
@@ -279,8 +281,14 @@ describe("employeesService manual hour concept breakdowns", () => {
     repo.findHourConceptForManualBreakdown.mockResolvedValue(concept);
     repo.isHourConceptEnabled.mockResolvedValue(true);
     repo.findMonthlyClosure.mockResolvedValue(null);
-    repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 120, status: "BORRADOR", source: "MANUAL" }, deleted: 0, operation: "CREATE" });
+    // Como el repositorio real: las validaciones del día corren dentro de la
+    // transacción, con el lock tomado, antes de escribir.
+    repo.saveManualHourConceptBreakdown.mockImplementation(async (saveInput: { validate?: (tx: unknown) => Promise<void> }) => {
+      await saveInput.validate?.(txStub);
+      return { item: { id: "breakdown-1", minutes: 120, status: "BORRADOR", source: "MANUAL" }, deleted: 0, operation: "CREATE" };
+    });
   });
+  const txStub = { tx: true };
 
   // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md — semántica explícita,
   // nunca deducida de loadMode.
@@ -308,7 +316,6 @@ describe("employeesService manual hour concept breakdowns", () => {
         code: "WITHIN_BASE_REQUIRES_BASE_HOURS",
         message: "No se puede cargar Sereno dentro de la jornada porque no hay horas base registradas para ese día.",
       });
-      expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
     });
 
     it("Sereno no puede superar la base junto con los demás conceptos dentro de la jornada (unión de cobertura)", async () => {
@@ -318,7 +325,22 @@ describe("employeesService manual hour concept breakdowns", () => {
         withinBaseBreakdowns: [{ minutes: 420, startAt: new Date("2026-08-12T10:00:00.000Z"), endAt: new Date("2026-08-12T17:00:00.000Z") }],
       });
       await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "WITHIN_BASE_EXCEEDS_BASE_HOURS" });
-      expect(repo.findWithinBaseDayContext).toHaveBeenCalledWith("emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId);
+      // Revisión Codex adversarial: se valida con la transacción del guardado
+      // (después del lock), no antes; dos guardados simultáneos se serializan.
+      expect(repo.findWithinBaseDayContext).toHaveBeenCalledWith("emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId, txStub);
+    });
+
+    it("grilla desactualizada: si el total cambió desde que se abrió el editor, 409 MANUAL_BREAKDOWN_STALE sin escribir", async () => {
+      repo.findEffectiveConceptMinutes.mockResolvedValue(90);
+      await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_BREAKDOWN_STALE" });
+      expect(repo.findEffectiveConceptMinutes).toHaveBeenCalledWith(txStub, "emp-1", new Date("2026-08-12T00:00:00.000Z"), input.hourConceptId);
+      expect(auditService.register as unknown as Mock).not.toHaveBeenCalled();
+    });
+
+    it("grilla vigente: el total que vio el editor coincide y se guarda", async () => {
+      repo.findEffectiveConceptMinutes.mockResolvedValue(60);
+      await employeesService.upsertManualHourConceptBreakdown("emp-1", { ...input, minutes: 60, expectedMinutes: 60 }, rrhhUser);
+      expect(auditService.register as unknown as Mock).toHaveBeenCalled();
     });
 
     it("Sereno dentro de la base se guarda", async () => {

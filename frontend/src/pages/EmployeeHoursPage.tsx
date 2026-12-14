@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { AlertTriangle, Bell, CalendarDays, CheckCircle2, ClipboardList } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { employeeApiService } from "../services/api/employeeApiService";
-import { getUserErrorMessage } from "../services/api/apiClient";
+import { ApiError, getUserErrorMessage } from "../services/api/apiClient";
 import { noveltyApiService } from "../services/api/noveltyApiService";
 import { noveltyTypeApiService } from "../services/api/noveltyTypeApiService";
 import { timeEntryApiService } from "../services/api/timeEntryApiService";
@@ -333,6 +333,7 @@ export function EmployeeHoursPage() {
         ...input,
         minutes,
         observation: manualObservation || null,
+        expectedMinutes: manualRow.minutesByDay[String(manualSelected.day)] ?? 0,
       });
       // Etapa 6L.4: actualización local inmediata de la celda — los valores
       // calculados (Horas normales, total, equivalencia) quedan atenuados
@@ -343,6 +344,8 @@ export function EmployeeHoursPage() {
       setRefresh((value) => value + 1);
     } catch (saveError) {
       setManualError(manualBreakdownSaveErrorMessage(saveError));
+      // Grilla desactualizada: se relee para que el valor vigente quede a la vista.
+      if (saveError instanceof ApiError && saveError.code === "MANUAL_BREAKDOWN_STALE") setRefresh((value) => value + 1);
     }
   });
   // Volver al cálculo automático (acción separada y auditada en el backend):

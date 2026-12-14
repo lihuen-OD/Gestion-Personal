@@ -1259,7 +1259,20 @@ describe("EmployeeHoursPage — corrección manual de un concepto (precedencia s
     await user.clear(hoursInput);
     await user.type(hoursInput, "8:17");
     await user.click(screen.getByRole("button", { name: "Guardar carga" }));
-    await waitFor(() => expect(employeeApiService.saveManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", expect.objectContaining({ date: "2026-08-05", hourConceptId: "sereno", minutes: 497 })));
+    await waitFor(() => expect(employeeApiService.saveManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", expect.objectContaining({ date: "2026-08-05", hourConceptId: "sereno", minutes: 497, expectedMinutes: 180 })));
+  });
+
+  // Revisión Codex adversarial: el editor manda el total que vio; si cambió
+  // (entró otra jornada), el backend rechaza y la grilla se relee.
+  it("grilla desactualizada: muestra el aviso del backend y relee la grilla", async () => {
+    const { user } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
+    const reads = vi.mocked(employeeApiService.getTimeGrid).mock.calls.length;
+    vi.mocked(employeeApiService.saveManualHourConceptBreakdown).mockRejectedValueOnce(
+      new ApiError("Las horas de Sereno del 05/08/2026 cambiaron mientras editabas (ahora 3 h 30 min). Revisá el valor y guardá de nuevo.", "MANUAL_BREAKDOWN_STALE", 409),
+    );
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect(await screen.findByText(/cambiaron mientras editabas \(ahora 3 h 30 min\)/)).toBeInTheDocument();
+    await waitFor(() => expect(vi.mocked(employeeApiService.getTimeGrid).mock.calls.length).toBeGreaterThan(reads));
   });
 
   it("00:00 es un cero explícito: se guarda 0 y la celda muestra 0m (no vuelve al automático)", async () => {

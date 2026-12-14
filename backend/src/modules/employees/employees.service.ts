@@ -349,8 +349,8 @@ function formatMinutesEs(minutes: number) {
 // base no se convierte en horas adicionales, y su cobertura (unión con los
 // demás conceptos dentro de la jornada) nunca puede superar la base.
 // Independiente de loadMode: aplica igual a un concepto BOTH corregido a mano.
-async function assertWithinBaseFits(employeeId: string, date: Date, concept: { id: string; name: string }, minutes: number, dateKey: string) {
-  const context = await employeesRepository.findWithinBaseDayContext(employeeId, date, concept.id);
+async function assertWithinBaseFits(employeeId: string, date: Date, concept: { id: string; name: string }, minutes: number, dateKey: string, db: PrismaTransactionClient) {
+  const context = await employeesRepository.findWithinBaseDayContext(employeeId, date, concept.id, db);
   if (context.baseMinutes <= 0) {
     throw new AppError(
       `No se puede cargar ${concept.name} dentro de la jornada porque no hay horas base registradas para ese día.`,
@@ -772,9 +772,6 @@ export const employeesService = {
     const date = new Date(`${input.date}T00:00:00.000Z`);
     const day = Number(input.date.slice(8, 10));
     const { employee, concept } = await validateManualBreakdownContext(employeeId, input.hourConceptId, period, user);
-    if (input.minutes > 0 && concept.workTreatment === "WITHIN_BASE") {
-      await assertWithinBaseFits(employeeId, date, concept, input.minutes, input.date);
-    }
     // Snapshot del multiplicador de Hora Especial de la fecha (mismo motor y
     // misma filosofía que TimeEntry.appliedMultiplier): un Colectivo de
     // domingo conserva x2 aunque ese día no haya Horas base.
@@ -792,6 +789,24 @@ export const employeesService = {
       observation: input.observation,
       createdByUserId: user.id,
       approvedByUserId: user.id,
+      validate: async (tx) => {
+        // Grilla desactualizada: el editor manda el total que mostró; si desde
+        // entonces cambió (p. ej. entró una jornada), guardar fijaría un corte
+        // que contempla horas que la persona no vio.
+        if (input.expectedMinutes !== undefined && input.expectedMinutes !== null) {
+          const current = await employeesRepository.findEffectiveConceptMinutes(tx, employeeId, date, input.hourConceptId);
+          if (current !== input.expectedMinutes) {
+            throw new AppError(
+              `Las horas de ${concept.name} del ${formatArgentinaDate(input.date)} cambiaron mientras editabas (ahora ${formatMinutesEs(current)}). Revisá el valor y guardá de nuevo.`,
+              409,
+              "MANUAL_BREAKDOWN_STALE",
+            );
+          }
+        }
+        if (input.minutes > 0 && concept.workTreatment === "WITHIN_BASE") {
+          await assertWithinBaseFits(employeeId, date, concept, input.minutes, input.date, tx);
+        }
+      },
     });
     await auditService.register({
       ...audit,
