@@ -166,6 +166,17 @@ export function rotationWeekLabel(cycleWeekIndex: number) {
   return String.fromCharCode(65 + cycleWeekIndex);
 }
 
+type RotationCycleConfig = { cycleLengthWeeks: number; crewCycleWeeks?: Record<string, number> | null };
+
+export function cycleWeeksForCrew(version: RotationCycleConfig, crewId: string): number {
+  return version.crewCycleWeeks?.[crewId] ?? version.cycleLengthWeeks;
+}
+
+export function rotationCycleSummary(version: RotationCycleConfig, crewIds: string[]): string {
+  const lengths = new Set(crewIds.map((crewId) => cycleWeeksForCrew(version, crewId)));
+  return lengths.size > 1 ? "Por equipo" : rotationCycleLabel(lengths.values().next().value ?? version.cycleLengthWeeks);
+}
+
 export function rotationCycleLabel(cycleLengthWeeks: number): string {
   if (cycleLengthWeeks <= 1) return "1 semana";
   const letters = Array.from({ length: cycleLengthWeeks }, (_, index) => rotationWeekLabel(index));

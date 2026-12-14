@@ -15,6 +15,8 @@ import type {
 } from "../../types/workedTimeAccounting.types";
 import { formatCalendarDate, formatDateTime } from "../../utils/date";
 import { formatCompactDurationMinutes, formatDurationMinutes, formatDayDurationInput, parseDayDurationInput } from "../../utils/hours";
+import { DAY_DURATION_MAX_MINUTES } from "../../utils/duration";
+import { DurationInput } from "../ui/DurationInput";
 import { noveltyColorClass } from "../../utils/noveltyColor";
 import { Button } from "../ui/Button";
 import { LoadingState } from "../ui/LoadingState";
@@ -217,7 +219,7 @@ export function NoveltyCoverageResolutionModal({ target, close, onResolved }: { 
   const submit = async () => {
     if (!day || !selected) return;
     if (note.trim().length < 5) return setError("Escribí una nota de al menos 5 caracteres. Quedará guardada en la trazabilidad.");
-    if (selected === "SET_BASE_MINUTES" && !baseMinutes) return setError("Indicá las horas base en formato HH:mm, entre 00:01 y 24:00.");
+    if (selected === "SET_BASE_MINUTES" && !baseMinutes) return setError("Indicá las horas base en formato HH:MM, entre 00:01 y 24:00.");
     if (selected === "SET_BASE_MINUTES" && maxMinutes != null && baseMinutes! > maxMinutes) return setError(`La cobertura de este día no puede superar ${formatDurationMinutes(maxMinutes)}.`);
     setSaving(true);
     setError("");
@@ -284,9 +286,15 @@ export function NoveltyCoverageResolutionModal({ target, close, onResolved }: { 
               <div className="info-note compact warning"><b>Este caso no admite horas ni confirmación en cero.</b><p>Corregí el trabajo registrado o rechazá/eliminá la novedad desde su circuito correspondiente.</p></div>
             ) : null}
             {allowsHours && selected === "SET_BASE_MINUTES" ? (
-              <label>Horas base (HH:mm)<input type="time" min="00:01" max={maxMinutes != null ? formatDayDurationInput(maxMinutes) : "24:00"} value={baseTime} onChange={(event) => setBaseTime(event.target.value)} />
-                <small className="field-help">{maxMinutes != null ? `${maxText} ` : ""}Vista previa: {baseMinutes ? `${formatDurationMinutes(baseMinutes)} × ${day.multiplier} = ${formatDurationMinutes(previewMinutes)} para liquidación` : "ingresá una duración válida"}.</small>
-              </label>
+              // Duración (no un horario): `type="time"` mostraba un reloj de 12 h en iOS/Android.
+              <DurationInput
+                label="Horas base"
+                minMinutes={1}
+                maxMinutes={maxMinutes ?? DAY_DURATION_MAX_MINUTES}
+                value={baseTime}
+                onChange={setBaseTime}
+                hint={`${maxMinutes != null ? `${maxText} ` : ""}Vista previa: ${baseMinutes ? `${formatDurationMinutes(baseMinutes)} × ${day.multiplier} = ${formatDurationMinutes(previewMinutes)} para liquidación` : "ingresá una duración válida (HH:MM)"}.`}
+              />
             ) : null}
             {allowsManualResolution ? <label>Nota obligatoria<textarea spellCheck lang="es-AR" value={note} onChange={(event) => setNote(event.target.value)} placeholder="Explicá la decisión y su respaldo" /></label> : null}
             <div className="novelty-corrective-links">

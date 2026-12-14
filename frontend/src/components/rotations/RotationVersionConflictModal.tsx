@@ -3,7 +3,6 @@ import { Modal } from "../ui/Modal";
 import { Button } from "../ui/Button";
 import { FormActions } from "../ui/FormControls";
 import type { ShiftRotationCrew, ShiftRotationVersion } from "../../services/api/shiftRotationApiService";
-import { rotationCycleLabel } from "../../utils/shiftRotation";
 import { buildGridModel, versionRangeText } from "../../utils/shiftRotationGrid";
 import { RotationCycleGrid } from "./RotationCycleGrid";
 
@@ -21,7 +20,7 @@ export function RotationVersionConflictModal({ current, crews, close, onKeepMine
 }) {
   const sections = useMemo(() => buildGridModel(current, crews), [current, crews]);
   return (
-    <Modal title="Versión modificada por otra persona" subtitle={`Así quedó guardada: vigente ${versionRangeText(current)}, ciclo de ${rotationCycleLabel(current.cycleLengthWeeks)}.`} close={close} size="wide">
+    <Modal title="Versión modificada por otra persona" subtitle={`Así quedó guardada: vigente ${versionRangeText(current)}.`} close={close} size="wide">
       <div className="rotation-conflict-body">
         <p>Compará con tu borrador. Si conservás tus cambios, al guardar van a reemplazar esta versión. Si usás esta versión, se descartan los cambios que hiciste.</p>
         <RotationCycleGrid sections={sections} caption={`Versión guardada ${versionRangeText(current)}`} />

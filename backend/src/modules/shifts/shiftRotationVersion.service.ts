@@ -67,6 +67,7 @@ function versionResponse(rotation: RotationFullRow, version: RotationVersionRow,
     effectiveFrom: keyOf(version.effectiveFrom),
     effectiveTo: keyOrNull(version.effectiveTo),
     cycleLengthWeeks: version.cycleLengthWeeks,
+    crewCycleWeeks: version.crewCycleWeeks,
     anchorWeekStart: keyOf(version.anchorWeekStart),
     locked: isVersionLocked(rotation, version, today),
     updatedAt: version.updatedAt,
@@ -98,7 +99,7 @@ function requireVersion(rotation: RotationFullRow, versionId: string) {
 }
 
 /** Valida la grilla propuesta (borrador) contra la rotación y sus plantillas. */
-async function validateDraft(db: Db, rotation: RotationFullRow, input: { cycleLengthWeeks: number; anchorWeekStart: string; effectiveFrom: string; days: VersionDayInput[] }, actor: ShiftActor) {
+async function validateDraft(db: Db, rotation: RotationFullRow, input: CreateVersionInput, actor: ShiftActor) {
   const templateIds = [...new Set(input.days.flatMap((day) => day.blocks.map((block) => block.shiftTemplateId)))];
   const rows = await shiftRotationRepository.templatesByIds(templateIds, db);
   const templates = new Map<string, TemplateRefWithGroup>(rows.map((row) => [row.id, templateRef(row)]));
@@ -114,6 +115,7 @@ async function validateDraft(db: Db, rotation: RotationFullRow, input: { cycleLe
     id: "draft",
     rotationId: rotation.id,
     cycleLengthWeeks: input.cycleLengthWeeks,
+    crewCycleWeeks: input.crewCycleWeeks,
     anchorWeekStart: input.anchorWeekStart,
     effectiveFrom: input.effectiveFrom,
     effectiveTo: null,
@@ -127,6 +129,18 @@ async function validateDraft(db: Db, rotation: RotationFullRow, input: { cycleLe
     })),
   };
   const issues = validateRotationGrid({ rotation: rotationSnapshot(rotation), version: draft, templates });
+  if (input.crewCycleWeeks) {
+    const configured = input.crewCycleWeeks;
+    const required = new Set([
+      ...rotation.crews.filter((crew) => crew.status === "ACTIVO").map((crew) => crew.id),
+      ...input.days.map((day) => day.crewId),
+    ]);
+    for (const crewId of required) {
+      if (!Object.hasOwn(configured, crewId)) {
+        issues.push({ code: "INVALID_CYCLE_LENGTH", severity: "ERROR", crewId, message: "Falta indicar la duración del ciclo del equipo." });
+      }
+    }
+  }
   const blocking = issues.filter((issue) => issue.severity === "ERROR" || issue.code === "DAY_MISSING");
   if (blocking.length) {
     throw new AppError("La grilla tiene errores o está incompleta: cada equipo activo necesita los 7 días de cada semana del ciclo, sin superposiciones.", 422, "ROTATION_GRID_INVALID", { issues: blocking });
@@ -223,11 +237,11 @@ export const shiftRotationVersionService = {
         await shiftRotationRepository.setVersionEnd(previous.id, previousEnd, userId, tx);
         await auditService.registerWithin(tx, { ...audit, action: "UPDATE", entity: "ShiftRotationVersion", entityId: previous.id, description: `Se cerró la versión de la rotación ${describeRotation(rotation)} con último día ${formatDateKey(previousEnd)} por una versión nueva.`, before: { effectiveTo: keyOrNull(previous.effectiveTo) }, after: { effectiveTo: previousEnd } });
       }
-      const created = await shiftRotationRepository.createVersion({ rotationId, cycleLengthWeeks: input.cycleLengthWeeks, anchorWeekStart: input.anchorWeekStart, effectiveFrom: input.effectiveFrom, effectiveTo: null, days: toDayData(input.days) }, userId, tx);
+      const created = await shiftRotationRepository.createVersion({ rotationId, cycleLengthWeeks: input.cycleLengthWeeks, crewCycleWeeks: input.crewCycleWeeks, anchorWeekStart: input.anchorWeekStart, effectiveFrom: input.effectiveFrom, effectiveTo: null, days: toDayData(input.days) }, userId, tx);
       const after = await requireRotation(rotationId, tx);
       assertNoNewBlockingIssues(before, await assessRotationRow(after, tx), "crear la versión");
       const createdRow = requireVersion(after, created.id);
-      await auditService.registerWithin(tx, { ...audit, action: "CREATE", entity: "ShiftRotationVersion", entityId: created.id, description: `Se creó una versión de la rotación ${describeRotation(rotation)} ${rangeLabel(input.effectiveFrom, null)} (ciclo de ${input.cycleLengthWeeks} semana(s)).`, after: versionAuditSnapshot(createdRow, crewNames) });
+      await auditService.registerWithin(tx, { ...audit, action: "CREATE", entity: "ShiftRotationVersion", entityId: created.id, description: `Se creó una versión de la rotación ${describeRotation(rotation)} ${rangeLabel(input.effectiveFrom, null)}.`, after: versionAuditSnapshot(createdRow, crewNames) });
       const coverage = await recalculateRotationCoverage(tx, affected, [{ from: input.effectiveFrom, to: null }], `versión nueva de la rotación ${describeRotation(rotation)}`);
       if (coverage) await auditNoveltyCoverageRecalculationWithin(tx, coverage, audit);
       return { ...versionResponse(after, createdRow, today), restsAtTransition: await restsForActor(rests, actor) };
@@ -246,6 +260,9 @@ export const shiftRotationVersionService = {
       }
       if (input.expectedUpdatedAt && new Date(input.expectedUpdatedAt).getTime() !== version.updatedAt.getTime()) {
         throw new AppError("Otra persona modificó esta versión mientras la editabas. Recargala y volvé a aplicar tus cambios.", 409, "ROTATION_VERSION_STALE");
+      }
+      if (!input.crewCycleWeeks && version.crewCycleWeeks !== null) {
+        throw new AppError("Esta versión usa ciclos por equipo. Recargá el editor para modificarla.", 409, "ROTATION_CREW_CYCLES_REQUIRED");
       }
       assertNotBefore(input.effectiveFrom, minimumVersionStart(rotation), "La versión");
       const sorted = [...rotation.versions].sort((a, b) => a.effectiveFrom.getTime() - b.effectiveFrom.getTime());
@@ -271,7 +288,7 @@ export const shiftRotationVersionService = {
       await lockEmployeeCoverage(tx, affected);
       const beforeSnapshot = versionAuditSnapshot(version, crewNames);
       if (previous && previousEnd && keyOrNull(previous.effectiveTo) !== previousEnd) await shiftRotationRepository.setVersionEnd(previous.id, previousEnd, userId, tx);
-      await shiftRotationRepository.replaceVersion(versionId, { cycleLengthWeeks: input.cycleLengthWeeks, anchorWeekStart: input.anchorWeekStart, effectiveFrom: input.effectiveFrom, days: toDayData(input.days) }, userId, tx);
+      await shiftRotationRepository.replaceVersion(versionId, { cycleLengthWeeks: input.cycleLengthWeeks, crewCycleWeeks: input.crewCycleWeeks, anchorWeekStart: input.anchorWeekStart, effectiveFrom: input.effectiveFrom, days: toDayData(input.days) }, userId, tx);
       const after = await requireRotation(rotationId, tx);
       assertNoNewBlockingIssues(before, await assessRotationRow(after, tx), "modificar la versión");
       const updatedRow = requireVersion(after, versionId);

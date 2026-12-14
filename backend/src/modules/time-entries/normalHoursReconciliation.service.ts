@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { findProtectedClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
+import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import type { ApprovalStatus } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { AppError } from "../../shared/errors/AppError";
@@ -19,6 +20,7 @@ import {
 } from "./normalHoursReconciliation";
 import { argentinaCalendarDate, dayOfMonthFromCalendarDate, formatArgentinaDate, periodCalendarBounds, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
+import { expectedBaseMinutes, isLegacyManualBaseRow, manualCorrectionSelect, reconcilableBaseRowWhere } from "./manualHoursCorrections";
 
 export interface ReconciliationScope {
   legajo?: string;
@@ -62,6 +64,9 @@ export type RepairAction =
   | "UPDATED_CANONICAL"
   | "RETIRED_DUPLICATES"
   | "SKIPPED_ALREADY_OK"
+  // La fecha tiene Horas base fijadas por una persona (carga manual o
+  // corrección ADMIN): son la fuente de verdad, nunca un dato corrupto a reparar.
+  | "SKIPPED_MANUAL_HOURS"
   | "SKIPPED_CONCURRENT_MODIFICATION"
   | "SKIPPED_UNLINKED_ENTRY_EXISTS"
   // D-5 (ORG_LOCATION_REORGANIZATION.md §18.1): el período está enviado o
@@ -130,12 +135,22 @@ async function analyzeEmployee(
     repository.findNormalEntriesForEmployee(employee.id, normalConceptId, bounds),
   ]);
 
-  const expectedMinutesByDate = new Map<number, number>();
+  const segmentsByDate = new Map<number, Array<{ workShiftId: string; minutes: number }>>();
   for (const segment of segments) {
     const key = segment.date.getTime();
-    expectedMinutesByDate.set(key, (expectedMinutesByDate.get(key) ?? 0) + segment.minutes);
+    segmentsByDate.set(key, [...(segmentsByDate.get(key) ?? []), segment]);
   }
 
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: una fecha corregida se reconcilia contra
+  // su punto de corte (valor fijado + jornadas posteriores), nunca contra la
+  // suma de todos los tramos. Una fila fijada a mano antes de la regla (sin
+  // punto de corte) no se toca: no se sabe qué jornadas contempla.
+  const manualDates = new Set(entries.filter(isLegacyManualBaseRow).map((entry) => entry.date.getTime()));
+  const correctionByDate = new Map(entries.filter((entry) => entry.manualCorrection).map((entry) => [entry.date.getTime(), entry.manualCorrection]));
+  const expectedMinutesByDate = new Map<number, number>();
+  for (const key of new Set([...segmentsByDate.keys(), ...correctionByDate.keys()])) {
+    expectedMinutesByDate.set(key, expectedBaseMinutes(segmentsByDate.get(key) ?? [], correctionByDate.get(key)));
+  }
   const entriesByDate = new Map<number, NormalEntryRow[]>();
   for (const entry of entries) {
     const key = entry.date.getTime();
@@ -157,6 +172,7 @@ async function analyzeEmployee(
   const dateKeys = new Set<number>([...expectedMinutesByDate.keys(), ...entriesByDate.keys()]);
   const reports: EmployeeDateReport[] = [];
   for (const key of dateKeys) {
+    if (manualDates.has(key)) continue;
     const expectedMinutes = expectedMinutesByDate.get(key) ?? 0;
     const rows = entriesByDate.get(key) ?? [];
     const discrepancy = classifyNormalHoursDiscrepancy(expectedMinutes, rows);
@@ -230,6 +246,10 @@ async function repairEmployeeDate(
 
   try {
     return await prisma.$transaction(async (tx) => {
+      // El mismo lock persona+día (y el mismo orden: antes del cierre) que la
+      // salida, la carga/corrección manual y la revisión: ninguna puede
+      // confirmar entre la relectura y el UPDATE de abajo.
+      await lockEmployeeDays(tx, [{ employeeId: employee.id, dateKey: dateReport.date }]);
       const protectedPeriods = await findProtectedClosurePeriods(tx, [{ employeeId: employee.id, period: periodFromCalendarDate(date) }]);
       if (protectedPeriods.size) {
         return {
@@ -240,18 +260,30 @@ async function repairEmployeeDate(
       const [freshSegments, freshRows] = await Promise.all([
         tx.timeSegment.findMany({
           where: { employeeId: employee.id, date, workShift: { status: "PROCESADO" } },
-          select: { minutes: true },
+          select: { minutes: true, workShiftId: true },
         }),
         tx.timeEntry.findMany({
-          where: { employeeId: employee.id, hourConceptId: normalConceptId, workShiftId: { not: null }, date },
+          where: { employeeId: employee.id, hourConceptId: normalConceptId, ...reconcilableBaseRowWhere, date },
           select: {
-            id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true,
+            id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true,
             workShiftId: true, timeSegmentId: true, observation: true, createdAt: true, updatedAt: true,
+            accumulationTrackedAt: true, ...manualCorrectionSelect,
           },
         }),
       ]);
 
-      const expectedMinutes = freshSegments.reduce((sum, segment) => sum + segment.minutes, 0);
+      // Re-verificado dentro de la transacción: una fila fijada a mano antes
+      // de la regla nunca se pisa, y una fecha corregida con más de una fila
+      // (duplicado histórico) la decide una persona.
+      const corrected = freshRows.filter((row) => row.manualCorrection);
+      if (freshRows.some(isLegacyManualBaseRow) || (corrected.length && freshRows.length > 1)) {
+        return {
+          employeeId: employee.id, legajo: employee.legajo, date: dateReport.date,
+          action: "SKIPPED_MANUAL_HOURS", before: snapshotRows, after: null,
+        } satisfies RepairOutcome;
+      }
+
+      const expectedMinutes = expectedBaseMinutes(freshSegments, corrected[0]?.manualCorrection);
       const freshEntryRows: NormalEntryRow[] = freshRows.map((row) => ({
         id: row.id,
         totalMinutes: row.totalMinutes,

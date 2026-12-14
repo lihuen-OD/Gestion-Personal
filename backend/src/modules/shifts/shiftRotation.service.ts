@@ -112,6 +112,7 @@ function versionSummary(rotation: RotationFullRow, today: string) {
     effectiveFrom: keyOf(version.effectiveFrom),
     effectiveTo: keyOrNull(version.effectiveTo),
     cycleLengthWeeks: version.cycleLengthWeeks,
+    crewCycleWeeks: version.crewCycleWeeks,
     anchorWeekStart: keyOf(version.anchorWeekStart),
     locked: rotation.status === "ACTIVO" && keyOf(version.effectiveFrom) <= today,
     inEffectToday: keyOf(version.effectiveFrom) <= today && isOpenOnOrAfter(keyOrNull(version.effectiveTo), today),

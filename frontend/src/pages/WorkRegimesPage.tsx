@@ -22,7 +22,8 @@ import { SortableHeader } from "../components/ui/SortableHeader";
 import { useAuth } from "../context/AuthContext";
 import { confirmAction } from "../services/appDialog";
 import { getUserErrorMessage } from "../services/api/apiClient";
-import { extendedShiftAlertHoursToMinutes, extendedShiftAlertMinutesToHours, workRegimeApiService, type WorkRegimeInput } from "../services/api/workRegimeApiService";
+import { EXTENDED_SHIFT_ALERT_LIMITS, extendedShiftAlertInputToMinutes, extendedShiftAlertMinutesToInput, workRegimeApiService, type WorkRegimeInput } from "../services/api/workRegimeApiService";
+import { DurationInput } from "../components/ui/DurationInput";
 import type { AssociatedEmployeeFilters, WorkRegimeEmployeesStatusFilter } from "../types/associatedEmployee.types";
 import type { OpenShiftOverflowAction, WorkRegime, WorkRegimeFilters, WorkRegimeKind } from "../types/workRegime.types";
 import { formatVigencyDate, vigencyLabel, vigencyTone } from "../components/shared/AssociatedEmployeesPanel.helpers";
@@ -31,11 +32,11 @@ import { roleLevel } from "../utils/roles";
 import { useAsyncAction } from "../utils/useAsyncAction";
 import { useSort, type SortAccessors } from "../utils/sort";
 
-// Etapa 10D: el draft edita la alerta de jornada extendida en horas enteras
-// (extendedShiftAlertHours) — la conversión a/desde minutos (lo que
+// Etapa 10D: el draft edita la alerta de jornada extendida como duración
+// HH:MM (extendedShiftAlertDuration) — la conversión a/desde minutos (lo que
 // realmente guarda WorkRegime) ocurre sólo al cargar un registro existente y
 // al guardar, vía los helpers de workRegimeApiService.ts.
-type WorkRegimeDraft = Omit<WorkRegimeInput, "extendedShiftAlertMinutes"> & { extendedShiftAlertHours: number | "" };
+type WorkRegimeDraft = Omit<WorkRegimeInput, "extendedShiftAlertMinutes"> & { extendedShiftAlertDuration: string };
 
 function emptyDraft(): WorkRegimeDraft {
   return {
@@ -44,7 +45,7 @@ function emptyDraft(): WorkRegimeDraft {
     kind: "TURNO_FLEXIBLE",
     alertOnOutOfShift: false,
     openShiftOverflowAction: "ROLLOVER",
-    extendedShiftAlertHours: "",
+    extendedShiftAlertDuration: "",
     description: "",
     status: "ACTIVO",
   };
@@ -171,7 +172,7 @@ export function WorkRegimesPage() {
       kind: item.kind,
       alertOnOutOfShift: item.alertOnOutOfShift,
       openShiftOverflowAction: item.openShiftOverflowAction,
-      extendedShiftAlertHours: extendedShiftAlertMinutesToHours(item.extendedShiftAlertMinutes),
+      extendedShiftAlertDuration: extendedShiftAlertMinutesToInput(item.extendedShiftAlertMinutes),
       description: item.description || "",
       status: item.status,
     });
@@ -185,13 +186,15 @@ export function WorkRegimesPage() {
     if (!code) return setError("El código es obligatorio.");
     if (!name) return setError("El nombre es obligatorio.");
 
-    const { extendedShiftAlertHours, ...rest } = draft;
+    const { extendedShiftAlertDuration, ...rest } = draft;
+    const extendedShiftAlert = extendedShiftAlertInputToMinutes(extendedShiftAlertDuration);
+    if ("error" in extendedShiftAlert) return setError(extendedShiftAlert.error);
     const payload: WorkRegimeInput = {
       ...rest,
       code,
       name,
       alertOnOutOfShift: kindRequiresShift(rest.kind) ? rest.alertOnOutOfShift : false,
-      extendedShiftAlertMinutes: extendedShiftAlertHoursToMinutes(extendedShiftAlertHours),
+      extendedShiftAlertMinutes: extendedShiftAlert.minutes,
     };
 
     try {
@@ -363,18 +366,15 @@ export function WorkRegimesPage() {
                 {openShiftOverflowActionOptions.map((action) => <option key={action} value={action}>{openShiftOverflowActionLabel(action)}</option>)}
               </select>
             </label>
-            <label>
-              Alerta de jornada extendida
-              <input
-                type="number"
-                min={0}
-                max={24}
-                placeholder="Sin definir"
-                value={draft.extendedShiftAlertHours}
-                onChange={(event) => setDraft({ ...draft, extendedShiftAlertHours: event.target.value === "" ? "" : Number(event.target.value) })}
-              />
-            </label>
-            <small className="muted">Cantidad máxima de horas trabajadas antes de generar una alerta informativa. No modifica las horas registradas.</small>
+            <DurationInput
+              label="Alerta de jornada extendida"
+              placeholder="Sin definir"
+              minMinutes={EXTENDED_SHIFT_ALERT_LIMITS.minMinutes}
+              maxMinutes={EXTENDED_SHIFT_ALERT_LIMITS.maxMinutes}
+              value={draft.extendedShiftAlertDuration}
+              onChange={(extendedShiftAlertDuration) => setDraft({ ...draft, extendedShiftAlertDuration })}
+              hint="Horas y minutos (HH:MM) trabajados antes de generar una alerta informativa. Vacío: sin definir. No modifica las horas registradas."
+            />
             <label>
               Descripción
               <textarea spellCheck lang="es-AR" value={draft.description || ""} onChange={(event) => setDraft({ ...draft, description: event.target.value })} />

@@ -123,8 +123,8 @@ describe("grilla en sólo lectura", () => {
     const grid = await screen.findByRole("table", { name: /Grilla de la versión desde el 02\/11\/2026/ });
     expect(shiftRotationApiService.version).toHaveBeenCalledWith("rot-1", "v-now");
     expect(screen.getByText("Vigente")).toBeInTheDocument();
-    expect(screen.getByText("2 semanas (A y B)")).toBeInTheDocument();
-    expect(screen.getByText(/La del lunes 02\/11\/2026; se repite cada 2 semanas/)).toBeInTheDocument();
+    expect(within(grid).getAllByText("2 semanas")).toHaveLength(2);
+    expect(screen.getByText("La del lunes 02/11/2026")).toBeInTheDocument();
     expect(screen.getByText(/ya rigió y no se puede modificar/)).toBeInTheDocument();
     expect(within(grid.querySelector("thead")!).getAllByRole("columnheader").map((th) => th.textContent)).toEqual(["Semana", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]);
     expect(within(grid).getByText("Bloque 1 de 2: Planta noche (P-1907), de 19:00 a 07:00 del día siguiente")).toBeInTheDocument();
@@ -145,7 +145,7 @@ describe("grilla en sólo lectura", () => {
     await screen.findByRole("table");
     await user.selectOptions(screen.getByLabelText("Versión"), "v-old");
     expect(await screen.findByText("Anterior")).toBeInTheDocument();
-    expect(screen.getByText("1 semana")).toBeInTheDocument();
+    expect(screen.getAllByText("1 semana")).toHaveLength(2);
     expect(screen.getByRole("option", { name: "Anterior · del 05/10/2026 al 01/11/2026" })).toBeInTheDocument();
   });
 

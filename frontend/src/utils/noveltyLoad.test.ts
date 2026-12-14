@@ -47,7 +47,7 @@ describe("payload de alta", () => {
   });
   it("NONE: sin cantidad; con registro heredado, la cantidad informativa", () => {
     expect(buildNoveltyCreateInput(type(), values({ legacyHours: "3" }), ["e1"]).quantityHours).toBeNull();
-    expect(buildNoveltyCreateInput(type({}, { allowsHours: true }), values({ legacyHours: "2,5" }), ["e1"]).quantityHours).toBe(2.5);
+    expect(buildNoveltyCreateInput(type({}, { allowsHours: true }), values({ legacyHours: "2:30" }), ["e1"]).quantityHours).toBe(2.5);
     expect(buildNoveltyCreateInput(type({}, { allowsHours: true }), values(), ["e1"]).quantityHours).toBeNull();
   });
   it("rango: Hasta vacío es un solo día (null); con valor, se envía", () => {
@@ -89,7 +89,7 @@ describe("vista previa: pedido y adaptación", () => {
   });
   it("una cantidad sugerida va al único campo de horas del tipo", () => {
     expect(initialNoveltyLoadValues(manual, { fromDate: "2026-11-16", quantityHours: 1.5 }).duration).toBe("01:30");
-    expect(initialNoveltyLoadValues(type({}, { allowsHours: true }), { fromDate: "2026-11-16", quantityHours: 2 }).legacyHours).toBe("2");
+    expect(initialNoveltyLoadValues(type({}, { allowsHours: true }), { fromDate: "2026-11-16", quantityHours: 2 }).legacyHours).toBe("02:00");
     expect(initialNoveltyLoadValues(fixed, { fromDate: "2026-11-16", quantityHours: 2 })).toMatchObject({ duration: "", legacyHours: "" });
   });
 });

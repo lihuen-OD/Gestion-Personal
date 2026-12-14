@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import type { Mock } from "vitest";
 import { Prisma } from "@prisma/client";
+import { notifyManualHoursConflict } from "./manualHoursConflict";
 import { env } from "../../config/env";
 import { AppError } from "../../shared/errors/AppError";
 import { ClockPunchCooldownConflict } from "./clockPunchCooldown";
@@ -26,6 +27,11 @@ vi.mock("./clockRotation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./clockRotation")>()),
   loadRotationPunchContext: vi.fn(),
   openBlockShiftOf: vi.fn(),
+}));
+
+vi.mock("./manualHoursConflict", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./manualHoursConflict")>()),
+  notifyManualHoursConflict: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock("./timeEntries.repository", () => ({
@@ -1433,6 +1439,9 @@ describe("createWorkShift — alta manual RRHH ya no crea TimeEntry especiales (
     const persistedInput = repo.createFromWorkShift.mock.calls[0]![0] as { normalHourConceptId: string; normalHourConceptName: string };
     expect(persistedInput.normalHourConceptId).toBe(normalConcept.id);
     expect(persistedInput.normalHourConceptName).toBe(normalConcept.name);
+    // D7 (MANUAL_BREAKDOWN_PRECEDENCE.md): si el repositorio dejó la jornada en
+    // revisión por Horas base manuales, el aviso sale igual que en el cierre manual.
+    expect(notifyManualHoursConflict).toHaveBeenCalledWith("shift-1");
   });
 });
 

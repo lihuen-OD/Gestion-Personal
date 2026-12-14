@@ -45,10 +45,10 @@ describe("borrador", () => {
   });
 
   it("arma el cuerpo del contrato: bloques numerados desde 0 y descansos sin bloques", () => {
-    const payload = draftPayload(draftFromVersion(VERSION));
+    const payload = draftPayload(draftFromVersion(VERSION), [crew("a")]);
     expect(payload).toEqual({
       effectiveFrom: "2026-11-02",
-      cycleLengthWeeks: 2,
+      crewCycleWeeks: { a: 2 },
       anchorWeekStart: "2026-11-02",
       days: [
         { crewId: "a", cycleWeekIndex: 0, weekday: 5, kind: "SHIFT", blocks: [{ blockIndex: 0, shiftTemplateId: "t-night" }, { blockIndex: 1, shiftTemplateId: "t-day" }] },
@@ -57,23 +57,33 @@ describe("borrador", () => {
     });
   });
 
+  it("conserva el ciclo explícito de un equipo inactivo sin celdas al guardar cambios", () => {
+    const draft = draftFromVersion({ ...VERSION, crewCycleWeeks: { a: 2, b: 4, ajeno: 3 } });
+    const edited = setDraftCell(draft, draftCellKey("a", 0, 5), { kind: "REST" });
+    const payload = draftPayload(edited, [crew("a"), crew("b", "INACTIVO"), crew("c", "INACTIVO")]);
+
+    expect(payload.crewCycleWeeks).toEqual({ a: 2, b: 4 });
+    expect(payload.days.every((day) => day.crewId === "a")).toBe(true);
+  });
+
   it("edita y borra celdas sin mutar el borrador original", () => {
     const original = draftFromVersion(VERSION);
     const rest = setDraftCell(original, draftCellKey("a", 0, 5), { kind: "REST" });
     expect(original.cells[draftCellKey("a", 0, 5)]?.kind).toBe("SHIFT");
     expect(rest.cells[draftCellKey("a", 0, 5)]).toEqual({ kind: "REST" });
-    expect(draftsEqual(original, rest)).toBe(false);
+    expect(draftsEqual(original, rest, [crew("a")])).toBe(false);
     const cleared = setDraftCell(rest, draftCellKey("a", 0, 5), null);
     expect(cleared.cells[draftCellKey("a", 0, 5)]).toBeUndefined();
   });
 
   it("al acortar el ciclo descarta las semanas sobrantes y avisa cuántos días se pierden", () => {
-    const draft = draftFromVersion(VERSION);
-    expect(cellsBeyondCycle(draft, 1)).toBe(1);
-    const shorter = resizeDraftCycle(draft, 1);
-    expect(shorter.cycleLengthWeeks).toBe(1);
-    expect(Object.keys(shorter.cells)).toEqual([draftCellKey("a", 0, 5)]);
-    expect(cellsBeyondCycle(draft, 3)).toBe(0);
+    const otherCell = draftCellKey("b", 1, 1);
+    const draft = setDraftCell(draftFromVersion(VERSION), otherCell, { kind: "REST" });
+    expect(cellsBeyondCycle(draft, "a", 1)).toBe(1);
+    const shorter = resizeDraftCycle(draft, "a", 1);
+    expect(draftPayload(shorter, [crew("a"), crew("b")]).crewCycleWeeks).toEqual({ a: 1, b: 2 });
+    expect(Object.keys(shorter.cells)).toEqual([draftCellKey("a", 0, 5), otherCell]);
+    expect(cellsBeyondCycle(draft, "a", 3)).toBe(0);
   });
 
   it("cuenta días sin configurar sólo en equipos activos", () => {

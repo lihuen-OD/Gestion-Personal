@@ -11,7 +11,7 @@ import { shiftRotationApiService, type ShiftRotation, type ShiftRotationVersion,
 import { confirmAction } from "../../services/appDialog";
 import { argentinaDateKey } from "../../utils/argentinaDateKey";
 import { formatCalendarDate } from "../../utils/date";
-import { humanizeRotationMessage, rotationCycleLabel } from "../../utils/shiftRotation";
+import { humanizeRotationMessage } from "../../utils/shiftRotation";
 import { addDaysKey } from "../../utils/shiftRotationDraft";
 import { TOAST_SUCCESS_MS } from "../../utils/toast";
 import {
@@ -170,8 +170,7 @@ export function RotationGridPanel({ rotation, reloadToken, canEdit = false, onVe
           <dl className="rotation-version-facts">
             <div><dt>Versión</dt><dd><Badge tone={TIMELINE_TONE[timeline!]}>{versionTimelineLabel(timeline!)}</Badge></dd></div>
             <div><dt>Vigencia</dt><dd>{versionRangeText(summary).replace(/^./, (first) => first.toUpperCase())}</dd></div>
-            <div><dt>Ciclo</dt><dd>{rotationCycleLabel(version.cycleLengthWeeks)}</dd></div>
-            <div><dt>Semana A</dt><dd>La del lunes {formatCalendarDate(version.anchorWeekStart)}{version.cycleLengthWeeks > 1 ? `; se repite cada ${version.cycleLengthWeeks} semanas` : "; se repite cada semana"}</dd></div>
+            <div><dt>Semana A</dt><dd>La del lunes {formatCalendarDate(version.anchorWeekStart)}</dd></div>
           </dl>
           {version.locked ? (
             <div className="info-note rotation-grid-note" role="note"><p>Esta versión ya rigió y no se puede modificar. Los cambios se hacen con una versión nueva desde una fecha futura.</p></div>

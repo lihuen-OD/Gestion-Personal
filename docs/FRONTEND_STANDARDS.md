@@ -218,6 +218,7 @@ Forms should:
 * Avoid free text for controlled business values.
 * Keep submit and cancel actions clear.
 * Use consistent input height, label style and spacing.
+* Enter every duration (hours and minutes of work, not clock times) with `DurationInput` (`components/ui/DurationInput.tsx`) in `HH:MM`, parsed only by `parseDurationInput` (`utils/duration.ts`). Never use decimal hours or `type="time"` for a duration. Empty is distinct from `00:00`. See `docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md` §5.
 
 ---
 

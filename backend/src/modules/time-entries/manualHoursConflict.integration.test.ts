@@ -7,6 +7,11 @@
  * Opt-in: sólo corre con `MANUAL_HOURS_IT_DATABASE_URL` → `localhost`, base `clock_it*` PROPIA con
  * el schema de este commit. VACÍA la base al empezar. Nunca usa el DATABASE_URL del .env y verifica
  * `current_database()`.
+ *
+ * Regla de acumulación con punto de corte (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md): una
+ * carga o corrección nueva fija el total con las jornadas que ya contempla (también la abierta) y
+ * las jornadas posteriores se suman sin revisión. La revisión de esta suite queda para las filas
+ * manuales anteriores a la regla (`legacyManual`: sin corrección registrada ni seguimiento).
  */
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
@@ -22,7 +27,7 @@ vi.mock("../../shared/storage/neonObjectStorage.provider", async () => ({
 
 const PHOTO = `data:image/jpeg;base64,${Buffer.alloc(6000, 1).toString("base64")}`;
 const MINUTE = 60_000;
-const EMPLOYEES = ["review", "keep", "use", "during", "after", "retry", "night", "race", "expire", "outside"] as const;
+const EMPLOYEES = ["review", "keep", "use", "during", "after", "retry", "night", "race", "expire", "outside", "preload", "keepThenWork"] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -70,6 +75,13 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
 
   const drain = (key: EmployeeKey) => m.worker.drainClockPunchPostProcess({ employeeIds: [employeeId(key)] });
   const manual = (key: EmployeeKey, dateKey: string, hours: number, user = rrhh) => m.timeEntries.create({ employeeId: employeeId(key), hourConceptId: normalConceptId, date: m.datetime.argentinaCalendarDate(dateKey), hours }, user, { userId: user.id });
+  /** Fila manual histórica: escrita antes del punto de corte (sin corrección ni accumulationTrackedAt). */
+  async function legacyManual(key: EmployeeKey, dateKey: string, hours: number, user = rrhh) {
+    const created = await manual(key, dateKey, hours, user) as { id: string };
+    await holder.manualHoursCorrection.deleteMany({ where: { timeEntryId: created.id } });
+    await holder.timeEntry.update({ where: { id: created.id }, data: { accumulationTrackedAt: null } });
+    return created;
+  }
   const normalRows = (key: EmployeeKey) => holder.timeEntry.findMany({ where: { employeeId: employeeId(key) }, orderBy: { date: "asc" } });
   const conflictAlerts = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
   const notices = async (workShiftId: string) => holder.systemNotification.findMany({ where: { entityType: "ShiftAlert", entityId: { in: (await conflictAlerts(workShiftId)).map((alert) => alert.id) } } });
@@ -172,9 +184,9 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     delete (globalThis as { prisma?: unknown }).prisma;
   });
 
-  it("caso reportado: carga manual de Nivel 2 (efectiva al guardar) → ingreso → salida se ACEPTA, la carga manual no se toca y queda una sola revisión con su aviso", async () => {
+  it("fila histórica — caso reportado: carga manual de Nivel 2 (efectiva al guardar) → ingreso → salida se ACEPTA, la carga manual no se toca y queda una sola revisión con su aviso", async () => {
     const { workShiftId, out } = await manualThenWork("review", 402, async (dateKey) => {
-      await manual("review", dateKey, 8, supervisor);
+      await legacyManual("review", dateKey, 8, supervisor);
     });
 
     expect(out.status).toBe(201);
@@ -188,8 +200,8 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(await notices(workShiftId)).toHaveLength(3); // RRHH + dos responsables
   });
 
-  it("carga manual → fichada → MANTENER: la manual sigue computando, la fichada queda como evidencia y la decisión se audita una sola vez", async () => {
-    const { workShiftId, out } = await manualThenWork("keep", 402, (dateKey) => manual("keep", dateKey, 8));
+  it("fila histórica: carga manual → fichada → MANTENER: la manual sigue computando, la fichada queda como evidencia y la decisión se audita una sola vez", async () => {
+    const { workShiftId, out } = await manualThenWork("keep", 402, (dateKey) => legacyManual("keep", dateKey, 8));
     expect(out.status).toBe(201);
     expect(await workedMinutes("keep")).toBe(480);
     const [alert] = await conflictAlerts(workShiftId);
@@ -199,7 +211,13 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
 
     expect(view).toMatchObject({ status: "RESUELTA", decision: "KEEP_MANUAL", manualMinutes: 480, clockMinutes: 402, differenceMinutes: -78, resolvedByName: "Supervisión IT" });
     expect(await workedMinutes("keep")).toBe(480);
-    expect(await normalRows("keep")).toEqual(rowsBefore);
+    // El valor no cambia. La decisión registra la corrección y la fila pasa a
+    // tener seguimiento (punto de corte): una fichada posterior en franco que
+    // se acumule sobre ella queda excluida (revisión Codex, hallazgo 1).
+    const rowsAfter = await normalRows("keep");
+    expect(rowsAfter[0]!.accumulationTrackedAt).toBeInstanceOf(Date);
+    const withoutTracking = (rows: typeof rowsBefore) => rows.map(({ accumulationTrackedAt: _tracked, updatedAt: _updated, ...rest }) => rest);
+    expect(withoutTracking(rowsAfter)).toEqual(withoutTracking(rowsBefore));
     expect(await holder.workShift.findUniqueOrThrow({ where: { id: workShiftId } })).toMatchObject({ status: "OBSERVADO" });
     expect(await evidence("keep")).toEqual({ punches: 2, photos: 2, shifts: 1, segmentMinutes: 402 });
     const audits = await conflictAudits(alert!.id);
@@ -211,8 +229,8 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     await expect(m.conflicts.resolve(alert!.id, { decision: "USE_CLOCK" }, supervisor)).rejects.toMatchObject({ statusCode: 409, code: "MANUAL_HOURS_CONFLICT_ALREADY_RESOLVED" });
   });
 
-  it("carga manual → fichada → USAR FICHADA: computan las horas reales (6 h 42 min), la jornada pasa a procesada y la evidencia se conserva", async () => {
-    const { workShiftId } = await manualThenWork("use", 402, (dateKey) => manual("use", dateKey, 8));
+  it("fila histórica: carga manual → fichada → USAR FICHADA: computan las horas reales (6 h 42 min), la jornada pasa a procesada y la evidencia se conserva", async () => {
+    const { workShiftId } = await manualThenWork("use", 402, (dateKey) => legacyManual("use", dateKey, 8));
     expect(await workedMinutes("use")).toBe(480);
     const [alert] = await conflictAlerts(workShiftId);
 
@@ -234,7 +252,7 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(audit!.after).toMatchObject({ decision: "USE_CLOCK" });
   });
 
-  it("ingreso → carga manual MIENTRAS trabaja → salida: la salida se acepta y queda la revisión", async () => {
+  it("ingreso → carga manual MIENTRAS trabaja → salida: la carga contempla la jornada abierta; la salida se acepta, no vuelve a sumar y no abre revisión", async () => {
     expect((await punch("during", "IN")).status).toBe(201);
     const { workShiftId, dateKey } = await ageOpenShift("during", 300);
     await manual("during", dateKey, 8, supervisor);
@@ -244,7 +262,10 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     await drain("during");
 
     expect(await normalRows("during")).toEqual([expect.objectContaining({ source: null, status: "APROBADO", totalMinutes: 480 })]);
-    expect(await conflictAlerts(workShiftId)).toHaveLength(1);
+    expect(await conflictAlerts(workShiftId)).toHaveLength(0);
+    expect(await holder.workShift.findUniqueOrThrow({ where: { id: workShiftId } })).not.toMatchObject({ status: "OBSERVADO" });
+    expect(await evidence("during")).toMatchObject({ punches: 2, shifts: 1, segmentMinutes: 300 }); // la fichada queda como evidencia
+    expect(await workedMinutes("during")).toBe(480);
   });
 
   it("ingreso → salida → carga manual posterior: no se duplica ni se suma; responde 409 con un mensaje claro y la fichada sigue computando", async () => {
@@ -259,10 +280,10 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(await workedMinutes("after")).toBe(60);
   });
 
-  it("reintento de la misma salida (mismo requestId): una sola salida, una sola revisión, un solo aviso por destinatario", async () => {
+  it("fila histórica: reintento de la misma salida (mismo requestId): una sola salida, una sola revisión, un solo aviso por destinatario", async () => {
     expect((await punch("retry", "IN")).status).toBe(201);
     const { workShiftId, dateKey } = await ageOpenShift("retry", 120);
-    await manual("retry", dateKey, 8);
+    await legacyManual("retry", dateKey, 8);
     await drain("retry");
     const requestId = randomUUID();
 
@@ -278,10 +299,10 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(await normalRows("retry")).toHaveLength(1);
   });
 
-  it("jornada nocturna 23:00 → 07:00 con carga manual en su fecha operativa: UNA revisión; usar fichada reparte 1 h + 7 h y nunca computa dos veces", async () => {
+  it("fila histórica: jornada nocturna 23:00 → 07:00 con carga manual en su fecha operativa: UNA revisión; usar fichada reparte 1 h + 7 h y nunca computa dos veces", async () => {
     const day = "2026-10-20";
     const next = "2026-10-21";
-    await manual("night", day, 8);
+    await legacyManual("night", day, 8);
     expect((await punch("night", "IN")).status).toBe(201);
     const open = await holder.workShift.findFirstOrThrow({ where: { employeeId: employeeId("night"), status: "ABIERTO" } });
     const startAt = new Date("2026-10-21T02:00:00.000Z"); // 20/10 23:00 en Argentina
@@ -308,7 +329,7 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(await workedMinutes("night")).toBe(480);
   });
 
-  it("carrera: carga manual y salida a la vez → nunca dos filas ni horas sumadas; la salida siempre se acepta", async () => {
+  it("carrera: carga manual y salida a la vez → nunca dos filas ni la jornada contada dos veces; la salida siempre se acepta", async () => {
     expect((await punch("race", "IN")).status).toBe(201);
     const { workShiftId, dateKey } = await ageOpenShift("race", 90);
     await drain("race");
@@ -320,15 +341,54 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     const rows = await normalRows("race");
     expect(rows).toHaveLength(1);
     if (load.status === "fulfilled") {
-      // La carga entró primero: la salida quedó retenida para revisión.
+      // La carga entró primero: contempla la jornada abierta, la salida no suma.
       expect(rows[0]).toMatchObject({ source: null, totalMinutes: 480 });
-      expect(await conflictAlerts(workShiftId)).toHaveLength(1);
+      expect(await conflictAlerts(workShiftId)).toHaveLength(0);
     } else {
       // La salida entró primero: la carga manual se rechaza, sin duplicar.
       expect(load.reason).toMatchObject({ code: "TIME_ENTRY_CLOCK_HOURS_EXIST" });
       expect(rows[0]).toMatchObject({ source: "KIOSK", totalMinutes: 90 });
       expect(await conflictAlerts(workShiftId)).toHaveLength(0);
     }
+  });
+
+  it("carga manual ANTES de la fichada (regla vigente): la jornada posterior acumula sobre la carga, sin revisión; la contabilidad, la grilla y 15M.4 coinciden", async () => {
+    // Fecha de la jornada (empieza hace 60 min), aunque la prueba corra cerca de medianoche.
+    const today = m.datetime.argentinaDateKey(new Date(Date.now() - 60 * MINUTE));
+    await manual("preload", today, 2, supervisor);
+    expect((await punch("preload", "IN")).status).toBe(201);
+    const { workShiftId } = await ageOpenShift("preload", 60);
+    await drain("preload");
+    expect((await punch("preload", "OUT")).status).toBe(201);
+    await drain("preload");
+
+    expect(await normalRows("preload")).toEqual([expect.objectContaining({ totalMinutes: 180 })]);
+    expect(await conflictAlerts(workShiftId)).toHaveLength(0);
+    expect(await workedMinutes("preload")).toBe(180);
+    const { normalHoursReconciliationService } = await import("./normalHoursReconciliation.service");
+    const legajo = (await holder.employee.findUniqueOrThrow({ where: { id: employeeId("preload") } })).legajo;
+    expect((await normalHoursReconciliationService.dryRun({ legajo, date: today })).summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("fila histórica: decidir MANTENER registra el punto de corte; una jornada registrada después acumula sin otra revisión", async () => {
+    const first = await manualThenWork("keepThenWork", 60, async (key) => {
+      const row = await legacyManual("keepThenWork", key, 7);
+      await holder.timeEntry.update({ where: { id: row.id }, data: { actualMinutes: 480 } });
+    });
+    const [alert] = await conflictAlerts(first.workShiftId);
+    await m.conflicts.resolve(alert!.id, { decision: "KEEP_MANUAL" }, rrhh, { userId: rrhh.id });
+
+    // Jornada nueva cargada por Administración (60 min, antes de la fichada en el reloj, misma fecha).
+    const created = await m.timeEntries.createWorkShift({
+      employeeId: employeeId("keepThenWork"), startAt: new Date(first.startAt.getTime() - 70 * MINUTE), endAt: new Date(first.startAt.getTime() - 10 * MINUTE), source: "ADMIN", confirm: true,
+    } as never, rrhh, { userId: rrhh.id }) as unknown as { workShift: { id: string } };
+
+    expect(m.datetime.argentinaDateKey(new Date(first.startAt.getTime() - 70 * MINUTE))).toBe(first.dateKey);
+    const rows = await normalRows("keepThenWork");
+    expect(rows).toEqual([expect.objectContaining({ totalMinutes: 480, actualMinutes: 480 })]);
+    expect(Number(rows[0]?.hours)).toBe(8);
+    expect(await conflictAlerts(created.workShift.id)).toHaveLength(0);
+    expect(await holder.workShift.findUniqueOrThrow({ where: { id: first.workShiftId } })).toMatchObject({ status: "OBSERVADO" }); // la revisada sigue como evidencia
   });
 
   it("jornada vencida sin salida sobre una fecha con carga manual: queda FALTA_SALIDA sin agregar la fila de 0 h", async () => {
@@ -343,8 +403,8 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
     expect(await normalRows("expire")).toEqual([expect.objectContaining({ source: null, totalMinutes: 480 })]);
   });
 
-  it("permisos: un id fuera del alcance → 403 sin cambios; un id inexistente → 404", async () => {
-    const { workShiftId } = await manualThenWork("outside", 60, (dateKey) => manual("outside", dateKey, 8));
+  it("fila histórica — permisos: un id fuera del alcance → 403 sin cambios; un id inexistente → 404", async () => {
+    const { workShiftId } = await manualThenWork("outside", 60, (dateKey) => legacyManual("outside", dateKey, 8));
     const [alert] = await conflictAlerts(workShiftId);
 
     await expect(m.conflicts.resolve(alert!.id, { decision: "USE_CLOCK" }, supervisor)).rejects.toMatchObject({ statusCode: 403 });

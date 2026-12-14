@@ -150,10 +150,10 @@ const reinterpret = (before: Rule | null, after: Rule | null) =>
 // Contabilidad real del día (horas base APROBADO + desgloses ≠ RECHAZADO).
 function dayAccounting(employeeId: string, date: Date) {
   const day = date.getUTCDate();
-  const base = world.entries.filter((row) => row.employeeId === employeeId && row.day === day).map(toAccountingBaseEntry);
+  const base = world.entries.filter((row) => row.employeeId === employeeId && row.day === day).map((row) => toAccountingBaseEntry({ ...row, accumulationTrackedAt: null }));
   const breakdowns = world.breakdowns
     .filter((row) => row.employeeId === employeeId && row.day === day)
-    .map((row) => toAccountingBreakdown({ ...row, hourConcept: { workTreatment: row.treatment } }));
+    .map((row) => toAccountingBreakdown({ ...row, hourConcept: { workTreatment: row.treatment }, manualCorrection: null }));
   return accountDay(day, base, breakdowns);
 }
 const hours = (minutes: number) => minutes / 60;

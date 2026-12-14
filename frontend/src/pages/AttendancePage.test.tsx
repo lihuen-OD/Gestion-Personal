@@ -555,10 +555,10 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
   const mockObservations = (data: AttendanceObservation[]) => vi.mocked(attendanceApiService.getObservations).mockResolvedValue({ data, meta: { total: data.length, pageSize: 10, hasMore: false, nextBefore: null } });
 
   const concept = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, code: id.toUpperCase(), name, kind: "NORMAL", status: "ACTIVO", ...extra });
-  const baseRow = { concept: concept("hc-base", "Hora normal", { systemRole: "NORMAL_BASE", loadMode: null }), role: "NORMAL_BASE", enabled: true, minutesByDay: {}, totalMinutes: 0 };
-  const serenoRow = (minutesByDay: Record<string, number> = {}) => ({ concept: concept("hc-sereno", "Sereno", { kind: "ADICIONAL", loadMode: "MANUAL", workTreatment: "ADDITIVE" }), role: "ADDITIONAL", enabled: true, minutesByDay, totalMinutes: 0 });
-  const autoRow = { concept: concept("hc-auto", "Nocturnas", { kind: "ADICIONAL", loadMode: "AUTOMATIC" }), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0 };
-  const disabledRow = { concept: concept("hc-off", "Camioneta", { kind: "ADICIONAL", loadMode: "MANUAL" }), role: "ADDITIONAL", enabled: false, minutesByDay: {}, totalMinutes: 0 };
+  const baseRow = { concept: concept("hc-base", "Hora normal", { systemRole: "NORMAL_BASE", loadMode: null }), role: "NORMAL_BASE", enabled: true, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {}, accumulatedMinutesByDay: {} };
+  const serenoRow = (minutesByDay: Record<string, number> = {}) => ({ concept: concept("hc-sereno", "Sereno", { kind: "ADICIONAL", loadMode: "MANUAL", workTreatment: "ADDITIVE" }), role: "ADDITIONAL", enabled: true, minutesByDay, totalMinutes: 0, manualMinutesByDay: minutesByDay, automaticMinutesByDay: {}, accumulatedMinutesByDay: {} });
+  const autoRow = { concept: concept("hc-auto", "Nocturnas", { kind: "ADICIONAL", loadMode: "AUTOMATIC" }), role: "ADDITIONAL", enabled: true, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {}, accumulatedMinutesByDay: {} };
+  const disabledRow = { concept: concept("hc-off", "Camioneta", { kind: "ADICIONAL", loadMode: "MANUAL" }), role: "ADDITIONAL", enabled: false, minutesByDay: {}, totalMinutes: 0, manualMinutesByDay: {}, automaticMinutesByDay: {}, accumulatedMinutesByDay: {} };
   const entry = (overrides: Partial<TimeEntry>): TimeEntry => ({ id: "te-1", employeeId: "employee-1", period: "2026-08", day: 27, type: "Hora normal", hours: 0, status: "Aprobado", conceptId: "hc-base", ...overrides });
   const automaticZero = (period: string, day: number) => entry({ id: `zero-${day}`, period, day, hours: 0, totalMinutes: 0, source: "KIOSK", workShiftId: "shift-fs", notes: "0 h — Falta registrar la salida." });
   const grid = (entries: TimeEntry[], rows: unknown[] = [baseRow, serenoRow(), autoRow, disabledRow]) => ({ employee: {}, entries, rows } as unknown as EmployeeTimeGrid);
@@ -598,10 +598,10 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     mockObservations([faltaSalida()]);
     renderPage();
     const dialog = await openModal();
-    expect(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas)")).toHaveValue(null);
+    expect(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas y minutos)")).toHaveValue("");
     expect(within(dialog).getByText("Registro automático de 0 h (vencimiento)")).toBeInTheDocument();
-    expect(within(dialog).getByLabelText("Horas base, Vie 28/08 (horas)")).toHaveValue(6.5);
-    expect(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas)")).toHaveValue(2);
+    expect(within(dialog).getByLabelText("Horas base, Vie 28/08 (horas y minutos)")).toHaveValue("06:30");
+    expect(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas y minutos)")).toHaveValue("02:00");
     expect(within(dialog).getByRole("button", { name: "Guardar horas" })).toBeDisabled();
     expect(within(dialog).queryByDisplayValue("8")).not.toBeInTheDocument();
   });
@@ -614,11 +614,11 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     const dialog = await openModal();
     expect(employeeApiService.getTimeGrid).toHaveBeenCalledWith("employee-1", "2026-08", { includeDetails: false });
     expect(employeeApiService.getTimeGrid).toHaveBeenCalledWith("employee-1", "2026-09", { includeDetails: false });
-    fireEvent.change(await within(dialog).findByLabelText("Horas base, Lun 31/08 (horas)"), { target: { value: "0.75" } });
-    fireEvent.change(within(dialog).getByLabelText("Horas base, Mar 01/09 (horas)"), { target: { value: "7" } });
+    fireEvent.change(await within(dialog).findByLabelText("Horas base, Lun 31/08 (horas y minutos)"), { target: { value: "0:45" } });
+    fireEvent.change(within(dialog).getByLabelText("Horas base, Mar 01/09 (horas y minutos)"), { target: { value: "7" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
-    expect(timeEntryApiService.save).toHaveBeenNthCalledWith(1, expect.objectContaining({ period: "2026-08", day: 31, hours: 0.75, conceptId: "hc-base", notes: "" }), { knownExistingId: "zero-31" });
-    expect(timeEntryApiService.save).toHaveBeenNthCalledWith(2, expect.objectContaining({ period: "2026-09", day: 1, hours: 7 }), { knownExistingId: null });
+    expect(timeEntryApiService.save).toHaveBeenNthCalledWith(1, expect.objectContaining({ period: "2026-08", day: 31, totalMinutes: 45, conceptId: "hc-base", notes: "" }), { knownExistingId: "zero-31" });
+    expect(timeEntryApiService.save).toHaveBeenNthCalledWith(2, expect.objectContaining({ period: "2026-09", day: 1, totalMinutes: 420 }), { knownExistingId: null });
     expect(await within(dialog).findByText("Horas guardadas")).toBeInTheDocument();
   });
 
@@ -627,8 +627,8 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     mockObservations([faltaSalida()]);
     renderPage();
     const dialog = await openModal();
-    fireEvent.change(await within(dialog).findByLabelText("Horas base, Vie 28/08 (horas)"), { target: { value: "5" } });
-    fireEvent.change(within(dialog).getByLabelText("Sereno, Vie 28/08 (horas)"), { target: { value: "5" } });
+    fireEvent.change(await within(dialog).findByLabelText("Horas base, Vie 28/08 (horas y minutos)"), { target: { value: "5" } });
+    fireEvent.change(within(dialog).getByLabelText("Sereno, Vie 28/08 (horas y minutos)"), { target: { value: "5" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
     expect(timeEntryApiService.save).toHaveBeenCalledTimes(1);
     expect(employeeApiService.saveManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", { date: "2026-08-28", hourConceptId: "hc-sereno", minutes: 300, observation: null });
@@ -650,13 +650,13 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     mockObservations([faltaSalida()]);
     renderPage();
     const dialog = await openModal();
-    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas)"), { target: { value: "4" } });
-    fireEvent.change(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas)"), { target: { value: "6" } });
+    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas y minutos)"), { target: { value: "4" } });
+    fireEvent.change(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas y minutos)"), { target: { value: "6" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Jue 27/08, Sereno: Las horas superan la base.");
-    expect(within(dialog).getByLabelText("Horas base, Jue 27/08 (horas)")).toHaveValue(4);
-    expect(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas)")).toHaveValue(6);
-    fireEvent.change(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas)"), { target: { value: "3" } });
+    expect(within(dialog).getByLabelText("Horas base, Jue 27/08 (horas y minutos)")).toHaveValue("4");
+    expect(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas y minutos)")).toHaveValue("6");
+    fireEvent.change(within(dialog).getByLabelText("Sereno, Jue 27/08 (horas y minutos)"), { target: { value: "3" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
     // Horas base ya había quedado guardada: no se vuelve a enviar (ni se crea otra fila).
     expect(timeEntryApiService.save).toHaveBeenCalledTimes(1);
@@ -669,11 +669,11 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     mockObservations([faltaSalida()]);
     renderPage();
     const dialog = await openModal();
-    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas)"), { target: { value: "30" } });
+    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas y minutos)"), { target: { value: "30" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
-    expect(within(dialog).getByRole("alert")).toHaveTextContent("Ingresá horas entre 0 y 24");
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("El máximo es 24:00.");
     expect(timeEntryApiService.save).not.toHaveBeenCalled();
-    fireEvent.change(within(dialog).getByLabelText("Horas base, Jue 27/08 (horas)"), { target: { value: "8" } });
+    fireEvent.change(within(dialog).getByLabelText("Horas base, Jue 27/08 (horas y minutos)"), { target: { value: "8" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("El período está cerrado. Reabrilo desde Cierres mensuales para modificarlo.");
     expect(within(dialog).queryByText("Horas guardadas")).not.toBeInTheDocument();
@@ -684,7 +684,7 @@ describe("AttendancePage — «Corregir horas» en problemas FALTA_SALIDA", () =
     mockObservations([faltaSalida()]);
     renderPage();
     const dialog = await openModal();
-    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas)"), { target: { value: "4" } });
+    fireEvent.change(await within(dialog).findByLabelText("Horas base, Jue 27/08 (horas y minutos)"), { target: { value: "4" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Guardar horas" }));
     fireEvent.change(await within(dialog).findByLabelText("Cómo se resolvió"), { target: { value: "Horas confirmadas" } });
     await userEvent.click(within(dialog).getByRole("button", { name: "Resolver observación" }));

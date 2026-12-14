@@ -265,6 +265,48 @@ describe.skipIf(!url)("R4.6 — administración de rotaciones contra PostgreSQL 
     expect([deactivate.status, deactivate.error?.code]).toEqual([409, "ROTATION_HAS_RULED"]);
   });
 
+  it("persiste ciclos distintos por equipo y los usa en obligaciones y vista previa, con historia intacta", async () => {
+    const { rotationId, crewIds, versionId } = await setupPlanta();
+    const jose = crewIds[PLANTA_CREWS.JOSE]!;
+    const johanna = crewIds[PLANTA_CREWS.JOHANNA]!;
+    const crewCycleWeeks = { ...Object.fromEntries(Object.values(crewIds).map((id) => [id, 2])), [jose]: 1, [johanna]: 3 };
+    const days = plantaGrid(crewIds).filter((cell) => cell.crewId !== jose || cell.cycleWeekIndex === 0);
+    for (let weekday = 0; weekday < 7; weekday += 1) {
+      days.push({ crewId: johanna, cycleWeekIndex: 2, weekday, kind: "REST", blocks: [] });
+    }
+    const path = `/shifts/rotations/${rotationId}/versions`;
+    const { [johanna]: omitted, ...incompleteCycles } = crewCycleWeeks;
+    expect(omitted).toBe(3);
+    const body = { effectiveFrom: MON_A2, crewCycleWeeks, anchorWeekStart: PLANTA_ANCHOR, days };
+    const invalid = await call("POST", path, { ...body, crewCycleWeeks: incompleteCycles });
+    expect([invalid.status, invalid.error?.code]).toEqual([422, "ROTATION_GRID_INVALID"]);
+    expect(invalid.error?.details.issues).toContainEqual(expect.objectContaining({ crewId: johanna, code: "INVALID_CYCLE_LENGTH" }));
+
+    const created = await call("POST", path, body);
+    expect(created.status, JSON.stringify(created.error)).toBe(201);
+    const newPath = `${path}/${created.data.id}`;
+    const saved = await call("GET", newPath);
+    expect(saved.data).toMatchObject({ crewCycleWeeks, anchorWeekStart: PLANTA_ANCHOR, effectiveFrom: MON_A2 });
+    expect(saved.data.days).toHaveLength(70);
+    const legacyWrite = await call("PATCH", newPath, { ...body, crewCycleWeeks: undefined, cycleLengthWeeks: 2 });
+    expect([legacyWrite.status, legacyWrite.error?.code]).toEqual([409, "ROTATION_CREW_CYCLES_REQUIRED"]);
+    const updated = await call("PATCH", newPath, { ...body, expectedUpdatedAt: saved.data.updatedAt });
+    expect(updated.status, JSON.stringify(updated.error)).toBe(200);
+    expect(updated.data.crewCycleWeeks).toEqual(crewCycleWeeks);
+
+    expect(await blocksOf(PLANTA_EMPLOYEES.JOSE, MON_B)).toEqual([]);
+    expect(await blocksOf(PLANTA_EMPLOYEES.JOSE, "2026-11-23")).toEqual(["07:00-15:00"]);
+    expect(await blocksOf(PLANTA_EMPLOYEES.JOHANNA, MON_A2)).toEqual([]);
+    expect(await blocksOf(PLANTA_EMPLOYEES.JOHANNA, "2026-11-23")).toEqual(["07:00-15:00"]);
+    const preview = await call("GET", `/shifts/expected?rotationId=${rotationId}&from=${MON_B}&to=2026-11-23`);
+    expect(preview.status).toBe(200);
+    const weeks = (person: string) => preview.data.find((row: { employee: { id: string } }) => row.employee.id === employee[person]).days;
+    expect(weeks(PLANTA_EMPLOYEES.JOSE)[0].assignment).toMatchObject({ cycleWeekLabel: "B", version: { id: versionId } });
+    expect(weeks(PLANTA_EMPLOYEES.JOSE)[7].assignment.cycleWeekLabel).toBe("A");
+    expect(weeks(PLANTA_EMPLOYEES.JOHANNA)[7].assignment.cycleWeekLabel).toBe("C");
+    expect(weeks(PLANTA_EMPLOYEES.JOHANNA)[14].assignment.cycleWeekLabel).toBe("A");
+  });
+
   it("la grilla incompleta, con turnos de otro grupo o con un equipo sin grilla nunca se guarda", async () => {
     const { rotationId, crewIds } = await setupPlanta(MON_A, { activate: false });
     const incomplete = plantaGrid(crewIds).filter((row) => !(row.crewId === crewIds[PLANTA_CREWS.JOSE] && row.cycleWeekIndex === 1 && row.weekday === 3));

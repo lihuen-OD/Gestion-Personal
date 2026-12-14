@@ -25,8 +25,8 @@ const pruebaConcept = (workTreatment: Treatment) =>
 
 // Filas tal como están persistidas: no cambian entre la lectura previa y la posterior.
 function persisted(multiplier: number) {
-  const baseEntry = { employeeId: "emp-1", day: 4, hours: 8, appliedMultiplier: multiplier, status: "APROBADO" };
-  const breakdown = { id: "breakdown-1", employeeId: "emp-1", day: 4, hourConceptId: "prueba", minutes: 120, appliedMultiplier: multiplier, startAt: null, endAt: null };
+  const baseEntry = { employeeId: "emp-1", day: 4, hours: 8, appliedMultiplier: multiplier, status: "APROBADO", accumulationTrackedAt: null };
+  const breakdown = { id: "breakdown-1", employeeId: "emp-1", day: 4, hourConceptId: "prueba", minutes: 120, appliedMultiplier: multiplier, startAt: null, endAt: null, manualCorrection: null };
   return { baseEntry, breakdown };
 }
 

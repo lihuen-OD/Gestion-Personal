@@ -5,6 +5,7 @@ import { createTtlCache } from "../../shared/cache/ttlCache";
 import { requireParam } from "../../shared/http/params";
 import { clearDocumentsReadCaches } from "../documents/documents.cache";
 import { clearTimeEntriesReadCaches } from "../time-entries/timeEntries.cache";
+import { clearWorkedTimeDerivedReadCaches } from "../time-entries/workedTimeReadCaches";
 import type { EmployeeTimeGridQuery, ListEmployeeHistoryQuery, ListEmployeeOptionsQuery, ListEmployeeOrgChartQuery, ListEmployeesQuery, PositionValidationQuery } from "./employees.schemas";
 import { employeesService } from "./employees.service";
 import { automaticHourConceptBreakdownsService } from "./automaticHourConceptBreakdowns.service";
@@ -130,10 +131,20 @@ export const employeesController = {
   // hasta que el TTL expirara — la imagen espejo del bug de la grilla que
   // arregló la Etapa 6L.4 en la dirección contraria (time-entries →
   // employees). Se limpian ambos lados, igual que allá.
+  // Corregir o restaurar un concepto cambia la contabilidad de esa fecha: se
+  // limpian todas las lecturas derivadas (grilla, time-entries, dashboard y
+  // cierres mensuales), igual que la resolución de conflictos manuales.
   upsertManualHourConceptBreakdown: (async (req, res) => {
     const result = await employeesService.upsertManualHourConceptBreakdown(requireParam(req, "id"), req.body, req.user!, requestAuditContext(req));
     clearEmployeeReadCaches();
-    clearTimeEntriesReadCaches();
+    clearWorkedTimeDerivedReadCaches();
+    res.json({ data: result });
+  }) satisfies RequestHandler,
+
+  revokeManualHourConceptBreakdown: (async (req, res) => {
+    const result = await employeesService.revokeManualHourConceptBreakdown(requireParam(req, "id"), req.body, req.user!, requestAuditContext(req));
+    clearEmployeeReadCaches();
+    clearWorkedTimeDerivedReadCaches();
     res.json({ data: result });
   }) satisfies RequestHandler,
 

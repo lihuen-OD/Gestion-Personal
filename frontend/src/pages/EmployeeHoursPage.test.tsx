@@ -38,6 +38,7 @@ vi.mock("../services/api/employeeApiService", async (importOriginal) => {
       ...actual.employeeApiService,
       getTimeGrid: vi.fn(),
       saveManualHourConceptBreakdown: vi.fn(),
+      revokeManualHourConceptBreakdown: vi.fn(),
     },
   };
 });
@@ -208,6 +209,7 @@ const LOADING_TEXT = "Preparando grilla horaria...";
 beforeEach(() => {
   vi.mocked(employeeApiService.getTimeGrid).mockReset();
   vi.mocked(employeeApiService.saveManualHourConceptBreakdown).mockReset();
+  vi.mocked(employeeApiService.revokeManualHourConceptBreakdown).mockReset();
   vi.mocked(noveltyApiService.getAll).mockResolvedValue([]);
   vi.mocked(noveltyTypeApiService.getAll).mockResolvedValue([]);
   vi.mocked(documentCategoryApiService.getAll).mockResolvedValue([]);
@@ -234,7 +236,7 @@ describe("EmployeeHoursPage — Hora normal es universal (bug: HOUR_CONCEPT_NOT_
 
     await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
     expect(timeEntryApiService.save).toHaveBeenCalledWith(
-      expect.objectContaining({ conceptId: "normal", hours: 8 }),
+      expect.objectContaining({ conceptId: "normal", totalMinutes: 480 }),
       { knownExistingId: null },
     );
     await waitFor(() => expect(screen.queryByText(/Cargar Horas base/i)).not.toBeInTheDocument());
@@ -390,7 +392,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const normalDay2 = within(rowFor("Horas base")).getAllByRole("button")[1]!;
     await user.click(normalDay2);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "5");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
@@ -413,7 +415,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const normalDay2 = within(rowFor("Horas base")).getAllByRole("button")[1]!;
     await user.click(normalDay2);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "5");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
@@ -438,7 +440,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const colectivoDay4 = within(rowFor("Colectivo")).getAllByRole("button")[3]!;
     await user.click(colectivoDay4);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "2");
     await user.click(screen.getByRole("button", { name: /Guardar carga/i }));
@@ -459,7 +461,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const colectivoDay1 = within(rowFor("Colectivo")).getAllByRole("button")[0]!;
     await user.click(colectivoDay1);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "2");
     await user.click(screen.getByRole("button", { name: /Guardar carga/i }));
@@ -482,7 +484,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const normalDay2 = within(rowFor("Horas base")).getAllByRole("button")[1]!;
     await user.click(normalDay2);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "5");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
@@ -535,7 +537,7 @@ describe("EmployeeHoursPage — actualización local sin recarga completa (Etapa
 
     const colectivoDay1 = within(rowFor("Colectivo")).getAllByRole("button")[0]!;
     await user.click(colectivoDay1);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "2");
     await user.click(screen.getByRole("button", { name: /Guardar carga/i }));
@@ -645,7 +647,9 @@ describe("EmployeeHoursPage — composición del período y Hora Especial", () =
     expect(document.querySelector(".time-entry-modal-summary .special-hour")).toBeInTheDocument();
     expect(document.querySelector(".time-entry-modal-content > .time-entry-fields")).toBeInTheDocument();
     expect(document.querySelector(".time-entry-modal-content > .context-novelty-card")).toBeInTheDocument();
-    expect(screen.getByText("Formato decimal. Equivale a 8 h.")).toBeInTheDocument();
+    // Duración en HH:MM (MANUAL_BREAKDOWN_PRECEDENCE.md §Duraciones): nunca horas decimales.
+    expect(screen.getByRole("textbox", { name: "Cantidad de horas" })).toHaveValue("08:00");
+    expect(screen.getByRole("textbox", { name: "Cantidad de horas" })).toHaveAccessibleDescription(/por ejemplo 08:30/);
   });
 
   it("el modal de Colectivo explica que suma al total y avisa la Hora Especial del día", async () => {
@@ -683,7 +687,7 @@ describe("EmployeeHoursPage — composición del período y Hora Especial", () =
     await waitForGridLoaded();
 
     await user.click(within(rowFor("Sereno")).getAllByRole("button")[0]!);
-    const hoursInput = screen.getByLabelText("Cantidad de horas");
+    const hoursInput = screen.getByLabelText(/^Cantidad de horas( \*)?$/);
     await user.clear(hoursInput);
     await user.type(hoursInput, "2");
     await user.click(screen.getByRole("button", { name: /Guardar carga/i }));
@@ -820,22 +824,22 @@ describe("EmployeeHoursPage — horas manuales al asociar una novedad", () => {
     await screen.findByText(/Cargar Horas base/i);
     const selector = await screen.findByLabelText("Tipo de novedad");
     await screen.findByRole("option", { name: "Trámite bancario" });
-    return { user, selector, hoursInput: screen.getByLabelText("Cantidad de horas") };
+    return { user, selector, hoursInput: screen.getByLabelText(/^Cantidad de horas( \*)?$/) };
   }
 
   it("una fila con 8 h sugeridas pasa a 0 h al seleccionar una novedad", async () => {
     const { user, selector, hoursInput } = await openNormalDayOneWithTypes();
-    expect(hoursInput).toHaveValue(8);
+    expect(hoursInput).toHaveValue("08:00");
     await user.selectOptions(selector, "type-bank");
-    expect(hoursInput).toHaveValue(0);
+    expect(hoursInput).toHaveValue("00:00");
   });
 
   it("una carga existente con 8 h reales conserva sus horas al seleccionar una novedad", async () => {
     const grid = buildGrid([], { entries: [{ id: "entry-1", employeeId: "employee-1", period: "2026-08", day: 1, type: "Hora normal", hours: 8, status: "Borrador", conceptId: "normal", origin: "MANUAL" }] });
     const { user, selector, hoursInput } = await openNormalDayOneWithTypes(grid);
-    expect(hoursInput).toHaveValue(8);
+    expect(hoursInput).toHaveValue("08:00");
     await user.selectOptions(selector, "type-bank");
-    expect(hoursInput).toHaveValue(8);
+    expect(hoursInput).toHaveValue("08:00");
   });
 
   it("no pisa horas que el usuario editó antes de elegir la novedad, aunque coincidan con la sugerencia", async () => {
@@ -843,7 +847,7 @@ describe("EmployeeHoursPage — horas manuales al asociar una novedad", () => {
     await user.clear(hoursInput);
     await user.type(hoursInput, "8");
     await user.selectOptions(selector, "type-bank");
-    expect(hoursInput).toHaveValue(8);
+    expect(hoursInput).toHaveValue("08:00");
   });
 
   it("respeta las horas que el usuario carga explícitamente después de elegir la novedad", async () => {
@@ -851,30 +855,30 @@ describe("EmployeeHoursPage — horas manuales al asociar una novedad", () => {
     await user.selectOptions(selector, "type-bank");
     await user.clear(hoursInput);
     await user.type(hoursInput, "3");
-    expect(hoursInput).toHaveValue(3);
+    expect(hoursInput).toHaveValue("3"); // se normaliza a 03:00 al salir del campo
     // Cambiar de novedad no pisa un valor cargado por el usuario.
     await user.selectOptions(selector, "type-late");
-    expect(hoursInput).toHaveValue(3);
+    expect(hoursInput).toHaveValue("03:00");
   });
 
   it("cambiar entre novedades no reintroduce las 8 h sugeridas", async () => {
     const { user, selector, hoursInput } = await openNormalDayOneWithTypes();
     await user.selectOptions(selector, "type-bank");
     await user.selectOptions(selector, "type-late");
-    expect(hoursInput).toHaveValue(0);
+    expect(hoursInput).toHaveValue("00:00");
     await user.selectOptions(selector, "type-bank");
-    expect(hoursInput).toHaveValue(0);
+    expect(hoursInput).toHaveValue("00:00");
   });
 
   it("quitar la novedad no restaura la sugerencia: el campo conserva su valor actual (comportamiento existente)", async () => {
     const { user, selector, hoursInput } = await openNormalDayOneWithTypes();
     await user.selectOptions(selector, "type-bank");
     await user.selectOptions(selector, "");
-    expect(hoursInput).toHaveValue(0);
+    expect(hoursInput).toHaveValue("00:00");
     // La sugerencia se recalcula sólo al reabrir la celda (openCell).
     await user.click(screen.getByRole("button", { name: /Cancelar/i }));
     await user.click(within(rowFor("Horas base")).getAllByRole("button")[0]!);
-    expect(await screen.findByLabelText("Cantidad de horas")).toHaveValue(8);
+    expect(await screen.findByLabelText(/^Cantidad de horas( \*)?$/)).toHaveValue("08:00");
   });
 
   it("guardar sin tocar las horas después de elegir la novedad no crea horas manuales accidentales", async () => {
@@ -886,7 +890,7 @@ describe("EmployeeHoursPage — horas manuales al asociar una novedad", () => {
     await user.click(screen.getByRole("button", { name: "Guardar" }));
 
     await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
-    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ conceptId: "normal", hours: 0 }), { knownExistingId: null });
+    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ conceptId: "normal", totalMinutes: 0 }), { knownExistingId: null });
     await waitFor(() => expect(noveltyApiService.create).toHaveBeenCalledWith(expect.objectContaining({ noveltyTypeId: "type-bank" })));
   });
 });
@@ -1028,7 +1032,7 @@ describe("EmployeeHoursPage — francos", () => {
     expect(await screen.findByText("Franco asignado este día")).toBeInTheDocument();
     expect(screen.getByText(/lo que guardes computa y el franco se mantiene/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Guardar" }));
-    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 3, hours: 8 }), { knownExistingId: null }));
+    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 3, totalMinutes: 480 }), { knownExistingId: null }));
   });
 });
 
@@ -1044,7 +1048,7 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
   const automaticZero = { id: "auto-1", employeeId: "employee-1", period: "2026-08", day: 4, type: "Hora normal", hours: 0, totalMinutes: 0, status: "Aprobado" as const, conceptId: "normal", origin: "MANUAL" as const, source: "KIOSK", workShiftId: "shift-1", notes: "0 h — Falta registrar la salida. La jornada venció y requiere revisión del encargado." };
   const manualEntry = { id: "manual-1", employeeId: "employee-1", period: "2026-08", day: 4, type: "Hora normal", hours: 6, totalMinutes: 360, status: "Aprobado" as const, conceptId: "normal", origin: "MANUAL" as const, source: "ADMIN", workShiftId: "shift-1", createdBy: "user-9", updatedBy: "user-9", notes: "Ajuste informado por el encargado" };
   const gridWith = (entries: EmployeeTimeGrid["entries"]) => ({ ...buildNormalOnlyGrid(), entries });
-  const hoursInput = () => screen.getByLabelText("Cantidad de horas") as HTMLInputElement;
+  const hoursInput = () => screen.getByLabelText(/^Cantidad de horas( \*)?$/) as HTMLInputElement;
   const banner = () => document.querySelector(".hours-problem-banner") as HTMLElement;
 
   beforeEach(() => {
@@ -1068,13 +1072,13 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
 
     await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
     expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
-    expect(hoursInput()).toHaveValue(null);
+    expect(hoursInput()).toHaveValue("");
     expect(screen.getByRole("button", { name: "Guardar" })).toBeDisabled();
 
-    await user.type(hoursInput(), "7.5");
+    await user.type(hoursInput(), "7:30");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
     await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
-    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, hours: 7.5, conceptId: "normal", origin: "MANUAL" }), { knownExistingId: null });
+    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, totalMinutes: 450, conceptId: "normal", origin: "MANUAL" }), { knownExistingId: null });
   });
 
   it("valor fuera de rango: no guarda y explica por qué", async () => {
@@ -1085,7 +1089,7 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
     await user.type(hoursInput(), "30");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
-    expect(await screen.findByText("Ingresá las horas reales trabajadas ese día (entre 0 y 24).")).toBeInTheDocument();
+    expect((await screen.findAllByText("El máximo es 24:00.")).length).toBeGreaterThan(0);
     expect(timeEntryApiService.save).not.toHaveBeenCalled();
   });
 
@@ -1100,14 +1104,14 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     // También desde la celda del día en foco (no sólo desde el aviso).
     await user.click(within(rowFor("Horas base")).getAllByRole("button")[3]!);
     expect(await screen.findByText(/corrige ese mismo registro/)).toBeInTheDocument();
-    expect(hoursInput()).toHaveValue(null);
+    expect(hoursInput()).toHaveValue("");
     // La observación del vencimiento no se arrastra a las horas reales.
     expect(screen.getByLabelText("Observaciones")).toHaveValue("");
 
     await user.type(hoursInput(), "6");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
     await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledTimes(1));
-    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, hours: 6, notes: "" }), { knownExistingId: "auto-1" });
+    expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ day: 4, totalMinutes: 360, notes: "" }), { knownExistingId: "auto-1" });
   });
 
   it("carga manual existente: muestra su valor real y guardar actualiza ese registro", async () => {
@@ -1120,13 +1124,13 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     expect(within(banner()).getByText(/^Ya hay .+ registradas para este día/)).toBeInTheDocument();
     await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
     expect(await screen.findByText(/ya tiene horas registradas: revisalas/)).toBeInTheDocument();
-    expect(hoursInput()).toHaveValue(6);
+    expect(hoursInput()).toHaveValue("06:00");
     expect(screen.getByLabelText("Observaciones")).toHaveValue("Ajuste informado por el encargado");
 
     await user.clear(hoursInput());
     await user.type(hoursInput(), "7");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
-    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ hours: 7 }), { knownExistingId: "manual-1" }));
+    await waitFor(() => expect(timeEntryApiService.save).toHaveBeenCalledWith(expect.objectContaining({ totalMinutes: 420 }), { knownExistingId: "manual-1" }));
   });
 
   it.each([
@@ -1142,7 +1146,7 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     renderPage(contextUrl());
     await waitForGridLoaded();
     await user.click(within(banner()).getByRole("button", { name: "Cargar horas del 04/08" }));
-    await user.type(await screen.findByLabelText("Cantidad de horas"), "6");
+    await user.type(await screen.findByLabelText(/^Cantidad de horas( \*)?$/), "6");
     await user.click(screen.getByRole("button", { name: "Guardar" }));
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(screen.getByText(/Cargar Horas base/i)).toBeInTheDocument();
@@ -1186,7 +1190,7 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     expect(screen.getByRole("link", { name: "← Volver a carga de horas" })).toBeInTheDocument();
     await user.click(within(rowFor("Horas base")).getAllByRole("button")[3]!);
     expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
-    expect(hoursInput()).toHaveValue(8);
+    expect(hoursInput()).toHaveValue("08:00");
     expect(screen.queryByText(/Problema de fichada/)).not.toBeInTheDocument();
   });
 
@@ -1197,7 +1201,133 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
     await waitForGridLoaded();
     await user.click(within(rowFor("Horas base")).getAllByRole("button")[0]!);
     expect(await screen.findByText(/Cargar Horas base/i)).toBeInTheDocument();
-    expect(hoursInput()).toHaveValue(8);
+    expect(hoursInput()).toHaveValue("08:00");
     expect(screen.getByRole("button", { name: "Guardar" })).not.toBeDisabled();
+  });
+});
+
+// docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección manual de un
+// concepto reemplaza al cálculo del sistema; el automático queda como evidencia.
+describe("EmployeeHoursPage — corrección manual de un concepto (precedencia sobre el automático)", () => {
+  // Caso legajo 378: base 12:00, Sereno automático 00:16, corrección 09:00.
+  function gridWithSerenoCorrection(manual: Record<string, number>, automatic: Record<string, number>, accumulated: Record<string, number> = {}) {
+    const grid = buildGrid([dayAccounting(5)]);
+    const effective = { ...automatic, ...Object.fromEntries(Object.entries(manual).map(([day, minutes]) => [day, minutes + (accumulated[day] ?? 0)])) };
+    return {
+      ...grid,
+      rows: grid.rows.map((row) => row.concept.id === "sereno"
+        ? { ...row, minutesByDay: effective, totalMinutes: Object.values(effective).reduce((t, m) => t + m, 0), manualMinutesByDay: manual, automaticMinutesByDay: automatic, accumulatedMinutesByDay: accumulated }
+        : row),
+    };
+  }
+
+  async function openSerenoDay5(grid: EmployeeTimeGrid) {
+    const user = userEvent.setup();
+    vi.mocked(employeeApiService.getTimeGrid).mockResolvedValueOnce(grid).mockReturnValueOnce(new Promise(() => {}));
+    renderPage();
+    await waitForGridLoaded();
+    await user.click(within(rowFor("Sereno")).getAllByRole("button")[4]!);
+    await screen.findByText(/Cargar Sereno/i);
+    return { user, hoursInput: screen.getByRole("textbox", { name: "Cantidad de horas" }) };
+  }
+
+  it("abre con el valor efectivo (09:00, no 09:16), muestra el automático como evidencia y ofrece volver al cálculo automático", async () => {
+    const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 540 }, { "5": 16 }));
+    expect(hoursInput).toHaveValue("09:00");
+    expect(screen.getByText("Calculado por el sistema: 16 min.")).toBeInTheDocument();
+    expect(screen.getByText(/Corrección vigente: 9 h; reemplaza lo calculado hasta que se guardó/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Volver al cálculo automático" })).toBeInTheDocument();
+  });
+
+  it("sin corrección abre con lo calculado por el sistema y no ofrece restaurar", async () => {
+    const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
+    expect(hoursInput).toHaveValue("03:00");
+    expect(screen.getByText(/Lo que guardes fija el total de este día hasta ahora; las jornadas que se registren después se suman/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Volver al cálculo automático" })).not.toBeInTheDocument();
+  });
+
+  it("con una jornada posterior a la corrección (caso D) abre con el total que computa (09:46) y explica corrección + acumulado", async () => {
+    const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 556 }, { "5": 210 }, { "5": 30 }));
+    expect(hoursInput).toHaveValue("09:46");
+    expect(screen.getByText("Calculado por el sistema: 3 h 30 min.")).toBeInTheDocument();
+    expect(screen.getByText(/Corrección vigente: 9 h 16 min, más 30 min de jornadas registradas después\. Computa 9 h 46 min\./)).toBeInTheDocument();
+  });
+
+  it("08:17 viaja como 497 minutos exactos", async () => {
+    vi.mocked(employeeApiService.saveManualHourConceptBreakdown).mockResolvedValueOnce({ id: "breakdown-1" });
+    const { user, hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
+    await user.clear(hoursInput);
+    await user.type(hoursInput, "8:17");
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    await waitFor(() => expect(employeeApiService.saveManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", expect.objectContaining({ date: "2026-08-05", hourConceptId: "sereno", minutes: 497, expectedMinutes: 180 })));
+  });
+
+  // Revisión Codex adversarial: el editor manda el total que vio; si cambió
+  // (entró otra jornada), el backend rechaza y la grilla se relee.
+  it("un editor desactualizado exige volver a abrir antes de usar la revisión nueva", async () => {
+    const withRevision = (minutes: number, revision: string) => {
+      const grid = gridWithSerenoCorrection({ "5": minutes }, { "5": 180 });
+      return { ...grid, rows: grid.rows.map((row) => row.concept.id === "sereno"
+        ? { ...row, editRevisionByDay: { "5": revision } }
+        : row) };
+    };
+    const { user, hoursInput } = await openSerenoDay5(withRevision(180, "old"));
+    vi.mocked(employeeApiService.getTimeGrid).mockReset().mockResolvedValue(withRevision(210, "new"));
+    const save = vi.mocked(employeeApiService.saveManualHourConceptBreakdown);
+    save.mockRejectedValueOnce(new ApiError("Cambió la jornada", "MANUAL_BREAKDOWN_STALE", 409));
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect(await screen.findByText(/volvé a abrir la celda/)).toBeInTheDocument();
+    await waitFor(() => expect(dayCellText(rowFor("Sereno"), 4)).toBe("3h 30m"));
+    expect(hoursInput).toHaveValue("03:00");
+    expect(screen.getByRole("button", { name: "Guardar carga" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Volver al cálculo automático" })).toBeDisabled();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenLastCalledWith("employee-1", expect.objectContaining({ expectedMinutes: 180, expectedRevision: "old" }));
+
+    await user.click(screen.getByRole("button", { name: "Cancelar" }));
+    await user.click(within(rowFor("Sereno")).getAllByRole("button")[4]!);
+    expect(screen.getByRole("textbox", { name: "Cantidad de horas" })).toHaveValue("03:30");
+    save.mockResolvedValueOnce({ id: "breakdown-1" });
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect(save).toHaveBeenLastCalledWith("employee-1", expect.objectContaining({ expectedMinutes: 210, expectedRevision: "new" }));
+  });
+
+  it("00:00 es un cero explícito: se guarda 0 y la celda muestra 0m (no vuelve al automático)", async () => {
+    vi.mocked(employeeApiService.saveManualHourConceptBreakdown).mockResolvedValueOnce({ id: "breakdown-1" });
+    const { user, hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
+    await user.clear(hoursInput);
+    await user.type(hoursInput, "0:00");
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    await waitFor(() => expect(employeeApiService.saveManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", expect.objectContaining({ minutes: 0 })));
+    await waitFor(() => expect(screen.queryByText(/Cargar Sereno/i)).not.toBeInTheDocument());
+    expect(dayCellText(rowFor("Sereno"), 4)).toBe("0m");
+  });
+
+  it("vacío no se guarda como cero: pide escribir 00:00", async () => {
+    const { user, hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, {}));
+    expect(hoursInput).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect(await screen.findByText("Ingresá la cantidad (HH:MM). Para registrar cero, escribí 00:00.")).toBeInTheDocument();
+    expect(employeeApiService.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
+  });
+
+  it("un decimal se rechaza sin convertirlo", async () => {
+    const { user, hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, {}));
+    await user.type(hoursInput, "8.17");
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect((await screen.findAllByText(/no decimales/)).length).toBeGreaterThan(0);
+    expect(employeeApiService.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
+  });
+
+  it("volver al cálculo automático llama a la acción auditada y la celda muestra lo que computa según la grilla refrescada", async () => {
+    vi.mocked(employeeApiService.revokeManualHourConceptBreakdown).mockResolvedValueOnce({ revoked: true });
+    const { user } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 540 }, { "5": 16 }));
+    // El refresco posterior trae lo que computa sin corrección (backend).
+    vi.mocked(employeeApiService.getTimeGrid).mockReset().mockResolvedValue(gridWithSerenoCorrection({}, { "5": 16 }));
+    await user.click(screen.getByRole("button", { name: "Volver al cálculo automático" }));
+    await waitFor(() => expect(employeeApiService.revokeManualHourConceptBreakdown).toHaveBeenCalledWith("employee-1", { date: "2026-08-05", hourConceptId: "sereno", observation: null }));
+    await waitFor(() => expect(screen.queryByText(/Cargar Sereno/i)).not.toBeInTheDocument());
+    await waitFor(() => expect(dayCellText(rowFor("Sereno"), 4)).toBe("16m"));
+    expect(employeeApiService.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 });

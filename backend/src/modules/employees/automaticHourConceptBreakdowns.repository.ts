@@ -3,6 +3,10 @@ import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client
 import { assertClosurePeriodsWritable } from "../../shared/monthlyClosure/closurePeriodGuard";
 import type { CalculatedAutomaticBreakdown } from "./automaticHourConceptBreakdowns";
 
+export async function lockAutomaticBreakdowns(tx: PrismaTransactionClient, employeeId: string, period: string) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`automatic-breakdowns:${employeeId}:${period}`}, 0))`;
+}
+
 export const automaticHourConceptBreakdownsRepository = {
   findEmployee(id: string, accessWhere: Prisma.EmployeeWhereInput) {
     return prisma.employee.findFirst({ where: { AND: [{ id }, accessWhere] }, select: { id: true } });
@@ -61,6 +65,7 @@ export const automaticHourConceptBreakdownsRepository = {
       // D-5: un recálculo automático nunca modifica un período protegido;
       // verificado dentro de la transacción (contempla un envío concurrente).
       await assertClosurePeriodsWritable(tx, [{ employeeId, period }], { message: "The period is closed for recalculation" });
+      await lockAutomaticBreakdowns(tx, employeeId, period);
       const deleted = await tx.hourConceptBreakdown.deleteMany({ where: { employeeId, period, source: "AUTOMATIC", hourConcept: { status: "ACTIVO" } } });
       if (rows.length) {
         await tx.hourConceptBreakdown.createMany({
