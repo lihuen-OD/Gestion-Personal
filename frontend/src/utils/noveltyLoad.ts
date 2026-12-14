@@ -3,6 +3,7 @@ import type { NoveltyType } from "../types/noveltyType.types";
 import type { NoveltyCoverageReviewReason } from "../types/workedTimeAccounting.types";
 import { documentFileProblem } from "./documentFile";
 import { formatDayDurationInput, parseDayDurationInput } from "./hours";
+import { formatDurationInput, parseDurationInput } from "./duration";
 import { coverageTimeDescription } from "./noveltyTypeCoverage";
 
 // Etapa 8 (docs/decisions/NOVELTY_COVERAGE_ENGINE.md §15): carga de una
@@ -87,7 +88,7 @@ export function initialNoveltyLoadValues(type: NoveltyType | undefined, defaults
   // Una cantidad sugerida (p. ej. desde una alerta) va al único campo de horas que el tipo usa.
   const layout = noveltyLoadLayout(type);
   if (layout.quantity === "MANUAL") return { ...base, duration: formatDayDurationInput(Math.round(defaults.quantityHours * 60)) };
-  if (layout.legacyHours) return { ...base, legacyHours: String(defaults.quantityHours) };
+  if (layout.legacyHours) return { ...base, legacyHours: formatDurationInput(Math.round(defaults.quantityHours * 60)) };
   return base;
 }
 
@@ -103,10 +104,14 @@ export function adaptNoveltyLoadValues(values: NoveltyLoadValues, type: NoveltyT
   };
 }
 
+// Cantidad informativa (HH:MM, 00:01 a 744:00 = un mes): se escribe como
+// duración y viaja como horas (minutos / 60), igual que la duración manual.
+export const LEGACY_HOURS_LIMITS = { minMinutes: 1, maxMinutes: 744 * 60 } as const;
+
 function parseLegacyHours(value: string) {
-  if (!value.trim()) return null;
-  const parsed = Number(value.replace(",", "."));
-  return Number.isFinite(parsed) && parsed > 0 && parsed <= 744 ? parsed : Number.NaN;
+  const result = parseDurationInput(value, LEGACY_HOURS_LIMITS);
+  if (result.kind === "empty") return null;
+  return result.kind === "value" ? result.minutes / 60 : Number.NaN;
 }
 
 export type NoveltyLoadIssueField = "employees" | "type" | "fromDate" | "toDate" | "duration" | "legacyHours" | "observation" | "file";
@@ -136,10 +141,10 @@ export function noveltyLoadIssues(type: NoveltyType | undefined, values: Novelty
     else if (!values.toDate && layout.toDateRequired) issues.push({ field: "toDate", message: "Este tipo de novedad exige indicar la fecha hasta." });
   }
   if (layout.quantity === "MANUAL" && parseDayDurationInput(values.duration) == null) {
-    issues.push({ field: "duration", message: "Indicá la duración en formato HH:mm, entre 00:01 y 24:00." });
+    issues.push({ field: "duration", message: "Indicá la duración en formato HH:MM, entre 00:01 y 24:00." });
   }
   if (layout.legacyHours && Number.isNaN(parseLegacyHours(values.legacyHours))) {
-    issues.push({ field: "legacyHours", message: "Indicá una cantidad de horas mayor a 0." });
+    issues.push({ field: "legacyHours", message: "Indicá la cantidad en formato HH:MM, entre 00:01 y 744:00." });
   }
   if (layout.observationRequired && !values.observation.trim()) {
     issues.push({ field: "observation", message: "Escribí la observación: este tipo de novedad la exige." });

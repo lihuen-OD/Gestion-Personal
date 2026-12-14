@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "./apiClient";
 import { clearAllAppCaches, invalidateCacheFamily } from "../cache";
 import {
-  extendedShiftAlertHoursToMinutes,
-  extendedShiftAlertMinutesToHours,
+  extendedShiftAlertInputToMinutes,
+  extendedShiftAlertMinutesToInput,
   mapAssignmentFromApi,
   mapWorkRegimeEmployeeAssociationFromApi,
   mapWorkRegimeFromApi,
@@ -75,33 +75,30 @@ describe("mapWorkRegimeFromApi", () => {
   });
 });
 
-describe("extendedShiftAlertMinutesToHours / extendedShiftAlertHoursToMinutes — Etapa 10D (UI en horas, backend en minutos)", () => {
-  it("convierte minutos a horas enteras (redondeando)", () => {
-    expect(extendedShiftAlertMinutesToHours(900)).toBe(15);
-    expect(extendedShiftAlertMinutesToHours(90)).toBe(2); // redondea 1.5 -> 2
+describe("extendedShiftAlertMinutesToInput / extendedShiftAlertInputToMinutes — umbral como duración HH:MM", () => {
+  it("minutos -> HH:MM sin redondear a horas enteras (90 min es 01:30, no 2 h)", () => {
+    expect(extendedShiftAlertMinutesToInput(900)).toBe("15:00");
+    expect(extendedShiftAlertMinutesToInput(90)).toBe("01:30");
+    expect(extendedShiftAlertMinutesToInput(0)).toBe("00:00");
+    expect(extendedShiftAlertMinutesToInput(null)).toBe("");
   });
 
-  it("null se muestra como campo vacío en la UI, nunca como 0", () => {
-    expect(extendedShiftAlertMinutesToHours(null)).toBe("");
+  it("HH:MM -> minutos exactos; vacío es null (sin umbral), nunca 0", () => {
+    expect(extendedShiftAlertInputToMinutes("15:00")).toEqual({ minutes: 900 });
+    expect(extendedShiftAlertInputToMinutes("1:30")).toEqual({ minutes: 90 });
+    expect(extendedShiftAlertInputToMinutes("00:00")).toEqual({ minutes: 0 });
+    expect(extendedShiftAlertInputToMinutes("")).toEqual({ minutes: null });
   });
 
-  it("0 minutos se muestra como 0 horas, no como vacío (0 explícito != sin configurar)", () => {
-    expect(extendedShiftAlertMinutesToHours(0)).toBe(0);
+  it("rechaza decimales y valores fuera de rango", () => {
+    expect(extendedShiftAlertInputToMinutes("1.5")).toMatchObject({ error: expect.stringContaining("no decimales") });
+    expect(extendedShiftAlertInputToMinutes("25:00")).toMatchObject({ error: expect.stringContaining("24:00") });
   });
 
-  it("convierte horas a minutos al guardar", () => {
-    expect(extendedShiftAlertHoursToMinutes(15)).toBe(900);
-    expect(extendedShiftAlertHoursToMinutes(0)).toBe(0);
-  });
-
-  it("campo vacío se guarda como null, nunca se coacciona a 0", () => {
-    expect(extendedShiftAlertHoursToMinutes("")).toBeNull();
-  });
-
-  it("round-trip: convertir minutos a horas y de vuelta a minutos no pierde el valor (para horas enteras)", () => {
-    const originalMinutes = 720;
-    const hours = extendedShiftAlertMinutesToHours(originalMinutes);
-    expect(extendedShiftAlertHoursToMinutes(hours)).toBe(originalMinutes);
+  it("round-trip exacto para cualquier minuto", () => {
+    for (const minutes of [1, 90, 497, 720, 1440]) {
+      expect(extendedShiftAlertInputToMinutes(extendedShiftAlertMinutesToInput(minutes))).toEqual({ minutes });
+    }
   });
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import type { NoveltyType, NoveltyTypeCoverage } from "../../types/noveltyType.types";
 import { formatDayDurationInput, parseDayDurationInput } from "../../utils/hours";
 import {
@@ -16,7 +16,8 @@ import {
   type NoveltyTypeIssue,
 } from "../../utils/noveltyTypeCoverage";
 import { ChoiceGroup } from "../ui/ChoiceGroup";
-import { describedBy, FieldMessages } from "../ui/FieldMessages";
+import { DAY_DURATION_MAX_MINUTES } from "../../utils/duration";
+import { DurationInput } from "../ui/DurationInput";
 
 // Etapa 7 (docs/decisions/NOVELTY_COVERAGE_ENGINE.md §14): secciones "Tiempo
 // que cubre", "Días y situaciones especiales" e "Impacto en el cálculo".
@@ -30,34 +31,27 @@ function patchCoverage(item: NoveltyType, patch: Partial<NoveltyTypeCoverage>): 
 
 function FixedDurationInput({ item, setItem, error, disabled }: { item: NoveltyType; setItem: (item: NoveltyType) => void; error?: string; disabled?: boolean }) {
   const fixedMinutes = item.coverage.fixedMinutes;
-  const id = useId();
   const [draft, setDraft] = useState(() => formatDayDurationInput(fixedMinutes));
   // Sincroniza cuando el valor cambia desde afuera (carga del tipo, cambio de modo).
   useEffect(() => {
     if (parseDayDurationInput(draft) !== fixedMinutes) setDraft(formatDayDurationInput(fixedMinutes));
   }, [fixedMinutes]);
 
-  const hint = "Formato HH:mm, por ejemplo 04:00 o 08:30. Máximo 24:00.";
-  return <div className="field-stack coverage-duration-field">
-    <label>
-      Cantidad de horas *
-      <input
-        inputMode="numeric"
-        placeholder="HH:mm"
-        maxLength={5}
-        value={draft}
-        disabled={disabled}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={describedBy(id, { hint, error })}
-        onChange={(event) => {
-          const next = event.target.value;
-          setDraft(next);
-          setItem(patchCoverage(item, { fixedMinutes: parseDayDurationInput(next) }));
-        }}
-      />
-    </label>
-    <FieldMessages id={id} hint={hint} error={error} />
-  </div>;
+  return <DurationInput
+    className="coverage-duration-field"
+    label="Cantidad de horas"
+    required
+    hint="Horas y minutos, por ejemplo 04:00 o 08:30. Máximo 24:00."
+    minMinutes={1}
+    maxMinutes={DAY_DURATION_MAX_MINUTES}
+    value={draft}
+    disabled={disabled}
+    error={error}
+    onChange={(next) => {
+      setDraft(next);
+      setItem(patchCoverage(item, { fixedMinutes: parseDayDurationInput(next) }));
+    }}
+  />;
 }
 
 export function CoverageTimeFields({ item, setItem, issues, disabled }: FieldsProps) {

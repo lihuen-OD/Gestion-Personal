@@ -68,7 +68,7 @@ function segment(overrides: Partial<{ date: Date; minutes: number; workShiftId: 
   };
 }
 
-function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: number; actualMinutes: number | null; hours: number; status: string; workShiftId: string | null; createdAt: Date; updatedAt: Date; observation: string | null }> = {}) {
+function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: number; actualMinutes: number | null; hours: number; status: string; workShiftId: string | null; createdAt: Date; updatedAt: Date; observation: string | null; source: string | null }> = {}) {
   return {
     id: overrides.id ?? "entry-1",
     date: overrides.date ?? day16,
@@ -80,7 +80,7 @@ function entryRow(overrides: Partial<{ id: string; date: Date; totalMinutes: num
     status: overrides.status ?? "APROBADO",
     workShiftId: overrides.workShiftId === undefined ? "shift-1" : overrides.workShiftId,
     timeSegmentId: "segment-x",
-    source: "PUBLIC_CLOCK_PHOTO",
+    source: overrides.source === undefined ? "PUBLIC_CLOCK_PHOTO" : overrides.source,
     observation: overrides.observation === undefined ? "Generado por fichada." : overrides.observation,
     createdAt: overrides.createdAt ?? new Date("2026-09-16T15:00:00.000Z"),
     updatedAt: overrides.updatedAt ?? new Date("2026-09-16T15:00:00.000Z"),
@@ -141,6 +141,70 @@ describe("normalHoursReconciliationService.dryRun", () => {
     expect(byDate["2026-09-14"]).toBe("DUPLICATE");
     expect(byDate["2026-09-15"]).toBe("DUPLICATE");
     expect(report.summary.DUPLICATE).toBe(2);
+  });
+
+  it("horas base manuales: una fecha con fila ADMIN (corrección de RRHH) no se reconcilia contra los tramos", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 16 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([entryRow({ totalMinutes: 720, source: "ADMIN", workShiftId: null })]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.employees[0]?.dates ?? []).toHaveLength(0);
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("horas base manuales: una fila sin source (carga manual histórica) tampoco se reconcilia", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 16 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([entryRow({ totalMinutes: 720, source: null, workShiftId: null })]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  // MANUAL_BREAKDOWN_PRECEDENCE.md (punto de corte): un día corregido se
+  // reconcilia contra «valor corregido + jornadas que la corrección no
+  // contempla»; nunca vuelve a sumar lo contemplado ni pierde la corrección.
+  const correctedRow = (totalMinutes: number, baselineMinutes: number, covered: string[]) => ({
+    ...entryRow({ totalMinutes, source: "ADMIN", workShiftId: null }),
+    accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"),
+    manualCorrection: { baselineMinutes, coveredShifts: covered.map((workShiftId) => ({ workShiftId })) },
+  });
+
+  it("corrección con punto de corte: 04:00 automático → corrección 05:00 → +03:00 = 08:00 queda OK (caso F, sin duplicar ni perder la corrección)", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" }), segment({ minutes: 180, workShiftId: "shift-b" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([correctedRow(480, 300, ["shift-a"])]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("corrección con punto de corte: si falta sumar una jornada posterior, el esperado es corrección + esa jornada (UNDERCOUNT 300 → 480)", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" }), segment({ minutes: 180, workShiftId: "shift-b" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([correctedRow(300, 300, ["shift-a"])]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.employees[0]!.dates[0]!.discrepancy).toMatchObject({ kind: "UNDERCOUNT", expectedMinutes: 480, currentTotalMinutes: 300 });
+  });
+
+  it("corrección a 00:00 explícito: recalcular deja 00:00 aunque haya 03:00 automáticos contemplados (caso E)", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 180, workShiftId: "shift-a" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([correctedRow(0, 0, ["shift-a"])]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("fila ADMIN escrita con la regla vigente (sin corrección, con seguimiento) se reconcilia contra sus tramos como cualquier acumulación", async () => {
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" }), segment({ minutes: 300, workShiftId: "shift-b" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([{ ...entryRow({ totalMinutes: 540, source: "ADMIN" }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: null }]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
   });
 
   it("resuelve alcance global (sin legajo) a partir de la actividad de TimeSegment del período", async () => {
@@ -267,6 +331,96 @@ describe("normalHoursReconciliationService.repair", () => {
     expect(report.outcomes).toHaveLength(0); // nunca entra al loop de reparación
     expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
     expect(mockedTx.timeEntry.create).not.toHaveBeenCalled();
+  });
+
+  it("horas base manuales: si la fila fresca pasó a ser manual dentro de la transacción, se salta sin escribir", async () => {
+    const snapshotEntry = entryRow({ id: "entry-1", totalMinutes: 61 });
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 250 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([snapshotEntry]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 250 }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([{ ...snapshotEntry, source: "ADMIN" }]);
+
+    const report = await service.repair({ legajo, period: "2026-09" });
+
+    expect(report.outcomes[0]!.action).toBe("SKIPPED_MANUAL_HOURS");
+    expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
+    expect(mockedTx.timeEntry.create).not.toHaveBeenCalled();
+    expect(mockedAuditRegister).not.toHaveBeenCalled();
+  });
+
+  it("corrección con punto de corte: repara al valor corregido + jornadas no contempladas, releído dentro de la transacción", async () => {
+    const snapshot = { ...entryRow({ id: "entry-1", totalMinutes: 300, source: "ADMIN", workShiftId: null }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: { baselineMinutes: 300, coveredShifts: [{ workShiftId: "shift-a" }] } };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" }), segment({ minutes: 180, workShiftId: "shift-b" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([snapshot]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 240, workShiftId: "shift-a" }, { minutes: 180, workShiftId: "shift-b" }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([snapshot]);
+
+    await service.repair({ legajo, period: "2026-09" });
+
+    expect(mockedTx.timeEntry.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "entry-1" }, data: expect.objectContaining({ totalMinutes: 480 }) }));
+  });
+
+  // Revisión Codex, hallazgo 3: una carga manual hecha con una jornada abierta
+  // queda sin workShiftId (la jornada pasa a ser contemplada y nunca la
+  // vincula). Con su punto de corte registrado entra al análisis igual: sin
+  // falso faltante ni alta de otra fila.
+  it("hallazgo 3 — dry-run: fila corregida sin workShiftId que contempla la jornada del día queda OK (no MISSING_TIME_ENTRY)", async () => {
+    const unlinked = { ...entryRow({ id: "entry-1", totalMinutes: 300, source: "ADMIN", workShiftId: null }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: { baselineMinutes: 300, coveredShifts: [{ workShiftId: "shift-a" }] } };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([unlinked]);
+
+    const report = await service.dryRun({ legajo, period: "2026-09" });
+
+    expect(report.summary.totalDatesNeedingRepair).toBe(0);
+  });
+
+  it("hallazgo 3 — repair: la relectura dentro de la transacción incluye las filas corregidas sin workShiftId y no escribe nada", async () => {
+    const unlinked = { ...entryRow({ id: "entry-1", totalMinutes: 300, source: "ADMIN", workShiftId: null }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: { baselineMinutes: 300, coveredShifts: [{ workShiftId: "shift-a" }] } };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 240, workShiftId: "shift-a" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([unlinked]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 240, workShiftId: "shift-a" }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([unlinked]);
+
+    await service.repair({ legajo, period: "2026-09" });
+
+    expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
+    expect(mockedTx.timeEntry.create).not.toHaveBeenCalled();
+    for (const [args] of mockedTx.timeEntry.findMany.mock.calls as Array<[{ where: Record<string, unknown> }]>) {
+      expect(args.where).toMatchObject({ OR: [{ workShiftId: { not: null } }, { manualCorrection: { isNot: null } }] });
+      expect(args.where).not.toHaveProperty("workShiftId");
+    }
+  });
+
+  // Revisión Codex adversarial: repair toma el lock persona+día antes de
+  // releer, así una salida o corrección no confirma entre relectura y UPDATE.
+  it("repair toma el lock persona+día antes de releer tramos y filas", async () => {
+    const snapshot = { ...entryRow({ id: "entry-1", totalMinutes: 61 }), accumulationTrackedAt: null, manualCorrection: null };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 250 })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([snapshot]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 250, workShiftId: "shift-1" }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([snapshot]);
+    const executeRaw = (prisma as unknown as { __tx: { $executeRaw: Mock } }).__tx.$executeRaw;
+
+    await service.repair({ legajo, period: "2026-09" });
+
+    const lockCall = executeRaw.mock.calls.findIndex((call) => String(call[0]).includes("pg_advisory_xact_lock"));
+    expect(lockCall).toBeGreaterThanOrEqual(0);
+    expect(executeRaw.mock.invocationCallOrder[lockCall]!).toBeLessThan(mockedTx.timeSegment.findMany.mock.invocationCallOrder[0]!);
+    expect(executeRaw.mock.calls[lockCall]![1]).toEqual(["employee-day:employee-30:2026-09-16"]);
+  });
+
+  it("corrección con más de una fila en la fecha: no se elige cuál conserva la corrección, se salta sin escribir", async () => {
+    const corrected = { ...entryRow({ id: "entry-1", totalMinutes: 300, source: "ADMIN", workShiftId: null }), accumulationTrackedAt: new Date("2026-09-16T16:00:00.000Z"), manualCorrection: { baselineMinutes: 300, coveredShifts: [] } };
+    const other = { ...entryRow({ id: "entry-2", totalMinutes: 60 }), accumulationTrackedAt: null, manualCorrection: null };
+    repo.findSegmentsForEmployee.mockResolvedValue([segment({ minutes: 60, workShiftId: "shift-b" })]);
+    repo.findNormalEntriesForEmployee.mockResolvedValue([corrected, other]);
+    mockedTx.timeSegment.findMany.mockResolvedValue([{ minutes: 60, workShiftId: "shift-b" }]);
+    mockedTx.timeEntry.findMany.mockResolvedValue([corrected, other]);
+
+    const report = await service.repair({ legajo, period: "2026-09" });
+
+    expect(report.outcomes[0]!.action).toBe("SKIPPED_MANUAL_HOURS");
+    expect(mockedTx.timeEntry.update).not.toHaveBeenCalled();
   });
 
   it("concurrencia: si updatedAt cambió desde el dry-run, se salta esa fecha sin escribir", async () => {

@@ -31,6 +31,7 @@ import {
   upsertEmployeeAddressSchema,
   upsertEmployeeTransportSchema,
   upsertManualHourConceptBreakdownSchema,
+  revokeManualHourConceptBreakdownSchema,
 } from "./employees.schemas";
 
 export const employeesRouter = Router();
@@ -49,6 +50,13 @@ employeesRouter.put(
   requireAnyRole([roles.rrhh, roles.supervision, roles.cargaHoraria]),
   validateBody(upsertManualHourConceptBreakdownSchema),
   asyncHandler(employeesController.upsertManualHourConceptBreakdown),
+);
+
+employeesRouter.post(
+  "/:id/hour-concept-breakdowns/manual/revoke",
+  requireAnyRole([roles.rrhh, roles.supervision, roles.cargaHoraria]),
+  validateBody(revokeManualHourConceptBreakdownSchema),
+  asyncHandler(employeesController.revokeManualHourConceptBreakdown),
 );
 
 employeesRouter.post(

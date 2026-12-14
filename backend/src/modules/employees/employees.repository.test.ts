@@ -28,7 +28,8 @@ vi.mock("../../shared/prisma/client", () => ({
     // block nuevo, sin tocar ningún mock ya usado por otros tests de este
     // archivo (claves nuevas o extendidas, ninguna eliminada/renombrada).
     noveltyType: { findMany: vi.fn() },
-    workShift: { count: vi.fn() },
+    workShift: { count: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    timeSegment: { findMany: vi.fn().mockResolvedValue([]) },
     attendancePunch: { count: vi.fn() },
     hourConceptBreakdown: { findMany: vi.fn() },
     employeeDocument: { create: vi.fn(), findMany: vi.fn() },

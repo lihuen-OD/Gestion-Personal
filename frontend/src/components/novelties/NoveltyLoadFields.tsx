@@ -2,7 +2,9 @@ import { useId, type ReactNode } from "react";
 import type { NoveltyType } from "../../types/noveltyType.types";
 import { DOCUMENT_FILE_ACCEPT } from "../../utils/documentFile";
 import { formatDurationMinutes } from "../../utils/hours";
-import { noveltyLoadLayout, noveltyTypeLoadSummary, type NoveltyLoadIssue, type NoveltyLoadIssueField, type NoveltyLoadValues } from "../../utils/noveltyLoad";
+import { LEGACY_HOURS_LIMITS, noveltyLoadLayout, noveltyTypeLoadSummary, type NoveltyLoadIssue, type NoveltyLoadIssueField, type NoveltyLoadValues } from "../../utils/noveltyLoad";
+import { DAY_DURATION_MAX_MINUTES } from "../../utils/duration";
+import { DurationInput } from "../ui/DurationInput";
 import { describedBy, FieldMessages } from "../ui/FieldMessages";
 
 // Etapa 8 (docs/decisions/NOVELTY_COVERAGE_ENGINE.md §15): campos de una
@@ -69,14 +71,31 @@ export function NoveltyLoadFields({
       <p className="novelty-load-quantity-note">Las horas se calcularán según la jornada que debía cumplir la persona.</p>
     ) : null}
     {layout.quantity === "MANUAL" ? (
-      <Field id={`${id}-duration`} label="Duración *" hint="Formato HH:mm, por ejemplo 01:00 o 03:30. Vale para un solo día." error={issueFor(issues, "duration")}>
-        {(props) => <input {...props} className="novelty-load-duration" inputMode="numeric" placeholder="HH:mm" maxLength={5} value={values.duration} disabled={disabled} onChange={(event) => set({ duration: event.target.value })} />}
-      </Field>
+      <DurationInput
+        className="novelty-load-duration-field"
+        label="Duración"
+        required
+        hint="Horas y minutos, por ejemplo 01:00 o 03:30. Vale para un solo día."
+        minMinutes={1}
+        maxMinutes={DAY_DURATION_MAX_MINUTES}
+        value={values.duration}
+        disabled={disabled}
+        error={issueFor(issues, "duration")}
+        onChange={(duration) => set({ duration })}
+      />
     ) : null}
     {layout.legacyHours ? (
-      <Field id={`${id}-legacy`} label="Cantidad de horas informativa" hint="Este valor es sólo un dato adicional. No cubre horas ni suma al total." error={issueFor(issues, "legacyHours")}>
-        {(props) => <input {...props} className="novelty-load-duration" type="number" min="0" step="0.25" inputMode="decimal" value={values.legacyHours} disabled={disabled} onChange={(event) => set({ legacyHours: event.target.value })} />}
-      </Field>
+      <DurationInput
+        className="novelty-load-duration-field"
+        label="Cantidad de horas informativa"
+        hint="Horas y minutos (HH:MM). Este valor es sólo un dato adicional: no cubre horas ni suma al total."
+        minMinutes={LEGACY_HOURS_LIMITS.minMinutes}
+        maxMinutes={LEGACY_HOURS_LIMITS.maxMinutes}
+        value={values.legacyHours}
+        disabled={disabled}
+        error={issueFor(issues, "legacyHours")}
+        onChange={(legacyHours) => set({ legacyHours })}
+      />
     ) : null}
 
     <Field id={`${id}-observation`} label={layout.observationRequired ? "Observación *" : "Observación"} error={issueFor(issues, "observation")}>

@@ -47,9 +47,13 @@ export type NormalEntryRow = {
   status: ApprovalStatus;
   source: WorkShiftSource | null;
   observation: string | null;
+  // Con valor: la fila ya se rige por el punto de corte (corrección o
+  // acumulación posterior a la regla), no es la carga histórica revisada.
+  accumulationTrackedAt?: Date | null;
+  manualCorrection?: { id: string } | null;
 };
 
-const normalEntrySelect = { id: true, employeeId: true, date: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true, observation: true } as const;
+const normalEntrySelect = { id: true, employeeId: true, date: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true, observation: true, accumulationTrackedAt: true, manualCorrection: { select: { id: true } } } as const;
 
 export const manualHoursConflictRepository = {
   findConflicts(where: Prisma.ShiftAlertWhereInput, db: Pick<Db, "shiftAlert"> = prisma): Promise<ManualHoursConflictRow[]> {
@@ -82,6 +86,11 @@ export const manualHoursConflictRepository = {
 
   findNormalHourConceptId(tx: Db) {
     return tx.hourConcept.findFirstOrThrow({ where: normalBaseConceptWhere, select: { id: true } }).then((concept) => concept.id);
+  },
+
+  /** Total vigente de una fila (después de aplicar la decisión), para su punto de corte. */
+  findEntryTotalMinutes(tx: Db, id: string) {
+    return tx.timeEntry.findUniqueOrThrow({ where: { id }, select: { totalMinutes: true } }).then((entry) => entry.totalMinutes);
   },
 
   updateEntry(tx: Db, id: string, data: Prisma.TimeEntryUncheckedUpdateInput) {

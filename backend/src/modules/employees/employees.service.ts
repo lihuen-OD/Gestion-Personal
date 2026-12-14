@@ -1,3 +1,4 @@
+import { conceptEditRevision } from "./manualBreakdownRevision";
 import { randomBytes } from "node:crypto";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, recalculateNoveltyCoverage } from "../novelties/noveltyCoverageRecalculation";
@@ -14,7 +15,7 @@ import { extensionFromMimeType, fileExtension } from "../../shared/storage/stora
 import { redactPiiForRole } from "../../shared/security/piiRedaction";
 import { canAccessDocumentCategory } from "../../shared/security/documentCategoryAccess";
 import { isMonthlyClosureLocked } from "../../shared/monthlyClosure/closureLock";
-import { calendarDateKey, formatArgentinaDate, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { calendarDateKey, formatArgentinaDate, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
 import { roles } from "../../shared/security/roles";
 import { employeeAccessWhere } from "./employeeAccess";
@@ -22,7 +23,7 @@ import { employeesRepository } from "./employees.repository";
 import { resolveDoubleHourMultipliersByDate } from "../time-entries/timeEntries.repository";
 import { laborHistoryService, mapLaborHistoryPersistenceError, type EmployeeLaborChanges, type RecordedHistoryChange } from "../labor-history/laborHistory.service";
 import { sameIdSet } from "../labor-history/laborHistory.periods";
-import { accountEmployeePeriod, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
+import { accountEmployeePeriod, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
 import { dayOffsWithin, emptyDayOffAccounting, loadDayOffAccounting, type DayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
 import type {
   CreateEmployeeDocumentInput,
@@ -41,6 +42,7 @@ import type {
   UpdateEmployeeInput,
   UpsertEmployeeAddressInput,
   UpsertManualHourConceptBreakdownInput,
+  RevokeManualHourConceptBreakdownInput,
   UpsertEmployeeTransportInput,
 } from "./employees.schemas";
 
@@ -120,6 +122,9 @@ type TimeGridEntry = {
   // Fecha y canal de las horas: deciden si una fila es automática en un franco.
   date?: Date;
   source?: Prisma.TimeEntryGetPayload<{ select: { source: true } }>["source"];
+  // Fila escrita con la regla de punto de corte: descontable en un franco
+  // aunque la última jornada la haya cargado una persona.
+  accumulationTrackedAt: Date | null;
   hours: Prisma.Decimal;
   status: string;
   hourConcept: TimeGridConcept;
@@ -170,6 +175,7 @@ export function buildEmployeeTimeGrid(
   period?: string,
   // Cobertura de novedades del período (NOVELTY_COVERAGE_ENGINE.md §12).
   coverage: LoadedNoveltyCoverage = { coverages: [], types: new Map() },
+  contemplatedByDate: ReadonlyMap<string, string[]> = new Map(),
 ) {
   if (!normalConcept) {
     throw new AppError("Canonical normal hour concept not found", 500, "NORMAL_HOUR_CONCEPT_NOT_FOUND");
@@ -204,18 +210,60 @@ export function buildEmployeeTimeGrid(
     specialHoursByDay[day] = { multiplier: dayAccounting.multiplier, ruleNames: ruleInfoByDay.get(day)?.ruleNames ?? [], conflict: ruleInfoByDay.get(day)?.conflict ?? false };
   }
 
+  // La celda de un concepto muestra su valor efectivo: la corrección MANUAL
+  // (aunque sea 0) más lo acumulado por jornadas posteriores a su punto de
+  // corte; sin corrección, la suma de los AUTOMATIC. Misma regla que la
+  // contabilidad: precedencia (resolveEffectiveBreakdowns) y después francos
+  // (isDayOffExcludedBreakdown). Así el editor abre con lo que computa y
+  // guardarlo sin cambios nunca convierte horas de franco en una corrección.
+  const effectiveBreakdowns = resolveEffectiveBreakdowns(breakdowns, prismaBreakdownPrecedenceView).effective
+    .filter((breakdown) => !isDayOffExcludedBreakdown(toAccountingBreakdown(breakdown), dayOffs));
   const minutesByConcept = new Map<string, Record<string, number>>();
   const conceptsWithHours = new Map<string, TimeGridConcept>();
+  const breakdownsByCell = new Map<string, TimeGridBreakdown[]>();
+  // Evidencia por día (sólo presentación): la corrección manual vigente (aunque
+  // sea 0), todo lo que calculó el sistema (bruto: se conserva aunque la
+  // corrección lo contemple o un franco lo excluya) y lo que jornadas
+  // posteriores a la corrección acumularon encima y computa.
+  const manualByConcept = new Map<string, Record<string, number>>();
+  const automaticByConcept = new Map<string, Record<string, number>>();
+  const accumulatedByConcept = new Map<string, Record<string, number>>();
   for (const breakdown of breakdowns) {
+    conceptsWithHours.set(breakdown.hourConceptId, breakdown.hourConcept);
+    const cell = `${breakdown.hourConceptId}:${breakdown.day}`;
+    const cellRows = breakdownsByCell.get(cell) ?? [];
+    cellRows.push(breakdown);
+    breakdownsByCell.set(cell, cellRows);
+    const target = breakdown.source === "AUTOMATIC" ? automaticByConcept : breakdown.source === "MANUAL" ? manualByConcept : null;
+    if (!target) continue;
+    const byDay = target.get(breakdown.hourConceptId) ?? {};
+    byDay[String(breakdown.day)] = (byDay[String(breakdown.day)] ?? 0) + breakdown.minutes;
+    target.set(breakdown.hourConceptId, byDay);
+  }
+  for (const breakdown of effectiveBreakdowns) {
     const byDay = minutesByConcept.get(breakdown.hourConceptId) ?? {};
     const key = String(breakdown.day);
     byDay[key] = (byDay[key] ?? 0) + breakdown.minutes;
     minutesByConcept.set(breakdown.hourConceptId, byDay);
-    conceptsWithHours.set(breakdown.hourConceptId, breakdown.hourConcept);
+    if (breakdown.source !== "AUTOMATIC" || manualByConcept.get(breakdown.hourConceptId)?.[key] === undefined) continue;
+    const accumulated = accumulatedByConcept.get(breakdown.hourConceptId) ?? {};
+    accumulated[key] = (accumulated[key] ?? 0) + breakdown.minutes;
+    accumulatedByConcept.set(breakdown.hourConceptId, accumulated);
   }
   const normalMinutesByDay: Record<string, number> = {};
   for (const [day, dayAccounting] of Object.entries(accounting.days)) {
     if (dayAccounting.baseMinutes) normalMinutesByDay[day] = dayAccounting.baseMinutes;
+  }
+
+  function revisionsForConcept(conceptId: string) {
+    const revisions: Record<string, string> = {};
+    if (!period) return revisions;
+    const { start, end } = periodCalendarBounds(period);
+    for (let key = calendarDateKey(start); key < calendarDateKey(end); key = nextCalendarDateKey(key)) {
+      const day = String(Number(key.slice(8)));
+      revisions[day] = conceptEditRevision(breakdownsByCell.get(`${conceptId}:${day}`) ?? [], dayOffs, contemplatedByDate.get(key) ?? []);
+    }
+    return revisions;
   }
 
   const toRow = (concept: TimeGridConcept, role: "NORMAL_BASE" | "ADDITIONAL", minutesByDay: Record<string, number>, enabled: boolean) => ({
@@ -224,8 +272,16 @@ export function buildEmployeeTimeGrid(
     // Un concepto con horas en el período que hoy ya no está habilitado se
     // sigue mostrando (sólo lectura) para que la grilla explique el total.
     enabled,
+    // Valor efectivo por día (MANUAL_BREAKDOWN_PRECEDENCE.md).
     minutesByDay,
     totalMinutes: Object.values(minutesByDay).reduce((sum, minutes) => sum + minutes, 0),
+    // Días con corrección manual vigente, minutos calculados automáticamente
+    // (evidencia) y, en días corregidos, lo acumulado después del punto de
+    // corte. Vacíos en la fila de Horas base.
+    manualMinutesByDay: role === "ADDITIONAL" ? manualByConcept.get(concept.id) ?? {} : {},
+    automaticMinutesByDay: role === "ADDITIONAL" ? automaticByConcept.get(concept.id) ?? {} : {},
+    accumulatedMinutesByDay: role === "ADDITIONAL" ? accumulatedByConcept.get(concept.id) ?? {} : {},
+    editRevisionByDay: role === "ADDITIONAL" && enabled && (concept.loadMode === "MANUAL" || concept.loadMode === "BOTH") ? revisionsForConcept(concept.id) : {},
   });
   const enabledIds = new Set<string>();
   const additionalConcepts: TimeGridConcept[] = [];
@@ -298,9 +354,12 @@ async function validateManualBreakdownContext(
   return { employee, concept };
 }
 
+// Mismo formato humano que `formatDurationMinutes` del frontend
+// (HUMAN_DURATION_FORMAT_15M5.md): 0 → "0 h", 30 → "30 min", 556 → "9 h 16 min".
 function formatMinutesEs(minutes: number) {
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
+  if (hours === 0 && rest) return `${rest} min`;
   return rest ? `${hours} h ${rest} min` : `${hours} h`;
 }
 
@@ -309,8 +368,15 @@ function formatMinutesEs(minutes: number) {
 // base no se convierte en horas adicionales, y su cobertura (unión con los
 // demás conceptos dentro de la jornada) nunca puede superar la base.
 // Independiente de loadMode: aplica igual a un concepto BOTH corregido a mano.
-async function assertWithinBaseFits(employeeId: string, date: Date, concept: { id: string; name: string }, minutes: number, dateKey: string) {
-  const context = await employeesRepository.findWithinBaseDayContext(employeeId, date, concept.id);
+async function assertWithinBaseFits(employeeId: string, date: Date, concept: { id: string; name: string }, minutes: number | null, dateKey: string, db: PrismaTransactionClient) {
+  const context = minutes === null
+    ? await employeesRepository.findWithinBaseDayContext(employeeId, date, concept.id, db, true)
+    : await employeesRepository.findWithinBaseDayContext(employeeId, date, concept.id, db);
+  const coverage = withinBaseCoverageMinutes([
+    ...context.withinBaseBreakdowns.map((breakdown) => ({ ...breakdown, treatment: "WITHIN_BASE" as const })),
+    ...(minutes === null ? [] : [{ treatment: "WITHIN_BASE" as const, minutes }]),
+  ]);
+  if (coverage <= 0) return;
   if (context.baseMinutes <= 0) {
     throw new AppError(
       `No se puede cargar ${concept.name} dentro de la jornada porque no hay horas base registradas para ese día.`,
@@ -318,10 +384,6 @@ async function assertWithinBaseFits(employeeId: string, date: Date, concept: { i
       "WITHIN_BASE_REQUIRES_BASE_HOURS",
     );
   }
-  const coverage = withinBaseCoverageMinutes([
-    ...context.withinBaseBreakdowns.map((breakdown) => ({ ...breakdown, treatment: "WITHIN_BASE" as const })),
-    { treatment: "WITHIN_BASE", minutes },
-  ]);
   if (coverage > context.baseMinutes) {
     throw new AppError(
       `Las horas dentro de la jornada del ${formatArgentinaDate(dateKey)} (${formatMinutesEs(coverage)}) superan las horas base registradas (${formatMinutesEs(context.baseMinutes)}).`,
@@ -331,17 +393,37 @@ async function assertWithinBaseFits(employeeId: string, date: Date, concept: { i
   }
 }
 
+async function assertConceptEditCurrent(
+  tx: PrismaTransactionClient,
+  employeeId: string,
+  date: Date,
+  input: { hourConceptId: string; expectedMinutes?: number | null; expectedRevision?: string },
+  shiftIds?: string[],
+) {
+  if (input.expectedMinutes == null && input.expectedRevision === undefined) return;
+  const current = await employeesRepository.findConceptEditState(tx, employeeId, date, input.hourConceptId, shiftIds);
+  if ((input.expectedMinutes != null && current.minutes !== input.expectedMinutes)
+    || (input.expectedRevision !== undefined && current.revision !== input.expectedRevision)) {
+    throw new AppError(
+      "Los datos del día cambiaron mientras editabas. Volvé a abrir la celda y revisá los valores vigentes.",
+      409,
+      "MANUAL_BREAKDOWN_STALE",
+    );
+  }
+}
+
 function isManualBreakdownConcurrencyError(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2034"].includes(error.code);
 }
 
-async function saveManualBreakdownWithRetry(input: Parameters<typeof employeesRepository.saveManualHourConceptBreakdown>[0]) {
+// Un reintento ante conflicto de serialización o de unicidad; después, 409.
+async function withManualBreakdownRetry<T>(operation: () => Promise<T>): Promise<T> {
   try {
-    return await employeesRepository.saveManualHourConceptBreakdown(input);
+    return await operation();
   } catch (error) {
     if (!isManualBreakdownConcurrencyError(error)) throw error;
     try {
-      return await employeesRepository.saveManualHourConceptBreakdown(input);
+      return await operation();
     } catch (retryError) {
       if (isManualBreakdownConcurrencyError(retryError)) {
         throw new AppError("Concurrent manual breakdown update; retry the operation", 409, "MANUAL_BREAKDOWN_CONCURRENT_CONFLICT");
@@ -349,6 +431,14 @@ async function saveManualBreakdownWithRetry(input: Parameters<typeof employeesRe
       throw retryError;
     }
   }
+}
+
+function saveManualBreakdownWithRetry(input: Parameters<typeof employeesRepository.saveManualHourConceptBreakdown>[0]) {
+  return withManualBreakdownRetry(() => employeesRepository.saveManualHourConceptBreakdown(input));
+}
+
+function revokeManualBreakdownWithRetry(input: Parameters<typeof employeesRepository.revokeManualHourConceptBreakdown>[0]) {
+  return withManualBreakdownRetry(() => employeesRepository.revokeManualHourConceptBreakdown(input));
 }
 
 function mapPrismaError(error: unknown) {
@@ -697,6 +787,7 @@ export const employeesService = {
       loadNoveltyCoverageForAccounting({ period: query.period, employeeIds: [id] }),
     ]);
     if (!grid) throw new AppError("Employee not found", 404, "EMPLOYEE_NOT_FOUND");
+    const { contemplatedByDate, ...publicGrid } = grid;
     const timeGrid = buildEmployeeTimeGrid(
       grid.normalConcept,
       grid.employee.hourConcepts.map((link) => link.hourConcept),
@@ -705,10 +796,15 @@ export const employeesService = {
       dayOffs,
       query.period,
       coverage,
+      contemplatedByDate,
     );
-    return redactPiiForRole({ ...grid, ...timeGrid }, user);
+    return redactPiiForRole({ ...publicGrid, ...timeGrid }, user);
   },
 
+  // Corrección manual de un concepto (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md):
+  // el valor guardado es el definitivo de persona+fecha+concepto y desplaza a
+  // los desgloses AUTOMATIC de esa clave. 0 minutos es un cero explícito (se
+  // persiste); volver al cálculo automático es `revokeManualHourConceptBreakdown`.
   async upsertManualHourConceptBreakdown(
     employeeId: string,
     input: UpsertManualHourConceptBreakdownInput,
@@ -719,9 +815,6 @@ export const employeesService = {
     const date = new Date(`${input.date}T00:00:00.000Z`);
     const day = Number(input.date.slice(8, 10));
     const { employee, concept } = await validateManualBreakdownContext(employeeId, input.hourConceptId, period, user);
-    if (input.minutes > 0 && concept.workTreatment === "WITHIN_BASE") {
-      await assertWithinBaseFits(employeeId, date, concept, input.minutes, input.date);
-    }
     // Snapshot del multiplicador de Hora Especial de la fecha (mismo motor y
     // misma filosofía que TimeEntry.appliedMultiplier): un Colectivo de
     // domingo conserva x2 aunque ese día no haya Horas base.
@@ -739,17 +832,65 @@ export const employeesService = {
       observation: input.observation,
       createdByUserId: user.id,
       approvedByUserId: user.id,
+      requiresAutomaticBreakdowns: concept.loadMode === "BOTH",
+      validate: async (tx, shiftIds) => {
+        await assertConceptEditCurrent(tx, employeeId, date, input, shiftIds);
+        if (input.minutes > 0 && concept.workTreatment === "WITHIN_BASE") {
+          await assertWithinBaseFits(employeeId, date, concept, input.minutes, input.date, tx);
+        }
+      },
     });
     await auditService.register({
       ...audit,
       action: result.operation,
       entity: "HourConceptBreakdown",
-      entityId: result.item?.id || null,
-      description: `${result.operation === "DELETE" ? "Se eliminó" : "Se guardó y aplicó"} ` +
-        `el desglose manual ${concept.name} del ${formatArgentinaDate(input.date)} para ${formatEmployeeReference(employee)}.`,
-      after: result.item as Prisma.InputJsonValue | undefined,
+      entityId: result.item.id,
+      description: `Se guardó la corrección manual de ${concept.name} del ${formatArgentinaDate(input.date)} ` +
+        `para ${formatEmployeeReference(employee)}: ${formatMinutesEs(input.minutes)}` +
+        `${result.before ? ` (antes ${formatMinutesEs(result.before.minutes)})` : ""}.`,
+      before: (result.before ?? undefined) as Prisma.InputJsonValue | undefined,
+      // Punto de corte auditado: qué jornadas contempla este total.
+      after: { ...result.item, coveredShiftIds: result.coveredShiftIds } as unknown as Prisma.InputJsonValue,
     });
     return result.item;
+  },
+
+  // Restaurar el cálculo automático: borra la corrección MANUAL de
+  // persona+fecha+concepto con las mismas validaciones (alcance, rol, concepto,
+  // cierre) y auditoría con el valor anterior. Las filas AUTOMATIC (evidencia)
+  // vuelven a computar. Sin corrección vigente no escribe ni audita nada.
+  async revokeManualHourConceptBreakdown(
+    employeeId: string,
+    input: RevokeManualHourConceptBreakdownInput,
+    user: Express.AuthUser,
+    audit?: AuditContext,
+  ) {
+    const period = input.date.slice(0, 7);
+    const date = new Date(`${input.date}T00:00:00.000Z`);
+    const { employee, concept } = await validateManualBreakdownContext(employeeId, input.hourConceptId, period, user);
+    const { removed } = await revokeManualBreakdownWithRetry({
+      employeeId, hourConceptId: input.hourConceptId, date, period,
+      requiresAutomaticBreakdowns: concept.loadMode === "BOTH",
+      validate: async (tx) => {
+        await assertConceptEditCurrent(tx, employeeId, date, input);
+        if (concept.workTreatment === "WITHIN_BASE") {
+          await assertWithinBaseFits(employeeId, date, concept, null, input.date, tx);
+        }
+      },
+    });
+    if (!removed.length) return { revoked: false };
+    const reason = input.observation?.trim();
+    await auditService.register({
+      ...audit,
+      action: "DELETE",
+      entity: "HourConceptBreakdown",
+      entityId: removed[0]!.id,
+      description: `Se restauró el cálculo automático de ${concept.name} del ${formatArgentinaDate(input.date)} ` +
+        `para ${formatEmployeeReference(employee)} (se quitó la corrección manual de ${formatMinutesEs(removed[0]!.minutes)})` +
+        `${reason ? `. Motivo: ${reason}` : ""}.`,
+      before: (removed.length === 1 ? removed[0] : removed) as unknown as Prisma.InputJsonValue,
+    });
+    return { revoked: true };
   },
 
   // Etapa 14D.2: `getById` (detalle completo — núcleo con cadena

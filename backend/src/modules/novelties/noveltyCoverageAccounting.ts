@@ -68,7 +68,7 @@ export async function loadNoveltyCoverageForAccounting(
 export async function periodNoveltyCoveredMinutes(
   period: string,
   employeeWhere: Prisma.EmployeeWhereInput,
-  db: Pick<PrismaTransactionClient, "noveltyDayCoverage" | "timeEntry" | "hourConceptBreakdown" | "employeeDayOff" | "workShift"> = prisma,
+  db: Pick<PrismaTransactionClient, "noveltyDayCoverage" | "timeEntry" | "hourConceptBreakdown" | "employeeDayOff" | "workShift" | "manualHoursCorrectionShift"> = prisma,
 ) {
   const { coverages } = await loadNoveltyCoverageForAccounting({ period, employeeWhere, countingOnly: true }, db);
   if (!coverages.length) return 0;
@@ -102,7 +102,7 @@ export type NoveltyExportCoverageDay = { dateKey: string; state: NoveltyItemAcco
 export async function periodNoveltyCoverageDaysForExport(
   period: string,
   employeeIds: string[],
-  db: Pick<PrismaTransactionClient, "noveltyDayCoverage" | "timeEntry" | "hourConceptBreakdown" | "employeeDayOff" | "workShift"> = prisma,
+  db: Pick<PrismaTransactionClient, "noveltyDayCoverage" | "timeEntry" | "hourConceptBreakdown" | "employeeDayOff" | "workShift" | "manualHoursCorrectionShift"> = prisma,
 ): Promise<Map<string, NoveltyExportCoverageDay[]>> {
   const result = new Map<string, NoveltyExportCoverageDay[]>();
   const { coverages } = await loadNoveltyCoverageForAccounting({ period, employeeIds }, db);

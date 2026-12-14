@@ -58,7 +58,7 @@ describe("WorkRegimesPage — Etapa 10D (alerta de jornada extendida)", () => {
     await user.click(screen.getByRole("button", { name: "Crear régimen" }));
 
     expect(screen.getByText("Alerta de jornada extendida")).toBeInTheDocument();
-    expect(screen.getByText("Cantidad máxima de horas trabajadas antes de generar una alerta informativa. No modifica las horas registradas.")).toBeInTheDocument();
+    expect(screen.getByText("Horas y minutos (HH:MM) trabajados antes de generar una alerta informativa. Vacío: sin definir. No modifica las horas registradas.")).toBeInTheDocument();
     expect(screen.queryByText(/extendedShiftAlertMinutes/i)).not.toBeInTheDocument();
   });
 
@@ -104,7 +104,37 @@ describe("WorkRegimesPage — Etapa 10D (alerta de jornada extendida)", () => {
 
     await user.click(screen.getByRole("button", { name: "Editar régimen" }));
 
-    expect(await screen.findByLabelText("Alerta de jornada extendida")).toHaveValue(12);
+    expect(await screen.findByLabelText("Alerta de jornada extendida")).toHaveValue("12:00");
+  });
+
+  it("un umbral con minutos (01:30) se guarda exacto: 90 minutos, sin redondear a horas enteras", async () => {
+    vi.mocked(workRegimeApiService.getAll).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 200, hasMore: false } });
+    vi.mocked(workRegimeApiService.create).mockResolvedValue(buildRegime({ extendedShiftAlertMinutes: 90 }));
+    const user = userEvent.setup();
+    render(<WorkRegimesPage />);
+
+    await user.click(screen.getByRole("button", { name: "Crear régimen" }));
+    await user.type(screen.getByLabelText("Código *"), "CAMPANA");
+    await user.type(screen.getByLabelText("Nombre *"), "Campaña");
+    await user.type(screen.getByLabelText("Alerta de jornada extendida"), "1:30");
+    await user.click(screen.getByRole("button", { name: "Guardar régimen" }));
+
+    await vi.waitFor(() => expect(workRegimeApiService.create).toHaveBeenCalledWith(expect.objectContaining({ extendedShiftAlertMinutes: 90 })));
+  });
+
+  it("un decimal no se guarda: explica el formato", async () => {
+    vi.mocked(workRegimeApiService.getAll).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 200, hasMore: false } });
+    const user = userEvent.setup();
+    render(<WorkRegimesPage />);
+
+    await user.click(screen.getByRole("button", { name: "Crear régimen" }));
+    await user.type(screen.getByLabelText("Código *"), "CAMPANA");
+    await user.type(screen.getByLabelText("Nombre *"), "Campaña");
+    await user.type(screen.getByLabelText("Alerta de jornada extendida"), "1.5");
+    await user.click(screen.getByRole("button", { name: "Guardar régimen" }));
+
+    expect((await screen.findAllByText(/no decimales/)).length).toBeGreaterThan(0);
+    expect(workRegimeApiService.create).not.toHaveBeenCalled();
   });
 
   it("al editar y guardar sin tocar el campo, conserva el valor precargado (no lo resetea a null)", async () => {
