@@ -1788,36 +1788,43 @@ model FinnegansExportBatchItem {
 }
 
 model TimeEntry {
-  id                String           @id @default(uuid())
-  employeeId        String
-  hourConceptId     String
-  workShiftId       String?
-  timeSegmentId     String?
-  date              DateTime         @db.Date
-  period            String
-  day               Int
-  hours             Decimal          @db.Decimal(8, 2)
-  totalMinutes      Int
-  actualMinutes     Int?
-  appliedMultiplier Decimal          @default(1) @db.Decimal(4, 2)
-  segmentStartAt    DateTime?        @db.Timestamptz(3)
-  segmentEndAt      DateTime?        @db.Timestamptz(3)
-  source            WorkShiftSource?
-  status            ApprovalStatus   @default(APROBADO)
-  observation       String?
-  createdByUserId   String?
-  approvedByUserId  String?
-  approvedAt        DateTime?        @db.Timestamptz(3)
-  rejectedAt        DateTime?        @db.Timestamptz(3)
-  createdAt         DateTime         @default(now()) @db.Timestamptz(3)
-  updatedAt         DateTime         @updatedAt @db.Timestamptz(3)
+  id                    String           @id @default(uuid())
+  employeeId            String
+  hourConceptId         String
+  workShiftId           String?
+  timeSegmentId         String?
+  date                  DateTime         @db.Date
+  period                String
+  day                   Int
+  hours                 Decimal          @db.Decimal(8, 2)
+  totalMinutes          Int
+  actualMinutes         Int?
+  appliedMultiplier     Decimal          @default(1) @db.Decimal(4, 2)
+  segmentStartAt        DateTime?        @db.Timestamptz(3)
+  segmentEndAt          DateTime?        @db.Timestamptz(3)
+  source                WorkShiftSource?
+  status                ApprovalStatus   @default(APROBADO)
+  observation           String?
+  createdByUserId       String?
+  approvedByUserId      String?
+  approvedAt            DateTime?        @db.Timestamptz(3)
+  rejectedAt            DateTime?        @db.Timestamptz(3)
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: desde cuándo la composición de esta fila
+  // la registra el sistema (jornadas acumuladas y correcciones con su punto
+  // de corte). NULL = fila anterior a la regla: si la fijó una persona
+  // (source nulo o ADMIN) y no tiene corrección, una jornada nueva sobre
+  // ella va a revisión en vez de sumarse a ciegas.
+  accumulationTrackedAt DateTime?        @db.Timestamptz(3)
+  createdAt             DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime         @updatedAt @db.Timestamptz(3)
 
-  employee    Employee     @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  hourConcept HourConcept  @relation(fields: [hourConceptId], references: [id])
-  workShift   WorkShift?   @relation(fields: [workShiftId], references: [id], onDelete: SetNull)
-  timeSegment TimeSegment? @relation(fields: [timeSegmentId], references: [id], onDelete: SetNull)
-  createdBy   User?        @relation("TimeEntryCreatedBy", fields: [createdByUserId], references: [id])
-  approvedBy  User?        @relation("TimeEntryApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  employee         Employee               @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  hourConcept      HourConcept            @relation(fields: [hourConceptId], references: [id])
+  workShift        WorkShift?             @relation(fields: [workShiftId], references: [id], onDelete: SetNull)
+  timeSegment      TimeSegment?           @relation(fields: [timeSegmentId], references: [id], onDelete: SetNull)
+  createdBy        User?                  @relation("TimeEntryCreatedBy", fields: [createdByUserId], references: [id])
+  approvedBy       User?                  @relation("TimeEntryApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  manualCorrection ManualHoursCorrection?
 
   @@index([employeeId, period])
   @@index([employeeId, hourConceptId, date])
@@ -1869,18 +1876,19 @@ model WorkShift {
   closedAt              DateTime?              @db.Timestamptz(3)
   updatedAt             DateTime               @updatedAt @db.Timestamptz(3)
 
-  employee              Employee                   @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  hourConcept           HourConcept?               @relation(fields: [hourConceptId], references: [id], onDelete: SetNull)
-  startPunch            AttendancePunch?           @relation("WorkShiftStartPunch", fields: [startPunchId], references: [id], onDelete: SetNull)
-  endPunch              AttendancePunch?           @relation("WorkShiftEndPunch", fields: [endPunchId], references: [id], onDelete: SetNull)
-  timeEntries           TimeEntry[]
-  timeSegments          TimeSegment[]
-  hourConceptBreakdowns HourConceptBreakdown[]
-  shiftTemplate         ShiftTemplate?             @relation(fields: [shiftTemplateId], references: [id], onDelete: SetNull)
-  shiftAlerts           ShiftAlert[]
-  postProcessJobs       ClockPunchPostProcessJob[]
-  createdBy             User?                      @relation("WorkShiftCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  reviewedBy            User?                      @relation("WorkShiftReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
+  employee                 Employee                     @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  hourConcept              HourConcept?                 @relation(fields: [hourConceptId], references: [id], onDelete: SetNull)
+  startPunch               AttendancePunch?             @relation("WorkShiftStartPunch", fields: [startPunchId], references: [id], onDelete: SetNull)
+  endPunch                 AttendancePunch?             @relation("WorkShiftEndPunch", fields: [endPunchId], references: [id], onDelete: SetNull)
+  timeEntries              TimeEntry[]
+  timeSegments             TimeSegment[]
+  hourConceptBreakdowns    HourConceptBreakdown[]
+  manualCorrectionCoverage ManualHoursCorrectionShift[]
+  shiftTemplate            ShiftTemplate?               @relation(fields: [shiftTemplateId], references: [id], onDelete: SetNull)
+  shiftAlerts              ShiftAlert[]
+  postProcessJobs          ClockPunchPostProcessJob[]
+  createdBy                User?                        @relation("WorkShiftCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  reviewedBy               User?                        @relation("WorkShiftReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
 
   @@index([employeeId, startAt])
   @@index([hourConceptId])
@@ -2739,13 +2747,14 @@ model HourConceptBreakdown {
   createdAt         DateTime                   @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime                   @updatedAt @db.Timestamptz(3)
 
-  employee        Employee         @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  hourConcept     HourConcept      @relation(fields: [hourConceptId], references: [id], onDelete: Restrict)
-  workShift       WorkShift?       @relation(fields: [workShiftId], references: [id], onDelete: SetNull)
-  timeSegment     TimeSegment?     @relation(fields: [timeSegmentId], references: [id], onDelete: SetNull)
-  hourConceptRule HourConceptRule? @relation(fields: [hourConceptRuleId], references: [id], onDelete: SetNull)
-  createdBy       User?            @relation("HourConceptBreakdownCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  approvedBy      User?            @relation("HourConceptBreakdownApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  employee         Employee               @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  hourConcept      HourConcept            @relation(fields: [hourConceptId], references: [id], onDelete: Restrict)
+  workShift        WorkShift?             @relation(fields: [workShiftId], references: [id], onDelete: SetNull)
+  timeSegment      TimeSegment?           @relation(fields: [timeSegmentId], references: [id], onDelete: SetNull)
+  hourConceptRule  HourConceptRule?       @relation(fields: [hourConceptRuleId], references: [id], onDelete: SetNull)
+  createdBy        User?                  @relation("HourConceptBreakdownCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  approvedBy       User?                  @relation("HourConceptBreakdownApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  manualCorrection ManualHoursCorrection?
 
   // Los vínculos son opcionales para permitir cargas MANUAL. Cuando una fila
   // AUTOMATIC tenga segmento y regla, esta clave evita regenerar el mismo
@@ -2985,4 +2994,40 @@ model AuditLog {
   @@index([userId, createdAt])
   @@index([action, createdAt])
   @@index([createdAt])
+}
+
+// MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte de una corrección manual de
+// horas (Horas base o concepto adicional) de una persona, fecha y concepto.
+// La corrección fija el total hasta ese momento; `coveredShifts` identifica
+// las jornadas que ese total ya contempla (con tramos en la fecha o abiertas
+// al corregir). Las jornadas que no están ahí se acumulan; las que están
+// nunca vuelven a computar, aunque se recalculen o reprocesen. Exactamente
+// uno de timeEntryId / breakdownId (CHECK en la migración); se borra con su
+// fila (revocar un concepto = borrar la fila MANUAL).
+model ManualHoursCorrection {
+  id              String   @id @default(uuid())
+  timeEntryId     String?  @unique
+  breakdownId     String?  @unique
+  // Sólo Horas base: el valor que fijó la última corrección (la fila acumula
+  // encima). En conceptos el valor vigente es la fila MANUAL.
+  baselineMinutes Int?
+  correctedAt     DateTime @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  timeEntry     TimeEntry?                   @relation(fields: [timeEntryId], references: [id], onDelete: Cascade)
+  breakdown     HourConceptBreakdown?        @relation(fields: [breakdownId], references: [id], onDelete: Cascade)
+  coveredShifts ManualHoursCorrectionShift[]
+}
+
+model ManualHoursCorrectionShift {
+  correctionId String
+  workShiftId  String
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  correction ManualHoursCorrection @relation(fields: [correctionId], references: [id], onDelete: Cascade)
+  workShift  WorkShift             @relation(fields: [workShiftId], references: [id], onDelete: Cascade)
+
+  @@id([correctionId, workShiftId])
+  @@index([workShiftId])
 }
