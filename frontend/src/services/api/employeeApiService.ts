@@ -160,6 +160,7 @@ type ApiTimeGridResponse = {
       manualMinutesByDay?: Record<string, number>;
       automaticMinutesByDay?: Record<string, number>;
       accumulatedMinutesByDay?: Record<string, number>;
+      editRevisionByDay?: Record<string, string>;
     }>;
     accounting: PeriodAccounting;
     attendanceIssues: number;
@@ -202,6 +203,7 @@ export type EmployeeTimeGridRow = {
   // Días con corrección: lo calculado de jornadas registradas DESPUÉS de la
   // corrección, que se suma a ella (punto de corte). Vacío en Horas base.
   accumulatedMinutesByDay: Record<string, number>;
+  editRevisionByDay?: Record<string, string>;
 };
 
 export type EmployeeTimeGrid = {
@@ -231,6 +233,7 @@ export type ManualHourConceptBreakdownInput = {
   observation?: string | null;
   // Total que mostraba el editor (control de grilla desactualizada).
   expectedMinutes?: number;
+  expectedRevision?: string;
 };
 
 export type RecalculateAutomaticHourConceptBreakdownsResult = {
@@ -866,7 +869,7 @@ export const employeeApiService = {
   },
   // Volver al cálculo automático: quita la corrección manual de esa
   // persona, fecha y concepto (acción auditada, distinta de guardar 0).
-  async revokeManualHourConceptBreakdown(employeeId: string, input: { date: string; hourConceptId: string; observation?: string | null }) {
+  async revokeManualHourConceptBreakdown(employeeId: string, input: { date: string; hourConceptId: string; observation?: string | null; expectedRevision?: string }) {
     const response = await apiRequest<{ data: { revoked: boolean } }>(`/employees/${employeeId}/hour-concept-breakdowns/manual/revoke`, {
       method: "POST",
       body: input,

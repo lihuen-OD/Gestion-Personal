@@ -88,7 +88,7 @@ export function EmployeeHoursPage() {
   const gridScrollRef = useRef<HTMLDivElement | null>(null);
   const focusDayHeaderRef = useRef<HTMLTableCellElement | null>(null);
   const [selected, setSelected] = useState<{ day: number; conceptId: string }>();
-  const [manualSelected, setManualSelected] = useState<{ day: number; conceptId: string }>();
+  const [manualSelected, setManualSelected] = useState<{ day: number; conceptId: string; expectedMinutes: number; expectedRevision?: string }>();
   const [manualHours, setManualHours] = useState("");
   const [manualObservation, setManualObservation] = useState("");
   const [manualError, setManualError] = useState("");
@@ -321,8 +321,19 @@ export function EmployeeHoursPage() {
   const manualAmount = manualSelected && manualRow
     ? conceptDayAmount(accounting, manualSelected.day, manualRow.concept.id, manualRow.minutesByDay[String(manualSelected.day)] ?? 0)
     : undefined;
+  const [manualStale, setManualStale] = useState(false);
+  const manualRevisionChanged = manualSelected?.expectedRevision !== manualRow?.editRevisionByDay?.[String(manualSelected?.day)];
+  const manualRequiresReopen = manualStale || manualRevisionChanged;
+  function handleManualMutationError(error: unknown) {
+    setManualError(manualBreakdownSaveErrorMessage(error));
+    if (error instanceof ApiError && error.code === "MANUAL_BREAKDOWN_STALE") {
+      setManualStale(true);
+      setSyncing(true);
+      setRefresh((value) => value + 1);
+    }
+  }
   const { isRunning: isSavingManual, run: saveManualBreakdown } = useAsyncAction(async () => {
-    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow)) return;
+    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow) || manualRequiresReopen) return;
     const parsed = parseDurationInput(manualHours, BASE_HOURS_LIMITS);
     if (parsed.kind === "empty") return setManualError("Ingresá la cantidad (HH:MM). Para registrar cero, escribí 00:00.");
     if (parsed.kind === "invalid") return setManualError(parsed.message);
@@ -333,7 +344,8 @@ export function EmployeeHoursPage() {
         ...input,
         minutes,
         observation: manualObservation || null,
-        expectedMinutes: manualRow.minutesByDay[String(manualSelected.day)] ?? 0,
+        expectedMinutes: manualSelected.expectedMinutes,
+        expectedRevision: manualSelected.expectedRevision,
       });
       // Etapa 6L.4: actualización local inmediata de la celda — los valores
       // calculados (Horas normales, total, equivalencia) quedan atenuados
@@ -343,27 +355,26 @@ export function EmployeeHoursPage() {
       setSyncing(true);
       setRefresh((value) => value + 1);
     } catch (saveError) {
-      setManualError(manualBreakdownSaveErrorMessage(saveError));
-      // Grilla desactualizada: se relee para que el valor vigente quede a la vista.
-      if (saveError instanceof ApiError && saveError.code === "MANUAL_BREAKDOWN_STALE") setRefresh((value) => value + 1);
+      handleManualMutationError(saveError);
     }
   });
   // Volver al cálculo automático (acción separada y auditada en el backend):
   // quita la corrección y el día vuelve a computar lo que calcula el sistema.
   const { isRunning: isRevokingManual, run: revokeManualBreakdown } = useAsyncAction(async () => {
-    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow)) return;
+    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow) || manualRequiresReopen) return;
     try {
       await employeeApiService.revokeManualHourConceptBreakdown(id, {
         date: monthDate(period, manualSelected.day),
         hourConceptId: manualRow.concept.id,
         observation: manualObservation || null,
+        expectedRevision: manualSelected.expectedRevision,
       });
       setRows((prevRows) => revokeBreakdownInRows(prevRows, manualRow.concept.id, manualSelected.day));
       setManualSelected(undefined);
       setSyncing(true);
       setRefresh((value) => value + 1);
     } catch (revokeError) {
-      setManualError(manualBreakdownSaveErrorMessage(revokeError));
+      handleManualMutationError(revokeError);
     }
   });
   const manualDayKey = manualSelected ? String(manualSelected.day) : "";
@@ -642,7 +653,13 @@ export function EmployeeHoursPage() {
                             title={`${breakdownMinutes || explicitZero ? `${fullDuration} · ` : ""}${timeGridRowSubtitle(row)} · editar`}
                             aria-label={`${label}, día ${day}: ${breakdownMinutes || explicitZero ? fullDuration : "agregar horas"}`}
                             onClick={() => {
-                              setManualSelected({ day, conceptId: row.concept.id });
+                              setManualSelected({
+                                day,
+                                conceptId: row.concept.id,
+                                expectedMinutes: breakdownMinutes,
+                                expectedRevision: row.editRevisionByDay?.[String(day)],
+                              });
+                              setManualStale(false);
                               setManualHours(formatDurationInput(breakdownEditorMinutes(row, day)));
                               setManualObservation("");
                               setManualError("");
@@ -724,15 +741,17 @@ export function EmployeeHoursPage() {
               automaticMinutes={manualAutomaticMinutes}
               accumulatedMinutes={manualAccumulatedMinutes}
             />
-            {manualError ? <p className="error" role="alert">{manualError}</p> : null}
+            {manualRequiresReopen || manualError ? (
+              <p className="error" role="alert">{manualRequiresReopen ? "Los datos del día cambiaron mientras editabas. Cerrá el editor y volvé a abrir la celda para revisar los valores vigentes." : manualError}</p>
+            ) : null}
             <div className="form-actions">
               {manualHasCorrection ? (
-                <Button variant="subtle" className="form-actions-start" onClick={revokeManualBreakdown} disabled={isSavingManual || isRevokingManual}>
+                <Button variant="subtle" className="form-actions-start" onClick={revokeManualBreakdown} disabled={isSavingManual || isRevokingManual || manualRequiresReopen}>
                   {isRevokingManual ? "Restaurando..." : manualRow.concept.loadMode === "MANUAL" ? "Quitar carga" : "Volver al cálculo automático"}
                 </Button>
               ) : null}
               <Button variant="subtle" onClick={() => setManualSelected(undefined)}>Cancelar</Button>
-              <Button variant="primary" onClick={saveManualBreakdown} disabled={isSavingManual || isRevokingManual}>
+              <Button variant="primary" onClick={saveManualBreakdown} disabled={isSavingManual || isRevokingManual || manualRequiresReopen}>
                 {isSavingManual ? "Guardando..." : "Guardar carga"}
               </Button>
             </div>

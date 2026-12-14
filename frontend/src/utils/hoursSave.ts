@@ -48,7 +48,7 @@ export function manualBreakdownSaveErrorMessage(error: unknown) {
     }
     // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: el backend ya redacta
     // estos dos rechazos de negocio en lenguaje de usuario (concepto y fecha).
-    if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS" || error.code === "MANUAL_BREAKDOWN_STALE") {
+    if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS" || error.code === "MANUAL_BREAKDOWN_STALE" || error.code === "MANUAL_BREAKDOWN_AUTOMATIC_PENDING") {
       return error.message;
     }
     return "No pudimos guardar la carga del concepto. Revisá los datos e intentá nuevamente.";

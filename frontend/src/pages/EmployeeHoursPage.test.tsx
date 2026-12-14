@@ -1264,15 +1264,32 @@ describe("EmployeeHoursPage — corrección manual de un concepto (precedencia s
 
   // Revisión Codex adversarial: el editor manda el total que vio; si cambió
   // (entró otra jornada), el backend rechaza y la grilla se relee.
-  it("grilla desactualizada: muestra el aviso del backend y relee la grilla", async () => {
-    const { user } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
-    const reads = vi.mocked(employeeApiService.getTimeGrid).mock.calls.length;
-    vi.mocked(employeeApiService.saveManualHourConceptBreakdown).mockRejectedValueOnce(
-      new ApiError("Las horas de Sereno del 05/08/2026 cambiaron mientras editabas (ahora 3 h 30 min). Revisá el valor y guardá de nuevo.", "MANUAL_BREAKDOWN_STALE", 409),
-    );
+  it("un editor desactualizado exige volver a abrir antes de usar la revisión nueva", async () => {
+    const withRevision = (minutes: number, revision: string) => {
+      const grid = gridWithSerenoCorrection({ "5": minutes }, { "5": 180 });
+      return { ...grid, rows: grid.rows.map((row) => row.concept.id === "sereno"
+        ? { ...row, editRevisionByDay: { "5": revision } }
+        : row) };
+    };
+    const { user, hoursInput } = await openSerenoDay5(withRevision(180, "old"));
+    vi.mocked(employeeApiService.getTimeGrid).mockReset().mockResolvedValue(withRevision(210, "new"));
+    const save = vi.mocked(employeeApiService.saveManualHourConceptBreakdown);
+    save.mockRejectedValueOnce(new ApiError("Cambió la jornada", "MANUAL_BREAKDOWN_STALE", 409));
     await user.click(screen.getByRole("button", { name: "Guardar carga" }));
-    expect(await screen.findByText(/cambiaron mientras editabas \(ahora 3 h 30 min\)/)).toBeInTheDocument();
-    await waitFor(() => expect(vi.mocked(employeeApiService.getTimeGrid).mock.calls.length).toBeGreaterThan(reads));
+    expect(await screen.findByText(/volvé a abrir la celda/)).toBeInTheDocument();
+    await waitFor(() => expect(dayCellText(rowFor("Sereno"), 4)).toBe("3h 30m"));
+    expect(hoursInput).toHaveValue("03:00");
+    expect(screen.getByRole("button", { name: "Guardar carga" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Volver al cálculo automático" })).toBeDisabled();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenLastCalledWith("employee-1", expect.objectContaining({ expectedMinutes: 180, expectedRevision: "old" }));
+
+    await user.click(screen.getByRole("button", { name: "Cancelar" }));
+    await user.click(within(rowFor("Sereno")).getAllByRole("button")[4]!);
+    expect(screen.getByRole("textbox", { name: "Cantidad de horas" })).toHaveValue("03:30");
+    save.mockResolvedValueOnce({ id: "breakdown-1" });
+    await user.click(screen.getByRole("button", { name: "Guardar carga" }));
+    expect(save).toHaveBeenLastCalledWith("employee-1", expect.objectContaining({ expectedMinutes: 210, expectedRevision: "new" }));
   });
 
   it("00:00 es un cero explícito: se guarda 0 y la celda muestra 0m (no vuelve al automático)", async () => {
