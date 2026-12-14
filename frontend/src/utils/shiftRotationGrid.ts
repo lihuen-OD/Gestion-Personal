@@ -13,7 +13,7 @@ import type {
   ShiftRotationVersionSummary,
 } from "../services/api/shiftRotationApiService";
 import { formatCalendarDate } from "./date";
-import { humanizeRotationMessage, rotationWeekLabel } from "./shiftRotation";
+import { cycleWeeksForCrew, humanizeRotationMessage, rotationWeekLabel } from "./shiftRotation";
 
 /**
  * Mensaje de un problema de grilla: el backend numera los bloques desde 0
@@ -81,7 +81,7 @@ function cellKey(crewId: string, cycleWeekIndex: number, weekday: number) {
  * equipos activos (todos sus días deben existir) y los inactivos que todavía
  * tienen días en esta versión. Un día sin fila es "sin configurar".
  */
-export function buildGridModel(version: Pick<ShiftRotationVersion, "cycleLengthWeeks" | "days" | "issues">, crews: ShiftRotationCrew[]): GridCrewSection[] {
+export function buildGridModel(version: Pick<ShiftRotationVersion, "cycleLengthWeeks" | "crewCycleWeeks" | "days" | "issues">, crews: ShiftRotationCrew[]): GridCrewSection[] {
   const days = new Map<string, ShiftRotationDay>();
   for (const day of version.days) days.set(cellKey(day.crewId, day.cycleWeekIndex, day.weekday), day);
   const cellIssues = new Map<string, string[]>();
@@ -105,7 +105,7 @@ export function buildGridModel(version: Pick<ShiftRotationVersion, "cycleLengthW
     }
   }
   for (const section of sections) {
-    for (let week = 0; week < version.cycleLengthWeeks; week += 1) {
+    for (let week = 0; week < cycleWeeksForCrew(version, section.crewId); week += 1) {
       section.weeks.push({
         cycleWeekIndex: week,
         label: rotationWeekLabel(week),

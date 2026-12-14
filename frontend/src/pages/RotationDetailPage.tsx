@@ -28,7 +28,7 @@ import {
   countLabel,
   humanizeRotationMessage,
   referenceVersion,
-  rotationCycleLabel,
+  rotationCycleSummary,
   rotationHealth,
   rotationState,
   rotationVersionStatus,
@@ -182,6 +182,9 @@ export function RotationDetailPage() {
   const health = rotationHealth(rotation.health);
   const version = rotationVersionStatus(rotation.versions, todayKey);
   const cycleVersion = referenceVersion(rotation.versions, todayKey);
+  const cycleCrewIds = rotation.crews
+    .filter((crew) => crew.status === "ACTIVO" || cycleVersion?.crewCycleWeeks?.[crew.id] !== undefined)
+    .map((crew) => crew.id);
   const activeCrews = rotation.crews.filter((crew) => crew.status === "ACTIVO").length;
   const note = stateNote(rotation);
   const deletable = canDeleteRotation(rotation);
@@ -289,7 +292,7 @@ export function RotationDetailPage() {
           <Section title="Configuración" subtitle="Resumen de equipos, grilla y personas.">
             <dl className="rotation-facts">
               <Fact label="Equipos activos">{rotation.crews.length ? `${activeCrews} de ${rotation.crews.length}` : "Sin equipos"}</Fact>
-              <Fact label="Ciclo">{cycleVersion ? rotationCycleLabel(cycleVersion.cycleLengthWeeks) : rotation.versions.length ? "Sin grilla vigente" : "Sin grilla configurada"}</Fact>
+              <Fact label="Ciclo">{cycleVersion ? rotationCycleSummary(cycleVersion, cycleCrewIds) : rotation.versions.length ? "Sin grilla vigente" : "Sin grilla configurada"}</Fact>
               <Fact label="Versión de la grilla">
                 {version.label}
                 {version.detail ? <span className="rotation-fact-detail">{version.detail}</span> : null}

@@ -56,6 +56,7 @@ export type RotationVersionSnapshot<T extends RotationTemplateRef = RotationTemp
   id: string;
   rotationId: string;
   cycleLengthWeeks: number;
+  crewCycleWeeks?: unknown;
   /** Lunes "YYYY-MM-DD" que es la semana 0 (A) del ciclo. */
   anchorWeekStart: string;
   effectiveFrom: string;
@@ -131,6 +132,16 @@ export type ExpectedDayPlan<T extends RotationTemplateRef = RotationTemplateRef>
 // ── Ciclo ───────────────────────────────────────────────────────────────────
 
 export const MAX_ROTATION_CYCLE_WEEKS = 12;
+
+/** Las versiones anteriores y los equipos aún sin grilla conservan el ciclo de respaldo. */
+export function cycleWeeksForCrew(version: { cycleLengthWeeks: number; crewCycleWeeks?: unknown }, crewId: string): number {
+  const cycles = version.crewCycleWeeks;
+  if (cycles && typeof cycles === "object" && Object.hasOwn(cycles, crewId)) {
+    const weeks = (cycles as Record<string, unknown>)[crewId];
+    return typeof weeks === "number" ? weeks : NaN;
+  }
+  return version.cycleLengthWeeks;
+}
 
 export function isValidCycleLength(cycleLengthWeeks: number): boolean {
   return Number.isInteger(cycleLengthWeeks) && cycleLengthWeeks >= 1 && cycleLengthWeeks <= MAX_ROTATION_CYCLE_WEEKS;
@@ -235,10 +246,11 @@ export function resolveRotationDayPlan<T extends RotationTemplateRef>(employeeId
   if (!versions.length) return missing("NO_VERSION_IN_EFFECT");
   if (versions.length > 1) return conflict("MULTIPLE_VERSIONS", versions.map((item) => `version:${item.id}${range(item.effectiveFrom, item.effectiveTo)}`));
   const version = versions[0]!;
-  if (!isValidCycleLength(version.cycleLengthWeeks) || !isMondayKey(version.anchorWeekStart)) return missing("INVALID_VERSION", { versionId: version.id });
+  const cycleWeeks = cycleWeeksForCrew(version, crew.id);
+  if (!isValidCycleLength(cycleWeeks) || !isMondayKey(version.anchorWeekStart)) return missing("INVALID_VERSION", { versionId: version.id });
 
   // 4. Celda (equipo, semana del ciclo, día de semana).
-  const cycleWeekIndex = rotationWeekIndex(version.anchorWeekStart, version.cycleLengthWeeks, dateKey);
+  const cycleWeekIndex = rotationWeekIndex(version.anchorWeekStart, cycleWeeks, dateKey);
   const weekday = calendarWeekdayOfKey(dateKey);
   const cell = { versionId: version.id, cycleWeekIndex, weekday };
   const days = version.days.filter((item) => item.crewId === crew.id && item.cycleWeekIndex === cycleWeekIndex && item.weekday === weekday);

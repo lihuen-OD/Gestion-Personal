@@ -81,6 +81,7 @@ export function versionSnapshot(version: RotationVersionRow): RotationVersionSna
     id: version.id,
     rotationId: version.rotationId,
     cycleLengthWeeks: version.cycleLengthWeeks,
+    crewCycleWeeks: version.crewCycleWeeks,
     anchorWeekStart: keyOf(version.anchorWeekStart),
     effectiveFrom: keyOf(version.effectiveFrom),
     effectiveTo: keyOrNull(version.effectiveTo),
@@ -134,6 +135,7 @@ export function versionAuditSnapshot(version: RotationVersionRow, crewNames: Rea
   return {
     id: version.id,
     cycleLengthWeeks: version.cycleLengthWeeks,
+    crewCycleWeeks: version.crewCycleWeeks,
     anchorWeekStart: keyOf(version.anchorWeekStart),
     effectiveFrom: keyOf(version.effectiveFrom),
     effectiveTo: keyOrNull(version.effectiveTo),

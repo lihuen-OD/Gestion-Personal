@@ -72,19 +72,24 @@ const daySchema = z
 
 const versionBody = {
   effectiveFrom: dateKey,
-  cycleLengthWeeks: z.number().int().min(1).max(MAX_ROTATION_CYCLE_WEEKS),
+  cycleLengthWeeks: z.number().int().min(1).max(MAX_ROTATION_CYCLE_WEEKS).optional(),
+  crewCycleWeeks: z.record(uuid, z.number().int().min(1).max(MAX_ROTATION_CYCLE_WEEKS)).optional(),
   anchorWeekStart: dateKey,
   days: z.array(daySchema).min(1).max(MAX_ROTATION_CYCLE_WEEKS * 7 * 20),
 };
 
 /** La grilla va COMPLETA en un solo cuerpo: una versión nunca se arma de a partes. */
-export const createVersionSchema = z.object(versionBody);
+export const createVersionSchema = z.object(versionBody)
+  .refine(({ cycleLengthWeeks, crewCycleWeeks }) => cycleLengthWeeks !== undefined || crewCycleWeeks !== undefined, {
+    path: ["crewCycleWeeks"],
+    message: "Indicá la duración del ciclo de cada equipo",
+  })
+  .transform((version) => ({ ...version, cycleLengthWeeks: version.cycleLengthWeeks ?? 1 }));
 
-export const updateVersionSchema = z.object({
-  ...versionBody,
+export const updateVersionSchema = createVersionSchema.and(z.object({
   /** Concurrencia optimista opcional: el `updatedAt` que leyó quien edita. */
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
-});
+}));
 
 export const listMembersQuerySchema = z.object({
   at: dateKey.optional(),

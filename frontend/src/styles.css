@@ -2955,6 +2955,8 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-grid-crew th{padding:10px 16px;border-top:1px solid var(--ds-slate-200);background:var(--ds-slate-50);color:var(--color-text-primary);font-size:13px;font-weight:700;text-align:left}
 /* La etiqueta del equipo acompaña a la columna fija al desplazar. */
 .rotation-grid-crew-label{position:sticky;left:16px;display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 10px;max-width:calc(100vw - 96px)}
+.rotation-grid-cycle-selector{display:inline-flex;align-items:center;gap:8px;font-size:12px}
+.rotation-grid-cycle-selector select{width:auto;min-width:64px;min-height:36px;padding-block:4px}
 .rotation-grid-crew-code{color:var(--color-text-muted);font-size:12px;font-weight:600}
 /* Las cabeceras de fila no son encabezados de columna: sin las mayúsculas globales de `th`. */
 .table-shell>table.rotation-grid tbody th{text-transform:none!important;letter-spacing:normal!important}
@@ -2993,7 +2995,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-cell-button:hover{border-color:var(--ds-blue-300);background:var(--ds-blue-50)}
 .rotation-cell-button:focus-visible{outline:2px solid var(--ds-blue-500);outline-offset:1px}
 .rotation-grid-cell.has-issues .rotation-cell-button{border-color:transparent}
-.rotation-editor-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;align-items:start;margin:0 0 16px}
+.rotation-editor-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:start;margin:0 0 16px}
 .rotation-editor-fields input,.rotation-editor-fields select{width:100%}
 .rotation-save-error{margin:0 0 16px;padding:12px 16px;border:1px solid var(--ds-red-200);border-left:4px solid var(--ds-red-600);border-radius:10px;background:var(--ds-red-50);color:var(--color-text-primary);font-size:13px}
 .rotation-save-error-title{display:flex;align-items:flex-start;gap:8px;margin:0;font-size:14px;font-weight:700}

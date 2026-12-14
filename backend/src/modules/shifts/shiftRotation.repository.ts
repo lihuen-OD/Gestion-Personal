@@ -96,11 +96,12 @@ export const shiftRotationRepository = {
   },
 
   /** Crea la versión con su grilla completa: 3 sentencias, sin importar el tamaño. */
-  async createVersion(input: { rotationId: string; cycleLengthWeeks: number; anchorWeekStart: string; effectiveFrom: string; effectiveTo: string | null; days: VersionDayData[] }, userId: string | null, db: Db) {
+  async createVersion(input: { rotationId: string; cycleLengthWeeks: number; crewCycleWeeks?: Record<string, number>; anchorWeekStart: string; effectiveFrom: string; effectiveTo: string | null; days: VersionDayData[] }, userId: string | null, db: Db) {
     const version = await db.shiftRotationVersion.create({
       data: {
         rotationId: input.rotationId,
         cycleLengthWeeks: input.cycleLengthWeeks,
+        crewCycleWeeks: input.crewCycleWeeks ?? Prisma.DbNull,
         anchorWeekStart: argentinaCalendarDate(input.anchorWeekStart),
         effectiveFrom: argentinaCalendarDate(input.effectiveFrom),
         effectiveTo: input.effectiveTo ? argentinaCalendarDate(input.effectiveTo) : null,
@@ -120,12 +121,13 @@ export const shiftRotationRepository = {
   },
 
   /** Reemplaza ciclo, ancla, inicio y grilla de una versión futura (los días viejos y sus bloques caen en cascada). */
-  async replaceVersion(versionId: string, input: { cycleLengthWeeks: number; anchorWeekStart: string; effectiveFrom: string; days: VersionDayData[] }, userId: string | null, db: Db) {
+  async replaceVersion(versionId: string, input: { cycleLengthWeeks: number; crewCycleWeeks?: Record<string, number>; anchorWeekStart: string; effectiveFrom: string; days: VersionDayData[] }, userId: string | null, db: Db) {
     await db.shiftRotationDay.deleteMany({ where: { versionId } });
     const version = await db.shiftRotationVersion.update({
       where: { id: versionId },
       data: {
         cycleLengthWeeks: input.cycleLengthWeeks,
+        crewCycleWeeks: input.crewCycleWeeks ?? Prisma.DbNull,
         anchorWeekStart: argentinaCalendarDate(input.anchorWeekStart),
         effectiveFrom: argentinaCalendarDate(input.effectiveFrom),
         updatedByUserId: userId,
