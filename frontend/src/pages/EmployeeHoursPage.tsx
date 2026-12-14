@@ -366,6 +366,8 @@ export function EmployeeHoursPage() {
   const manualDayKey = manualSelected ? String(manualSelected.day) : "";
   const manualHasCorrection = Boolean(manualRow && manualDayKey in manualRow.manualMinutesByDay);
   const manualAutomaticMinutes = manualRow ? manualRow.automaticMinutesByDay[manualDayKey] ?? 0 : 0;
+  const manualCorrectionMinutes = manualRow && manualHasCorrection ? manualRow.manualMinutesByDay[manualDayKey]! : null;
+  const manualAccumulatedMinutes = manualRow ? manualRow.accumulatedMinutesByDay[manualDayKey] ?? 0 : 0;
   const noveltyIssues = selectedType ? noveltyLoadIssues(selectedType, noveltyValues, 1) : [];
   const noveltyPreviewInput = useMemo(() => (selected && id ? buildNoveltyPreviewInput(selectedType, noveltyValues, [id]) : null), [selected, id, selectedType, noveltyValues]);
   const noveltyPreview = useNoveltyCoveragePreview(noveltyPreviewInput);
@@ -715,8 +717,9 @@ export function EmployeeHoursPage() {
             </div>
             <ManualBreakdownEvidence
               loadMode={manualRow.concept.loadMode}
-              hasCorrection={manualHasCorrection}
+              correctionMinutes={manualCorrectionMinutes}
               automaticMinutes={manualAutomaticMinutes}
+              accumulatedMinutes={manualAccumulatedMinutes}
             />
             {manualError ? <p className="error" role="alert">{manualError}</p> : null}
             <div className="form-actions">

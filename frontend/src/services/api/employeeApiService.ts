@@ -159,6 +159,7 @@ type ApiTimeGridResponse = {
       totalMinutes: number;
       manualMinutesByDay?: Record<string, number>;
       automaticMinutesByDay?: Record<string, number>;
+      accumulatedMinutesByDay?: Record<string, number>;
     }>;
     accounting: PeriodAccounting;
     attendanceIssues: number;
@@ -198,6 +199,9 @@ export type EmployeeTimeGridRow = {
   // calculó el sistema (evidencia, aunque no computen). Vacíos en Horas base.
   manualMinutesByDay: Record<string, number>;
   automaticMinutesByDay: Record<string, number>;
+  // Días con corrección: lo calculado de jornadas registradas DESPUÉS de la
+  // corrección, que se suma a ella (punto de corte). Vacío en Horas base.
+  accumulatedMinutesByDay: Record<string, number>;
 };
 
 export type EmployeeTimeGrid = {
@@ -838,7 +842,7 @@ export const employeeApiService = {
       novelties: response.data.novelties.map(mapNoveltyFromApi),
       noveltyTypes: response.data.noveltyTypes.map(mapNoveltyTypeFromApi),
       hourConcepts: response.data.hourConcepts.map(mapHourConceptFromApi),
-      rows: response.data.rows.map((row) => ({ ...row, manualMinutesByDay: row.manualMinutesByDay ?? {}, automaticMinutesByDay: row.automaticMinutesByDay ?? {}, concept: mapHourConceptFromApi(row.concept) })),
+      rows: response.data.rows.map((row) => ({ ...row, manualMinutesByDay: row.manualMinutesByDay ?? {}, automaticMinutesByDay: row.automaticMinutesByDay ?? {}, accumulatedMinutesByDay: row.accumulatedMinutesByDay ?? {}, concept: mapHourConceptFromApi(row.concept) })),
       accounting: response.data.accounting,
       attendanceIssues: response.data.attendanceIssues || 0,
       specialHoursByDay: response.data.specialHoursByDay || {},

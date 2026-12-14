@@ -1210,13 +1210,13 @@ describe("EmployeeHoursPage — llegada desde un problema de fichada FALTA_SALID
 // concepto reemplaza al cálculo del sistema; el automático queda como evidencia.
 describe("EmployeeHoursPage — corrección manual de un concepto (precedencia sobre el automático)", () => {
   // Caso legajo 378: base 12:00, Sereno automático 00:16, corrección 09:00.
-  function gridWithSerenoCorrection(manual: Record<string, number>, automatic: Record<string, number>) {
+  function gridWithSerenoCorrection(manual: Record<string, number>, automatic: Record<string, number>, accumulated: Record<string, number> = {}) {
     const grid = buildGrid([dayAccounting(5)]);
-    const effective = { ...automatic, ...manual };
+    const effective = { ...automatic, ...Object.fromEntries(Object.entries(manual).map(([day, minutes]) => [day, minutes + (accumulated[day] ?? 0)])) };
     return {
       ...grid,
       rows: grid.rows.map((row) => row.concept.id === "sereno"
-        ? { ...row, minutesByDay: effective, totalMinutes: Object.values(effective).reduce((t, m) => t + m, 0), manualMinutesByDay: manual, automaticMinutesByDay: automatic }
+        ? { ...row, minutesByDay: effective, totalMinutes: Object.values(effective).reduce((t, m) => t + m, 0), manualMinutesByDay: manual, automaticMinutesByDay: automatic, accumulatedMinutesByDay: accumulated }
         : row),
     };
   }
@@ -1235,15 +1235,22 @@ describe("EmployeeHoursPage — corrección manual de un concepto (precedencia s
     const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 540 }, { "5": 16 }));
     expect(hoursInput).toHaveValue("09:00");
     expect(screen.getByText("Calculado por el sistema: 16 min.")).toBeInTheDocument();
-    expect(screen.getByText(/reemplaza al cálculo del sistema/)).toBeInTheDocument();
+    expect(screen.getByText(/Corrección vigente: 9 h; reemplaza lo calculado hasta que se guardó/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Volver al cálculo automático" })).toBeInTheDocument();
   });
 
   it("sin corrección abre con lo calculado por el sistema y no ofrece restaurar", async () => {
     const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({}, { "5": 180 }));
     expect(hoursInput).toHaveValue("03:00");
-    expect(screen.getByText(/Lo que guardes reemplaza ese valor/)).toBeInTheDocument();
+    expect(screen.getByText(/Lo que guardes fija el total de este día hasta ahora; las jornadas que se registren después se suman/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Volver al cálculo automático" })).not.toBeInTheDocument();
+  });
+
+  it("con una jornada posterior a la corrección (caso D) abre con el total que computa (09:46) y explica corrección + acumulado", async () => {
+    const { hoursInput } = await openSerenoDay5(gridWithSerenoCorrection({ "5": 556 }, { "5": 210 }, { "5": 30 }));
+    expect(hoursInput).toHaveValue("09:46");
+    expect(screen.getByText("Calculado por el sistema: 3 h 30 min.")).toBeInTheDocument();
+    expect(screen.getByText(/Corrección vigente: 9 h 16 min, más 30 min de jornadas registradas después\. Computa 9 h 46 min\./)).toBeInTheDocument();
   });
 
   it("08:17 viaja como 497 minutos exactos", async () => {

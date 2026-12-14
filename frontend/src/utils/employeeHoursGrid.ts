@@ -59,11 +59,14 @@ export function applyNormalEntryToRows(rows: EmployeeTimeGridRow[], entry: TimeE
 }
 
 export function applyBreakdownToRows(rows: EmployeeTimeGridRow[], hourConceptId: string, day: number, minutes: number): EmployeeTimeGridRow[] {
-  // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección manual es el valor efectivo
-  // del día, incluido el 0 explícito (no borra la celda ni vuelve al automático).
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección fija el total del día hasta
+  // ahora, incluido el 0 explícito; contempla también lo que se había sumado
+  // después de la anterior (deja de figurar como acumulado).
   return updateBreakdownRow(rows, hourConceptId, (row) => {
     const key = String(day);
-    return { minutesByDay: { ...row.minutesByDay, [key]: minutes }, manualMinutesByDay: { ...row.manualMinutesByDay, [key]: minutes } };
+    const accumulatedMinutesByDay = { ...row.accumulatedMinutesByDay };
+    delete accumulatedMinutesByDay[key];
+    return { minutesByDay: { ...row.minutesByDay, [key]: minutes }, manualMinutesByDay: { ...row.manualMinutesByDay, [key]: minutes }, accumulatedMinutesByDay };
   });
 }
 
@@ -74,17 +77,20 @@ export function revokeBreakdownInRows(rows: EmployeeTimeGridRow[], hourConceptId
     const minutesByDay = { ...row.minutesByDay };
     const manualMinutesByDay = { ...row.manualMinutesByDay };
     delete manualMinutesByDay[key];
+    const accumulatedMinutesByDay = { ...row.accumulatedMinutesByDay };
+    delete accumulatedMinutesByDay[key];
+    // Sin corrección computa lo calculado de todas las jornadas del día.
     const automatic = row.automaticMinutesByDay[key];
     if (automatic) minutesByDay[key] = automatic;
     else delete minutesByDay[key];
-    return { minutesByDay, manualMinutesByDay };
+    return { minutesByDay, manualMinutesByDay, accumulatedMinutesByDay };
   });
 }
 
 function updateBreakdownRow(
   rows: EmployeeTimeGridRow[],
   hourConceptId: string,
-  patch: (row: EmployeeTimeGridRow) => Pick<EmployeeTimeGridRow, "minutesByDay" | "manualMinutesByDay">,
+  patch: (row: EmployeeTimeGridRow) => Pick<EmployeeTimeGridRow, "minutesByDay" | "manualMinutesByDay" | "accumulatedMinutesByDay">,
 ): EmployeeTimeGridRow[] {
   return rows.map((row) => {
     if (row.role !== "ADDITIONAL" || row.concept.id !== hourConceptId) return row;
@@ -95,12 +101,13 @@ function updateBreakdownRow(
 }
 
 /**
- * Valor con que abre el editor de un concepto: la corrección vigente (aunque
- * sea 0), si no lo que calculó el sistema, y vacío si no hay nada.
+ * Valor con que abre el editor de un concepto: el total real que computa hoy
+ * (corrección vigente, aunque sea 0, más lo de jornadas posteriores), si no lo
+ * que calculó el sistema, y vacío si no hay nada. Guardar fija ese total.
  */
 export function breakdownEditorMinutes(row: EmployeeTimeGridRow, day: number): number | null {
   const key = String(day);
-  if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]!;
+  if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]! + (row.accumulatedMinutesByDay[key] ?? 0);
   const automatic = row.automaticMinutesByDay[key];
   return automatic ? automatic : null;
 }
