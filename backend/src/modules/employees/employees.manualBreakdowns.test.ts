@@ -9,11 +9,12 @@ import { upsertManualHourConceptBreakdownSchema } from "./employees.schemas";
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     $transaction: vi.fn(),
-    hourConceptBreakdown: { deleteMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
+    hourConceptBreakdown: { deleteMany: vi.fn(), findFirst: vi.fn(), update: vi.fn(), findMany: vi.fn() },
+    timeEntry: { aggregate: vi.fn() },
   },
 }));
 
-const mockedPrisma = prisma as unknown as { hourConceptBreakdown: { findFirst: Mock; update: Mock } };
+const mockedPrisma = prisma as unknown as { hourConceptBreakdown: { findFirst: Mock; update: Mock; findMany: Mock }; timeEntry: { aggregate: Mock } };
 
 const base = {
   employeeId: "employee-1",
@@ -76,6 +77,28 @@ describe("manual HourConceptBreakdown persistence", () => {
     expect(upsertManualHourConceptBreakdownSchema.safeParse({ date: "2026-08-12", hourConceptId: base.hourConceptId, minutes: -1 }).success).toBe(false);
     expect(upsertManualHourConceptBreakdownSchema.safeParse({ date: "2026-08-12", hourConceptId: base.hourConceptId, minutes: 1441 }).success).toBe(false);
     expect(upsertManualHourConceptBreakdownSchema.safeParse({ date: "2026-08-12", hourConceptId: base.hourConceptId, minutes: 1440 }).success).toBe(true);
+  });
+});
+
+// docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección que se valida
+// reemplaza a TODAS las filas de su concepto ese día (su MANUAL anterior y sus
+// AUTOMATIC); entre los demás conceptos rige la misma precedencia.
+describe("findWithinBaseDayContext — precedencia manual", () => {
+  it("excluye todas las filas del concepto que se guarda y aplica la precedencia entre los demás", async () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: 12 } });
+    mockedPrisma.hourConceptBreakdown.findMany.mockResolvedValue([
+      { employeeId: "employee-1", hourConceptId: "otro", day: 5, date, source: "AUTOMATIC", minutes: 120, startAt: new Date("2026-12-05T10:00:00.000Z"), endAt: new Date("2026-12-05T12:00:00.000Z") },
+      { employeeId: "employee-1", hourConceptId: "otro", day: 5, date, source: "MANUAL", minutes: 30, startAt: null, endAt: null },
+    ]);
+
+    const context = await employeesRepository.findWithinBaseDayContext("employee-1", date, "sereno");
+
+    expect(mockedPrisma.hourConceptBreakdown.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ employeeId: "employee-1", date, hourConceptId: { not: "sereno" } }),
+    }));
+    expect(context.baseMinutes).toBe(720);
+    expect(context.withinBaseBreakdowns).toEqual([expect.objectContaining({ hourConceptId: "otro", source: "MANUAL", minutes: 30 })]);
   });
 });
 

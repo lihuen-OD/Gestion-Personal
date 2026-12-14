@@ -27,6 +27,10 @@ import { AppError } from "../../shared/errors/AppError";
  *   normalResidual  = max(0, base - cobertura(WITHIN_BASE))
  *   equivalencia    = normal×m + Σ WITHIN_BASE×m + Σ ADDITIVE×m
  *
+ * Precedencia manual: una corrección MANUAL reemplaza a los desgloses
+ * AUTOMATIC del mismo concepto, persona y fecha (`resolveEffectiveBreakdowns`,
+ * aplicada una sola vez en `accountEmployeePeriods`).
+ *
  * Cobertura WITHIN_BASE = unión de los intervalos reales (desgloses
  * AUTOMATIC, que persisten startAt/endAt) + minutos de desgloses sin
  * intervalo (MANUAL: distribución declarada, sin posición en la jornada).
@@ -502,6 +506,58 @@ function addDay(period: PeriodAccounting, day: DayAccounting, dateKeyOfDay?: str
  * `employee-day-offs/employeeDayOffAccounting.ts::loadDayOffAccounting`.
  * Claves `employeeId|YYYY-MM-DD` (fecha calendario).
  */
+/**
+ * Precedencia manual de conceptos (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md).
+ * Única implementación: una corrección MANUAL es el valor definitivo del
+ * concepto para esa persona y fecha. Si la clave persona+fecha+concepto tiene
+ * una fila MANUAL, las AUTOMATIC de esa clave quedan desplazadas: se conservan
+ * como evidencia pero no computan. Sin MANUAL, las AUTOMATIC se acumulan
+ * (varias jornadas del mismo día).
+ *
+ * Recibe las filas YA filtradas por el criterio de estado de cada consumidor:
+ * una MANUAL RECHAZADA no llega y por lo tanto no desplaza nada; una MANUAL
+ * pendiente desplaza sólo en los consumidores que la cuentan. Una MANUAL de 0
+ * minutos es un cero explícito y desplaza igual.
+ */
+export type BreakdownPrecedenceView = {
+  employeeId: string;
+  hourConceptId: string;
+  day: number;
+  dateKey?: string;
+  automatic?: boolean;
+};
+
+export function breakdownPrecedenceKey(row: BreakdownPrecedenceView) {
+  return `${row.employeeId}|${row.dateKey ?? `day:${row.day}`}|${row.hourConceptId}`;
+}
+
+export function resolveEffectiveBreakdowns<T>(rows: T[], view: (row: T) => BreakdownPrecedenceView = (row) => row as unknown as BreakdownPrecedenceView) {
+  const manualKeys = new Set<string>();
+  for (const row of rows) {
+    const item = view(row);
+    if (!item.automatic) manualKeys.add(breakdownPrecedenceKey(item));
+  }
+  if (!manualKeys.size) return { effective: rows, superseded: [] as T[] };
+  const effective: T[] = [];
+  const superseded: T[] = [];
+  for (const row of rows) {
+    const item = view(row);
+    (item.automatic && manualKeys.has(breakdownPrecedenceKey(item)) ? superseded : effective).push(row);
+  }
+  return { effective, superseded };
+}
+
+/** Vista de precedencia de una fila Prisma de HourConceptBreakdown (con `date` y `source`). */
+export function prismaBreakdownPrecedenceView(row: { employeeId: string; hourConceptId: string; day: number; date?: Date; source?: HourConceptBreakdownSource | null }): BreakdownPrecedenceView {
+  return {
+    employeeId: row.employeeId,
+    hourConceptId: row.hourConceptId,
+    day: row.day,
+    ...(row.date ? { dateKey: calendarDateKey(row.date) } : {}),
+    automatic: row.source === "AUTOMATIC",
+  };
+}
+
 export type DayOffAccountingIndex = {
   // Minutos de tramos de jornadas del fichador cuya fecha operativa tiene
   // franco activo, por la fecha calendario del tramo (una noche en franco
@@ -584,7 +640,9 @@ export function accountEmployeePeriods(
   dayOffs: DayOffAccountingIndex = EMPTY_DAY_OFF_ACCOUNTING,
   noveltyCoverages: AccountingNoveltyCoverage[] = [],
 ) {
-  const applied = applyDayOffExclusions(baseEntries, breakdowns, dayOffs);
+  // Precedencia manual antes que francos: el franco sólo excluye AUTOMATIC, así
+  // que una AUTOMATIC ya desplazada por una corrección no se descuenta dos veces.
+  const applied = applyDayOffExclusions(baseEntries, resolveEffectiveBreakdowns(breakdowns).effective, dayOffs);
   type Bucket = { base: AccountingBaseEntry[]; breakdowns: AccountingBreakdown[]; uncounted: number; coverages: AccountingNoveltyCoverage[]; dateKey?: string };
   const grouped = new Map<string, Map<number, Bucket>>();
   const bucket = (employeeId: string, day: number) => {

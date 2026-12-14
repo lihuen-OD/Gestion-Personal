@@ -6,7 +6,7 @@ import { dashboardRepository } from "./dashboard.repository";
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     timeEntry: { aggregate: vi.fn() },
-    hourConceptBreakdown: { aggregate: vi.fn() },
+    hourConceptBreakdown: { groupBy: vi.fn() },
     employee: { groupBy: vi.fn() },
     // Francos (EMPLOYEE_DAY_OFF.md §7): sin francos en el período no se resta nada.
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
@@ -14,7 +14,7 @@ vi.mock("../../shared/prisma/client", () => ({
   },
 }));
 
-const mockedPrisma = prisma as unknown as { timeEntry: { aggregate: Mock }; hourConceptBreakdown: { aggregate: Mock }; employee: { groupBy: Mock } };
+const mockedPrisma = prisma as unknown as { timeEntry: { aggregate: Mock }; hourConceptBreakdown: { groupBy: Mock }; employee: { groupBy: Mock } };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -26,7 +26,7 @@ beforeEach(() => {
 describe("sumLoadedHours — KPI 'horas cargadas' = base + horas adicionales", () => {
   it("base: TimeEntry NORMAL_BASE APROBADO/EN_REVISION, con período y scope del usuario", async () => {
     mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: { toString: () => "40" } } });
-    mockedPrisma.hourConceptBreakdown.aggregate.mockResolvedValue({ _sum: { minutes: 0 } });
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([]);
 
     await dashboardRepository.sumLoadedHours("2026-08", { costCenterId: { in: ["cc-1"] } });
 
@@ -43,11 +43,12 @@ describe("sumLoadedHours — KPI 'horas cargadas' = base + horas adicionales", (
 
   it("adicionales: sólo conceptos ADDITIVE_TO_WORKED_TOTAL sin RECHAZADO (nunca WITHIN_BASE)", async () => {
     mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: null } });
-    mockedPrisma.hourConceptBreakdown.aggregate.mockResolvedValue({ _sum: { minutes: null } });
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([]);
 
     await dashboardRepository.sumLoadedHours("2026-08", { costCenterId: { in: ["cc-1"] } });
 
-    expect(mockedPrisma.hourConceptBreakdown.aggregate).toHaveBeenCalledWith({
+    expect(mockedPrisma.hourConceptBreakdown.groupBy).toHaveBeenCalledWith({
+      by: ["employeeId", "date", "day", "hourConceptId", "source"],
       where: {
         period: "2026-08",
         employee: { costCenterId: { in: ["cc-1"] } },
@@ -60,11 +61,28 @@ describe("sumLoadedHours — KPI 'horas cargadas' = base + horas adicionales", (
 
   it("devuelve los insumos reales (nunca inflados por Hora Especial)", async () => {
     mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: { toString: () => "8" } } });
-    mockedPrisma.hourConceptBreakdown.aggregate.mockResolvedValue({ _sum: { minutes: 60 } });
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([additiveGroup("AUTOMATIC", 60)]);
 
     await expect(dashboardRepository.sumLoadedHours("2026-08", {})).resolves.toEqual({ baseHours: 8, additiveMinutes: 60 });
   });
+
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: una corrección MANUAL
+  // reemplaza a los AUTOMATIC del mismo concepto, persona y fecha.
+  it("precedencia manual: la corrección reemplaza al automático de su fecha y concepto, sin tocar otras claves", async () => {
+    mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: { toString: () => "8" } } });
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([
+      additiveGroup("AUTOMATIC", 180),
+      additiveGroup("MANUAL", 0),
+      additiveGroup("AUTOMATIC", 45, "2026-08-11"),
+    ]);
+
+    await expect(dashboardRepository.sumLoadedHours("2026-08", {})).resolves.toEqual({ baseHours: 8, additiveMinutes: 45 });
+  });
 });
+
+function additiveGroup(source: "MANUAL" | "AUTOMATIC", minutes: number, dateKey = "2026-08-10") {
+  return { employeeId: "emp-1", date: new Date(`${dateKey}T00:00:00.000Z`), day: Number(dateKey.slice(8)), hourConceptId: "colectivo", source, _sum: { minutes } };
+}
 
 // Etapa 14E.1: `countTotal`+`countActive` (2 `Employee.count` separados)
 // colapsados en `countTotalAndActive` (1 `groupBy`) — parte de la reducción

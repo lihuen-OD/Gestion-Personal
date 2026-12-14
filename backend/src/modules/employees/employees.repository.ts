@@ -24,7 +24,7 @@ import type {
   UpsertEmployeeTransportInput,
 } from "./employees.schemas";
 import type { employeeListSortKeys } from "./employees.schemas";
-import { accountingBreakdownSelect, countedBreakdownStatusWhere } from "../time-entries/workedTimeAccounting";
+import { accountingBreakdownSelect, countedBreakdownStatusWhere, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns } from "../time-entries/workedTimeAccounting";
 import { noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 
 const employeeOptionSelect = {
@@ -1335,8 +1335,11 @@ export const employeesRepository = {
   // Contexto de un día para validar un desglose manual WITHIN_BASE
   // (docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md): Horas base registradas
   // (NORMAL_BASE sin RECHAZADO — incluye la base de fichada en BORRADOR) y los
-  // demás conceptos dentro de la jornada de ese día, excluyendo el desglose
-  // MANUAL que se está reemplazando. 2 consultas, siempre.
+  // demás conceptos dentro de la jornada de ese día. Se excluyen TODAS las
+  // filas del concepto que se está guardando: la corrección MANUAL reemplaza
+  // a su propia MANUAL anterior y desplaza a sus AUTOMATIC
+  // (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md). Entre los demás conceptos
+  // se aplica la misma precedencia. 2 consultas, siempre.
   async findWithinBaseDayContext(employeeId: string, date: Date, replacingHourConceptId: string) {
     const [base, others] = await Promise.all([
       prisma.timeEntry.aggregate({
@@ -1349,12 +1352,15 @@ export const employeesRepository = {
           date,
           status: countedBreakdownStatusWhere,
           hourConcept: { workTreatment: "WITHIN_BASE" },
-          NOT: { hourConceptId: replacingHourConceptId, source: "MANUAL" },
+          hourConceptId: { not: replacingHourConceptId },
         },
-        select: { minutes: true, startAt: true, endAt: true },
+        select: { employeeId: true, hourConceptId: true, day: true, date: true, source: true, minutes: true, startAt: true, endAt: true },
       }),
     ]);
-    return { baseMinutes: Math.round(Number(base._sum.hours ?? 0) * 60), withinBaseBreakdowns: others };
+    return {
+      baseMinutes: Math.round(Number(base._sum.hours ?? 0) * 60),
+      withinBaseBreakdowns: resolveEffectiveBreakdowns(others, prismaBreakdownPrecedenceView).effective,
+    };
   },
 
   async isHourConceptEnabled(employeeId: string, hourConceptId: string) {

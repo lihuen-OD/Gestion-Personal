@@ -9,6 +9,7 @@ import {
   CLOCK_TIME_ENTRY_SOURCES,
   countedBreakdownStatusWhere,
   dayOffKey,
+  resolveEffectiveBreakdowns,
   toAccountingBaseEntry,
   toAccountingBreakdown,
   type DayOffAccountingIndex,
@@ -162,8 +163,25 @@ export async function periodDayOffUncountedMinutes(period: string, employeeWhere
     }),
   ]);
   const applied = applyDayOffExclusions(entries.map(toAccountingBaseEntry), breakdowns.map(toAccountingBreakdown), dayOffs);
+  // Un AUTOMATIC desplazado por una corrección MANUAL del mismo concepto y
+  // fecha ya no computa (MANUAL_BREAKDOWN_PRECEDENCE.md): no se descuenta otra
+  // vez. 1 consulta más, sólo si el franco excluyó algún adicional.
+  let excludedBreakdowns = applied.excludedBreakdowns;
+  if (excludedBreakdowns.length) {
+    const manual = await db.hourConceptBreakdown.findMany({
+      where: {
+        period,
+        source: "MANUAL",
+        status: countedBreakdownStatusWhere,
+        hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" },
+        OR: employeesByDate(new Set(excludedBreakdowns.map((item) => dayOffKey(item.employeeId, item.dateKey!)))),
+      },
+      select: accountingBreakdownSelect,
+    });
+    excludedBreakdowns = resolveEffectiveBreakdowns([...manual.map(toAccountingBreakdown), ...excludedBreakdowns]).effective.filter((item) => item.automatic);
+  }
   return {
     baseMinutes: applied.uncountedBase.reduce((sum, item) => sum + item.minutes, 0),
-    additiveMinutes: applied.excludedBreakdowns.reduce((sum, item) => sum + item.minutes, 0),
+    additiveMinutes: excludedBreakdowns.reduce((sum, item) => sum + item.minutes, 0),
   };
 }

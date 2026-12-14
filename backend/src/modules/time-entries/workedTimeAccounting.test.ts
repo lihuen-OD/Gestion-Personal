@@ -6,6 +6,8 @@ import {
   applyDayOffExclusions,
   dayOffKey,
   isAutomaticTimeEntrySource,
+  prismaBreakdownPrecedenceView,
+  resolveEffectiveBreakdowns,
   toAccountingBaseEntry,
   toAccountingBreakdown,
   withinBaseCoverageMinutes,
@@ -315,5 +317,111 @@ describe("workedTimeAccounting — francos", () => {
     const result = accountEmployeePeriods([autoBase(8), other], [], index({ [DATE]: 8 * H }));
     expect(result.get(EMPLOYEE)!.totalWorkedMinutes).toBe(0);
     expect(result.get("emp-2")!.totalWorkedMinutes).toBe(8 * H);
+  });
+});
+
+// docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: una corrección MANUAL es el
+// valor definitivo del concepto para esa persona y fecha; los AUTOMATIC de la
+// misma clave se conservan como evidencia y no computan.
+describe("workedTimeAccounting — precedencia manual de conceptos", () => {
+  const DATE = "2026-12-05";
+  const baseOn = (minutes: number, dateKey = DATE): AccountingBaseEntry => ({ employeeId: EMPLOYEE, day: Number(dateKey.slice(8)), minutes, multiplier: 1, dateKey, automatic: false });
+  const row = (hourConceptId: string, treatment: AccountingBreakdown["treatment"], minutes: number, automatic: boolean, dateKey = DATE, interval?: [string, string]): AccountingBreakdown => ({
+    employeeId: EMPLOYEE,
+    day: Number(dateKey.slice(8)),
+    hourConceptId,
+    treatment,
+    minutes,
+    multiplier: 1,
+    dateKey,
+    automatic,
+    startAt: interval ? new Date(interval[0]) : null,
+    endAt: interval ? new Date(interval[1]) : null,
+  });
+  const dayOf = (period: ReturnType<typeof accountEmployeePeriod>, dateKey = DATE) => period.days[String(Number(dateKey.slice(8)))]!;
+
+  it("Caso A: base 12:00, Sereno automático 0:16 y manual 9:00 → Sereno 9:00, normales 3:00, total 12:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [
+      row("sereno", "WITHIN_BASE", 16, true, DATE, ["2026-12-05T03:00:00.000Z", "2026-12-05T03:16:00.000Z"]),
+      row("sereno", "WITHIN_BASE", 540, false),
+    ]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(540);
+    expect(day.normalResidualMinutes).toBe(180);
+    expect(day.totalWorkedMinutes).toBe(720);
+  });
+
+  it("Caso B: base 12:00, Sereno automático 3:00 y manual 9:16 → Sereno 9:16, normales 2:44, total 12:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [
+      row("sereno", "WITHIN_BASE", 180, true, DATE, ["2026-12-05T01:00:00.000Z", "2026-12-05T04:00:00.000Z"]),
+      row("sereno", "WITHIN_BASE", 556, false),
+    ]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(556);
+    expect(day.normalResidualMinutes).toBe(164);
+    expect(day.totalWorkedMinutes).toBe(720);
+  });
+
+  it("Caso C: automático 3:00 y corrección manual 0:00 → efectivo 0:00 (cero explícito)", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("sereno", "WITHIN_BASE", 180, true), row("sereno", "WITHIN_BASE", 0, false)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(0);
+    expect(day.normalResidualMinutes).toBe(480);
+  });
+
+  it("Caso D: dos jornadas automáticas sin corrección → se acumulan (4:00 + 5:00 = 9:00)", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(720)], [row("sereno", "WITHIN_BASE", 240, true), row("sereno", "WITHIN_BASE", 300, true)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(540);
+  });
+
+  it("ADDITIVE: base 8:00, automático 1:00 y manual 2:00 → concepto 2:00, total 10:00", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 60, true), row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 120, false)]));
+    expect(concept(day, "colectivo")?.realMinutes).toBe(120);
+    expect(day.additiveMinutes).toBe(120);
+    expect(day.totalWorkedMinutes).toBe(600);
+  });
+
+  it("la corrección sólo afecta su concepto y su fecha", () => {
+    const period = accountEmployeePeriod([baseOn(480), baseOn(480, "2026-12-06")], [
+      row("sereno", "WITHIN_BASE", 120, true),
+      row("sereno", "WITHIN_BASE", 60, false),
+      row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 30, true),
+      row("sereno", "WITHIN_BASE", 90, true, "2026-12-06"),
+    ]);
+    expect(concept(dayOf(period), "sereno")?.realMinutes).toBe(60);
+    expect(concept(dayOf(period), "colectivo")?.realMinutes).toBe(30);
+    expect(concept(dayOf(period, "2026-12-06"), "sereno")?.realMinutes).toBe(90);
+  });
+
+  it("sin la corrección (p. ej. RECHAZADA, filtrada por el consumidor) vuelve a computar el automático", () => {
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("sereno", "WITHIN_BASE", 180, true)]));
+    expect(concept(day, "sereno")?.realMinutes).toBe(180);
+  });
+
+  it("la corrección manual no se descuenta por franco y el automático desplazado no se cuenta dos veces", () => {
+    const index = { excludedBaseMinutes: new Map(), excludedWorkShiftIds: new Set<string>(), dayOffDates: new Set([dayOffKey(EMPLOYEE, DATE)]) };
+    const day = dayOf(accountEmployeePeriod([baseOn(480)], [row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 60, true), row("colectivo", "ADDITIVE_TO_WORKED_TOTAL", 90, false)], index));
+    expect(day.additiveMinutes).toBe(90);
+  });
+});
+
+describe("resolveEffectiveBreakdowns", () => {
+  it("separa los automáticos desplazados (evidencia) de los efectivos y no muta la entrada", () => {
+    const rows = [
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true, id: "auto" },
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: false, id: "manual" },
+      { employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-11-05", automatic: true, id: "otro-mes" },
+    ];
+    const result = resolveEffectiveBreakdowns(rows);
+    expect(result.effective.map((item) => item.id)).toEqual(["manual", "otro-mes"]);
+    expect(result.superseded.map((item) => item.id)).toEqual(["auto"]);
+    expect(rows).toHaveLength(3);
+  });
+
+  it("sin filas manuales devuelve la misma lista", () => {
+    const rows = [{ employeeId: "e", hourConceptId: "c", day: 1, automatic: true }];
+    expect(resolveEffectiveBreakdowns(rows).effective).toBe(rows);
+  });
+
+  it("prismaBreakdownPrecedenceView usa la fecha calendario y el origen", () => {
+    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, date: new Date("2026-12-05T00:00:00.000Z"), source: "AUTOMATIC" }))
+      .toEqual({ employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true });
   });
 });

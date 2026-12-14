@@ -10,12 +10,14 @@ const art = (dateTime: string) => new Date(`${dateTime}:00.000-03:00`);
 const date = (key: string) => new Date(`${key}T00:00:00.000Z`);
 const NIGHT = { startTime: "23:00", endTime: "07:00", crossesMidnight: true };
 
-function db(input: { dayOffs?: unknown[]; shifts?: unknown[]; entries?: unknown[]; breakdowns?: unknown[] } = {}) {
+function db(input: { dayOffs?: unknown[]; shifts?: unknown[]; entries?: unknown[]; breakdowns?: unknown[]; manualBreakdowns?: unknown[] } = {}) {
   return {
     employeeDayOff: { findMany: vi.fn().mockResolvedValue(input.dayOffs ?? []) },
     workShift: { findMany: vi.fn().mockResolvedValue(input.shifts ?? []) },
     timeEntry: { findMany: vi.fn().mockResolvedValue(input.entries ?? []) },
-    hourConceptBreakdown: { findMany: vi.fn().mockResolvedValue(input.breakdowns ?? []) },
+    hourConceptBreakdown: {
+      findMany: vi.fn(async (args: { where: { source?: string } }) => (args.where.source === "MANUAL" ? input.manualBreakdowns ?? [] : input.breakdowns ?? [])),
+    },
   };
 }
 
@@ -110,5 +112,20 @@ describe("periodDayOffUncountedMinutes — agregados SQL (resumen y dashboard)",
     expect(client.timeEntry.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ period: "2026-11", source: { in: ["PORTAL_DNI", "PUBLIC_CLOCK_PHOTO", "KIOSK", "BIOTIME", "FACIAL"] } }),
     }));
+  });
+
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md: el automático desplazado
+  // por una corrección manual ya no computa, así que el franco no lo descuenta
+  // otra vez (si no, el agregado restaría minutos que nunca sumó).
+  it("con franco y corrección manual del mismo concepto y fecha: no descuenta el automático desplazado", async () => {
+    const client = db({
+      dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
+      shifts: [nightShift],
+      entries: [],
+      breakdowns: [{ employeeId: EMPLOYEE, day: 11, date: date("2026-11-11"), hourConceptId: "colectivo", minutes: 30, source: "AUTOMATIC", workShiftId: "shift-night", hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } }],
+      manualBreakdowns: [{ employeeId: EMPLOYEE, day: 11, date: date("2026-11-11"), hourConceptId: "colectivo", minutes: 0, source: "MANUAL", workShiftId: null, hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } }],
+    });
+
+    await expect(periodDayOffUncountedMinutes("2026-11", {}, client as never)).resolves.toEqual({ baseMinutes: 0, additiveMinutes: 0 });
   });
 });

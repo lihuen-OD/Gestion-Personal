@@ -22,7 +22,7 @@ import { employeesRepository } from "./employees.repository";
 import { resolveDoubleHourMultipliersByDate } from "../time-entries/timeEntries.repository";
 import { laborHistoryService, mapLaborHistoryPersistenceError, type EmployeeLaborChanges, type RecordedHistoryChange } from "../labor-history/laborHistory.service";
 import { sameIdSet } from "../labor-history/laborHistory.periods";
-import { accountEmployeePeriod, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
+import { accountEmployeePeriod, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
 import { dayOffsWithin, emptyDayOffAccounting, loadDayOffAccounting, type DayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
 import type {
   CreateEmployeeDocumentInput,
@@ -204,14 +204,18 @@ export function buildEmployeeTimeGrid(
     specialHoursByDay[day] = { multiplier: dayAccounting.multiplier, ruleNames: ruleInfoByDay.get(day)?.ruleNames ?? [], conflict: ruleInfoByDay.get(day)?.conflict ?? false };
   }
 
+  // La celda de un concepto muestra su valor efectivo: la corrección MANUAL si
+  // existe (aunque sea 0), si no la suma de los AUTOMATIC
+  // (resolveEffectiveBreakdowns, misma regla que la contabilidad).
+  const { effective: effectiveBreakdowns } = resolveEffectiveBreakdowns(breakdowns, prismaBreakdownPrecedenceView);
   const minutesByConcept = new Map<string, Record<string, number>>();
   const conceptsWithHours = new Map<string, TimeGridConcept>();
-  for (const breakdown of breakdowns) {
+  for (const breakdown of breakdowns) conceptsWithHours.set(breakdown.hourConceptId, breakdown.hourConcept);
+  for (const breakdown of effectiveBreakdowns) {
     const byDay = minutesByConcept.get(breakdown.hourConceptId) ?? {};
     const key = String(breakdown.day);
     byDay[key] = (byDay[key] ?? 0) + breakdown.minutes;
     minutesByConcept.set(breakdown.hourConceptId, byDay);
-    conceptsWithHours.set(breakdown.hourConceptId, breakdown.hourConcept);
   }
   const normalMinutesByDay: Record<string, number> = {};
   for (const [day, dayAccounting] of Object.entries(accounting.days)) {

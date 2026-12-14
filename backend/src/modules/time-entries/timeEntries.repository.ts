@@ -41,6 +41,7 @@ import {
   toAccountingBreakdown,
   totalWorkedHours,
 } from "./workedTimeAccounting";
+import { periodEffectiveAdditiveMinutes } from "./effectiveBreakdownTotals";
 import {
   argentinaCalendarDate,
   argentinaCalendarDayOfInstant,
@@ -989,15 +990,8 @@ export const timeEntriesRepository = {
         },
         _sum: { hours: true },
       }),
-      prisma.hourConceptBreakdown.aggregate({
-        where: {
-          period,
-          employee: employeeAccessWhere,
-          status: countedBreakdownStatusWhere,
-          hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" },
-        },
-        _sum: { minutes: true },
-      }),
+      // Precedencia manual incluida (MANUAL_BREAKDOWN_PRECEDENCE.md).
+      periodEffectiveAdditiveMinutes(period, employeeAccessWhere),
       // Horas automáticas de jornadas en franco (EMPLOYEE_DAY_OFF.md §7).
       periodDayOffUncountedMinutes(period, employeeAccessWhere),
       // Cobertura de novedades que cuenta (NOVELTY_COVERAGE_ENGINE.md §12):
@@ -1010,7 +1004,7 @@ export const timeEntriesRepository = {
     // menos lo que un franco deja sin computar.
     const countableHours = totalWorkedHours(
       Number(hoursResult._sum.hours?.toString() || 0) - dayOffUncounted.baseMinutes / 60,
-      (additiveResult._sum.minutes ?? 0) - dayOffUncounted.additiveMinutes,
+      additiveResult - dayOffUncounted.additiveMinutes,
     );
 
     return {

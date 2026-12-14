@@ -82,7 +82,7 @@ vi.mock("../../shared/prisma/client", () => {
       // $transaction([...])) ahora corre sobre el cliente `prisma` global —
       // mismo criterio que `findPeriodEmployees` en 14C.2.
       timeEntry: { aggregate: vi.fn(), groupBy: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn(), count: vi.fn() },
-      hourConceptBreakdown: { findMany: vi.fn(), aggregate: vi.fn() },
+      hourConceptBreakdown: { findMany: vi.fn(), groupBy: vi.fn() },
       // Francos (EMPLOYEE_DAY_OFF.md §7): sin francos por default, la
       // contabilidad queda como hasta hoy.
       employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
@@ -143,7 +143,7 @@ const mockedPrisma = prisma as unknown as {
   doubleHourRule: { findMany: Mock };
   holidayWorkAssignment: { findMany: Mock };
   timeEntry: { aggregate: Mock; groupBy: Mock; findMany: Mock; create: Mock; update: Mock; count: Mock };
-  hourConceptBreakdown: { findMany: Mock; aggregate: Mock };
+  hourConceptBreakdown: { findMany: Mock; groupBy: Mock };
   monthlyTimeClosure: { findMany: Mock };
   employeeDayOff: { findMany: Mock };
   noveltyDayCoverage: { findMany: Mock };
@@ -2423,7 +2423,9 @@ describe("summary — horas contables = total trabajado (base + horas adicionale
     mockedPrisma.employee.count.mockResolvedValueOnce(10).mockResolvedValueOnce(7).mockResolvedValueOnce(3);
     mockedPrisma.timeEntry.groupBy.mockResolvedValue([]);
     mockedPrisma.timeEntry.aggregate.mockResolvedValue({ _sum: { hours: { toString: () => "56" } } });
-    mockedPrisma.hourConceptBreakdown.aggregate.mockResolvedValue({ _sum: { minutes: 90 } });
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([
+      { employeeId: "emp-1", date: new Date("2026-08-10T00:00:00.000Z"), day: 10, hourConceptId: "colectivo", source: "AUTOMATIC", _sum: { minutes: 90 } },
+    ]);
   });
 
   it("base: aggregate de TimeEntry filtrado por hourConcept.systemRole = NORMAL_BASE", async () => {
@@ -2439,10 +2441,22 @@ describe("summary — horas contables = total trabajado (base + horas adicionale
   it("adicionales: sólo conceptos ADDITIVE_TO_WORKED_TOTAL, sin RECHAZADO, con el scope del usuario", async () => {
     await timeEntriesRepository.summary("2026-08", employeeAccessWhere);
 
-    expect(mockedPrisma.hourConceptBreakdown.aggregate).toHaveBeenCalledWith({
+    expect(mockedPrisma.hourConceptBreakdown.groupBy).toHaveBeenCalledWith({
+      by: ["employeeId", "date", "day", "hourConceptId", "source"],
       where: { period: "2026-08", employee: employeeAccessWhere, status: { not: "RECHAZADO" }, hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } },
       _sum: { minutes: true },
     });
+  });
+
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md
+  it("precedencia manual: una corrección reemplaza al automático de su clave (no se suman)", async () => {
+    mockedPrisma.hourConceptBreakdown.groupBy.mockResolvedValue([
+      { employeeId: "emp-1", date: new Date("2026-08-10T00:00:00.000Z"), day: 10, hourConceptId: "colectivo", source: "AUTOMATIC", _sum: { minutes: 60 } },
+      { employeeId: "emp-1", date: new Date("2026-08-10T00:00:00.000Z"), day: 10, hourConceptId: "colectivo", source: "MANUAL", _sum: { minutes: 90 } },
+    ]);
+    const result = await timeEntriesRepository.summary("2026-08", employeeAccessWhere);
+
+    expect(result.countableHours).toBe(57.5);
   });
 
   it("countableHours = base + adicionales (56 h + 90 min = 57.5 h)", async () => {
@@ -2461,7 +2475,7 @@ describe("summary — horas contables = total trabajado (base + horas adicionale
     // Sin conteo de cargas EN_REVISION: el circuito de aprobación fue retirado.
     expect(mockedPrisma.timeEntry.groupBy).not.toHaveBeenCalled();
     expect(mockedPrisma.timeEntry.aggregate).toHaveBeenCalledTimes(1);
-    expect(mockedPrisma.hourConceptBreakdown.aggregate).toHaveBeenCalledTimes(1);
+    expect(mockedPrisma.hourConceptBreakdown.groupBy).toHaveBeenCalledTimes(1);
   });
 
   it("mantiene el mismo cálculo de activeEmployees/coverage/pendingEmployees y ya no informa reviewEmployees", async () => {

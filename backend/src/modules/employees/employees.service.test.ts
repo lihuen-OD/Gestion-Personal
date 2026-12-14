@@ -205,6 +205,30 @@ describe("buildEmployeeTimeGrid", () => {
     expect(result.totalWorkedMinutes).toBe(570);
   });
 
+  // docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md — incidente real (legajo 378,
+  // datos sintéticos): Sereno automático 0:16 de la jornada nocturna anterior +
+  // corrección manual 9:00 sobre base 12:00. La celda y la contabilidad
+  // muestran 9:00 (nunca 9:16) y la fila automática queda como evidencia.
+  it("precedencia manual (caso 378): base 12:00, Sereno automático 0:16 + manual 9:00 → celda 9:00, normales 3:00, total 12:00", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 12)], [
+      { ...breakdown(sereno, 5, 16), date, source: "AUTOMATIC" as const, startAt: new Date("2026-12-05T03:00:00.000Z"), endAt: new Date("2026-12-05T03:16:00.000Z") },
+      { ...breakdown(sereno, 5, 540), date, source: "MANUAL" as const },
+    ]);
+    expect(result.rows[1]).toMatchObject({ role: "ADDITIONAL", minutesByDay: { "5": 540 }, totalMinutes: 540 });
+    expect(result.accounting.days["5"]).toMatchObject({ baseMinutes: 720, normalResidualMinutes: 180, totalWorkedMinutes: 720 });
+  });
+
+  it("precedencia manual: corrección explícita a 0:00 se muestra como 0 y no suma el automático", () => {
+    const date = new Date("2026-12-05T00:00:00.000Z");
+    const result = buildEmployeeTimeGrid(normal, [sereno], [entry(5, 8)], [
+      { ...breakdown(sereno, 5, 180), date, source: "AUTOMATIC" as const },
+      { ...breakdown(sereno, 5, 0), date, source: "MANUAL" as const },
+    ]);
+    expect(result.rows[1]).toMatchObject({ minutesByDay: { "5": 0 }, totalMinutes: 0 });
+    expect(result.accounting.days["5"]).toMatchObject({ normalResidualMinutes: 480 });
+  });
+
   // Etapa 15M.2 encadenada con el modelo nuevo: el desglose automático
   // dentro de la jornada nunca infla el total y persiste su intervalo real.
   it("Motor B -> grilla: 07:50-11:59 (249 min) con concepto automático 09:00-11:00 → base 249, Horas normales 129, total 249 (nunca 369)", () => {
