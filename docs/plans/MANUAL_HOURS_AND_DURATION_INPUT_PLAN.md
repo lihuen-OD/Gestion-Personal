@@ -416,3 +416,15 @@ Revisión de la auditoría de esta rama: la retención de D7 (`608c1f9`) frenaba
 | D13 | Hecho: comentario de `update()` (período protegido) y contrato de desgloses en período cerrado alineados con `explicitCorrection: false`. |
 
 Consecuencia a validar con el negocio: una carga anticipada de Horas base (cargada antes de que la persona fiche ese día) ahora acumula con la fichada posterior; antes la fichada quedaba en revisión.
+
+## 17. Hallazgos pendientes al cierre de la etapa
+
+La última auditoría de Codex revisó el estado hasta `2eecbe7`. Los cinco hallazgos quedan abiertos para una etapa posterior. El CI de integración verifica las suites existentes.
+
+| Prioridad | Hallazgo pendiente | Caso de regresión para la próxima etapa |
+|---|---|---|
+| P1 | **Una revisión anterior puede volver a sumar una jornada contemplada.** En `manualHoursConflict.service.ts`, el guard de `USE_CLOCK` busca el seguimiento en la fila clasificada como manual. Una fichada posterior puede cambiar su `source` y el guard deja de ver el corte vigente. | Alerta histórica → corregir base → acumular otra fichada del mismo día → intentar «Usar fichada» para la alerta anterior. La jornada contemplada debe seguir computando una sola vez aunque cambie el origen de la fila. |
+| P1 | **La primera acumulación puede partir de minutos históricos desactualizados.** «Mantener» registra el corte con `totalMinutes`, pero la acumulación posterior puede partir del `actualMinutes` anterior. | Fila histórica con 420 minutos vigentes y 480 en `actualMinutes` → «Mantener» → jornada de 60 minutos. El total esperado es 480. |
+| P1 | **Puede faltar el cálculo automático de una jornada cargada a mano.** En `employees.repository.ts`, la comprobación de Motor B usa jobs `EXIT` del fichador. Un alta manual ya confirmada puede entrar en la revisión de la grilla antes de que se publiquen sus desgloses. | Pausar el alta entre el commit de la jornada y la sincronización del Motor B. Una corrección `BOTH` debe evitar absorber los minutos aún pendientes. |
+| P1 | **El modal de falta de salida omite la revisión del concepto.** `MissingExitHoursModal.tsx` guarda sin `expectedMinutes` ni `expectedRevision`. | Abrir con 60 minutos, registrar otra jornada que suma 30 y guardar desde el modal. Debe rechazarse el guardado obsoleto y pedirse una relectura tras el 409. |
+| P2 | **Revocar un concepto puede contar desgloses excluidos por franco al validar.** La proyección de `WITHIN_BASE` en `employees.repository.ts` debe aplicar la exclusión de francos que usa la grilla. | En franco, con 120 minutos de base reconocida, corrección a cero y 240 minutos automáticos excluidos, la revocación debe permitirse. |
