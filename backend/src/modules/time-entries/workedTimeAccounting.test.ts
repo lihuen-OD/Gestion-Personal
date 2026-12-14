@@ -225,7 +225,7 @@ describe("workedTimeAccounting — fórmulas oficiales", () => {
 
   it("adaptadores Prisma: horas decimales a minutos, multiplicador Decimal, tratamiento obligatorio", () => {
     expect(toAccountingBaseEntry({ employeeId: EMPLOYEE, day: 3, hours: "7.5", appliedMultiplier: "2.00" })).toEqual({ employeeId: EMPLOYEE, day: 3, minutes: 450, multiplier: 2, automatic: false });
-    expect(() => toAccountingBreakdown({ employeeId: EMPLOYEE, day: 1, hourConceptId: "x", minutes: 60, hourConcept: { workTreatment: null } })).toThrow();
+    expect(() => toAccountingBreakdown({ employeeId: EMPLOYEE, day: 1, hourConceptId: "x", minutes: 60, hourConcept: { workTreatment: null }, manualCorrection: null })).toThrow();
   });
 });
 
@@ -415,13 +415,55 @@ describe("resolveEffectiveBreakdowns", () => {
     expect(rows).toHaveLength(3);
   });
 
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte.
+  describe("corrección con punto de corte", () => {
+    const key = { employeeId: "e", hourConceptId: "sereno", day: 5, dateKey: "2026-12-05" };
+    const auto = (id: string, workShiftId: string | null, minutes: number) => ({ ...key, id, automatic: true, workShiftId, minutes });
+    const manual = (minutes: number, covered: string[] | null) => ({ ...key, id: "manual", automatic: false, minutes, coveredShiftIds: covered ? new Set(covered) : null });
+    const total = (rows: Array<{ minutes: number }>) => resolveEffectiveBreakdowns(rows).effective.reduce((sum, row) => sum + row.minutes, 0);
+
+    it("caso D: Sereno automático 03:00, corrección 09:16 y nueva jornada con 00:30 → 09:46", () => {
+      expect(total([auto("a1", "s1", 180), manual(556, ["s1"]), auto("a2", "s2", 30)])).toBe(586);
+    });
+
+    it("caso E: cero explícito; el recálculo de la jornada contemplada sigue en 0 y una jornada nueva suma 02:00", () => {
+      // El recálculo (Motor B) regenera la fila con otro id pero la misma jornada.
+      expect(total([auto("a1-recalculada", "s1", 180), manual(0, ["s1"])])).toBe(0);
+      expect(total([auto("a1-recalculada", "s1", 180), manual(0, ["s1"]), auto("a2", "s2", 120)])).toBe(120);
+    });
+
+    it("caso C: correcciones sucesivas; la segunda contempla también la jornada intermedia", () => {
+      expect(total([auto("a1", "s1", 240), manual(300, ["s1"]), auto("a2", "s2", 180)])).toBe(480);
+      expect(total([auto("a1", "s1", 240), manual(540, ["s1", "s2"]), auto("a2", "s2", 180), auto("a3", "s3", 120)])).toBe(660);
+    });
+
+    it("una AUTOMATIC sin jornada no se ubica respecto del corte: no se cuenta dos veces", () => {
+      expect(total([auto("huérfana", null, 60), manual(300, ["s1"])])).toBe(300);
+    });
+
+    it("corrección anterior a la regla (sin punto de corte): desplaza todo el automático de su clave", () => {
+      expect(total([auto("a1", "s1", 240), manual(300, null), auto("a2", "s2", 180)])).toBe(300);
+    });
+
+    it("sin corrección, varias jornadas se acumulan (caso A de conceptos)", () => {
+      expect(total([auto("a1", "s1", 240), auto("a2", "s2", 300)])).toBe(540);
+    });
+
+    it("el punto de corte es por clave: no afecta a otro concepto ni a otra fecha", () => {
+      const rows = [manual(300, ["s1"]), { ...auto("otro-concepto", "s1", 60), hourConceptId: "colectivo" }, { ...auto("otra-fecha", "s1", 45), dateKey: "2026-12-06", day: 6 }];
+      expect(total(rows)).toBe(405);
+    });
+  });
+
   it("sin filas manuales devuelve la misma lista", () => {
     const rows = [{ employeeId: "e", hourConceptId: "c", day: 1, automatic: true }];
     expect(resolveEffectiveBreakdowns(rows).effective).toBe(rows);
   });
 
   it("prismaBreakdownPrecedenceView usa la fecha calendario y el origen", () => {
-    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, date: new Date("2026-12-05T00:00:00.000Z"), source: "AUTOMATIC" }))
-      .toEqual({ employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true });
+    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, date: new Date("2026-12-05T00:00:00.000Z"), source: "AUTOMATIC", workShiftId: "s1", manualCorrection: null }))
+      .toEqual({ employeeId: "e", hourConceptId: "c", day: 5, dateKey: "2026-12-05", automatic: true, workShiftId: "s1", coveredShiftIds: null });
+    expect(prismaBreakdownPrecedenceView({ employeeId: "e", hourConceptId: "c", day: 5, source: "MANUAL", manualCorrection: { coveredShifts: [{ workShiftId: "s1" }] } }).coveredShiftIds)
+      .toEqual(new Set(["s1"]));
   });
 });

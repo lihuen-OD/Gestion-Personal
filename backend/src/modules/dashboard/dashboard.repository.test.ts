@@ -6,7 +6,8 @@ import { dashboardRepository } from "./dashboard.repository";
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     timeEntry: { aggregate: vi.fn() },
-    hourConceptBreakdown: { groupBy: vi.fn() },
+    // MANUAL_BREAKDOWN_PRECEDENCE.md: findMany lee los puntos de corte de las MANUAL.
+    hourConceptBreakdown: { groupBy: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     employee: { groupBy: vi.fn() },
     // Francos (EMPLOYEE_DAY_OFF.md §7): sin francos en el período no se resta nada.
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
@@ -48,7 +49,7 @@ describe("sumLoadedHours — KPI 'horas cargadas' = base + horas adicionales", (
     await dashboardRepository.sumLoadedHours("2026-08", { costCenterId: { in: ["cc-1"] } });
 
     expect(mockedPrisma.hourConceptBreakdown.groupBy).toHaveBeenCalledWith({
-      by: ["employeeId", "date", "day", "hourConceptId", "source"],
+      by: ["employeeId", "date", "day", "hourConceptId", "source", "workShiftId"],
       where: {
         period: "2026-08",
         employee: { costCenterId: { in: ["cc-1"] } },

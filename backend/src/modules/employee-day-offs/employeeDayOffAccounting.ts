@@ -22,7 +22,7 @@ import {
  * Nunca escribe: la exclusión de horas automáticas se deriva al leer.
  */
 
-type Db = Pick<PrismaTransactionClient, "employeeDayOff" | "workShift">;
+type Db = Pick<PrismaTransactionClient, "employeeDayOff" | "workShift" | "manualHoursCorrectionShift">;
 
 const DAY_MS = 86_400_000;
 
@@ -97,6 +97,20 @@ export async function loadDayOffAccounting(scope: DayOffAccountingScope, db: Db 
     },
   });
 
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: los tramos de una jornada que una
+  // corrección de Horas base de esa fecha ya contempla están dentro del total
+  // fijado por la persona (horas reconocidas): no se descuentan otra vez.
+  const contemplated = new Set<string>();
+  if (shifts.length) {
+    const coverage = await db.manualHoursCorrectionShift.findMany({
+      where: { workShiftId: { in: shifts.map((shift) => shift.id) }, correction: { timeEntryId: { not: null } } },
+      select: { workShiftId: true, correction: { select: { timeEntry: { select: { date: true } } } } },
+    });
+    for (const item of coverage) {
+      if (item.correction.timeEntry) contemplated.add(`${item.workShiftId}|${calendarDateKey(item.correction.timeEntry.date)}`);
+    }
+  }
+
   const excludedBaseMinutes = new Map<string, number>();
   const excludedWorkShiftIds = new Set<string>();
   for (const shift of shifts) {
@@ -107,7 +121,7 @@ export async function loadDayOffAccounting(scope: DayOffAccountingScope, db: Db 
     excludedWorkShiftIds.add(shift.id);
     for (const segment of shift.timeSegments) {
       dayOff.activityMinutes += segment.minutes;
-      if (!loaded) continue;
+      if (!loaded || contemplated.has(`${shift.id}|${calendarDateKey(segment.date)}`)) continue;
       const key = dayOffKey(shift.employeeId, calendarDateKey(segment.date));
       excludedBaseMinutes.set(key, (excludedBaseMinutes.get(key) ?? 0) + segment.minutes);
     }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { closureGuardMocks } from "../../shared/testing/closureGuardMocks";
+import { manualCorrectionMocks } from "../../shared/testing/manualCorrectionMocks";
 import type { Mock } from "vitest";
 import { readFileSync } from "node:fs";
 import { prisma } from "../../shared/prisma/client";
@@ -32,6 +33,7 @@ describe("manual HourConceptBreakdown persistence", () => {
   it("crea un registro MANUAL efectivo (APROBADO) con su autor", async () => {
     const tx = {
       ...closureGuardMocks(),
+      ...manualCorrectionMocks(),
       hourConceptBreakdown: {
         findFirst: vi.fn().mockResolvedValue(null),
         create: vi.fn().mockResolvedValue({ id: "breakdown-1", source: "MANUAL", status: "APROBADO" }),
@@ -47,6 +49,7 @@ describe("manual HourConceptBreakdown persistence", () => {
   it("actualiza el registro existente a APROBADO y conserva el autor", async () => {
     const tx = {
       ...closureGuardMocks(),
+      ...manualCorrectionMocks(),
       hourConceptBreakdown: {
         findFirst: vi.fn().mockResolvedValue({ id: "breakdown-1" }),
         update: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 120 }),
@@ -68,6 +71,7 @@ describe("manual HourConceptBreakdown persistence", () => {
   it("minutes cero persiste un cero explícito (no borra la corrección)", async () => {
     const tx = {
       ...closureGuardMocks(),
+      ...manualCorrectionMocks(),
       hourConceptBreakdown: {
         findFirst: vi.fn().mockResolvedValue(null),
         create: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 0, source: "MANUAL" }),
@@ -84,6 +88,7 @@ describe("manual HourConceptBreakdown persistence", () => {
     const existing = { id: "breakdown-1", minutes: 540 };
     const tx = {
       ...closureGuardMocks(),
+      ...manualCorrectionMocks(),
       hourConceptBreakdown: {
         findFirst: vi.fn().mockResolvedValue(existing),
         update: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 556 }),
@@ -96,10 +101,38 @@ describe("manual HourConceptBreakdown persistence", () => {
     expect(lockSql.at(-1)).toBe("employee-day:employee-1:2026-08-12");
   });
 
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: punto de corte.
+  it("registra el punto de corte: contempla las jornadas con tramos en la fecha y las abiertas al corregir", async () => {
+    const cutoff = manualCorrectionMocks({ shiftsWithSegments: ["shift-closed"], openShifts: ["shift-open"] });
+    const tx = {
+      ...closureGuardMocks(),
+      ...cutoff,
+      hourConceptBreakdown: {
+        findFirst: vi.fn().mockResolvedValue(null),
+        create: vi.fn().mockResolvedValue({ id: "breakdown-1", minutes: 556, source: "MANUAL" }),
+      },
+    };
+    (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+    await expect(employeesRepository.saveManualHourConceptBreakdown({ ...base, minutes: 556 })).resolves.toMatchObject({ coveredShiftIds: ["shift-closed", "shift-open"] });
+    expect(cutoff.manualHoursCorrection.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { breakdownId: "breakdown-1" },
+      create: expect.objectContaining({ breakdownId: "breakdown-1", baselineMinutes: null }),
+    }));
+    expect(cutoff.manualHoursCorrectionShift.createMany).toHaveBeenCalledWith({
+      data: [{ correctionId: "correction-1", workShiftId: "shift-closed" }, { correctionId: "correction-1", workShiftId: "shift-open" }],
+      skipDuplicates: true,
+    });
+    // Una corrección sucesiva agrega jornadas, nunca saca las ya contempladas.
+    expect(cutoff.manualHoursCorrectionShift.deleteMany).not.toHaveBeenCalled();
+    // Abiertas: sin salida y empezadas el día anterior o ese día, hasta ahora.
+    expect(cutoff.workShift.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: expect.objectContaining({ endAt: null }) }));
+  });
+
   it("revocar borra sólo las filas MANUAL de la clave (las AUTOMATIC quedan como evidencia) y es idempotente", async () => {
     const manual = [{ id: "breakdown-1", minutes: 0, source: "MANUAL" }];
     const tx = {
       ...closureGuardMocks(),
+      ...manualCorrectionMocks(),
       hourConceptBreakdown: { findMany: vi.fn().mockResolvedValueOnce(manual).mockResolvedValueOnce([]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     };
     (prisma.$transaction as unknown as Mock).mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));

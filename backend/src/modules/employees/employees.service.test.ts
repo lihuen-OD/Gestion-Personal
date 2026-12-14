@@ -104,7 +104,7 @@ describe("buildEmployeeTimeGrid", () => {
   const colectivo = { id: "colectivo", code: "HOR-002", name: "Colectivo", kind: "TRANSPORTE", loadMode: "MANUAL", status: "ACTIVO", systemRole: null, workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } as const;
   const entry = (day: number, hours: number, overrides: Record<string, unknown> = {}) => ({ employeeId: "emp-1", day, hours: hours as never, status: "APROBADO", hourConcept: normal, appliedMultiplier: 1, ...overrides });
   const breakdown = (concept: typeof sereno | typeof colectivo, day: number, minutes: number, multiplier = 1) => ({
-    employeeId: "emp-1", day, hourConceptId: concept.id, minutes, appliedMultiplier: multiplier, startAt: null, endAt: null, hourConcept: concept,
+    employeeId: "emp-1", day, hourConceptId: concept.id, minutes, appliedMultiplier: multiplier, startAt: null, endAt: null, hourConcept: concept, manualCorrection: null,
   });
 
   // docs/decisions/EMPLOYEE_DAY_OFF.md §7 y §15: la grilla no recalcula nada

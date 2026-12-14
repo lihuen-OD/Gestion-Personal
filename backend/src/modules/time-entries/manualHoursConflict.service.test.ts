@@ -19,6 +19,7 @@ vi.mock("./manualHoursConflict.repository", () => ({
     findNormalEntries: vi.fn(),
     findNormalHourConceptId: vi.fn(),
     updateEntry: vi.fn(),
+    findEntryTotalMinutes: vi.fn(async () => 480),
     createEntry: vi.fn(),
     updateShift: vi.fn(),
     markResolved: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock("./timeEntries.repository", async (importOriginal) => ({
   resolveSpecialHourRulesByDate: vi.fn(),
 }));
 vi.mock("./timeEntries.service", () => ({ syncAutomaticHourConceptBreakdownsSafely: vi.fn() }));
+vi.mock("./manualHoursCorrections", async (importOriginal) => ({ ...(await importOriginal<object>()), recordManualCorrection: vi.fn(async () => ({ correctionId: "correction-1", coveredShiftIds: [] })) }));
 vi.mock("../employee-day-offs/employeeDayLock", () => ({ lockEmployeeDays: vi.fn() }));
 vi.mock("../../shared/monthlyClosure/closurePeriodGuard", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../shared/monthlyClosure/closurePeriodGuard")>()),
@@ -48,6 +50,7 @@ import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { KEEP_MANUAL_RESOLUTION_NOTE, USE_CLOCK_RESOLUTION_NOTE } from "./manualHoursConflict";
 import { manualHoursConflictRepository as repository } from "./manualHoursConflict.repository";
 import { manualHoursConflictService } from "./manualHoursConflict.service";
+import { recordManualCorrection } from "./manualHoursCorrections";
 import { resolveSpecialHourRulesByDate } from "./timeEntries.repository";
 import { syncAutomaticHourConceptBreakdownsSafely } from "./timeEntries.service";
 
@@ -117,6 +120,9 @@ describe("manualHoursConflictService.resolve", () => {
       after: expect.objectContaining({ decision: "KEEP_MANUAL" }),
     }));
     expect(syncAutomaticHourConceptBreakdownsSafely).not.toHaveBeenCalled();
+    // La decisión deja el total vigente como corrección con punto de corte:
+    // la jornada revisada queda contemplada y las siguientes se suman.
+    expect(recordManualCorrection).toHaveBeenCalledWith(tx, { timeEntryId: "entry-manual" }, expect.objectContaining({ employeeId: "employee-1", dateKey: "2026-10-13", baselineMinutes: 480 }));
   });
 
   it("USAR horas fichadas: reemplaza el valor de la carga manual por lo fichado, procesa la jornada y recalcula Motor B después del commit", async () => {
@@ -137,6 +143,8 @@ describe("manualHoursConflictService.resolve", () => {
     expect(repository.updateShift).toHaveBeenCalledWith(tx, "shift-1", { status: "PROCESADO", observation: "nota previa · Revisión: se usaron las horas fichadas." });
     expect(repository.markResolved).toHaveBeenCalledWith(tx, "alert-1", { userId: supervisor.id, resolutionNote: USE_CLOCK_RESOLUTION_NOTE });
     expect(syncAutomaticHourConceptBreakdownsSafely).toHaveBeenCalledWith("employee-1", "2026-10", undefined, { userId: supervisor.id });
+    expect(repository.findEntryTotalMinutes).toHaveBeenCalledWith(tx, "entry-manual");
+    expect(recordManualCorrection).toHaveBeenCalledWith(tx, { timeEntryId: "entry-manual" }, expect.objectContaining({ dateKey: "2026-10-13" }));
   });
 
   it("USAR horas fichadas sin carga en una fecha de la jornada: crea la fila automática de esa fecha", async () => {

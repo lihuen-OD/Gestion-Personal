@@ -6,6 +6,7 @@ import { prisma } from "../../shared/prisma/client";
 import { formatEmployeeReference, loadEmployeeReferences } from "../../shared/audit/employeeReference";
 import { auditService, clearAuditDerivedCaches, type AuditContext } from "../audit/audit.service";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { recordManualCorrection } from "./manualHoursCorrections";
 import { employeeAccessWhere } from "../employees/employeeAccess";
 import { clearShiftAlertReadCaches } from "../shifts/shiftAlert.cache";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
@@ -244,6 +245,19 @@ export const manualHoursConflictService = {
         });
         const closures = (await findClosuresForEmployeePeriods(tx, pairs)).filter((closure) => !protectedPeriods.has(employeePeriodKey(closure)));
         rebuilt = await rebuildClosureSnapshots(tx, closures, { reason: "MANUAL_HOURS_CONFLICT_RESOLVED", date: operationalDateKey });
+      }
+
+      // MANUAL_BREAKDOWN_PRECEDENCE.md: la decisión fija el total de cada fecha
+      // que tenía horas cargadas a mano (las de la carga o las fichadas). Se
+      // registra como corrección con punto de corte: esta jornada y las que
+      // ya había quedan contempladas, y las jornadas siguientes se acumulan
+      // en vez de volver a esta revisión.
+      const decidedAt = new Date();
+      for (const dateKey of dayKeys) {
+        const { manual } = rowsOnDate(rows, employeeId, dateKey);
+        if (!manual) continue;
+        const baselineMinutes = await repository.findEntryTotalMinutes(tx, manual.id);
+        await recordManualCorrection(tx, { timeEntryId: manual.id }, { employeeId, dateKey, baselineMinutes, now: decidedAt });
       }
 
       await repository.markResolved(tx, id, { userId: user.id, resolutionNote: resolutionNoteByDecision[input.decision] });

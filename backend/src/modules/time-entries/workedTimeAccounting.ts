@@ -27,8 +27,10 @@ import { AppError } from "../../shared/errors/AppError";
  *   normalResidual  = max(0, base - cobertura(WITHIN_BASE))
  *   equivalencia    = normal×m + Σ WITHIN_BASE×m + Σ ADDITIVE×m
  *
- * Precedencia manual: una corrección MANUAL reemplaza a los desgloses
- * AUTOMATIC del mismo concepto, persona y fecha (`resolveEffectiveBreakdowns`,
+ * Precedencia manual con punto de corte: una corrección MANUAL fija el valor
+ * del concepto para esa persona y fecha hasta ese momento; los desgloses
+ * AUTOMATIC de jornadas que esa corrección contempla no computan y los de
+ * jornadas posteriores se acumulan encima (`resolveEffectiveBreakdowns`,
  * aplicada una sola vez en `accountEmployeePeriods`).
  *
  * Cobertura WITHIN_BASE = unión de los intervalos reales (desgloses
@@ -77,6 +79,9 @@ export type AccountingBreakdown = {
   dateKey?: string;
   automatic?: boolean;
   workShiftId?: string | null;
+  // Sólo filas MANUAL: jornadas que la corrección contempla (punto de corte).
+  // null = corrección anterior a la regla, sin punto de corte registrado.
+  coveredShiftIds?: ReadonlySet<string> | null;
 };
 
 export type ConceptAccounting = {
@@ -507,12 +512,21 @@ function addDay(period: PeriodAccounting, day: DayAccounting, dateKeyOfDay?: str
  * Claves `employeeId|YYYY-MM-DD` (fecha calendario).
  */
 /**
- * Precedencia manual de conceptos (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md).
- * Única implementación: una corrección MANUAL es el valor definitivo del
- * concepto para esa persona y fecha. Si la clave persona+fecha+concepto tiene
- * una fila MANUAL, las AUTOMATIC de esa clave quedan desplazadas: se conservan
- * como evidencia pero no computan. Sin MANUAL, las AUTOMATIC se acumulan
- * (varias jornadas del mismo día).
+ * Precedencia manual de conceptos con punto de corte
+ * (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md). Única implementación.
+ *
+ * Para cada clave persona+fecha+concepto con una fila MANUAL contada:
+ *  - la MANUAL es el total fijado por la persona al corregir;
+ *  - una AUTOMATIC de una jornada que esa corrección contempla
+ *    (`coveredShiftIds`) queda desplazada: es evidencia, no computa;
+ *  - una AUTOMATIC de cualquier otra jornada (posterior a la corrección) se
+ *    acumula encima;
+ *  - una AUTOMATIC sin jornada (vínculo perdido) no se puede ubicar respecto
+ *    del corte: queda desplazada (nunca se cuenta dos veces);
+ *  - una MANUAL anterior a la regla (`coveredShiftIds` null/ausente: sin punto
+ *    de corte registrado) desplaza a todas las AUTOMATIC de la clave, el
+ *    criterio conservador para datos históricos.
+ * Sin MANUAL, las AUTOMATIC se acumulan (varias jornadas del mismo día).
  *
  * Recibe las filas YA filtradas por el criterio de estado de cada consumidor:
  * una MANUAL RECHAZADA no llega y por lo tanto no desplaza nada; una MANUAL
@@ -525,6 +539,8 @@ export type BreakdownPrecedenceView = {
   day: number;
   dateKey?: string;
   automatic?: boolean;
+  workShiftId?: string | null;
+  coveredShiftIds?: ReadonlySet<string> | null;
 };
 
 export function breakdownPrecedenceKey(row: BreakdownPrecedenceView) {
@@ -532,30 +548,67 @@ export function breakdownPrecedenceKey(row: BreakdownPrecedenceView) {
 }
 
 export function resolveEffectiveBreakdowns<T>(rows: T[], view: (row: T) => BreakdownPrecedenceView = (row) => row as unknown as BreakdownPrecedenceView) {
-  const manualKeys = new Set<string>();
+  const corrections = new Map<string, ReadonlySet<string> | null>();
   for (const row of rows) {
     const item = view(row);
-    if (!item.automatic) manualKeys.add(breakdownPrecedenceKey(item));
+    if (!item.automatic) corrections.set(breakdownPrecedenceKey(item), item.coveredShiftIds ?? null);
   }
-  if (!manualKeys.size) return { effective: rows, superseded: [] as T[] };
+  if (!corrections.size) return { effective: rows, superseded: [] as T[] };
   const effective: T[] = [];
   const superseded: T[] = [];
   for (const row of rows) {
     const item = view(row);
-    (item.automatic && manualKeys.has(breakdownPrecedenceKey(item)) ? superseded : effective).push(row);
+    const key = breakdownPrecedenceKey(item);
+    const isSuperseded = Boolean(item.automatic) && corrections.has(key) && (() => {
+      const covered = corrections.get(key);
+      return !covered || !item.workShiftId || covered.has(item.workShiftId);
+    })();
+    (isSuperseded ? superseded : effective).push(row);
   }
   return { effective, superseded };
 }
 
 /** Vista de precedencia de una fila Prisma de HourConceptBreakdown (con `date` y `source`). */
-export function prismaBreakdownPrecedenceView(row: { employeeId: string; hourConceptId: string; day: number; date?: Date; source?: HourConceptBreakdownSource | null }): BreakdownPrecedenceView {
+export function prismaBreakdownPrecedenceView(row: PrismaBreakdownPrecedenceRow): BreakdownPrecedenceView {
   return {
     employeeId: row.employeeId,
     hourConceptId: row.hourConceptId,
     day: row.day,
     ...(row.date ? { dateKey: calendarDateKey(row.date) } : {}),
     automatic: row.source === "AUTOMATIC",
+    workShiftId: row.workShiftId ?? null,
+    coveredShiftIds: correctionCoverage(row.manualCorrection),
   };
+}
+
+/**
+ * Lo mínimo de una fila de HourConceptBreakdown para la precedencia. Las
+ * consultas usan `breakdownPrecedenceSelect` (o `accountingBreakdownSelect`,
+ * que lo incluye): `manualCorrection` es obligatorio en el tipo para que
+ * ninguna lectura olvide el punto de corte.
+ */
+export type PrismaBreakdownPrecedenceRow = {
+  employeeId: string;
+  hourConceptId: string;
+  day: number;
+  date?: Date;
+  source?: HourConceptBreakdownSource | null;
+  workShiftId?: string | null;
+  manualCorrection: { coveredShifts: Array<{ workShiftId: string }> } | null;
+};
+
+export const breakdownPrecedenceSelect = {
+  employeeId: true,
+  hourConceptId: true,
+  day: true,
+  date: true,
+  source: true,
+  workShiftId: true,
+  manualCorrection: { select: { coveredShifts: { select: { workShiftId: true } } } },
+} satisfies Prisma.HourConceptBreakdownSelect;
+
+export function correctionCoverage(correction: { coveredShifts: Array<{ workShiftId: string }> } | null | undefined): ReadonlySet<string> | null {
+  return correction ? new Set(correction.coveredShifts.map((item) => item.workShiftId)) : null;
 }
 
 export type DayOffAccountingIndex = {
@@ -720,6 +773,7 @@ export const accountingBreakdownSelect = {
   startAt: true,
   endAt: true,
   hourConcept: { select: { workTreatment: true } },
+  manualCorrection: breakdownPrecedenceSelect.manualCorrection,
 } satisfies Prisma.HourConceptBreakdownSelect;
 
 type DecimalLike = Prisma.Decimal | number | string | null | undefined;
@@ -747,6 +801,7 @@ export function toAccountingBreakdown(breakdown: {
   source?: HourConceptBreakdownSource;
   workShiftId?: string | null;
   hourConcept: { workTreatment: WorkTreatment | null };
+  manualCorrection: { coveredShifts: Array<{ workShiftId: string }> } | null;
 }): AccountingBreakdown {
   // El CHECK HourConcept_work_treatment_check garantiza que todo concepto
   // adicional tiene tratamiento; si faltara, es un dato corrupto — nunca se
@@ -766,6 +821,7 @@ export function toAccountingBreakdown(breakdown: {
     ...(breakdown.date ? { dateKey: calendarDateKey(breakdown.date) } : {}),
     automatic: breakdown.source === "AUTOMATIC",
     workShiftId: breakdown.workShiftId ?? null,
+    ...(breakdown.source === "AUTOMATIC" ? {} : { coveredShiftIds: correctionCoverage(breakdown.manualCorrection) }),
   };
 }
 

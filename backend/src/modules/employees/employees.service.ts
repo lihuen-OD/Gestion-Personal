@@ -205,16 +205,19 @@ export function buildEmployeeTimeGrid(
     specialHoursByDay[day] = { multiplier: dayAccounting.multiplier, ruleNames: ruleInfoByDay.get(day)?.ruleNames ?? [], conflict: ruleInfoByDay.get(day)?.conflict ?? false };
   }
 
-  // La celda de un concepto muestra su valor efectivo: la corrección MANUAL si
-  // existe (aunque sea 0), si no la suma de los AUTOMATIC
-  // (resolveEffectiveBreakdowns, misma regla que la contabilidad).
+  // La celda de un concepto muestra su valor efectivo: la corrección MANUAL
+  // (aunque sea 0) más lo acumulado por jornadas posteriores a su punto de
+  // corte; sin corrección, la suma de los AUTOMATIC (resolveEffectiveBreakdowns,
+  // misma regla que la contabilidad).
   const { effective: effectiveBreakdowns } = resolveEffectiveBreakdowns(breakdowns, prismaBreakdownPrecedenceView);
   const minutesByConcept = new Map<string, Record<string, number>>();
   const conceptsWithHours = new Map<string, TimeGridConcept>();
   // Evidencia por día (sólo presentación): la corrección manual vigente (aunque
-  // sea 0) y lo que calculó el fichador, que se conserva aunque esté desplazado.
+  // sea 0), todo lo que calculó el sistema (se conserva aunque la corrección lo
+  // contemple) y lo que jornadas posteriores a la corrección acumularon encima.
   const manualByConcept = new Map<string, Record<string, number>>();
   const automaticByConcept = new Map<string, Record<string, number>>();
+  const accumulatedByConcept = new Map<string, Record<string, number>>();
   for (const breakdown of breakdowns) {
     conceptsWithHours.set(breakdown.hourConceptId, breakdown.hourConcept);
     const target = breakdown.source === "AUTOMATIC" ? automaticByConcept : breakdown.source === "MANUAL" ? manualByConcept : null;
@@ -228,6 +231,10 @@ export function buildEmployeeTimeGrid(
     const key = String(breakdown.day);
     byDay[key] = (byDay[key] ?? 0) + breakdown.minutes;
     minutesByConcept.set(breakdown.hourConceptId, byDay);
+    if (breakdown.source !== "AUTOMATIC" || manualByConcept.get(breakdown.hourConceptId)?.[key] === undefined) continue;
+    const accumulated = accumulatedByConcept.get(breakdown.hourConceptId) ?? {};
+    accumulated[key] = (accumulated[key] ?? 0) + breakdown.minutes;
+    accumulatedByConcept.set(breakdown.hourConceptId, accumulated);
   }
   const normalMinutesByDay: Record<string, number> = {};
   for (const [day, dayAccounting] of Object.entries(accounting.days)) {
@@ -243,10 +250,12 @@ export function buildEmployeeTimeGrid(
     // Valor efectivo por día (MANUAL_BREAKDOWN_PRECEDENCE.md).
     minutesByDay,
     totalMinutes: Object.values(minutesByDay).reduce((sum, minutes) => sum + minutes, 0),
-    // Días con corrección manual vigente y minutos calculados automáticamente
-    // (evidencia). Vacíos en la fila de Horas base.
+    // Días con corrección manual vigente, minutos calculados automáticamente
+    // (evidencia) y, en días corregidos, lo acumulado después del punto de
+    // corte. Vacíos en la fila de Horas base.
     manualMinutesByDay: role === "ADDITIONAL" ? manualByConcept.get(concept.id) ?? {} : {},
     automaticMinutesByDay: role === "ADDITIONAL" ? automaticByConcept.get(concept.id) ?? {} : {},
+    accumulatedMinutesByDay: role === "ADDITIONAL" ? accumulatedByConcept.get(concept.id) ?? {} : {},
   });
   const enabledIds = new Set<string>();
   const additionalConcepts: TimeGridConcept[] = [];
@@ -786,7 +795,8 @@ export const employeesService = {
         `para ${formatEmployeeReference(employee)}: ${formatMinutesEs(input.minutes)}` +
         `${result.before ? ` (antes ${formatMinutesEs(result.before.minutes)})` : ""}.`,
       before: (result.before ?? undefined) as Prisma.InputJsonValue | undefined,
-      after: result.item as Prisma.InputJsonValue,
+      // Punto de corte auditado: qué jornadas contempla este total.
+      after: { ...result.item, coveredShiftIds: result.coveredShiftIds } as unknown as Prisma.InputJsonValue,
     });
     return result.item;
   },

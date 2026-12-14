@@ -84,6 +84,11 @@ export const manualHoursConflictRepository = {
     return tx.hourConcept.findFirstOrThrow({ where: normalBaseConceptWhere, select: { id: true } }).then((concept) => concept.id);
   },
 
+  /** Total vigente de una fila (después de aplicar la decisión), para su punto de corte. */
+  findEntryTotalMinutes(tx: Db, id: string) {
+    return tx.timeEntry.findUniqueOrThrow({ where: { id }, select: { totalMinutes: true } }).then((entry) => entry.totalMinutes);
+  },
+
   updateEntry(tx: Db, id: string, data: Prisma.TimeEntryUncheckedUpdateInput) {
     return tx.timeEntry.update({ where: { id }, data, select: { id: true } });
   },

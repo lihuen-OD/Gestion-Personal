@@ -1,3 +1,4 @@
+import { manualCorrectionSelect } from "./manualHoursCorrections";
 import { prisma } from "../../shared/prisma/client";
 
 // Etapa 15M.4: consultas de sólo lectura para la reconciliación histórica de
@@ -53,6 +54,7 @@ export const normalHoursReconciliationRepository = {
       select: {
         id: true, date: true, period: true, day: true, hours: true, totalMinutes: true, actualMinutes: true,
         status: true, workShiftId: true, timeSegmentId: true, source: true, observation: true, createdAt: true, updatedAt: true,
+        accumulationTrackedAt: true, ...manualCorrectionSelect,
       },
       orderBy: [{ date: "asc" }, { createdAt: "asc" }],
     });

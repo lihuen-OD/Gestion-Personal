@@ -10,10 +10,12 @@ const art = (dateTime: string) => new Date(`${dateTime}:00.000-03:00`);
 const date = (key: string) => new Date(`${key}T00:00:00.000Z`);
 const NIGHT = { startTime: "23:00", endTime: "07:00", crossesMidnight: true };
 
-function db(input: { dayOffs?: unknown[]; shifts?: unknown[]; entries?: unknown[]; breakdowns?: unknown[]; manualBreakdowns?: unknown[] } = {}) {
+function db(input: { dayOffs?: unknown[]; shifts?: unknown[]; entries?: unknown[]; breakdowns?: unknown[]; manualBreakdowns?: unknown[]; contemplated?: unknown[] } = {}) {
   return {
     employeeDayOff: { findMany: vi.fn().mockResolvedValue(input.dayOffs ?? []) },
     workShift: { findMany: vi.fn().mockResolvedValue(input.shifts ?? []) },
+    // Jornadas contempladas por una corrección de Horas base (MANUAL_BREAKDOWN_PRECEDENCE.md).
+    manualHoursCorrectionShift: { findMany: vi.fn().mockResolvedValue(input.contemplated ?? []) },
     timeEntry: { findMany: vi.fn().mockResolvedValue(input.entries ?? []) },
     hourConceptBreakdown: {
       findMany: vi.fn(async (args: { where: { source?: string } }) => (args.where.source === "MANUAL" ? input.manualBreakdowns ?? [] : input.breakdowns ?? [])),
@@ -59,6 +61,25 @@ describe("loadDayOffAccounting", () => {
     expect(result.excludedBaseMinutes.get(dayOffKey(EMPLOYEE, "2026-11-11"))).toBe(420);
     expect([...result.excludedWorkShiftIds]).toEqual(["shift-night"]);
     expect(result.dayOffs).toEqual([{ id: "d1", employeeId: EMPLOYEE, dateKey: "2026-11-10", notes: null, activityShifts: 1, activityMinutes: 480 }]);
+  });
+
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección de Horas base del 10 ya
+  // contempla la noche (horas reconocidas): no se descuenta su tramo del 10;
+  // el del 11 (sin corrección) sí.
+  it("tramos de una jornada contemplada por una corrección de Horas base de esa fecha: no se descuentan", async () => {
+    const client = db({
+      dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
+      shifts: [nightShift],
+      contemplated: [{ workShiftId: "shift-night", correction: { timeEntry: { date: date("2026-11-10") } } }],
+    });
+    const result = await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
+
+    expect(result.excludedBaseMinutes.has(dayOffKey(EMPLOYEE, "2026-11-10"))).toBe(false);
+    expect(result.excludedBaseMinutes.get(dayOffKey(EMPLOYEE, "2026-11-11"))).toBe(420);
+    expect(result.dayOffs[0]).toMatchObject({ activityMinutes: 480 });
+    expect(client.manualHoursCorrectionShift.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { workShiftId: { in: ["shift-night"] }, correction: { timeEntryId: { not: null } } },
+    }));
   });
 
   it("franco el 11 y noche legítima del 10 que cae el 11: NO descuenta nada (la jornada es del 10)", async () => {

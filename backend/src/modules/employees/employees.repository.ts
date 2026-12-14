@@ -5,6 +5,7 @@ import { assertClosurePeriodsWritable } from "../../shared/monthlyClosure/closur
 import { resolveOrderBy, type SortOrderByMap } from "../../shared/validation/listSort";
 import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { recordManualCorrection } from "../time-entries/manualHoursCorrections";
 import { employeeReferenceSelect } from "../../shared/audit/employeeReference";
 import { withoutEffectiveTimeResponsibleWhere } from "./employeeAccess";
 import type {
@@ -25,7 +26,7 @@ import type {
   UpsertEmployeeTransportInput,
 } from "./employees.schemas";
 import type { employeeListSortKeys } from "./employees.schemas";
-import { accountingBreakdownSelect, countedBreakdownStatusWhere, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns } from "../time-entries/workedTimeAccounting";
+import { accountingBreakdownSelect, breakdownPrecedenceSelect, countedBreakdownStatusWhere, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns } from "../time-entries/workedTimeAccounting";
 import { noveltyOverlapsRangeWhere } from "../novelties/novelties.dateRange";
 
 const employeeOptionSelect = {
@@ -1355,7 +1356,7 @@ export const employeesRepository = {
           hourConcept: { workTreatment: "WITHIN_BASE" },
           hourConceptId: { not: replacingHourConceptId },
         },
-        select: { employeeId: true, hourConceptId: true, day: true, date: true, source: true, minutes: true, startAt: true, endAt: true },
+        select: { ...breakdownPrecedenceSelect, minutes: true, startAt: true, endAt: true },
       }),
     ]);
     return {
@@ -1379,10 +1380,12 @@ export const employeesRepository = {
   },
 
   // Corrección manual de un concepto (docs/decisions/MANUAL_BREAKDOWN_PRECEDENCE.md):
-  // es el valor definitivo de persona+fecha+concepto y queda APROBADO al
-  // guardarse (simplificación operativa: sin circuito de aprobación). Una
-  // corrección a 0 minutos es un CERO EXPLÍCITO y se persiste como tal; volver
-  // al cálculo automático es una acción aparte (`revokeManualHourConceptBreakdown`).
+  // fija el total de persona+fecha+concepto hasta este momento y queda APROBADO
+  // al guardarse (simplificación operativa: sin circuito de aprobación). Registra
+  // su punto de corte: las jornadas que ese total contempla no vuelven a
+  // computar; las posteriores se acumulan encima. Una corrección a 0 minutos es
+  // un CERO EXPLÍCITO; volver al cálculo automático es una acción aparte
+  // (`revokeManualHourConceptBreakdown`).
   // Toma el lock persona+día (el mismo de la carga de Horas base, la salida del
   // fichador y los francos) además del aislamiento Serializable.
   saveManualHourConceptBreakdown(input: {
@@ -1422,7 +1425,8 @@ export const employeesRepository = {
           },
         });
         await tx.hourConceptBreakdown.deleteMany({ where: { ...where, id: { not: existing.id } } });
-        return { item, before: existing, operation: "UPDATE" as const };
+        const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: null, now: approvedAt });
+        return { item, before: existing, operation: "UPDATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
       }
       const item = await tx.hourConceptBreakdown.create({
         data: {
@@ -1440,13 +1444,15 @@ export const employeesRepository = {
           ...(input.approvedByUserId ? { approvedByUserId: input.approvedByUserId, approvedAt } : {}),
         },
       });
-      return { item, before: null, operation: "CREATE" as const };
+      const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey: calendarDateKey(input.date), baselineMinutes: null, now: approvedAt });
+      return { item, before: null, operation: "CREATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   },
 
   // Restaurar el cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md): borra la
-  // corrección MANUAL de persona+fecha+concepto. Las filas AUTOMATIC (evidencia)
-  // no se tocan y vuelven a computar. Idempotente: sin corrección no escribe
+  // corrección MANUAL de persona+fecha+concepto y, en cascada, su punto de
+  // corte. Las filas AUTOMATIC (evidencia) no se tocan y vuelven a computar
+  // todas, una sola vez cada una. Idempotente: sin corrección no escribe
   // nada (`removed: []`). Mismas garantías que el guardado: cierre, lock
   // persona+día y Serializable.
   revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string }) {

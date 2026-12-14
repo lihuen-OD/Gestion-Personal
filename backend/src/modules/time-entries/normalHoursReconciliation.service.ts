@@ -19,7 +19,7 @@ import {
 } from "./normalHoursReconciliation";
 import { argentinaCalendarDate, dayOfMonthFromCalendarDate, formatArgentinaDate, periodCalendarBounds, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
-import { isAutomaticTimeEntrySource } from "./workedTimeAccounting";
+import { expectedBaseMinutes, isLegacyManualBaseRow, manualCorrectionSelect } from "./manualHoursCorrections";
 
 export interface ReconciliationScope {
   legajo?: string;
@@ -134,18 +134,22 @@ async function analyzeEmployee(
     repository.findNormalEntriesForEmployee(employee.id, normalConceptId, bounds),
   ]);
 
-  const expectedMinutesByDate = new Map<number, number>();
+  const segmentsByDate = new Map<number, Array<{ workShiftId: string; minutes: number }>>();
   for (const segment of segments) {
     const key = segment.date.getTime();
-    expectedMinutesByDate.set(key, (expectedMinutesByDate.get(key) ?? 0) + segment.minutes);
+    segmentsByDate.set(key, [...(segmentsByDate.get(key) ?? []), segment]);
   }
 
-  // MANUAL_BREAKDOWN_PRECEDENCE.md: una fecha con Horas base fijadas por una
-  // persona (carga manual o corrección ADMIN, aunque conserve el vínculo con
-  // la jornada fichada) no se reconcilia contra los tramos: la corrección es
-  // el valor definitivo. Mismo criterio único que francos y conflictos
-  // (`isAutomaticTimeEntrySource`).
-  const manualDates = new Set(entries.filter((entry) => !isAutomaticTimeEntrySource(entry.source)).map((entry) => entry.date.getTime()));
+  // MANUAL_BREAKDOWN_PRECEDENCE.md: una fecha corregida se reconcilia contra
+  // su punto de corte (valor fijado + jornadas posteriores), nunca contra la
+  // suma de todos los tramos. Una fila fijada a mano antes de la regla (sin
+  // punto de corte) no se toca: no se sabe qué jornadas contempla.
+  const manualDates = new Set(entries.filter(isLegacyManualBaseRow).map((entry) => entry.date.getTime()));
+  const correctionByDate = new Map(entries.filter((entry) => entry.manualCorrection).map((entry) => [entry.date.getTime(), entry.manualCorrection]));
+  const expectedMinutesByDate = new Map<number, number>();
+  for (const key of new Set([...segmentsByDate.keys(), ...correctionByDate.keys()])) {
+    expectedMinutesByDate.set(key, expectedBaseMinutes(segmentsByDate.get(key) ?? [], correctionByDate.get(key)));
+  }
   const entriesByDate = new Map<number, NormalEntryRow[]>();
   for (const entry of entries) {
     const key = entry.date.getTime();
@@ -251,27 +255,30 @@ async function repairEmployeeDate(
       const [freshSegments, freshRows] = await Promise.all([
         tx.timeSegment.findMany({
           where: { employeeId: employee.id, date, workShift: { status: "PROCESADO" } },
-          select: { minutes: true },
+          select: { minutes: true, workShiftId: true },
         }),
         tx.timeEntry.findMany({
           where: { employeeId: employee.id, hourConceptId: normalConceptId, workShiftId: { not: null }, date },
           select: {
             id: true, hours: true, totalMinutes: true, actualMinutes: true, status: true, source: true,
             workShiftId: true, timeSegmentId: true, observation: true, createdAt: true, updatedAt: true,
+            accumulationTrackedAt: true, ...manualCorrectionSelect,
           },
         }),
       ]);
 
-      // Re-verificado dentro de la transacción: una corrección manual hecha
-      // después del dry-run nunca se pisa.
-      if (freshRows.some((row) => !isAutomaticTimeEntrySource(row.source))) {
+      // Re-verificado dentro de la transacción: una fila fijada a mano antes
+      // de la regla nunca se pisa, y una fecha corregida con más de una fila
+      // (duplicado histórico) la decide una persona.
+      const corrected = freshRows.filter((row) => row.manualCorrection);
+      if (freshRows.some(isLegacyManualBaseRow) || (corrected.length && freshRows.length > 1)) {
         return {
           employeeId: employee.id, legajo: employee.legajo, date: dateReport.date,
           action: "SKIPPED_MANUAL_HOURS", before: snapshotRows, after: null,
         } satisfies RepairOutcome;
       }
 
-      const expectedMinutes = freshSegments.reduce((sum, segment) => sum + segment.minutes, 0);
+      const expectedMinutes = expectedBaseMinutes(freshSegments, corrected[0]?.manualCorrection);
       const freshEntryRows: NormalEntryRow[] = freshRows.map((row) => ({
         id: row.id,
         totalMinutes: row.totalMinutes,

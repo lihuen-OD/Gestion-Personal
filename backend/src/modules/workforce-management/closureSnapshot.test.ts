@@ -12,6 +12,7 @@ function db(overrides: { closures?: unknown[]; base?: unknown[]; breakdowns?: un
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
     noveltyDayCoverage: { findMany: vi.fn().mockResolvedValue([]) },
     novelty: { findMany: vi.fn().mockResolvedValue([]) },
+    manualHoursCorrectionShift: { findMany: vi.fn().mockResolvedValue([]) },
   };
 }
 
