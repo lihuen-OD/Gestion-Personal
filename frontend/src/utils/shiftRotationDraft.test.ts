@@ -57,6 +57,15 @@ describe("borrador", () => {
     });
   });
 
+  it("conserva el ciclo explícito de un equipo inactivo sin celdas al guardar cambios", () => {
+    const draft = draftFromVersion({ ...VERSION, crewCycleWeeks: { a: 2, b: 4, ajeno: 3 } });
+    const edited = setDraftCell(draft, draftCellKey("a", 0, 5), { kind: "REST" });
+    const payload = draftPayload(edited, [crew("a"), crew("b", "INACTIVO"), crew("c", "INACTIVO")]);
+
+    expect(payload.crewCycleWeeks).toEqual({ a: 2, b: 4 });
+    expect(payload.days.every((day) => day.crewId === "a")).toBe(true);
+  });
+
   it("edita y borra celdas sin mutar el borrador original", () => {
     const original = draftFromVersion(VERSION);
     const rest = setDraftCell(original, draftCellKey("a", 0, 5), { kind: "REST" });

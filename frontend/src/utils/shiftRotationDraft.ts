@@ -97,7 +97,9 @@ export function draftDays(draft: VersionDraft): ShiftRotationDay[] {
 export function draftPayload(draft: VersionDraft, crews: ShiftRotationCrew[]) {
   const days = draftDays(draft);
   const crewIds = new Set([
-    ...crews.filter((crew) => crew.status === "ACTIVO").map((crew) => crew.id),
+    ...crews
+      .filter((crew) => crew.status === "ACTIVO" || draft.crewCycleWeeks?.[crew.id] !== undefined)
+      .map((crew) => crew.id),
     ...days.map((day) => day.crewId),
   ]);
   const crewCycleWeeks = Object.fromEntries([...crewIds].sort().map((crewId) => [crewId, cycleWeeksForCrew(draft, crewId)]));
