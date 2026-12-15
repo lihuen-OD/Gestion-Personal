@@ -2,6 +2,7 @@ import type { Prisma, WorkShiftStatus } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDayRange, calendarDateKey, nextCalendarDateKey, periodCalendarBounds, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
+import { ACTIVE_DAY_OFF } from "./dayOffFilters";
 import {
   accountingBaseEntrySelect,
   accountingBreakdownSelect,
@@ -17,7 +18,9 @@ import {
 
 /**
  * Índice de francos que consume la contabilidad única
- * (docs/decisions/EMPLOYEE_DAY_OFF.md §7.2). Sin francos activos en el rango
+ * (docs/decisions/EMPLOYEE_DAY_OFF.md §7.2). Sólo los francos históricos
+ * (`excludesAutomaticHours`) excluyen horas; los individuales nuevos (§20)
+ * computan normalmente y sólo aportan su marca y la evidencia de actividad. Sin francos activos en el rango
  * hace UNA consulta; con francos, una más para las jornadas de esas fechas.
  * Nunca escribe: la exclusión de horas automáticas se deriva al leer.
  */
@@ -44,6 +47,8 @@ export type DayOffActivity = {
   employeeId: string;
   dateKey: string;
   notes: string | null;
+  /** Franco histórico (§1–§19): sus horas del fichador no computan. */
+  excludesAutomaticHours: boolean;
   // Jornadas del fichador de esa fecha operativa y sus minutos registrados
   // (evidencia; lo que computa lo dice la contabilidad).
   activityShifts: number;
@@ -65,18 +70,18 @@ export async function loadDayOffAccounting(scope: DayOffAccountingScope, db: Db 
     : {};
   const rows = await db.employeeDayOff.findMany({
     where: {
-      status: "ACTIVO",
+      ...ACTIVE_DAY_OFF,
       ...(scope.employeeIds ? { employeeId: { in: scope.employeeIds } } : {}),
       ...(scope.employeeWhere ? { employee: scope.employeeWhere } : {}),
       ...dateWhere,
     },
-    select: { id: true, employeeId: true, date: true, notes: true },
+    select: { id: true, employeeId: true, date: true, notes: true, excludesAutomaticHours: true },
   });
   if (!rows.length) return emptyDayOffAccounting();
 
   const dayOffs = new Map<string, DayOffActivity>(rows.map((row) => {
     const dateKey = calendarDateKey(row.date);
-    return [dayOffKey(row.employeeId, dateKey), { id: row.id, employeeId: row.employeeId, dateKey, notes: row.notes, activityShifts: 0, activityMinutes: 0 }];
+    return [dayOffKey(row.employeeId, dateKey), { id: row.id, employeeId: row.employeeId, dateKey, notes: row.notes, excludesAutomaticHours: row.excludesAutomaticHours, activityShifts: 0, activityMinutes: 0 }];
   }));
   const dateKeys = [...dayOffs.values()].map((item) => item.dateKey).sort();
   const shifts = await db.workShift.findMany({
@@ -120,16 +125,17 @@ export async function loadDayOffAccounting(scope: DayOffAccountingScope, db: Db 
     if (!dayOff) continue;
     const loaded = LOADED_SHIFT_STATUSES.has(shift.status);
     dayOff.activityShifts += 1;
-    excludedWorkShiftIds.add(shift.id);
+    if (dayOff.excludesAutomaticHours) excludedWorkShiftIds.add(shift.id);
     for (const segment of shift.timeSegments) {
       dayOff.activityMinutes += segment.minutes;
-      if (!loaded || contemplated.has(`${shift.id}|${calendarDateKey(segment.date)}`)) continue;
+      if (!dayOff.excludesAutomaticHours || !loaded || contemplated.has(`${shift.id}|${calendarDateKey(segment.date)}`)) continue;
       const key = dayOffKey(shift.employeeId, calendarDateKey(segment.date));
       excludedBaseMinutes.set(key, (excludedBaseMinutes.get(key) ?? 0) + segment.minutes);
     }
   }
 
-  return { excludedBaseMinutes, excludedWorkShiftIds, dayOffDates: new Set(dayOffs.keys()), dayOffs: [...dayOffs.values()] };
+  const legacyKeys = [...dayOffs.entries()].filter(([, item]) => item.excludesAutomaticHours).map(([key]) => key);
+  return { excludedBaseMinutes, excludedWorkShiftIds, dayOffDates: new Set(legacyKeys), dayOffs: [...dayOffs.values()] };
 }
 
 /** Francos del índice que caen en [from, to) (los del margen sólo sirven para excluir). */
@@ -140,17 +146,17 @@ export function dayOffsWithin(accounting: DayOffAccounting, from: Date, to: Date
 }
 
 /**
- * Franco a mostrar en la grilla horaria. MANUAL: franco histórico cargado
- * desde Carga de horas (ya no se asignan nuevos), conserva su contabilidad
- * (§7). ROTATION: descanso de la rotación, sólo marca — sus horas computan
- * normalmente y nunca entra en el índice de exclusión.
+ * Franco a mostrar en la grilla horaria. MANUAL: franco histórico (§1–§19),
+ * conserva su contabilidad (§7). INDIVIDUAL: franco individual nuevo (§20) y
+ * ROTATION: descanso de la rotación — ambos sólo marcan: sus horas computan
+ * normalmente y nunca entran en el índice de exclusión.
  */
-export type DayOffMark = Omit<DayOffActivity, "id"> & { source: "MANUAL" | "ROTATION" };
+export type DayOffMark = Omit<DayOffActivity, "id" | "excludesAutomaticHours"> & { source: "MANUAL" | "INDIVIDUAL" | "ROTATION" };
 
 /** Francos manuales del índice más los de rotación (`employeeId|dateKey`) en [from, to). Si coinciden, gana el manual. */
 export function dayOffMarksWithin(accounting: DayOffAccounting, rotationRestKeys: ReadonlySet<string>, from: Date, to: Date): DayOffMark[] {
   const manual = dayOffsWithin(accounting, from, to);
-  const marks: DayOffMark[] = manual.map(({ id: _id, ...item }) => ({ ...item, source: "MANUAL" }));
+  const marks: DayOffMark[] = manual.map(({ id: _id, excludesAutomaticHours, ...item }) => ({ ...item, source: excludesAutomaticHours ? "MANUAL" : "INDIVIDUAL" }));
   const manualKeys = new Set(manual.map((item) => dayOffKey(item.employeeId, item.dateKey)));
   const fromKey = calendarDateKey(from);
   const toKey = calendarDateKey(to);

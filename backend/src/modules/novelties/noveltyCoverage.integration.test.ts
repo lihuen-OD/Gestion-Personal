@@ -107,7 +107,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
     const scoped = await holder.doubleHourRule.create({ data: { name: "Feriado planta", recurrenceType: "FECHA", fromDate: day("2026-11-25"), toDate: day("2026-11-25"), multiplier: 2, kind: "FERIADO", reason: "it", companyId: company.id } });
     await holder.specialHourRuleDate.create({ data: { ruleId: scoped.id, date: day("2026-11-25") } });
 
-    await holder.employeeDayOff.create({ data: { employeeId: employees.a, date: day("2026-11-17") } });
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: employees.a, date: day("2026-11-17") } });
     normalConceptId = (await holder.hourConcept.create({ data: { code: "HC-NORMAL", name: "Hora normal", kind: "NORMAL", systemRole: "NORMAL_BASE" } })).id;
     // La supervisión sólo alcanza al legajo A.
     await holder.employeeAssignment.create({ data: { employeeId: employees.a, userId: users.sup, type: "TIME_RESPONSIBLE" } });

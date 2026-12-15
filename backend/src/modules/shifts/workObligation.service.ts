@@ -1,3 +1,4 @@
+import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
@@ -138,7 +139,7 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
 
   const [regimes, dayOffs] = await Promise.all([
     resolveActiveWorkRegimesForDate(referenceDate),
-    prisma.employeeDayOff.findMany({ where: { date: referenceDate, status: "ACTIVO", employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
+    prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
   ]);
   const withDayOff = new Set(dayOffs.map((item) => item.employeeId));
   const candidates: WorkObligationCandidate[] = [];
@@ -180,7 +181,7 @@ async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeI
   const withSchedule = new Set(candidates.map((candidate) => candidate.employeeId));
   const leftover = convokedEmployeeIds.filter((employeeId) => !withSchedule.has(employeeId));
   if (!leftover.length) return [];
-  const dayOffs = await prisma.employeeDayOff.findMany({ where: { date: referenceDate, status: "ACTIVO", employeeId: { in: leftover } }, select: { employeeId: true } });
+  const dayOffs = await prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: leftover } }, select: { employeeId: true } });
   const withDayOff = new Set(dayOffs.map((row) => row.employeeId));
   return leftover.filter((employeeId) => !withDayOff.has(employeeId));
 }

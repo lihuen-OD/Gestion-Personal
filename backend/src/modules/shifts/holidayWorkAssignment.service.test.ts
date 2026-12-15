@@ -381,7 +381,7 @@ describe("holidayWorkAssignmentService.save — franco el mismo día (docs/decis
 
     const attempt = holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA" }] }, rrhh);
 
-    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene un franco manual asignado") });
+    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene un franco individual asignado") });
     expect(repo.createMany).not.toHaveBeenCalled();
     expect(mockedAudit).not.toHaveBeenCalled();
   });
@@ -397,7 +397,7 @@ describe("holidayWorkAssignmentService.save — franco el mismo día (docs/decis
     await holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA" }, { employeeId: "employee-2", status: "CANCELADA" }] }, rrhh);
 
     expect(TX.$executeRaw).toHaveBeenCalledTimes(1);
-    expect(TX.employeeDayOff.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { date, status: "ACTIVO", employeeId: { in: ["employee-1"] } } }));
+    expect(TX.employeeDayOff.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { date, status: "ACTIVO", kind: "DAY_OFF", employeeId: { in: ["employee-1"] } } }));
   });
 });
 

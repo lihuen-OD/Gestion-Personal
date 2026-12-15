@@ -428,6 +428,9 @@ enum ShiftAssignmentStatus {
 enum ShiftRotationCellKind {
   SHIFT
   REST
+  // Día en que termina el nocturno del día anterior: sin bloques, sin
+  // obligación y sin franco.
+  CONTINUATION
 }
 
 // R4.1: de dónde salió el turno que adoptó una jornada (WorkShift). Null =
@@ -2047,6 +2050,7 @@ model ShiftTemplate {
   workShifts                    WorkShift[]
   assignments                   ShiftAssignment[]
   holidayWorkAssignments        HolidayWorkAssignment[]
+  employeeDayOffBlocks          EmployeeDayOffBlock[]
   noveltyCoverageDays           NoveltyDayCoverage[]
   rotationBlocks                ShiftRotationBlock[]
   createdBy                     User?                   @relation("ShiftTemplateCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
@@ -2128,7 +2132,7 @@ model ShiftRotation {
 model ShiftRotationVersion {
   id               String    @id @default(uuid())
   rotationId       String
-  cycleLengthWeeks Int       // Compatibilidad con versiones y clientes anteriores.
+  cycleLengthWeeks Int // Compatibilidad con versiones y clientes anteriores.
   crewCycleWeeks   Json?
   anchorWeekStart  DateTime  @db.Date
   effectiveFrom    DateTime  @db.Date
@@ -2290,6 +2294,14 @@ enum EmployeeDayOffStatus {
   CANCELADO
 }
 
+// Excepción individual de un día (EMPLOYEE_DAY_OFF.md §20). DAY_OFF: franco
+// de la persona ese día. WORKDAY: quita el Descanso de su rotación ese día
+// (trabaja; con los bloques de EmployeeDayOffBlock o sin horario programado).
+enum EmployeeDayOffKind {
+  DAY_OFF
+  WORKDAY
+}
+
 // Franco: ese empleado no tiene obligación de trabajar en esa fecha operativa
 // (docs/decisions/EMPLOYEE_DAY_OFF.md). Condición excepcional de Empleado +
 // Fecha — no es un turno, un régimen, una novedad ni un TimeEntry de 0 h. Una
@@ -2309,12 +2321,40 @@ model EmployeeDayOff {
   createdAt       DateTime             @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime             @updatedAt @db.Timestamptz(3)
 
-  employee  Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
-  createdBy User?    @relation("EmployeeDayOffCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  updatedBy User?    @relation("EmployeeDayOffUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+  kind                   EmployeeDayOffKind @default(DAY_OFF)
+  // true sólo en los francos anteriores a la gestión individual (§1–§19): sus
+  // horas del fichador no computan. Los nuevos computan normalmente.
+  excludesAutomaticHours Boolean            @default(false)
+  // Une las dos filas de un traslado (origen WORKDAY o cancelado, destino DAY_OFF).
+  transferId             String?
+
+  employee  Employee              @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  createdBy User?                 @relation("EmployeeDayOffCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  updatedBy User?                 @relation("EmployeeDayOffUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+  blocks    EmployeeDayOffBlock[]
 
   @@unique([employeeId, date])
+  // Destino de la FK compuesta de EmployeeDayOffBlock (dayOffId, dayOffKind).
+  @@unique([id, kind])
   @@index([date, status])
+  @@index([transferId])
+}
+
+// Bloques de un WORKDAY (0..N, en orden). La FK compuesta con dayOffKind =
+// 'WORKDAY' (CHECK) impide en la base que un franco tenga bloques, igual que
+// ShiftRotationBlock.
+model EmployeeDayOffBlock {
+  id              String             @id @default(uuid())
+  dayOffId        String
+  dayOffKind      EmployeeDayOffKind @default(WORKDAY)
+  blockIndex      Int
+  shiftTemplateId String
+
+  dayOff        EmployeeDayOff @relation(fields: [dayOffId, dayOffKind], references: [id, kind], onDelete: Cascade, onUpdate: Restrict)
+  shiftTemplate ShiftTemplate  @relation(fields: [shiftTemplateId], references: [id], onDelete: Restrict)
+
+  @@unique([dayOffId, blockIndex])
+  @@index([shiftTemplateId])
 }
 
 // Régimen de trabajo: comportamiento genérico (3 kinds fijos). Los nombres

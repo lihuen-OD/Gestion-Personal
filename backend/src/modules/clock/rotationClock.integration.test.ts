@@ -14,7 +14,8 @@ import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLANTA_ANCHOR, PLANTA_CREWS, PLANTA_EMPLOYEES, PLANTA_TEMPLATES, plantaDays } from "../shifts/plantaRotation.fixture";
+import { nextCalendarDateKey as nextDay } from "../../shared/datetime/argentinaTime";
+import { PLANTA_ANCHOR, PLANTA_CREWS, PLANTA_EMPLOYEES, PLANTA_NIGHT_TAIL_CELLS, PLANTA_TEMPLATES, plantaDays } from "../shifts/plantaRotation.fixture";
 
 const url = process.env.ROTATION_CLOCK_IT_DATABASE_URL;
 
@@ -442,7 +443,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
   });
 
   it("franco: la fichada se registra sin bloque y sólo genera ACTIVIDAD_EN_FRANCO (nunca TURNO_NO_IDENTIFICADO además)", async () => {
-    await holder.employeeDayOff.create({ data: { employeeId: jose(), date: day(THU_A), createdByUserId: users.rrhh } });
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: jose(), date: day(THU_A), createdByUserId: users.rrhh } });
     await punch(jose(), "IN", at(THU_A, "08:00"));
     await drain(jose());
     const [shift] = await shiftsOf(jose());
@@ -578,7 +579,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
   });
 
   it("franco manual histórico en un descanso: conserva su semántica (alerta del paso de francos, horas sin computar) y no duplica la alerta", async () => {
-    await holder.employeeDayOff.create({ data: { employeeId: carlos(), date: day(FRI_A), createdByUserId: users.rrhh } });
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: carlos(), date: day(FRI_A), createdByUserId: users.rrhh } });
     await punch(carlos(), "IN", at(FRI_A, "08:00"));
     await punch(carlos(), "OUT", at(FRI_A, "12:00"));
     await drain(carlos());
@@ -586,6 +587,257 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     const grid = await novemberGrid(carlos());
     expect(grid.dayOffsByDay["6"]).toMatchObject({ source: "MANUAL", activityShifts: 1, activityMinutes: 240 });
     expect(grid.accounting.days["6"]).toMatchObject({ totalWorkedMinutes: 0, dayOffUncountedMinutes: 240 });
+  });
+
+  // ── E0 (caracterización): el día en que termina un nocturno, sin "Continuación de jornada" ──
+
+  const carlosDay = (cycleWeekIndex: number, weekday: number) => holder.shiftRotationDay.findFirstOrThrow({ where: { crewId: crewId[PLANTA_CREWS.CARLOS_WALTER]!, cycleWeekIndex, weekday } });
+  const createTemplate = (code: string, startTime: string, endTime: string) => holder.shiftTemplate.create({
+    data: { code, name: code, startTime, endTime, crossesMidnight: endTime <= startTime, entryToleranceBeforeMinutes: 10, entryToleranceAfterMinutes: 10, exitToleranceBeforeMinutes: 20, exitToleranceAfterMinutes: 20 },
+  });
+
+  it("E0 — el día en que termina un nocturno, cargado como Descanso, se marca Franco (misma semana, cambio de semana y vuelta del ciclo)", async () => {
+    expect(await restDays(carlos())).toContain(FRI_A);
+    expect(await restDays(jose())).toContain(MON_B);
+    expect(await restDays(employee[PLANTA_EMPLOYEES.JUANCHI]!, "2026-11-16", "2026-11-16")).toEqual(["2026-11-16"]);
+    await punch(jose(), "IN", at(SUN_A, "19:00"));
+    expect((await punch(jose(), "OUT", at(MON_B, "07:05"))).status).toBe(201);
+    await drain(jose());
+    expect(await restAlerts(jose())).toEqual([]);
+    const grid = await novemberGrid(jose());
+    expect(grid.dayOffsByDay["9"]).toMatchObject({ source: "ROTATION" });
+    expect(grid.accounting.days["9"]!.totalWorkedMinutes).toBe(425);
+  });
+
+  it("E0 — nocturno partido en medianoche (17–00 jueves + 00–03 viernes): salir antes de las 03 pide confirmación y el viernes queda con obligación de ingreso", async () => {
+    const t1700 = await createTemplate("SPLIT-17-00", "17:00", "00:00");
+    const t0003 = await createTemplate("SPLIT-00-03", "00:00", "03:00");
+    const thursday = await carlosDay(0, 4);
+    const friday = await carlosDay(0, 5);
+    await holder.shiftRotationBlock.updateMany({ where: { dayId: thursday.id }, data: { shiftTemplateId: t1700.id } });
+    await holder.shiftRotationDay.update({ where: { id: friday.id }, data: { kind: "SHIFT" } });
+    await holder.shiftRotationBlock.create({ data: { dayId: friday.id, blockIndex: 0, shiftTemplateId: t0003.id } });
+    expect(await restDays(carlos())).not.toContain(FRI_A);
+
+    await punch(carlos(), "IN", at(THU_A, "17:00"));
+    const asked = await punch(carlos(), "OUT", at(FRI_A, "02:55"));
+    expect(asked.status).toBe(409);
+    expect(asked.error?.code).toBe("CLOCK_EXIT_CONFIRMATION_REQUIRED");
+    vi.setSystemTime(at(SAT_A, "10:00"));
+    await m.missing.checkMissingEntriesForElapsedDate(FRI_A, at(SAT_A, "10:00"));
+    expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: carlos(), operationalDate: day(FRI_A) } })).toBe(1);
+  });
+
+  // ── E1: Continuación de jornada ──────────────────────────────────────────────
+
+  const juanchi = () => employee[PLANTA_EMPLOYEES.JUANCHI]!;
+  const MON_A2 = "2026-11-16"; // reinicio del ciclo tras el domingo B 19–07 de Juanchi
+  const useContinuations = async () => {
+    for (const [crew, week, weekday] of PLANTA_NIGHT_TAIL_CELLS) {
+      await holder.shiftRotationDay.updateMany({ where: { crewId: crewId[crew]!, cycleWeekIndex: week, weekday }, data: { kind: "CONTINUATION" } });
+    }
+  };
+
+  it("E1 — continuación (misma semana, cambio de semana y reinicio del ciclo): sin Franco ni faltas, nocturno intacto y salida sin confirmación", async () => {
+    await useContinuations();
+    expect(await restDays(carlos())).toEqual([SAT_A, SUN_A]);
+    expect(await restDays(jose())).not.toContain(MON_B);
+    expect(await restDays(juanchi(), MON_A2, MON_A2)).toEqual([]);
+    const { resolveConvocationSchedules } = await import("../shifts/holidayConvocationSchedule");
+    expect((await resolveConvocationSchedules(m.prisma, [carlos()], FRI_A)).get(carlos())?.kind).toBe("ROTATION_CONTINUATION");
+
+    const nights: Array<[string, string, string]> = [[carlos(), THU_A, FRI_A], [jose(), SUN_A, MON_B], [juanchi(), "2026-11-15", MON_A2]];
+    for (const [person, start, end] of nights) {
+      expect((await punch(person, "IN", at(start, person === carlos() ? "17:00" : "19:00"))).status).toBe(201);
+      const out = await punch(person, "OUT", at(end, person === carlos() ? "03:05" : "07:05"));
+      expect(out.status, JSON.stringify(out.error)).toBe(201);
+      await drain(person);
+      const [shift] = await shiftsOf(person);
+      expect(shift).toMatchObject({ status: "PROCESADO", shiftTemplateSource: "ROTATION", scheduledStartAt: at(start, person === carlos() ? "17:00" : "19:00") });
+      expect(await restAlerts(person)).toEqual([]);
+    }
+
+    for (const dateKey of [FRI_A, MON_B, MON_A2]) {
+      vi.setSystemTime(at(nextDay(dateKey), "12:00"));
+      await m.missing.checkMissingEntriesForElapsedDate(dateKey, at(nextDay(dateKey), "12:00"));
+      await m.inactivity.detectAttendanceInactivity(dateKey);
+    }
+    // En su día de continuación ninguno tiene falta de ingreso ni inactividad (los demás legajos sí pueden tener obligaciones esas fechas).
+    expect(await holder.attendanceInactivityIncident.count({ where: { OR: nights.map(([person, , end]) => ({ employeeId: person, operationalDate: day(end) })) } })).toBe(0);
+    expect(await holder.attendanceInactivityIncident.count({ where: { operationalDate: { in: [day(FRI_A), day(MON_B), day(MON_A2)] } } })).toBeGreaterThan(0);
+    const grid = await novemberGrid(jose());
+    expect(grid.dayOffsByDay["9"]).toBeUndefined();
+    expect(grid.accounting.days["9"]!.totalWorkedMinutes).toBe(425);
+    expect((await novemberGrid(juanchi())).dayOffsByDay["16"]).toBeUndefined();
+  });
+
+  it("E1 — fichada fuera de la cola nocturna en una continuación: computa, TRABAJO_NO_PROGRAMADO informativo y nunca ACTIVIDAD_EN_FRANCO", async () => {
+    await useContinuations();
+    await punch(carlos(), "IN", at(FRI_A, "10:00"));
+    expect((await punch(carlos(), "OUT", at(FRI_A, "14:00"))).status).toBe(201);
+    await drain(carlos());
+    const [shift] = await shiftsOf(carlos());
+    expect((await alertsOf(shift!.id)).map((alert) => [alert.type, alert.status])).toEqual([["TRABAJO_NO_PROGRAMADO", "RESUELTA"]]);
+    expect(await restAlerts(carlos())).toEqual([]);
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["6"]).toBeUndefined();
+    expect(grid.accounting.days["6"]!.totalWorkedMinutes).toBe(240);
+  });
+
+  // ── E3: excepciones individuales sobre la rotación (EMPLOYEE_DAY_OFF.md §20) ──
+
+  const walter = () => employee[PLANTA_EMPLOYEES.WALTER]!;
+  const dayOffs = async () => (await import("../employee-day-offs/employeeDayOff.service")).employeeDayOffService;
+  const removeRest = async (employeeId: string, date: string, templates: Array<{ id: string }>) =>
+    (await dayOffs()).save({ date, employees: [{ employeeId, dayOff: false, blocks: templates.map((template) => ({ shiftTemplateId: template.id })) }] }, rrhhUser(), { userId: users.rrhh });
+
+  it("E3 — quitar el franco de rotación con dos bloques (Carlos sábado A: 06–10 + 14–18): la fichada adopta el bloque OVERRIDE, sin franco ni alerta; el resto del equipo sigue descansando", async () => {
+    const [morning, afternoon] = [await createTemplate("OV-06-10", "06:00", "10:00"), await createTemplate("OV-14-18", "14:00", "18:00")];
+    await removeRest(carlos(), SAT_A, [morning, afternoon]);
+    expect(await holder.employeeDayOff.findFirstOrThrow({ where: { employeeId: carlos() }, include: { blocks: { orderBy: { blockIndex: "asc" } } } })).toMatchObject({
+      status: "ACTIVO", kind: "WORKDAY", blocks: [expect.objectContaining({ shiftTemplateId: morning.id }), expect.objectContaining({ shiftTemplateId: afternoon.id })],
+    });
+    expect(await restDays(carlos())).not.toContain(SAT_A);
+    expect(await restDays(walter())).toContain(SAT_A);
+
+    vi.setSystemTime(at(SAT_A, "05:55"));
+    expect((await punch(carlos(), "IN", at(SAT_A, "06:00"))).status).toBe(201);
+    expect((await punch(carlos(), "OUT", at(SAT_A, "10:00"))).status).toBe(201);
+    await drain(carlos());
+    const [shift] = await shiftsOf(carlos());
+    expect(shift).toMatchObject({ status: "PROCESADO", shiftTemplateId: morning.id, shiftTemplateSource: "OVERRIDE", totalMinutes: 240 });
+    expect(await restAlerts(carlos())).toEqual([]);
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["7"]).toBeUndefined();
+    expect(grid.accounting.days["7"]!.totalWorkedMinutes).toBe(240);
+  });
+
+  it("E3 — quitar el franco sin horario: no es franco ni genera faltas; lo fichado computa y nunca es ACTIVIDAD_EN_FRANCO", async () => {
+    await removeRest(carlos(), SAT_A, []);
+    vi.setSystemTime(at(SUN_A, "10:00"));
+    await m.missing.checkMissingEntriesForElapsedDate(SAT_A, at(SUN_A, "10:00"));
+    await m.inactivity.detectAttendanceInactivity(SAT_A);
+    expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: carlos() } })).toBe(0);
+
+    await punch(carlos(), "IN", at(SAT_A, "09:00"));
+    expect((await punch(carlos(), "OUT", at(SAT_A, "12:00"))).status).toBe(201);
+    await drain(carlos());
+    expect(await restAlerts(carlos())).toEqual([]);
+    const grid = await novemberGrid(carlos());
+    expect(grid.dayOffsByDay["7"]).toBeUndefined();
+    expect(grid.accounting.days["7"]!.totalWorkedMinutes).toBe(180);
+  });
+
+  it("E3 — con horario el día exige ingreso: sin fichadas genera la falta del día; con un bloque superpuesto al nocturno anterior se rechaza (409) sin escribir", async () => {
+    const morning = await createTemplate("OV-06-10", "06:00", "10:00");
+    await removeRest(carlos(), SAT_A, [morning]);
+    vi.setSystemTime(at(SUN_A, "10:00"));
+    await m.missing.checkMissingEntriesForElapsedDate(SAT_A, at(SUN_A, "10:00"));
+    expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: carlos(), operationalDate: day(SAT_A) } })).toBe(1);
+
+    // Viernes A es Descanso y el jueves 17–03 termina el viernes a las 03:00.
+    const overlapping = await createTemplate("OV-01-05", "01:00", "05:00");
+    await expect(removeRest(carlos(), FRI_A, [overlapping])).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_BLOCKS_OVERLAP" });
+    expect(await holder.employeeDayOff.count({ where: { employeeId: carlos(), date: day(FRI_A) } })).toBe(0);
+    // Turnos elegidos superpuestos entre sí (mismo inicio): también 409.
+    const longer = await createTemplate("OV-06-14", "06:00", "14:00");
+    await expect(removeRest(carlos(), SUN_A, [morning, longer])).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_BLOCKS_OVERLAP" });
+    expect(await holder.employeeDayOff.count({ where: { employeeId: carlos(), date: day(SUN_A) } })).toBe(0);
+  });
+
+  it("E3 — traslado del franco de rotación (Carlos sábado A → jueves A): el jueves es Franco sin faltas, el sábado deja de serlo; Walter no cambia; volver a asignarlo restituye la rotación", async () => {
+    const service = await dayOffs();
+    const result = await service.transfer({ employeeId: carlos(), fromDate: SAT_A, toDate: THU_A, blocks: [] }, rrhhUser(), { userId: users.rrhh });
+    const rows = await holder.employeeDayOff.findMany({ where: { employeeId: carlos() }, orderBy: { date: "asc" } });
+    expect(rows.map((row) => [row.date.toISOString().slice(0, 10), row.kind, row.status, row.transferId])).toEqual([
+      [THU_A, "DAY_OFF", "ACTIVO", result.transferId],
+      [SAT_A, "WORKDAY", "ACTIVO", result.transferId],
+    ]);
+    expect(await restDays(carlos())).toEqual(expect.not.arrayContaining([SAT_A]));
+    expect(await restDays(walter())).toContain(SAT_A);
+    expect((await m.rotation.loadRotationRestDayKeys({ employeeIds: [walter()], fromKey: THU_A, toKey: THU_A })).size).toBe(0);
+    vi.setSystemTime(at(FRI_A, "12:00"));
+    await m.missing.checkMissingEntriesForElapsedDate(THU_A, at(FRI_A, "12:00"));
+    expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: carlos(), operationalDate: day(THU_A) } })).toBe(0);
+    expect((await novemberGrid(carlos())).dayOffsByDay["5"]).toMatchObject({ source: "INDIVIDUAL" });
+
+    await service.save({ date: SAT_A, employees: [{ employeeId: carlos(), dayOff: true, blocks: [] }] }, rrhhUser(), { userId: users.rrhh });
+    expect(await restDays(carlos())).toContain(SAT_A);
+    expect(await holder.employeeDayOff.findFirstOrThrow({ where: { employeeId: carlos(), date: day(SAT_A) } })).toMatchObject({ status: "CANCELADO" });
+  });
+
+  it("E3 — franco individual en un día de continuación (Carlos viernes A): el nocturno del jueves cierra sin confirmación con sus horas; el viernes es Franco INDIVIDUAL", async () => {
+    await useContinuations();
+    await (await dayOffs()).save({ date: FRI_A, employees: [{ employeeId: carlos(), dayOff: true, blocks: [] }] }, rrhhUser(), { userId: users.rrhh });
+    vi.setSystemTime(at(THU_A, "16:55"));
+    await punch(carlos(), "IN", at(THU_A, "17:00"));
+    const out = await punch(carlos(), "OUT", at(FRI_A, "03:05"));
+    expect(out.status, JSON.stringify(out.error)).toBe(201);
+    await drain(carlos());
+    const [shift] = await shiftsOf(carlos());
+    expect(shift).toMatchObject({ status: "PROCESADO", shiftTemplateSource: "ROTATION", totalMinutes: 605 });
+    expect(await restAlerts(carlos())).toEqual([]);
+    expect((await novemberGrid(carlos())).dayOffsByDay["6"]).toMatchObject({ source: "INDIVIDUAL" });
+  });
+
+  it("Codex P1 — quitar un franco individual que restituye un turno superpuesto con un WORKDAY vecino: 409 sin escribir", async () => {
+    const service = await dayOffs();
+    await service.save({ date: THU_A, employees: [{ employeeId: carlos(), dayOff: true, blocks: [] }] }, rrhhUser(), { userId: users.rrhh });
+    // Con el jueves libre, el viernes (Descanso) admite 01–05; al restituir el 17–03 del jueves se superpondrían.
+    await removeRest(carlos(), FRI_A, [await createTemplate("OV-01-05", "01:00", "05:00")]);
+    await expect(service.save({ date: THU_A, employees: [{ employeeId: carlos(), dayOff: false, blocks: [] }] }, rrhhUser(), { userId: users.rrhh })).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_BLOCKS_OVERLAP" });
+    expect(await holder.employeeDayOff.findFirstOrThrow({ where: { employeeId: carlos(), date: day(THU_A) } })).toMatchObject({ status: "ACTIVO", kind: "DAY_OFF" });
+  });
+
+  it("Codex P1 — feriado no convocado o convocatoria sobre un Descanso: no es franco efectivo, no se muestra ni se traslada", async () => {
+    for (const date of [SAT_A, SUN_A]) {
+      const feriado = await holder.doubleHourRule.create({ data: { name: `Feriado ${date}`, recurrenceType: "FECHA", fromDate: day(date), toDate: day(date), multiplier: 2, kind: "FERIADO", reason: "it" } });
+      await holder.specialHourRuleDate.create({ data: { ruleId: feriado.id, date: day(date) } });
+    }
+    await holder.holidayWorkAssignment.create({ data: { employeeId: carlos(), date: day(SUN_A), shiftTemplateId: templateId[PLANTA_TEMPLATES.T0717.id]! } });
+    const service = await dayOffs();
+    for (const date of [SAT_A, SUN_A]) {
+      const { items } = await service.byDate({ date, employeeId: carlos(), page: 1, take: 50 } as never, rrhhUser());
+      expect(items).toEqual([expect.objectContaining({ dayOff: false, dayOffSource: null, effectiveRest: false, rotation: expect.objectContaining({ planKind: "REST" }) })]);
+      await expect(service.transfer({ employeeId: carlos(), fromDate: date, toDate: MON_B, blocks: [] }, rrhhUser(), { userId: users.rrhh })).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_TRANSFER_SOURCE_NOT_DAY_OFF" });
+    }
+    expect(await holder.employeeDayOff.count({ where: { employeeId: carlos() } })).toBe(0);
+    // El resto del equipo, sin feriado propio distinto, sigue igual: Walter descansa el sábado feriado sin franco efectivo tampoco.
+    expect((await service.byDate({ date: SAT_A, employeeId: walter(), page: 1, take: 50 } as never, rrhhUser())).items[0]).toMatchObject({ dayOff: false });
+  });
+
+  it("Codex P2 — guardado masivo: los bloques vecinos se resuelven en una sola consulta por fecha (sin N+1)", async () => {
+    const morning = await createTemplate("OV-06-10", "06:00", "10:00");
+    const people = [carlos(), walter(), employee[PLANTA_EMPLOYEES.JOHANNA]!, juanchi()];
+    const spy = vi.spyOn(m.rotation, "effectiveBlocksAround");
+    const obligations = vi.spyOn(m.rotation, "resolveRotationObligations");
+    try {
+      const result = await (await dayOffs()).save({ date: SAT_A, employees: people.map((employeeId) => ({ employeeId, dayOff: false, blocks: [{ shiftTemplateId: morning.id }] })) }, rrhhUser(), { userId: users.rrhh });
+      expect(result.summary.changed).toBe(4);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect([...spy.mock.calls[0]![0]].sort()).toEqual([...people].sort());
+      // Una resolución para todo el lote antes de escribir (Descanso efectivo) y otra, también en
+      // lote, después (incidentes de horarios que cambiaron); los vecinos van dentro de effectiveBlocksAround.
+      expect(obligations).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+      obligations.mockRestore();
+    }
+  });
+
+  it("Codex ronda 3 P1 — cambiar o quitar el horario de un WORKDAY resuelve sólo los incidentes pendientes de inicios que dejaron de existir", async () => {
+    const [a, b, c] = [await createTemplate("OV-06-10", "06:00", "10:00"), await createTemplate("OV-14-18", "14:00", "18:00"), await createTemplate("OV-19-23", "19:00", "23:00")];
+    await removeRest(carlos(), SAT_A, [a, b]);
+    await holder.attendanceInactivityIncident.createMany({ data: ["06:00", "14:00"].map((time) => ({ employeeId: carlos(), operationalDate: day(SAT_A), scheduledStartAt: at(SAT_A, time), observation: "it" })) });
+    const pending = () => holder.attendanceInactivityIncident.findMany({ where: { employeeId: carlos(), status: "PENDIENTE" }, select: { scheduledStartAt: true } });
+
+    const replaced = await removeRest(carlos(), SAT_A, [b, c]);
+    expect(replaced.summary.resolvedInactivityIncidents).toBe(1);
+    expect(await pending()).toEqual([{ scheduledStartAt: at(SAT_A, "14:00") }]);
+
+    const cleared = await removeRest(carlos(), SAT_A, []);
+    expect(cleared.summary.resolvedInactivityIncidents).toBe(1);
+    expect(await pending()).toEqual([]);
   });
 
   // ── R4.5 — trabajo no programado y entrada con una jornada sin bloque abierta ──
@@ -666,7 +918,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
 
   it("R4.5 Juanjo: franco el sábado → sólo ACTIVIDAD_EN_FRANCO (un aviso; antes eran dos)", async () => {
     const juanjo = employee[PLANTA_EMPLOYEES.JUANJO]!;
-    await holder.employeeDayOff.create({ data: { employeeId: juanjo, date: day(SAT_A), createdByUserId: users.rrhh } });
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: juanjo, date: day(SAT_A), createdByUserId: users.rrhh } });
     const before = (await noticesFor(users.rrhh)).length;
     await punch(juanjo, "IN", at(SAT_A, "08:00"));
     await drain(juanjo);

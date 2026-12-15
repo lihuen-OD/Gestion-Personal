@@ -2579,6 +2579,46 @@ a.employee-hours-status-item:hover{border-color:var(--ds-blue-300);background:va
 .info-note.day-off{border-color:var(--ds-blue-200)!important;border-left-color:var(--ds-blue-500)!important;background:var(--ds-blue-50)!important;color:var(--color-text-secondary)!important}
 .info-note.day-off b{color:var(--ds-blue-700)!important}
 
+/* Modal "Gestionar francos" */
+.modal:has(.day-off-manager){width:min(920px,calc(100vw - 32px))}
+.day-off-manager{display:grid;gap:14px;min-width:0}
+.day-off-toolbar{display:grid;grid-template-columns:minmax(170px,220px) minmax(0,1fr);gap:14px;align-items:end}
+.day-off-toolbar .field{display:grid;gap:6px;min-width:0}
+/* "Personas" no es un <label> (SearchInput ya es uno): mismo estilo de rótulo. */
+.day-off-toolbar .day-off-search>span{color:var(--color-text-secondary);font-size:12px;font-weight:700}
+.day-off-toolbar .search-field{width:100%;min-width:0}
+.day-off-table-shell{max-height:min(46vh,420px);overflow:auto}
+.table-shell>table.day-off-table thead th,.table-shell>table.day-off-table tbody td{vertical-align:middle!important;padding:10px 14px!important}
+.day-off-table thead th{position:sticky;top:0;z-index:1;background:var(--ds-slate-50)}
+.day-off-table .day-off-check{width:44px;text-align:center}
+.day-off-table .day-off-check input{display:block;width:16px!important;height:16px!important;min-width:0!important;min-height:0!important;margin:0 auto!important;padding:0!important;cursor:pointer}
+.day-off-table .day-off-check input:disabled{cursor:not-allowed}
+.day-off-table tr.is-selected td{background:var(--ds-blue-50)}
+.day-off-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.day-off-muted{color:var(--color-text-muted);font-size:12px}
+.day-off-notes{max-width:260px;white-space:normal;overflow-wrap:anywhere;color:var(--color-text-secondary);font-size:12.5px}
+.day-off-inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.day-off-inputs .field{display:grid;gap:6px;min-width:0}
+.day-off-inputs input,.day-off-inputs textarea{width:100%}
+.modal-body .day-off-manager .info-note,.modal-body .day-off-manager .rule-form-alert-error{margin:0}
+.modal-body .day-off-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.day-off-selection{display:inline-flex;align-items:center;gap:6px;margin-right:auto;color:var(--color-text-secondary);font-size:12.5px;font-weight:600}
+@media(max-width:620px){.day-off-toolbar{grid-template-columns:1fr}.modal-body .day-off-actions{display:grid;grid-template-columns:1fr}.day-off-selection{margin-right:0}}
+.day-off-schedule{display:grid;gap:8px;padding:12px 14px;border:1px solid var(--color-border);border-radius:var(--radius-md,8px);background:var(--ds-slate-50)}
+.day-off-schedule-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.day-off-schedule-head b{font-size:13px}
+.day-off-schedule-head span{color:var(--color-text-secondary);font-size:12px}
+.day-off-block-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+.day-off-block-row select{width:100%;min-width:0}
+.day-off-schedule .button{justify-self:start}
+.day-off-transfer{display:grid;grid-template-columns:minmax(170px,220px) minmax(0,1fr);gap:14px;align-items:end}
+.day-off-transfer .field{display:grid;gap:6px;min-width:0}
+.day-off-rotation-hint{color:var(--color-text-muted);font-size:11.5px}
+.day-off-clear-schedule{display:inline-flex;align-items:center;gap:8px;color:var(--color-text-secondary);font-size:12.5px;font-weight:600}
+.day-off-clear-schedule input{width:16px!important;height:16px!important;min-height:0!important;margin:0!important}
+@media(max-width:620px){.day-off-transfer{grid-template-columns:1fr}}
+
+
 /* Fichada sobre horas cargadas a mano (docs/decisions/MANUAL_HOURS_VS_CLOCK_PUNCH.md): revisión pendiente,
    nunca un incumplimiento. Anillo (no punto lleno) para no confundirlo con el punto naranja de hora especial. */
 .alert-dot.review{background:var(--color-bg-surface);box-shadow:inset 0 0 0 2px var(--color-warning)}
@@ -2920,6 +2960,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-legend-sample{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
 .rotation-legend-sample.is-shift{border:1px solid var(--ds-blue-200);background:var(--ds-blue-50);color:var(--ds-slate-800)}
 .rotation-legend-sample.is-rest{border:1px solid var(--ds-slate-200);background:var(--ds-slate-100);color:var(--ds-slate-600)}
+.rotation-legend-sample.is-continuation{border:1px dashed var(--ds-slate-300);background:#fff;color:var(--ds-slate-600)}
 .rotation-legend-sample.is-missing{border:1px dashed var(--ds-amber-600);background:var(--ds-amber-50);color:var(--ds-amber-700)}
 .table-shell>table.rotation-grid{table-layout:fixed!important}
 .table-shell>table.rotation-grid thead th{text-align:center!important;padding:10px 8px!important}
@@ -2948,8 +2989,10 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-block-code{overflow:hidden;color:var(--ds-slate-600);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
 .rotation-next-day{display:inline-block;margin-left:3px;padding:0 4px;border-radius:4px;background:var(--ds-purple-700);color:#fff;font-size:10px;font-weight:700;line-height:15px;vertical-align:1px;text-decoration:none;cursor:help}
 .rotation-legend-sample .rotation-next-day{margin-left:4px}
-.rotation-rest,.rotation-missing{display:flex;align-items:center;justify-content:center;gap:4px;min-height:38px;padding:4px 6px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
+.rotation-rest,.rotation-continuation,.rotation-missing,.rotation-unscheduled{display:flex;align-items:center;justify-content:center;gap:4px;min-height:38px;padding:4px 6px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
 .rotation-rest{border:1px solid var(--ds-slate-200);background:var(--ds-slate-100);color:var(--ds-slate-600)}
+.rotation-continuation{border:1px dashed var(--ds-slate-300);background:#fff;color:var(--ds-slate-600)}
+.rotation-unscheduled{border:1px solid var(--ds-slate-300);background:#fff;color:var(--ds-slate-700)}
 .rotation-missing{border:1px dashed var(--ds-amber-600);background:var(--ds-amber-50);color:var(--ds-amber-700)}
 .rotation-cell-issue{display:flex;align-items:center;justify-content:center;gap:3px;margin-top:4px;color:var(--ds-red-700);font-size:11px;font-weight:700}
 .rotation-grid-issues{margin-top:16px;padding:12px 16px;border:1px solid var(--ds-slate-200);border-radius:10px;background:#fff}

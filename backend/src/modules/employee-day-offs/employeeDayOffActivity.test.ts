@@ -18,7 +18,7 @@ function tx(overrides: { shift?: unknown; dayOff?: unknown; alert?: unknown; shi
       findUnique: vi.fn().mockResolvedValue("shift" in overrides ? overrides.shift : { id: "shift-1", employeeId: "emp-1", startAt: START, source: "KIOSK", shiftTemplate: DAY_SHIFT }),
       findMany: vi.fn().mockResolvedValue(overrides.shifts ?? []),
     },
-    employeeDayOff: { findUnique: vi.fn().mockResolvedValue("dayOff" in overrides ? overrides.dayOff : { status: "ACTIVO" }) },
+    employeeDayOff: { findUnique: vi.fn().mockResolvedValue("dayOff" in overrides ? overrides.dayOff : { status: "ACTIVO", kind: "DAY_OFF", excludesAutomaticHours: true }) },
     shiftAlert: {
       findUnique: vi.fn().mockResolvedValue(overrides.alert ?? null),
       upsert: vi.fn().mockResolvedValue({ id: "alert-1" }),
@@ -40,7 +40,7 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
 
     await expect(evaluateWorkShiftDayOff("shift-1", { db: client as never })).resolves.toBe(true);
 
-    expect(client.employeeDayOff.findUnique).toHaveBeenCalledWith({ where: { employeeId_date: { employeeId: "emp-1", date: new Date("2026-11-10T00:00:00.000Z") } }, select: { status: true } });
+    expect(client.employeeDayOff.findUnique).toHaveBeenCalledWith({ where: { employeeId_date: { employeeId: "emp-1", date: new Date("2026-11-10T00:00:00.000Z") } }, select: { status: true, kind: true, excludesAutomaticHours: true } });
     expect(client.shiftAlert.upsert).toHaveBeenCalledWith(expect.objectContaining({
       where: { workShiftId_type: { workShiftId: "shift-1", type: "ACTIVIDAD_EN_FRANCO" } },
       create: expect.objectContaining({ employeeId: "emp-1", type: "ACTIVIDAD_EN_FRANCO", severity: "ADVERTENCIA", actualAt: START }),
@@ -56,6 +56,15 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
     }), client);
     // Lock por empleado + fecha: serializa con el guardado del franco.
     expect(client.$executeRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it("franco individual nuevo (§20) o excepción WORKDAY: la alerta es informativa (sus horas computan) y un WORKDAY no alerta", async () => {
+    const client = tx({ dayOff: { status: "ACTIVO", kind: "DAY_OFF", excludesAutomaticHours: false } });
+    await expect(evaluateWorkShiftDayOff("shift-1", { db: client as never })).resolves.toBe(true);
+    expect(client.shiftAlert.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO", severity: "INFO" }) }));
+    const workday = tx({ dayOff: { status: "ACTIVO", kind: "WORKDAY", excludesAutomaticHours: false } });
+    await expect(evaluateWorkShiftDayOff("shift-1", { db: workday as never })).resolves.toBe(false);
+    expect(workday.shiftAlert.upsert).not.toHaveBeenCalled();
   });
 
   it("el texto nunca habla de incumplimiento, falta ni error del empleado", async () => {

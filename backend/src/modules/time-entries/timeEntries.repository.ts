@@ -83,7 +83,7 @@ function findOverlappingWorkShiftWithin(db: Pick<PrismaTransactionClient, "workS
  */
 export type WorkShiftBlockAdoption = {
   shiftTemplateId: string;
-  shiftTemplateSource: "ROTATION" | "HOLIDAY_CONVOCATION";
+  shiftTemplateSource: "ROTATION" | "HOLIDAY_CONVOCATION" | "OVERRIDE";
   scheduledStartAt: Date;
   maxAllowedMinutes: number;
   /** R4.6 (§25.9): reglas de la plantilla del bloque, congeladas en la apertura. */
@@ -1283,7 +1283,7 @@ export const timeEntriesRepository = {
           // Franco ACTIVO (EMPLOYEE_DAY_OFF.md §15): `activityMinutes` es lo que
           // registró el fichador esa fecha operativa; lo que computa, la contabilidad.
           // `source`: MANUAL (histórico) o ROTATION (descanso; sus horas computan).
-          dayOff: { source: "MANUAL" | "ROTATION"; notes: string | null; activityShifts: number; activityMinutes: number } | null;
+          dayOff: { source: "MANUAL" | "INDIVIDUAL" | "ROTATION"; notes: string | null; activityShifts: number; activityMinutes: number } | null;
           specialHourRuleNames: string[];
           specialHourConflict: boolean;
           // NOVELTY_COVERAGE_ENGINE.md §12 (aditivo): trabajo real, cobertura

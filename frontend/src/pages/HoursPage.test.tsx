@@ -10,6 +10,7 @@ import type { EmployeePeriodDay } from "../services/api/timeEntryApiService";
 import type { DayAccounting, NoveltyCoverageItem } from "../types/workedTimeAccounting.types";
 import { dayAccounting, periodAccounting } from "../test/workedTimeAccountingFixtures";
 import type { Employee } from "../types";
+import { employeeDayOffApiService } from "../services/api/employeeDayOffApiService";
 
 const mockUseAuth = vi.fn();
 vi.mock("../context/AuthContext", () => ({
@@ -44,6 +45,10 @@ vi.mock("../services/api/timeEntryApiService", async (importOriginal) => {
   };
 });
 
+vi.mock("../services/api/employeeDayOffApiService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/api/employeeDayOffApiService")>();
+  return { ...actual, employeeDayOffApiService: { getByDate: vi.fn(), save: vi.fn(), transfer: vi.fn() } };
+});
 vi.mock("../services/api/holidayWorkAssignmentApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/api/holidayWorkAssignmentApiService")>();
   return { ...actual, holidayWorkAssignmentApiService: { getHolidayDates: vi.fn().mockResolvedValue([]), getCandidates: vi.fn(), getAssignmentsByDate: vi.fn(), saveAssignments: vi.fn() } };
@@ -479,14 +484,26 @@ describe("HoursPage — francos", () => {
     expect(popover.getByText(/Franco: descanso de su rotación\. Trabajó 8 h: las horas computan normalmente\./)).toBeInTheDocument();
   });
 
-  it("ya no se gestionan francos desde Carga de horas: sin acción en el encabezado ni en el detalle del día", async () => {
+  // EMPLOYEE_DAY_OFF.md §20: "Gestionar francos" (encabezado y detalle del día, mismo modal).
+  it("'Gestionar francos' del encabezado abre el modal con la fecha sugerida del período", async () => {
+    authAs("Nivel 2 - Supervisión / Gestión");
+    vi.mocked(employeeDayOffApiService.getByDate).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 50, hasMore: false } });
+    renderGrid();
+
+    (await screen.findByRole("button", { name: "Gestionar francos" })).click();
+    expect(await screen.findByRole("heading", { name: "Gestionar francos" })).toBeInTheDocument();
+    await waitFor(() => expect(employeeDayOffApiService.getByDate).toHaveBeenCalledWith(expect.objectContaining({ date: expect.stringMatching(/^2026-08-\d{2}$/) })));
+  });
+
+  it("desde el detalle de un día: mismo modal, esa fecha y esa persona", async () => {
     authAs("Nivel 1 - RRHH");
+    vi.mocked(employeeDayOffApiService.getByDate).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 50, hasMore: false } });
     vi.mocked(timeEntryApiService.getPeriodEmployees).mockResolvedValue({ items: [buildPeriodRow()], meta: { total: 1, page: 1, pageSize: 25, hasMore: false } });
     renderGrid();
 
     (await screen.findByRole("button", { name: /Detalle del .* 1$/ })).click();
-    await waitFor(() => currentDayPopover());
-    expect(screen.queryByRole("button", { name: /Gestionar francos?/ })).not.toBeInTheDocument();
+    (await waitFor(() => currentDayPopover().getByRole("button", { name: "Gestionar franco" }))).click();
+    await waitFor(() => expect(employeeDayOffApiService.getByDate).toHaveBeenCalledWith({ date: "2026-08-01", search: "100", page: 1, take: 50 }));
   });
 });
 

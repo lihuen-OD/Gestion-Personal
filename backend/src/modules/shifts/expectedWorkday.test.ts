@@ -397,7 +397,7 @@ describe("loadEmployeeWorkdayContext — consultas fijas, sin N+1", () => {
           { employeeId: "emp-1", status: "HABILITADO", effectiveFrom: day("2026-01-01"), effectiveTo: null, weekdays: MON_TO_FRI, shiftTemplate: template() },
         ]),
       },
-      employeeDayOff: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-2", date: day(MONDAY) }]) },
+      employeeDayOff: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-2", date: day(MONDAY), kind: "DAY_OFF", blocks: [] }]) },
       holidayWorkAssignment: { findMany: vi.fn().mockResolvedValue([]) },
       employeeWorkRegime: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-3", effectiveFrom: day("2026-01-01"), effectiveTo: null, workRegime: { kind: "SIN_TURNO" } }]) },
       doubleHourRule: { findMany: vi.fn().mockResolvedValue(rows.feriadoRules ?? []) },

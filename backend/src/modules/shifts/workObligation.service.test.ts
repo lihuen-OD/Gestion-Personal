@@ -250,7 +250,7 @@ describe("resolveWorkObligationCandidates — franco (docs/decisions/EMPLOYEE_DA
 
     expect(result.candidates).toHaveLength(1);
     expect(mockedPrisma.employeeDayOff.findMany).toHaveBeenCalledWith({
-      where: { date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO", employeeId: { in: ["employee-1"] } },
+      where: { date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO", kind: "DAY_OFF", employeeId: { in: ["employee-1"] } },
       select: { employeeId: true },
     });
   });

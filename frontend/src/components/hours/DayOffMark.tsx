@@ -25,9 +25,10 @@ export function DayOffMark({ countedMinutes, noveltyTone }: { countedMinutes: nu
 
 /** Texto de detalle (tooltip/aria) de un día con franco. */
 export function dayOffDescription(dayOff: DayOffActivity, countedMinutes: number) {
-  // Descanso de la rotación: lo trabajado computa normalmente, sin reconocimiento.
-  if (dayOff.source === "ROTATION") {
-    return ["Franco: descanso de la rotación", countedMinutes > 0 ? `Horas trabajadas: ${formatDurationMinutes(countedMinutes)}` : "Computa 0 h"].join(" · ");
+  // Descanso de la rotación o franco individual nuevo (EMPLOYEE_DAY_OFF.md §20): lo trabajado computa normalmente.
+  if (dayOff.source === "ROTATION" || dayOff.source === "INDIVIDUAL") {
+    const label = dayOff.source === "ROTATION" ? "Franco: descanso de la rotación" : "Franco individual";
+    return [label, countedMinutes > 0 ? `Horas trabajadas: ${formatDurationMinutes(countedMinutes)}` : "Computa 0 h", ...(dayOff.notes ? [dayOff.notes] : [])].join(" · ");
   }
   const parts = ["Franco asignado: no debía trabajar"];
   if (dayOff.activityShifts > 0) {

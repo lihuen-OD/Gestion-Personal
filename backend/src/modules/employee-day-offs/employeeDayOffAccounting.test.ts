@@ -54,13 +54,23 @@ describe("loadDayOffAccounting", () => {
   });
 
   it("turno nocturno con franco el 10: descuenta el tramo del 10 Y el del 11 (toda la jornada es de la fecha operativa 10)", async () => {
-    const client = db({ dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }], shifts: [nightShift] });
+    const client = db({ dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }], shifts: [nightShift] });
     const result = await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
 
     expect(result.excludedBaseMinutes.get(dayOffKey(EMPLOYEE, "2026-11-10"))).toBe(60);
     expect(result.excludedBaseMinutes.get(dayOffKey(EMPLOYEE, "2026-11-11"))).toBe(420);
     expect([...result.excludedWorkShiftIds]).toEqual(["shift-night"]);
-    expect(result.dayOffs).toEqual([{ id: "d1", employeeId: EMPLOYEE, dateKey: "2026-11-10", notes: null, activityShifts: 1, activityMinutes: 480 }]);
+    expect(result.dayOffs).toEqual([{ id: "d1", employeeId: EMPLOYEE, dateKey: "2026-11-10", notes: null, excludesAutomaticHours: true, activityShifts: 1, activityMinutes: 480 }]);
+  });
+
+  it("franco individual nuevo (§20): informa la actividad pero no descuenta nada (sus horas computan)", async () => {
+    const client = db({ dayOffs: [{ id: "d9", excludesAutomaticHours: false, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }], shifts: [nightShift] });
+    const result = await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
+
+    expect(result.excludedBaseMinutes.size).toBe(0);
+    expect(result.excludedWorkShiftIds.size).toBe(0);
+    expect(result.dayOffDates.size).toBe(0);
+    expect(result.dayOffs).toEqual([expect.objectContaining({ id: "d9", excludesAutomaticHours: false, activityShifts: 1, activityMinutes: 480 })]);
   });
 
   // MANUAL_BREAKDOWN_PRECEDENCE.md: la corrección de Horas base del 10 ya
@@ -68,7 +78,7 @@ describe("loadDayOffAccounting", () => {
   // el del 11 (sin corrección) sí.
   it("tramos de una jornada contemplada por una corrección de Horas base de esa fecha: no se descuentan", async () => {
     const client = db({
-      dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
+      dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
       shifts: [nightShift],
       contemplated: [{ workShiftId: "shift-night", correction: { timeEntry: { date: date("2026-11-10") } } }],
     });
@@ -84,7 +94,7 @@ describe("loadDayOffAccounting", () => {
   });
 
   it("franco el 11 y noche legítima del 10 que cae el 11: NO descuenta nada (la jornada es del 10)", async () => {
-    const client = db({ dayOffs: [{ id: "d2", employeeId: EMPLOYEE, date: date("2026-11-11"), notes: null }], shifts: [nightShift] });
+    const client = db({ dayOffs: [{ id: "d2", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-11"), notes: null }], shifts: [nightShift] });
     const result = await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
 
     expect(result.excludedBaseMinutes.size).toBe(0);
@@ -94,7 +104,7 @@ describe("loadDayOffAccounting", () => {
 
   it("jornada abierta (aún sin salida): cuenta como actividad pero no descuenta horas que todavía no existen", async () => {
     const open = { ...nightShift, status: "ABIERTO", timeSegments: [] };
-    const client = db({ dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: "Pedido" }], shifts: [open] });
+    const client = db({ dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: "Pedido" }], shifts: [open] });
     const result = await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
 
     expect(result.excludedBaseMinutes.size).toBe(0);
@@ -102,7 +112,7 @@ describe("loadDayOffAccounting", () => {
   });
 
   it("sólo busca jornadas del fichador (las registradas a mano por un responsable nunca son actividad automática) en la ventana ±1 día", async () => {
-    const client = db({ dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }] });
+    const client = db({ dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }] });
     await loadDayOffAccounting({ employeeIds: [EMPLOYEE] }, client as never);
 
     expect(client.workShift.findMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -120,7 +130,7 @@ describe("periodDayOffUncountedMinutes — agregados SQL (resumen y dashboard)",
 
   it("con franco: resta sólo lo automático de esa jornada con la misma regla que la grilla", async () => {
     const client = db({
-      dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
+      dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
       shifts: [nightShift],
       entries: [
         { employeeId: EMPLOYEE, day: 10, date: date("2026-11-10"), hours: 1, appliedMultiplier: 1, source: "KIOSK" },
@@ -145,7 +155,7 @@ describe("periodDayOffUncountedMinutes — agregados SQL (resumen y dashboard)",
   // otra vez (si no, el agregado restaría minutos que nunca sumó).
   it("con franco y corrección manual del mismo concepto y fecha: no descuenta el automático desplazado", async () => {
     const client = db({
-      dayOffs: [{ id: "d1", employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
+      dayOffs: [{ id: "d1", excludesAutomaticHours: true, employeeId: EMPLOYEE, date: date("2026-11-10"), notes: null }],
       shifts: [nightShift],
       entries: [],
       breakdowns: [{ employeeId: EMPLOYEE, day: 11, date: date("2026-11-11"), hourConceptId: "colectivo", minutes: 30, source: "AUTOMATIC", workShiftId: "shift-night", hourConcept: { workTreatment: "ADDITIVE_TO_WORKED_TOTAL" } }],
