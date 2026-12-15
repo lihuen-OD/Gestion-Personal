@@ -113,6 +113,21 @@ describe("redactShiftWriteError (R-6)", () => {
     ]);
   });
 
+  it("conflictos de asistencia de un Nivel 3 restringido: redacta con el alcance de la rotación (grupo registrado en el error)", async () => {
+    db.employee.findMany.mockResolvedValue([{ id: "e-futuro" }]);
+    const joaquin = { user: { id: "u-joaquin", role: "NIVEL_3_CARGA_HORARIA", shiftGroupRestriction: { supervisorUserIds: ["u-eugenia"] } }, scope: { all: false, groupIds: new Set(["g-planta"]) } } as never;
+    const error = withErrorScope(new AppError("Hay decisiones revisadas", 409, "ROTATION_ATTENDANCE_HISTORY_CONFLICT", {
+      total: 1,
+      conflicts: [{ employeeId: "e-futuro", employee: "Futuro, Ana", operationalDate: "2027-01-08" }],
+    }), { shiftGroupIds: ["g-planta"] });
+    const redacted = (await redactShiftWriteError(error, joaquin)) as AppError;
+    expect((redacted.details as { conflicts: unknown[] }).conflicts).toEqual([{ employee: "Futuro, Ana", operationalDate: "2027-01-08" }]);
+    // Criterio de rotaciones: responsable con el MISMO grupo; no la pertenencia vigente de hoy.
+    const where = JSON.stringify(db.employee.findMany.mock.calls.at(-1)![0].where);
+    expect(where).toContain('"shiftGroupId":"g-planta"');
+    expect(where).not.toContain("shiftRotationMemberships");
+  });
+
   it("otros errores pasan sin cambios", async () => {
     const error = new AppError("Ya existe un equipo con ese código en la rotación.", 409, "ROTATION_CREW_DUPLICATE");
     await expect(redactShiftWriteError(error, stefi)).resolves.toBe(error);
