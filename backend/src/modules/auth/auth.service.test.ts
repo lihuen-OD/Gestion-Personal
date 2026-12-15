@@ -13,6 +13,10 @@ vi.mock("./auth.repository", () => ({
   },
 }));
 
+const findUnique = vi.hoisted(() => vi.fn());
+const findManyGroups = vi.hoisted(() => vi.fn());
+vi.mock("../../shared/prisma/client", () => ({ prisma: { user: { findUnique }, shiftGroup: { findMany: findManyGroups } } }));
+
 vi.mock("../audit/audit.service", () => ({
   auditService: { register: vi.fn().mockResolvedValue(null) },
 }));
@@ -178,5 +182,54 @@ describe("authService.logout", () => {
       entity: "User",
       entityId: storedUser.id,
     }));
+  });
+});
+
+describe("authService — Nivel 3 restringido por grupos de turnos", () => {
+  const n3 = { ...storedUser, id: "n3-julieta", role: "NIVEL_3_CARGA_HORARIA" };
+  const restrictedScopeWhere = {
+    AND: [
+      { userScopes: { some: { user: { role: "NIVEL_2_SUPERVISION", status: "ACTIVO", supervisionsAsSupervisor: { some: { supervisedUserId: "n3-julieta" } } } } } },
+      { userScopes: { some: { userId: "n3-julieta" } } },
+    ],
+  };
+
+  beforeEach(() => {
+    findUnique.mockReset().mockResolvedValue({ shiftGroupScopeRestricted: true, supervisionsAsSupervised: [{ supervisorUserId: "n2-eugenia" }] });
+    findManyGroups.mockReset().mockResolvedValue([{ id: "g-forest" }]);
+  });
+
+  it("login resuelve el alcance con la restricción (sólo grupos propios), no con la herencia completa", async () => {
+    repo.findByEmailWithPassword.mockResolvedValue(n3);
+    const result = await authService.login({ email: n3.email, password: "x" });
+    expect(findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "n3-julieta" } }));
+    expect(findManyGroups).toHaveBeenCalledWith({ where: restrictedScopeWhere, select: { id: true } });
+    expect(result.user.shiftGroupAccess).toEqual({ all: false, groupIds: ["g-forest"] });
+    expect(result.user).not.toHaveProperty("shiftGroupRestriction");
+  });
+
+  it("login con restricción vacía: ningún grupo, nunca la herencia completa", async () => {
+    repo.findByEmailWithPassword.mockResolvedValue(n3);
+    findManyGroups.mockResolvedValue([]);
+    const result = await authService.login({ email: n3.email, password: "x" });
+    expect(findManyGroups).toHaveBeenCalledWith({ where: restrictedScopeWhere, select: { id: true } });
+    expect(result.user.shiftGroupAccess).toEqual({ all: false, groupIds: [] });
+  });
+
+  it("refresh también aplica la restricción", async () => {
+    const jwt = await import("jsonwebtoken");
+    (jwt.default.verify as Mock).mockReturnValue({ sub: n3.id, tokenUse: "refresh", refreshTokenVersion: 0 });
+    const { passwordHash: _passwordHash, ...safe } = n3;
+    repo.findActiveWithRefreshVersionById.mockResolvedValue(safe);
+    const result = await authService.refresh({ refreshToken: "refresh-token-valid" });
+    expect(findManyGroups).toHaveBeenCalledWith({ where: restrictedScopeWhere, select: { id: true } });
+    expect(result.user.shiftGroupAccess).toEqual({ all: false, groupIds: ["g-forest"] });
+  });
+
+  it("Nivel 3 sin restricción conserva la herencia completa", async () => {
+    findUnique.mockResolvedValue({ shiftGroupScopeRestricted: false, supervisionsAsSupervised: [{ supervisorUserId: "n2-eugenia" }] });
+    repo.findByEmailWithPassword.mockResolvedValue(n3);
+    await authService.login({ email: n3.email, password: "x" });
+    expect(findManyGroups).toHaveBeenCalledWith({ where: restrictedScopeWhere.AND[0], select: { id: true } });
   });
 });

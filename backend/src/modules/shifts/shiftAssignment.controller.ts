@@ -7,6 +7,7 @@ import { requestShiftGroupScope, shiftGroupScopeCacheKey } from "./shiftGroupAcc
 import { requestShiftActor } from "./shiftWriteAccess";
 import { clearShiftAssignmentSummaryCache, shiftAssignmentSummaryCache } from "./shiftAssignment.cache";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
+import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
 
 // Etapa 14H.3: mismo patrón que workforce.controller.ts/shiftAlert.controller.ts
 // — clave por usuario+rol+URL (summary() no tiene query params hoy, pero
@@ -38,6 +39,8 @@ export const shiftAssignmentController = {
     const data = await shiftAssignmentService.assign(req.body, await requestShiftActor(req), requestAuditContext(req));
     clearShiftAssignmentSummaryCache();
     clearNoveltyCoverageReadCaches();
+    // El turno fijo define el grupo de un legajo: alcance de Nivel 3 restringido.
+    invalidateEmployeeScopeCaches();
     res.status(201).json({ data });
   }) satisfies RequestHandler,
 
@@ -45,6 +48,8 @@ export const shiftAssignmentController = {
     const data = await shiftAssignmentService.update(requireParam(req, "id"), req.body, await requestShiftActor(req), requestAuditContext(req));
     clearShiftAssignmentSummaryCache();
     clearNoveltyCoverageReadCaches();
+    // El turno fijo define el grupo de un legajo: alcance de Nivel 3 restringido.
+    invalidateEmployeeScopeCaches();
     res.json({ data });
   }) satisfies RequestHandler,
 
@@ -52,6 +57,8 @@ export const shiftAssignmentController = {
     const data = await shiftAssignmentService.remove(requireParam(req, "id"), await requestShiftActor(req), requestAuditContext(req));
     clearShiftAssignmentSummaryCache();
     clearNoveltyCoverageReadCaches();
+    // El turno fijo define el grupo de un legajo: alcance de Nivel 3 restringido.
+    invalidateEmployeeScopeCaches();
     res.json({ data });
   }) satisfies RequestHandler,
 };

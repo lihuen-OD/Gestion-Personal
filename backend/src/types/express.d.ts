@@ -8,6 +8,12 @@ declare global {
       name: string;
       role: RoleName;
       companyId?: string | null;
+      /**
+       * Nivel 3 con grupos de turnos restringidos (`User.shiftGroupScopeRestricted`).
+       * Ausente = herencia completa de sus Nivel 2. `supervisorUserIds` son sólo
+       * candidatos: cada query vuelve a verificar rol, estado, supervisión y grupos.
+       */
+      shiftGroupRestriction?: { readonly supervisorUserIds: readonly string[] };
     }
 
     interface Request {

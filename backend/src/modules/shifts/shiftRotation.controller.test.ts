@@ -6,6 +6,7 @@ import { shiftRotationVersionService } from "./shiftRotationVersion.service";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
 import { clearShiftTemplatesReadCache } from "../workforce-management/workforce.cache";
 import { clearShiftAssignmentSummaryCache } from "./shiftAssignment.cache";
+import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
 
 vi.mock("../../shared/audit/requestAuditContext", () => ({ requestAuditContext: vi.fn(() => ({ userId: "user-1" })) }));
 vi.mock("./shiftRotation.service", () => ({ shiftRotationService: { remove: vi.fn(), finalize: vi.fn() } }));
@@ -14,6 +15,7 @@ vi.mock("./shiftRotationVersion.service", () => ({ shiftRotationVersionService: 
 vi.mock("../novelties/noveltyCoverageReadCaches", () => ({ clearNoveltyCoverageReadCaches: vi.fn() }));
 vi.mock("../workforce-management/workforce.cache", () => ({ clearShiftTemplatesReadCache: vi.fn() }));
 vi.mock("./shiftAssignment.cache", () => ({ clearShiftAssignmentSummaryCache: vi.fn() }));
+vi.mock("../employees/employeeScopeCaches", () => ({ invalidateEmployeeScopeCaches: vi.fn() }));
 
 const req = (params: Record<string, string>, body: unknown = {}) => ({ params, body }) as never;
 function response() {
@@ -40,6 +42,8 @@ describe("invalidación de lecturas derivadas de rotaciones", () => {
     await shiftRotationController.addMembers(req({ id: "rotation-1", crewId: "crew-1" }, { employeeIds: [] }), res);
     expect(clearNoveltyCoverageReadCaches).toHaveBeenCalledOnce();
     expect(clearShiftAssignmentSummaryCache).toHaveBeenCalledOnce();
+    // La membresía define el grupo del legajo: alcance de Nivel 3 restringido.
+    expect(invalidateEmployeeScopeCaches).toHaveBeenCalledOnce();
   });
 
   it("finalizar limpia cobertura y usos futuros de plantillas; borrar limpia usos", async () => {
@@ -52,5 +56,6 @@ describe("invalidación de lecturas derivadas de rotaciones", () => {
     await shiftRotationController.remove(req({ id: "rotation-1" }), response());
     expect(clearShiftTemplatesReadCache).toHaveBeenCalledOnce();
     expect(clearNoveltyCoverageReadCaches).not.toHaveBeenCalled();
+    expect(invalidateEmployeeScopeCaches).toHaveBeenCalledOnce();
   });
 });

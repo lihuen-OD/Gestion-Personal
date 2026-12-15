@@ -22,6 +22,7 @@ vi.mock("./users.repository", () => ({
     findEmployeeLink: vi.fn(),
     findUsersByIds: vi.fn(),
     transaction: vi.fn(),
+    lockForUpdate: vi.fn(),
     addSupervisions: vi.fn(),
     removeSupervisions: vi.fn(),
     removeAllAsSupervised: vi.fn(),
@@ -36,7 +37,7 @@ vi.mock("../audit/audit.service", () => ({
 }));
 vi.mock("../auth/auth.service", () => ({ invalidateCurrentUserCache: vi.fn() }));
 
-type RepoMethod = "findById" | "findByEmail" | "findCompany" | "create" | "update" | "findEmployeeLink" | "findUsersByIds" | "transaction" | "addSupervisions" | "removeSupervisions" | "removeAllAsSupervised" | "updatePassword" | "findShiftGroupsByIds" | "addShiftGroupScopes" | "removeShiftGroupScopes";
+type RepoMethod = "findById" | "findByEmail" | "findCompany" | "create" | "update" | "findEmployeeLink" | "findUsersByIds" | "transaction" | "lockForUpdate" | "addSupervisions" | "removeSupervisions" | "removeAllAsSupervised" | "updatePassword" | "findShiftGroupsByIds" | "addShiftGroupScopes" | "removeShiftGroupScopes";
 const repo = usersRepository as unknown as Record<RepoMethod, Mock>;
 const TX = { tx: true };
 
@@ -401,5 +402,129 @@ describe("R8.4 — grupos de turnos de un Nivel 2", () => {
     repo.update.mockResolvedValue(stored());
     repo.addShiftGroupScopes.mockRejectedValue(new Prisma.PrismaClientKnownRequestError("dup", { code: "P2002", clientVersion: "x", meta: { target: ["userId", "shiftGroupId"] } }));
     await expect(usersService.update("n2-jefe", { shiftGroupIds: [planta.id] } as UpdateUserInput)).rejects.toMatchObject({ statusCode: 409, code: "USER_SHIFT_GROUP_CONCURRENT_UPDATE" });
+  });
+});
+
+describe("Nivel 3 restringido por grupos de turnos", () => {
+  const planta = { id: "g-planta", code: "PLANTA", name: "Planta", status: "ACTIVO", sortOrder: 10 };
+  const forestacion = { id: "g-forest", code: "FOREST", name: "Forestación", status: "ACTIVO", sortOrder: 50 };
+  const ajeno = { id: "g-ajeno", code: "AJENO", name: "Ajeno", status: "ACTIVO", sortOrder: 90 };
+  const eugenia = { id: "n2-eugenia", name: "Eugenia", email: "eugenia@example.com" };
+  const n3 = (overrides: Record<string, unknown> = {}) => stored({
+    id: "n3-joaquin", name: "Joaquín", email: "joaquin@example.com", role: N3, shiftGroupScopeRestricted: false,
+    inheritedShiftGroups: [{ group: planta, viaSupervisors: [eugenia] }, { group: forestacion, viaSupervisors: [eugenia] }],
+    ...overrides,
+  });
+  const groupAudits = () => registeredAudits().filter((entry) => entry.entity === "UserShiftGroupScope");
+  beforeEach(() => {
+    repo.addShiftGroupScopes.mockReset().mockResolvedValue({ count: 1 });
+    repo.removeShiftGroupScopes.mockReset().mockResolvedValue({ count: 1 });
+  });
+
+  it("activa la restricción y asigna sólo grupos heredados de sus Nivel 2", async () => {
+    repo.findById.mockResolvedValue(n3());
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true }));
+    repo.findShiftGroupsByIds.mockResolvedValue([planta]);
+
+    await usersService.update("n3-joaquin", { shiftGroupScopeRestricted: true, shiftGroupIds: [planta.id] } as UpdateUserInput);
+
+    expect(repo.update).toHaveBeenCalledWith("n3-joaquin", expect.objectContaining({ shiftGroupScopeRestricted: true }), TX);
+    expect(repo.addShiftGroupScopes).toHaveBeenCalledWith(TX, "n3-joaquin", [planta.id], null);
+    expect(groupAudits()).toHaveLength(1);
+  });
+
+  it("rechaza un grupo que ninguno de sus Nivel 2 activos tiene", async () => {
+    repo.findById.mockResolvedValue(n3());
+    repo.findShiftGroupsByIds.mockResolvedValue([ajeno]);
+    await expect(usersService.update("n3-joaquin", { shiftGroupScopeRestricted: true, shiftGroupIds: [ajeno.id] } as UpdateUserInput))
+      .rejects.toMatchObject({ statusCode: 400, code: "USER_SHIFT_GROUP_OUTSIDE_SUPERVISOR_SCOPE" });
+    expect(repo.addShiftGroupScopes).not.toHaveBeenCalled();
+  });
+
+  it("restricción sin grupos queda vacía (sin acceso), no vuelve a la herencia completa", async () => {
+    repo.findById.mockResolvedValue(n3());
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true }));
+    await usersService.update("n3-joaquin", { shiftGroupScopeRestricted: true } as UpdateUserInput);
+    expect(repo.update).toHaveBeenCalledWith("n3-joaquin", expect.objectContaining({ shiftGroupScopeRestricted: true }), TX);
+    expect(repo.addShiftGroupScopes).not.toHaveBeenCalled();
+  });
+
+  it("editar otro dato no escribe la restricción ni toca grupos (un PATCH viejo no pisa permisos)", async () => {
+    repo.findById.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    await usersService.update("n3-joaquin", { name: "Joaquín P." } as UpdateUserInput);
+    expect(repo.update.mock.calls[0]![1]).not.toHaveProperty("shiftGroupScopeRestricted");
+    expect(repo.removeShiftGroupScopes).not.toHaveBeenCalled();
+    expect(repo.addShiftGroupScopes).not.toHaveBeenCalled();
+  });
+
+  it("quitar la restricción borra sus grupos, auditado (vuelve a heredar todo)", async () => {
+    repo.findById.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(n3());
+    await usersService.update("n3-joaquin", { shiftGroupScopeRestricted: false } as UpdateUserInput);
+    expect(repo.removeShiftGroupScopes).toHaveBeenCalledWith(TX, "n3-joaquin", [planta.id]);
+    expect(groupAudits()[0].description).toContain("dejó de estar restringido");
+  });
+
+  it("puede conservar un grupo que el supervisor perdió (no da acceso), pero no agregarlo", async () => {
+    repo.findById.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [ajeno], inheritedShiftGroups: [] }));
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [ajeno] }));
+    repo.findShiftGroupsByIds.mockResolvedValue([ajeno]);
+    await expect(usersService.update("n3-joaquin", { shiftGroupIds: [ajeno.id] } as UpdateUserInput)).resolves.toBeTruthy();
+  });
+
+  it("un Nivel 2 que pasa a Nivel 3 restringido no conserva sus grupos propios", async () => {
+    repo.findById.mockResolvedValue(stored({ shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true }));
+    repo.findShiftGroupsByIds.mockResolvedValue([planta]);
+    await expect(usersService.update("n2-jefe", { role: N3, shiftGroupScopeRestricted: true, shiftGroupIds: [planta.id] } as UpdateUserInput))
+      .rejects.toMatchObject({ code: "USER_SHIFT_GROUP_OUTSIDE_SUPERVISOR_SCOPE" });
+  });
+
+  it("bloquea la fila del usuario antes de leer el estado actual", async () => {
+    repo.findById.mockResolvedValue(n3());
+    repo.update.mockResolvedValue(n3());
+    await usersService.update("n3-joaquin", { name: "Joaquín P." } as UpdateUserInput);
+    expect(repo.lockForUpdate).toHaveBeenCalledWith(TX, "n3-joaquin");
+    const txReads = repo.findById.mock.invocationCallOrder.filter((_order, index) => repo.findById.mock.calls[index]![1] === TX);
+    expect(repo.lockForUpdate.mock.invocationCallOrder[0]).toBeLessThan(txReads[0]!);
+  });
+
+  it("un cambio de rol sí escribe la restricción (deja de estar restringido)", async () => {
+    repo.findById.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(stored());
+    await usersService.update("n3-joaquin", { role: "NIVEL_1_RRHH" } as UpdateUserInput);
+    expect(repo.update).toHaveBeenCalledWith("n3-joaquin", expect.objectContaining({ shiftGroupScopeRestricted: false }), TX);
+  });
+
+  it("el rol efectivo sale de la lectura bloqueada: un PATCH sin rol no pisa una conversión concurrente a Nivel 3 restringido", async () => {
+    // Lectura previa (fuera de la transacción): todavía Nivel 2. Lectura bloqueada: ya es Nivel 3 restringido.
+    repo.findById
+      .mockResolvedValueOnce(stored())
+      .mockResolvedValueOnce(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    await usersService.update("n3-joaquin", { name: "Joaquín P." } as UpdateUserInput);
+    expect(repo.update.mock.calls[0]![1]).not.toHaveProperty("shiftGroupScopeRestricted");
+    expect(repo.removeShiftGroupScopes).not.toHaveBeenCalled();
+    expect(repo.removeAllAsSupervised).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["nombre", { name: "Otro" }],
+    ["email", { email: "otro@example.com" }],
+    ["estado", { status: "INACTIVO" }],
+    ["empresa", { companyId: null }],
+  ])("un PATCH sólo de %s no restaura accesos (no escribe restricción ni toca grupos)", async (_label, input) => {
+    repo.findById.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    repo.update.mockResolvedValue(n3({ shiftGroupScopeRestricted: true, shiftGroups: [planta] }));
+    await usersService.update("n3-joaquin", input as UpdateUserInput);
+    expect(repo.update.mock.calls[0]![1]).not.toHaveProperty("shiftGroupScopeRestricted");
+    expect(repo.removeShiftGroupScopes).not.toHaveBeenCalled();
+    expect(repo.addShiftGroupScopes).not.toHaveBeenCalled();
+  });
+
+  it("sólo un Nivel 3 puede restringirse", async () => {
+    await expect(usersService.create({ ...createInput, role: N2, shiftGroupScopeRestricted: true } as CreateUserInput))
+      .rejects.toMatchObject({ code: "USER_SHIFT_GROUP_RESTRICTION_REQUIRES_N3" });
   });
 });

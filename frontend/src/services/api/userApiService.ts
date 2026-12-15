@@ -22,6 +22,7 @@ type ApiUser = {
   supervisedUsers?: ApiSupervisionPerson[];
   supervisorUsers?: ApiSupervisionPerson[];
   shiftGroups?: ApiShiftGroup[];
+  shiftGroupScopeRestricted?: boolean;
   inheritedShiftGroups?: Array<{ group: ApiShiftGroup; viaSupervisors: Array<{ id: string; name: string; email: string }> }>;
 };
 
@@ -57,6 +58,7 @@ function mapShiftGroup(group: ApiShiftGroup): UserShiftGroup {
 }
 
 const SUPERVISION_ROLE: Role = "Nivel 2 - Supervisión / Gestión";
+const CARGA_ROLE: Role = "Nivel 3 - Administrativo de Carga Horaria";
 
 /**
  * R8: grupos de turnos de un Nivel 2. Sólo se envían si la pantalla los
@@ -65,6 +67,15 @@ const SUPERVISION_ROLE: Role = "Nivel 2 - Supervisión / Gestión";
  * rol no se envían: el backend quita los grupos de quien deja de ser Nivel 2.
  */
 function shiftGroupsPayload(user: Omit<User, "id"> | User) {
+  if (user.role === CARGA_ROLE) {
+    // Nivel 3: la restricción viaja sólo si la pantalla la cambió (`undefined` =
+    // conservarla: un formulario viejo nunca pisa permisos); los grupos, sólo si
+    // se tocaron y la restricción no se está quitando.
+    return {
+      ...(user.shiftGroupScopeRestricted !== undefined ? { shiftGroupScopeRestricted: user.shiftGroupScopeRestricted } : {}),
+      ...(user.shiftGroupScopeRestricted !== false && user.shiftGroupIds !== undefined ? { shiftGroupIds: user.shiftGroupIds } : {}),
+    };
+  }
   return user.role === SUPERVISION_ROLE && user.shiftGroupIds !== undefined ? { shiftGroupIds: user.shiftGroupIds } : {};
 }
 
@@ -94,6 +105,7 @@ function mapFromApi(item: ApiUser): User {
     supervisedUsers,
     supervisorUsers: (item.supervisorUsers ?? []).map(mapSupervisionPerson),
     shiftGroups: (item.shiftGroups ?? []).map(mapShiftGroup),
+    shiftGroupScopeRestricted: item.shiftGroupScopeRestricted ?? false,
     inheritedShiftGroups: (item.inheritedShiftGroups ?? []).map((entry) => ({ group: mapShiftGroup(entry.group), viaSupervisors: entry.viaSupervisors })),
   };
 }
@@ -135,6 +147,19 @@ export const userApiService = {
         ...shiftGroupsPayload(user),
       },
       // El modal muestra el error en contexto: sin aviso global duplicado.
+      silentErrors: true,
+    });
+    return mapFromApi(response.data);
+  },
+
+  /**
+   * Sólo cambia el estado: no reenvía rol, supervisión, grupos ni restricción,
+   * así una fila vieja de la lista nunca pisa permisos editados por otro.
+   */
+  async updateStatus(id: string, status: User["status"]) {
+    const response = await apiRequest<ApiItemResponse>(`/users/${id}`, {
+      method: "PATCH",
+      body: { status: statusToApi(status) },
       silentErrors: true,
     });
     return mapFromApi(response.data);

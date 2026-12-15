@@ -37,7 +37,7 @@ function authAsRrhh() {
 
 vi.mock("../services/api/userApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/api/userApiService")>();
-  return { ...actual, userApiService: { ...actual.userApiService, getAll: vi.fn(), create: vi.fn(), update: vi.fn(), resetPassword: vi.fn() } };
+  return { ...actual, userApiService: { ...actual.userApiService, getAll: vi.fn(), create: vi.fn(), update: vi.fn(), updateStatus: vi.fn(), resetPassword: vi.fn() } };
 });
 
 vi.mock("../services/api/orgStructureApiService", async (importOriginal) => {
@@ -382,6 +382,77 @@ describe("UsersPage — grupos de turnos (R8)", () => {
     await waitFor(() => expect(userApiService.update).toHaveBeenCalled());
     expect(confirmAction).toHaveBeenCalledTimes(1);
     expect(vi.mocked(userApiService.update).mock.calls[0]![0]).toMatchObject({ role: N3 });
+  });
+
+  it("Nivel 2 → Nivel 3 restringido: el selector parte de cero, sin los grupos del rol anterior", async () => {
+    const user = await openEditFor("Stefi");
+    await user.selectOptions(screen.getByLabelText("Rol *"), N3);
+    await user.click(screen.getByRole("checkbox", { name: /Restringir a grupos de turnos autorizados/ }));
+    const region = screen.getByRole("region", { name: "Grupos de turnos autorizados" });
+    expect(within(region).getByText("Sin grupos autorizados: no verá ningún legajo.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(userApiService.update).toHaveBeenCalled());
+    const sent = vi.mocked(userApiService.update).mock.calls[0]![0];
+    expect(sent).toMatchObject({ role: N3, shiftGroupScopeRestricted: true });
+    expect(sent.shiftGroupIds).toBeUndefined();
+  });
+
+  it("activar/inactivar desde la lista envía sólo el estado (nunca rol, grupos ni restricción)", async () => {
+    const restrictedN3 = buildUser({ ...joaquin, shiftGroupScopeRestricted: false, shiftGroups: [] });
+    vi.mocked(userApiService.getAll).mockResolvedValue([restrictedN3]);
+    vi.mocked(userApiService.updateStatus).mockResolvedValue(restrictedN3);
+    vi.mocked(confirmAction).mockResolvedValue(true);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByTitle("Inactivar usuario"));
+    await waitFor(() => expect(userApiService.updateStatus).toHaveBeenCalledWith("n3-joaquin", "Inactivo"));
+    expect(userApiService.update).not.toHaveBeenCalled();
+  });
+
+  const restrictCheckbox = () => screen.getByRole("checkbox", { name: /Restringir a grupos de turnos autorizados/ });
+  const authorizedRegion = () => screen.getByRole("region", { name: "Grupos de turnos autorizados" });
+
+  it("Nivel 3: sin catálogo de grupos no se puede activar la restricción (no deja al usuario sin legajos)", async () => {
+    vi.mocked(shiftGroupApiService.list).mockRejectedValue(new Error("down"));
+    await openEditFor("Joaquín");
+    await waitFor(() => expect(restrictCheckbox()).toBeDisabled());
+  });
+
+  it("Nivel 3: restringir a un subconjunto avisa qué legajos deja de ver y pide la confirmación existente", async () => {
+    const user = await openEditFor("Joaquín");
+    await waitFor(() => expect(restrictCheckbox()).toBeEnabled());
+    await user.click(restrictCheckbox());
+    await user.click(within(authorizedRegion()).getByRole("button", { name: /Planta/ }));
+    const note = screen.getByText("Al guardar, se pierden accesos a turnos").closest("[role='note']") as HTMLElement;
+    expect(note).toHaveTextContent("Joaquín deja de ver los legajos de Taller.");
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(userApiService.update).toHaveBeenCalled());
+    expect(vi.mocked(confirmAction).mock.calls.at(-1)![0]).toContain("Joaquín deja de ver los legajos de Taller.");
+    expect(vi.mocked(userApiService.update).mock.calls[0]![0]).toMatchObject({ shiftGroupScopeRestricted: true, shiftGroupIds: ["g-planta"] });
+  });
+
+  it("Nivel 3: restringir sin grupos avisa que queda sin acceso; cancelar no guarda", async () => {
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    const user = await openEditFor("Joaquín");
+    await waitFor(() => expect(restrictCheckbox()).toBeEnabled());
+    await user.click(restrictCheckbox());
+    expect(screen.getByText("Joaquín queda sin acceso a ningún legajo.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(confirmAction).toHaveBeenCalled());
+    expect(userApiService.update).not.toHaveBeenCalled();
+  });
+
+  it("Nivel 3 restringido: el panel distingue autorizados, no autorizados y autorizados sin efecto", async () => {
+    vi.mocked(userApiService.getAll).mockResolvedValue([buildUser({
+      ...joaquin, shiftGroupScopeRestricted: true,
+      shiftGroups: [{ id: "g-planta", code: "PLANTA", name: "Planta", status: "Activo" }, { id: "g-viejo", code: "VIEJO", name: "Depósito viejo", status: "Inactivo" }],
+    })]);
+    await openEditFor("Joaquín");
+    const panel = screen.getByRole("region", { name: "Grupos de turnos heredados" });
+    expect(panel).toHaveTextContent("Restringido: sólo ve los legajos de los grupos autorizados");
+    expect(within(panel).getByText("Planta").closest("li")).toHaveTextContent("Autorizado");
+    expect(within(panel).getByText("Taller").closest("li")).toHaveTextContent("No autorizado");
+    await waitFor(() => expect(panel).toHaveTextContent("Autorizados sin efecto (ningún supervisor activo los tiene): Depósito viejo."));
   });
 
   it("inactivar un Nivel 2 con grupos avisa que quedan suspendidos", async () => {

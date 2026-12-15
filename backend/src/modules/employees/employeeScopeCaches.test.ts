@@ -9,7 +9,7 @@ import {
 } from "../time-entries/timeEntries.cache";
 import { closuresCache, doubleRulesCache, notificationsListCache, shiftTemplatesCache } from "../workforce-management/workforce.cache";
 import { clearEmployeeReadCaches } from "./employees.controller";
-import { invalidateEmployeeScopeCaches } from "./employeeScopeCaches";
+import { invalidateEmployeeScopeCaches, startDailyEmployeeScopeInvalidation } from "./employeeScopeCaches";
 
 // Las 6 cachés de Legajos son privadas del controller: se verifica la llamada.
 vi.mock("./employees.controller", () => ({ clearEmployeeReadCaches: vi.fn() }));
@@ -50,5 +50,28 @@ describe("invalidateEmployeeScopeCaches", () => {
     fill(global.map(([, cache]) => cache));
     invalidateEmployeeScopeCaches();
     for (const [name, cache] of global) expect(cache.get(KEY), name).toEqual({ cached: true });
+  });
+});
+
+describe("startDailyEmployeeScopeInvalidation", () => {
+  it("invalida al empezar cada día en Argentina (+1 s) y se vuelve a programar", () => {
+    vi.useFakeTimers();
+    try {
+      // 2026-12-15 23:59:00 en Argentina (UTC-3) = 02:59:00Z del 16.
+      vi.setSystemTime(new Date("2026-12-16T02:59:00.000Z"));
+      vi.mocked(clearEmployeeReadCaches).mockClear();
+      const stop = startDailyEmployeeScopeInvalidation();
+      vi.advanceTimersByTime(60_000);
+      expect(clearEmployeeReadCaches).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      expect(clearEmployeeReadCaches).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(24 * 60 * 60 * 1_000);
+      expect(clearEmployeeReadCaches).toHaveBeenCalledTimes(2);
+      stop();
+      vi.advanceTimersByTime(24 * 60 * 60 * 1_000);
+      expect(clearEmployeeReadCaches).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
