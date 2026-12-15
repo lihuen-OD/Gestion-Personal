@@ -53,6 +53,36 @@ export function employeeAccessWhere(user: Express.AuthUser, reference: Date = ne
   };
 }
 
+/**
+ * Alcance de legajos para ADMINISTRAR una rotación del grupo `shiftGroupId`
+ * (miembros vigentes y futuros, altas de personas todavía sin grupo).
+ * Nivel 3 restringido: el legajo entra si su responsable de carga vigente es
+ * un Nivel 2 ACTIVO que lo supervisa y que tiene ese mismo grupo, autorizado
+ * también al Nivel 3 (el mismo supervisor ata legajo y grupo: nunca se cruzan
+ * permisos). No exige pertenencia vigente al grupo: eso es lo que se administra.
+ * Cualquier otro rol (y Nivel 3 sin restricción): `employeeAccessWhere`, sin cambios.
+ * Carga de horas, legajos y novedades siguen usando sólo `employeeAccessWhere`.
+ */
+export function employeeRotationAccessWhere(user: Express.AuthUser, shiftGroupId: string, reference: Date = new Date()): Prisma.EmployeeWhereInput {
+  if (user.role !== roles.cargaHoraria || !user.shiftGroupRestriction) return employeeAccessWhere(user, reference);
+  return {
+    assignments: {
+      some: {
+        type: "TIME_RESPONSIBLE",
+        AND: [
+          ...timeResponsibleValidityConditions(todayArgentinaDateKey(reference)),
+          {
+            user: {
+              ...activeSupervisorOf(user.id),
+              shiftGroupScopes: { some: { shiftGroupId, shiftGroup: { userScopes: { some: { userId: user.id } } } } },
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+
 /** Nivel 2 ACTIVO que hoy supervisa a `supervisedUserId`: única definición (legajos y grupos). */
 export function activeSupervisorOf(supervisedUserId: string): Prisma.UserWhereInput {
   return { role: roles.supervision, status: "ACTIVO", supervisionsAsSupervisor: { some: { supervisedUserId } } };

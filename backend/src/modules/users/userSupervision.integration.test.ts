@@ -449,6 +449,7 @@ describe.skipIf(!url)("Supervisión Nivel 2 → Nivel 3 contra PostgreSQL local"
       await holder.userShiftGroupScope.create({ data: { userId: stefi.id, shiftGroupId: group.PLANTA! } });
       const template = async (key: string) => (await holder.shiftTemplate.create({ data: { code: `N3IT-T-${key}`, name: `Turno ${key}`, startTime: "07:00", endTime: "15:00", shiftGroupId: group[key]! } })).id;
       const tPlanta = await template("PLANTA");
+      fixture.tPlanta = tPlanta;
       const tTaller = await template("TALLER");
       const tForest = await template("FOREST");
       fixture.tForest = tForest;
@@ -574,6 +575,108 @@ describe.skipIf(!url)("Supervisión Nivel 2 → Nivel 3 contra PostgreSQL local"
       expect(moved.status, JSON.stringify(moved.json)).toBeLessThan(300);
       expect(await visibleLegajos(julieta)).toEqual(["N3NONE"]);
       expect(await hoursLegajos(julieta)).toEqual(["N3NONE"]);
+    });
+
+    describe("administración de rotaciones de Nivel 3 restringido (miembros vigentes y futuros)", () => {
+      let tomorrow: string;
+      let dayAfter: string;
+      const rot: Record<string, string> = {};
+      const crewOf: Record<string, string> = {};
+      const members = async (user: AppUser, rotationId: string) => {
+        const { status, json } = await api(user, "GET", `/shifts/rotations/${rotationId}/members`);
+        expect(status).toBe(200);
+        const items = json!.data as Array<{ id: string; employeeId: string }>;
+        const hidden = (json as unknown as { meta: { hiddenCount: number } }).meta.hiddenCount;
+        return { ids: items.map((item) => item.employeeId).sort(), hidden, items };
+      };
+      const addMembers = (user: AppUser, key: string, crew: string, legajos: string[], from = tomorrow) =>
+        api(user, "POST", `/shifts/rotations/${rot[key]}/crews/${crewOf[crew]}/members`, { employeeIds: legajos.map((legajo) => employee[legajo]), effectiveFrom: from });
+
+      beforeAll(async () => {
+        const { todayArgentinaDateKey, nextCalendarDateKey, mondayOfCalendarDateKey } = await import("../../shared/datetime/argentinaTime");
+        tomorrow = nextCalendarDateKey(todayArgentinaDateKey());
+        dayAfter = nextCalendarDateKey(tomorrow);
+        // Legajos sin turno vigente: R1/R2/R3 de Eugenia, RS de Stefi.
+        for (const [index, legajo] of ["N3R1", "N3R2", "N3R3", "N3RS"].entries()) {
+          employee[legajo] = (await holder.employee.create({ data: { legajo, cuil: `27-56${index}`, dni: `56${index}`, firstName: "Prueba", lastName: `Rotación ${legajo}` } })).id;
+        }
+        for (const legajo of ["N3R1", "N3R2", "N3R3"]) await assign(legajo, eugenia);
+        await assign("N3RS", stefi);
+        // Estado conocido: Eugenia con Planta/Taller/Forestación; Joaquín restringido a los tres; Julieta a Forestación.
+        expect((await api(rrhh, "PATCH", `/users/${eugenia.id}`, { shiftGroupIds: [group.PLANTA, group.TALLER, group.FOREST] })).status).toBe(200);
+        expect((await patchUser(joaquin, { shiftGroupScopeRestricted: true, shiftGroupIds: [group.PLANTA, group.TALLER, group.FOREST] })).status).toBe(200);
+        expect((await patchUser(julieta, { shiftGroupScopeRestricted: true, shiftGroupIds: [group.FOREST] })).status).toBe(200);
+        for (const [key, groupKey] of [["planta", "PLANTA"], ["forest", "FOREST"]] as const) {
+          const created = await api(rrhh, "POST", "/shifts/rotations", { code: `N3IT-ADM-${groupKey}`, name: `Admin ${groupKey}`, shiftGroupId: group[groupKey] });
+          expect(created.status, JSON.stringify(created.json)).toBe(201);
+          rot[key] = (created.json!.data as { id: string }).id;
+          for (const code of ["A", "B"]) {
+            const crew = await api(rrhh, "POST", `/shifts/rotations/${rot[key]}/crews`, { code, name: `Equipo ${code}` });
+            expect(crew.status, JSON.stringify(crew.json)).toBe(201);
+            crewOf[`${key}${code}`] = (crew.json!.data as { id: string }).id;
+          }
+          // Versión desde mañana con grilla para ambos equipos: las altas quedan cubiertas.
+          const templateId = key === "planta" ? fixture.tPlanta : fixture.tForest;
+          const days = [`${key}A`, `${key}B`].flatMap((crew) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ crewId: crewOf[crew], cycleWeekIndex: 0, weekday, kind: weekday === 0 || weekday === 6 ? "REST" : "SHIFT", blocks: weekday === 0 || weekday === 6 ? [] : [{ blockIndex: 0, shiftTemplateId: templateId }] })));
+          const version = await api(rrhh, "POST", `/shifts/rotations/${rot[key]}/versions`, { effectiveFrom: tomorrow, cycleLengthWeeks: 1, anchorWeekStart: mondayOfCalendarDateKey(tomorrow), days });
+          expect(version.status, JSON.stringify(version.json)).toBe(201);
+        }
+      });
+
+      it("incorpora legajos sin turno vigente de un supervisor que tiene el grupo destino, y los ve como miembros futuros", async () => {
+        const added = await addMembers(joaquin, "planta", "plantaA", ["N3R1", "N3R2"]);
+        expect(added.status, JSON.stringify(added.json)).toBeLessThan(300);
+        expect(await members(joaquin, rot.planta!)).toMatchObject({ ids: [employee.N3R1, employee.N3R2].sort(), hidden: 0 });
+        // Carga de horas y legajos no cambian: hoy no pertenecen a ningún grupo.
+        expect(await visibleLegajos(joaquin)).not.toContain("N3R1");
+        expect(await hoursLegajos(joaquin)).not.toContain("N3R1");
+      });
+
+      it("rechaza sin escribir: legajo de un supervisor que no tiene el grupo destino (no se cruza con otro supervisor)", async () => {
+        // N3RS es de Stefi, que no tiene Forestación; Eugenia sí, pero no es su responsable.
+        const rejected = await addMembers(joaquin, "forest", "forestA", ["N3RS"]);
+        expect([rejected.status, rejected.json?.error?.code]).toEqual([403, "EMPLOYEE_SCOPE_FORBIDDEN"]);
+        const mixed = await addMembers(joaquin, "forest", "forestA", ["N3R3", "N3RS"]);
+        expect([mixed.status, mixed.json?.error?.code]).toEqual([403, "EMPLOYEE_SCOPE_FORBIDDEN"]);
+        expect(await holder.shiftRotationCrewMember.count({ where: { crewId: crewOf.forestA } })).toBe(0);
+        // Stefi sí tiene Planta: su legajo entra a la rotación de Planta.
+        const own = await addMembers(joaquin, "planta", "plantaB", ["N3RS"]);
+        expect(own.status, JSON.stringify(own.json)).toBeLessThan(300);
+      });
+
+      it("grupo no autorizado al Nivel 3: la rotación no existe para él (404), aunque el supervisor lo tenga", async () => {
+        const rejected = await addMembers(julieta, "planta", "plantaA", ["N3R3"]);
+        expect(rejected.status).toBe(404);
+        expect((await api(julieta, "GET", `/shifts/rotations/${rot.planta}/members`)).status).toBe(404);
+        const forest = await addMembers(julieta, "forest", "forestA", ["N3R3"]);
+        expect(forest.status, JSON.stringify(forest.json)).toBeLessThan(300);
+        expect((await members(julieta, rot.forest!)).ids).toEqual([employee.N3R3]);
+      });
+
+      it("traslado entre equipos: origen y destino de la misma rotación de un grupo autorizado; ajeno → 404", async () => {
+        const member = (await members(joaquin, rot.planta!)).items.find((item) => item.employeeId === employee.N3R1)!;
+        const foreign = await api(julieta, "POST", `/shifts/rotations/${rot.planta}/members/${member.id}/move`, { toCrewId: crewOf.plantaB, effectiveFrom: dayAfter });
+        expect(foreign.status).toBe(404);
+        const otherRotationCrew = await api(joaquin, "POST", `/shifts/rotations/${rot.planta}/members/${member.id}/move`, { toCrewId: crewOf.forestB, effectiveFrom: dayAfter });
+        expect(otherRotationCrew.status).toBe(404);
+        const moved = await api(joaquin, "POST", `/shifts/rotations/${rot.planta}/members/${member.id}/move`, { toCrewId: crewOf.plantaB, effectiveFrom: dayAfter });
+        expect(moved.status, JSON.stringify(moved.json)).toBeLessThan(300);
+      });
+
+      it("si el supervisor pierde el grupo, el Nivel 3 deja de ver y gestionar esos miembros", async () => {
+        expect((await api(rrhh, "PATCH", `/users/${eugenia.id}`, { shiftGroupIds: [group.TALLER, group.FOREST] })).status).toBe(200);
+        // Planta: queda sólo N3RS (Stefi tiene Planta); los de Eugenia pasan a ocultos.
+        const view = await members(joaquin, rot.planta!);
+        expect(view.ids).toEqual([employee.N3RS]);
+        expect(view.hidden).toBeGreaterThan(0);
+        const rejected = await addMembers(joaquin, "planta", "plantaA", ["N3R2"], dayAfter);
+        expect([rejected.status, rejected.json?.error?.code]).toEqual([403, "EMPLOYEE_SCOPE_FORBIDDEN"]);
+        expect((await api(rrhh, "PATCH", `/users/${eugenia.id}`, { shiftGroupIds: [group.PLANTA, group.TALLER, group.FOREST] })).status).toBe(200);
+      });
+
+      it("Nivel 2 intacto: Stefi sólo ve en Planta a su propio legajo", async () => {
+        expect((await members(stefi, rot.planta!)).ids).toEqual([employee.N3RS]);
+      });
     });
   });
 });

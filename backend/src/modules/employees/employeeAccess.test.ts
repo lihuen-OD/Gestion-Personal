@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { roles } from "../../shared/security/roles";
-import { activeTimeResponsibleWhere, employeeAccessWhere, withoutEffectiveTimeResponsibleWhere } from "./employeeAccess";
+import { activeTimeResponsibleWhere, employeeAccessWhere, employeeRotationAccessWhere, withoutEffectiveTimeResponsibleWhere } from "./employeeAccess";
 
 // Auditoria 2026-08-24 (critico): employeeAccessWhere es el unico filtro de
 // alcance por rol usado por employees/time-entries/novelties/positions y no
@@ -129,5 +129,29 @@ describe("employeeAccessWhere — Nivel 3 restringido por grupos de turnos", () 
   it("Nivel 3 sin restricción: comportamiento previo intacto", () => {
     expect(employeeAccessWhere({ id: "n3-x", role: roles.cargaHoraria } as unknown as Express.AuthUser))
       .toEqual(employeeAccessWhere({ id: "n3-x", role: roles.cargaHoraria, shiftGroupRestriction: undefined } as unknown as Express.AuthUser));
+  });
+});
+
+describe("employeeRotationAccessWhere — administración de rotaciones", () => {
+  const restricted = { id: "n3-joaquin", role: roles.cargaHoraria, shiftGroupRestriction: { supervisorUserIds: ["n2-eugenia"] } } as unknown as Express.AuthUser;
+
+  it("Nivel 3 restringido: responsable vigente = Nivel 2 que lo supervisa y tiene el MISMO grupo, autorizado también al Nivel 3; sin exigir pertenencia de hoy", () => {
+    const where = employeeRotationAccessWhere(restricted, "g-planta") as { assignments: { some: { type: string; AND: Array<Record<string, unknown>> } } };
+    expect(where.assignments.some.type).toBe("TIME_RESPONSIBLE");
+    expect(where.assignments.some.AND).toContainEqual({
+      user: {
+        role: roles.supervision, status: "ACTIVO", supervisionsAsSupervisor: { some: { supervisedUserId: "n3-joaquin" } },
+        shiftGroupScopes: { some: { shiftGroupId: "g-planta", shiftGroup: { userScopes: { some: { userId: "n3-joaquin" } } } } },
+      },
+    });
+    expect(JSON.stringify(where)).not.toContain("shiftAssignments");
+    expect(JSON.stringify(where)).not.toContain("shiftRotationMemberships");
+  });
+
+  it("Nivel 1, Nivel 2 y Nivel 3 sin restricción: idéntico a employeeAccessWhere", () => {
+    const at = new Date("2026-12-15T12:00:00Z");
+    for (const user of [{ id: "a", role: roles.rrhh }, { id: "b", role: roles.supervision }, { id: "c", role: roles.cargaHoraria }] as unknown as Express.AuthUser[]) {
+      expect(employeeRotationAccessWhere(user, "g-planta", at)).toEqual(employeeAccessWhere(user, at));
+    }
   });
 });

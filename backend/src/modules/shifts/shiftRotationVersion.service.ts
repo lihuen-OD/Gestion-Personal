@@ -181,9 +181,9 @@ async function requireActorRotation(id: string, actor: ShiftActor, db: Db) {
 }
 
 /** Descansos en la transición: sólo de personas que el actor puede ver. */
-async function restsForActor<T extends { employeeId: string }>(rests: T[], actor: ShiftActor): Promise<T[]> {
+async function restsForActor<T extends { employeeId: string }>(rests: T[], actor: ShiftActor, rotationShiftGroupId: string): Promise<T[]> {
   if (isGlobalActor(actor) || !rests.length) return rests;
-  const viewer = await rotationViewerForActor(actor, rests.map((rest) => rest.employeeId));
+  const viewer = await rotationViewerForActor(actor, rests.map((rest) => rest.employeeId), rotationShiftGroupId);
   return rests.filter((rest) => canSeeEmployee(viewer, rest.employeeId));
 }
 
@@ -199,7 +199,7 @@ function membersFrom(rotation: RotationFullRow, from: string) {
  */
 async function assertVersionEffectWritable(actor: ShiftActor, rotation: RotationFullRow, from: string, db: Db) {
   if (rotation.status !== "ACTIVO") return;
-  await assertEmployeesWritable(actor, membersFrom(rotation, from), db);
+  await assertEmployeesWritable(actor, membersFrom(rotation, from), db, rotation.shiftGroupId);
 }
 
 export const shiftRotationVersionService = {
@@ -244,7 +244,7 @@ export const shiftRotationVersionService = {
       await auditService.registerWithin(tx, { ...audit, action: "CREATE", entity: "ShiftRotationVersion", entityId: created.id, description: `Se creó una versión de la rotación ${describeRotation(rotation)} ${rangeLabel(input.effectiveFrom, null)}.`, after: versionAuditSnapshot(createdRow, crewNames) });
       const coverage = await recalculateRotationCoverage(tx, affected, [{ from: input.effectiveFrom, to: null }], `versión nueva de la rotación ${describeRotation(rotation)}`);
       if (coverage) await auditNoveltyCoverageRecalculationWithin(tx, coverage, audit);
-      return { ...versionResponse(after, createdRow, today), restsAtTransition: await restsForActor(rests, actor) };
+      return { ...versionResponse(after, createdRow, today), restsAtTransition: await restsForActor(rests, actor, after.shiftGroupId) };
     }, ROTATION_TRANSACTION_OPTIONS)));
   },
 
@@ -295,7 +295,7 @@ export const shiftRotationVersionService = {
       await auditService.registerWithin(tx, { ...audit, action: "UPDATE", entity: "ShiftRotationVersion", entityId: versionId, description: `Se modificó la versión futura de la rotación ${describeRotation(rotation)}; rige ${rangeLabel(input.effectiveFrom, keyOrNull(version.effectiveTo))}.`, before: beforeSnapshot, after: versionAuditSnapshot(updatedRow, crewNames) });
       const coverage = await recalculateRotationCoverage(tx, affected, [{ from, to: keyOrNull(version.effectiveTo) }], `cambio de versión de la rotación ${describeRotation(rotation)}`);
       if (coverage) await auditNoveltyCoverageRecalculationWithin(tx, coverage, audit);
-      return { ...versionResponse(after, updatedRow, today), restsAtTransition: await restsForActor(rests, actor) };
+      return { ...versionResponse(after, updatedRow, today), restsAtTransition: await restsForActor(rests, actor, after.shiftGroupId) };
     }, ROTATION_TRANSACTION_OPTIONS)));
   },
 
