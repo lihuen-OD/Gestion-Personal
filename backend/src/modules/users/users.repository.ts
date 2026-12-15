@@ -21,6 +21,7 @@ export const userSelect = {
   status: true,
   companyId: true,
   employeeId: true,
+  shiftGroupScopeRestricted: true,
   createdAt: true,
   updatedAt: true,
   company: { select: { id: true, name: true, code: true } },
@@ -28,7 +29,7 @@ export const userSelect = {
   // Nivel 2 → Nivel 3: a quiénes supervisa y (para un Nivel 3) quién lo supervisa.
   supervisionsAsSupervisor: { select: { supervised: { select: supervisionPersonSelect } }, orderBy: { supervised: { name: "asc" } } },
   supervisionsAsSupervised: { select: { supervisor: { select: { ...supervisionPersonSelect, shiftGroupScopes: shiftGroupScopesSelect } } }, orderBy: { supervisor: { name: "asc" } } },
-  // R8.4: grupos de turnos asignados (sólo un Nivel 2 tiene filas).
+  // R8.4: grupos de turnos asignados (Nivel 2, o Nivel 3 restringido).
   shiftGroupScopes: shiftGroupScopesSelect,
 } satisfies Prisma.UserSelect;
 
@@ -57,6 +58,11 @@ function inheritedShiftGroups(role: UserRow["role"], supervisors: SupervisorRow[
   return [...byGroup.values()].sort((a, b) => a.group.sortOrder - b.group.sortOrder || a.group.name.localeCompare(b.group.name));
 }
 
+/** Roles cuyas filas `UserShiftGroupScope` tienen efecto (shifts/shiftGroupAccess.ts). */
+function hasOwnShiftGroups(row: Pick<UserRow, "role" | "shiftGroupScopeRestricted">) {
+  return row.role === "NIVEL_2_SUPERVISION" || (row.role === "NIVEL_3_CARGA_HORARIA" && row.shiftGroupScopeRestricted);
+}
+
 /** Respuesta pública: relaciones de supervisión y grupos aplanados, sin hash de contraseña. */
 function toUser(row: UserRow) {
   const { supervisionsAsSupervisor, supervisionsAsSupervised, shiftGroupScopes, ...user } = row;
@@ -66,11 +72,11 @@ function toUser(row: UserRow) {
     supervisedUsers: supervisionsAsSupervisor.map((item) => item.supervised),
     supervisorUsers: supervisors.map(({ shiftGroupScopes: _groups, ...person }) => person),
     /**
-     * R8.4: grupos asignados. Sólo un Nivel 2 los tiene (una fila desfasada de
-     * otro rol nunca da alcance y no se muestra). Un Nivel 2 INACTIVO los
-     * conserva sin efecto.
+     * R8.4: grupos asignados: los de un Nivel 2, o los autorizados de un
+     * Nivel 3 restringido (una fila desfasada de otro rol nunca da alcance y
+     * no se muestra). Un Nivel 2 INACTIVO los conserva sin efecto.
      */
-    shiftGroups: row.role === "NIVEL_2_SUPERVISION" ? shiftGroupScopes.map((item) => item.shiftGroup) : [],
+    shiftGroups: hasOwnShiftGroups(row) ? shiftGroupScopes.map((item) => item.shiftGroup) : [],
     /** R8.4: grupos heredados (Nivel 3), con sus supervisores de origen. */
     inheritedShiftGroups: inheritedShiftGroups(row.role, supervisors),
   };
@@ -141,6 +147,11 @@ export const usersRepository = {
     return db.user.findMany({ where: { id: { in: ids } }, select: supervisionPersonSelect });
   },
 
+  /** Bloquea la fila del usuario hasta el fin de la transacción (ediciones concurrentes). */
+  async lockForUpdate(db: PrismaTransactionClient, id: string) {
+    await db.$queryRaw`SELECT id FROM "User" WHERE id = ${id} FOR UPDATE`;
+  },
+
   transaction<T>(operation: (tx: PrismaTransactionClient) => Promise<T>) {
     return prisma.$transaction(operation, { timeout: 30_000, maxWait: 10_000 });
   },
@@ -155,6 +166,7 @@ export const usersRepository = {
         status: input.status,
         companyId: input.companyId || null,
         employeeId: input.employeeId || null,
+        shiftGroupScopeRestricted: input.shiftGroupScopeRestricted ?? false,
       },
       select: userSelect,
     });
@@ -171,6 +183,7 @@ export const usersRepository = {
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.companyId !== undefined ? { companyId: input.companyId || null } : {}),
         ...(input.employeeId !== undefined ? { employeeId: input.employeeId || null } : {}),
+        ...(input.shiftGroupScopeRestricted !== undefined ? { shiftGroupScopeRestricted: input.shiftGroupScopeRestricted } : {}),
       },
       select: userSelect,
     });

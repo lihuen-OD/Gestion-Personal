@@ -487,17 +487,20 @@ enum SegmentConceptStatus {
 }
 
 model User {
-  id                  String       @id @default(uuid())
-  name                String
-  email               String       @unique
-  passwordHash        String
-  refreshTokenVersion Int          @default(0)
-  role                RoleName
-  status              RecordStatus @default(ACTIVO)
-  companyId           String?
-  employeeId          String?      @unique
-  createdAt           DateTime     @default(now()) @db.Timestamptz(3)
-  updatedAt           DateTime     @updatedAt @db.Timestamptz(3)
+  id                        String       @id @default(uuid())
+  name                      String
+  email                     String       @unique
+  passwordHash              String
+  refreshTokenVersion       Int          @default(0)
+  role                      RoleName
+  status                    RecordStatus @default(ACTIVO)
+  companyId                 String?
+  employeeId                String?      @unique
+  // Nivel 3: false = hereda todos los grupos de sus Nivel 2 (compatibilidad);
+  // true = sólo sus filas UserShiftGroupScope (vacío = sin acceso).
+  shiftGroupScopeRestricted Boolean      @default(false)
+  createdAt                 DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt                 DateTime     @updatedAt @db.Timestamptz(3)
 
   company                            Company?                       @relation(fields: [companyId], references: [id])
   employee                           Employee?                      @relation("EmployeeUserAccount", fields: [employeeId], references: [id])

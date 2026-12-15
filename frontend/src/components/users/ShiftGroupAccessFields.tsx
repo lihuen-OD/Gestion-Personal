@@ -33,7 +33,10 @@ export function ShiftGroupsSelector({
   disabled,
   status,
   onRetry,
+  variant = "supervision",
 }: {
+  /** `carga`: Nivel 3 restringido, elige entre los grupos que hereda. */
+  variant?: "supervision" | "carga";
   options: MultiOption[];
   selectedIds: string[];
   onChange: (ids: string[]) => void;
@@ -43,8 +46,10 @@ export function ShiftGroupsSelector({
 }) {
   return (
     <MultiOptionSelector
-      title="Grupos de turnos que administra"
-      help="Podrá ver y administrar turnos, rotaciones y asignaciones de estos grupos, siempre dentro de los legajos a su alcance. Los responsables de carga que supervisa los heredan."
+      title={variant === "carga" ? "Grupos de turnos autorizados" : "Grupos de turnos que administra"}
+      help={variant === "carga"
+        ? "Sólo verá y cargará horas de los legajos de sus supervisores que hoy pertenecen a estos grupos (turno fijo o rotación). Sólo se ofrecen los grupos que hereda de sus Nivel 2 activos."
+        : "Podrá ver y administrar turnos, rotaciones y asignaciones de estos grupos, siempre dentro de los legajos a su alcance. Los responsables de carga que supervisa los heredan."}
       options={options}
       selectedIds={selectedIds}
       onChange={onChange}
@@ -56,8 +61,10 @@ export function ShiftGroupsSelector({
         searchLabel: "Buscar grupo de turnos",
         resultsLabel: "Grupos de turnos disponibles",
         noMatch: "No encontramos grupos con esa búsqueda.",
-        noOptions: "Todavía no hay grupos de turnos activos. Crealos desde Configuración › Turnos.",
-        noneSelected: "Sin grupos asignados: no podrá administrar turnos.",
+        noOptions: variant === "carga"
+          ? "No hereda grupos de turnos: asigná grupos a sus supervisores Nivel 2."
+          : "Todavía no hay grupos de turnos activos. Crealos desde Configuración › Turnos.",
+        noneSelected: variant === "carga" ? "Sin grupos autorizados: no verá ningún legajo." : "Sin grupos asignados: no podrá administrar turnos.",
         loading: "Cargando grupos de turnos...",
         error: "No pudimos cargar los grupos de turnos. Los grupos actuales se conservan si guardás.",
         count: (count) => `${count} grupo${count === 1 ? "" : "s"} seleccionado${count === 1 ? "" : "s"}`,
@@ -75,9 +82,15 @@ export function InheritedShiftGroupsPanel({
   inherited,
   supervisors,
   stored,
+  authorizedIds = null,
+  orphanGroups = [],
 }: {
   inherited: UserInheritedShiftGroup[];
   supervisors: UserSupervisionPerson[];
+  /** Restricción activa: grupos autorizados (`null` = sin restricción, hereda todos). */
+  authorizedIds?: ReadonlySet<string> | null;
+  /** Restricción activa: grupos autorizados que ya no transmite ningún supervisor (sin efecto). */
+  orphanGroups?: string[];
   /** `false` en el alta o si recién se elige el rol: todavía no hay herencia que mostrar. */
   stored: boolean;
 }) {
@@ -86,7 +99,9 @@ export function InheritedShiftGroupsPanel({
     <section className="inherited-shift-groups people-search" aria-labelledby={titleId}>
       <div className="multi-option-select-head">
         <b id={titleId}>Grupos de turnos heredados</b>
-        <small>Un Nivel 3 no tiene grupos propios: hereda, en forma automática, los de los Nivel 2 activos que lo supervisan. Se actualizan solos cuando cambian sus supervisores o los grupos de ellos.</small>
+        <small>{authorizedIds
+          ? "Restringido: sólo ve los legajos de los grupos autorizados, siempre que alguno de sus Nivel 2 activos también los tenga."
+          : "Hereda, en forma automática, los grupos de los Nivel 2 activos que lo supervisan. Se actualizan solos cuando cambian sus supervisores o los grupos de ellos."}</small>
       </div>
       {!stored ? (
         <em className="inherited-shift-groups-empty">Los heredará cuando un Nivel 2 lo tenga entre sus responsables de carga supervisados.</em>
@@ -98,6 +113,7 @@ export function InheritedShiftGroupsPanel({
                 <b>{entry.group.name}</b>
                 <small>{entry.group.code}</small>
                 {entry.group.status === "Inactivo" ? <Badge tone="neutral">Inactivo</Badge> : null}
+                {authorizedIds ? (authorizedIds.has(entry.group.id) ? <Badge tone="success">Autorizado</Badge> : <Badge tone="neutral">No autorizado</Badge>) : null}
               </span>
               <small className="inherited-shift-groups-via">vía {supervisorNames(entry.viaSupervisors)}</small>
             </li>
@@ -110,6 +126,9 @@ export function InheritedShiftGroupsPanel({
             : "No hereda grupos: todavía no lo supervisa ningún Nivel 2."}
         </em>
       )}
+      {orphanGroups.length ? (
+        <em className="inherited-shift-groups-empty">Autorizados sin efecto (ningún supervisor activo los tiene): {orphanGroups.join(", ")}.</em>
+      ) : null}
     </section>
   );
 }

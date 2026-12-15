@@ -3,6 +3,7 @@ import type { RequestHandler } from "express";
 import { env } from "../config/env";
 import { AppError } from "../shared/errors/AppError";
 import { authService } from "../modules/auth/auth.service";
+import { withShiftGroupRestriction } from "../modules/shifts/shiftGroupAccess";
 import { updateRequestMetricsUser } from "../shared/observability/requestMetrics";
 
 interface AccessTokenPayload {
@@ -20,7 +21,9 @@ export const requireAuth: RequestHandler = async (req, _res, next) => {
 
     const token = header.slice("Bearer ".length);
     const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as AccessTokenPayload;
-    const user = await authService.getCurrentUser(payload.sub);
+    // Nivel 3 restringido por grupos de turnos: se resuelve por request, fuera
+    // de la caché de usuario, para que un cambio rija en la request siguiente.
+    const user = await withShiftGroupRestriction(await authService.getCurrentUser(payload.sub));
     req.user = user;
     updateRequestMetricsUser(user);
     next();

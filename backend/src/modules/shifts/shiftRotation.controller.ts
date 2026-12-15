@@ -10,9 +10,12 @@ import { shiftRotationVersionService } from "./shiftRotationVersion.service";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
 import { clearShiftTemplatesReadCache } from "../workforce-management/workforce.cache";
 import { clearShiftAssignmentSummaryCache } from "./shiftAssignment.cache";
+import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
 
 function clearRotationCoverageReads() {
   clearNoveltyCoverageReadCaches();
+  // Membresías y vigencias definen el grupo de un legajo: alcance de Nivel 3 restringido.
+  invalidateEmployeeScopeCaches();
 }
 
 function clearRotationVersionReads() {
@@ -35,11 +38,15 @@ export const shiftRotationController = {
     res.status(201).json({ data: await shiftRotationService.create(req.body, await requestShiftActor(req), requestAuditContext(req)) });
   }) satisfies RequestHandler,
   update: (async (req, res) => {
-    res.json({ data: await shiftRotationService.update(requireParam(req, "id"), req.body, await requestShiftActor(req), requestAuditContext(req)) });
+    const data = await shiftRotationService.update(requireParam(req, "id"), req.body, await requestShiftActor(req), requestAuditContext(req));
+    // Puede cambiar el grupo de la rotación (y con él, el de sus miembros).
+    invalidateEmployeeScopeCaches();
+    res.json({ data });
   }) satisfies RequestHandler,
   remove: (async (req, res) => {
     const data = await shiftRotationService.remove(requireParam(req, "id"), await requestShiftActor(req), requestAuditContext(req));
     clearShiftTemplatesReadCache();
+    invalidateEmployeeScopeCaches();
     res.json({ data });
   }) satisfies RequestHandler,
   activate: (async (req, res) => {

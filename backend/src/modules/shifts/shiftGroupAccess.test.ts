@@ -10,10 +10,12 @@ import {
   shiftGroupWhereForScope,
   shiftRotationWhereForScope,
   shiftTemplateWhereForScope,
+  withShiftGroupRestriction,
 } from "./shiftGroupAccess";
 
 const findMany = vi.hoisted(() => vi.fn());
-vi.mock("../../shared/prisma/client", () => ({ prisma: { shiftGroup: { findMany } } }));
+const findUnique = vi.hoisted(() => vi.fn());
+vi.mock("../../shared/prisma/client", () => ({ prisma: { shiftGroup: { findMany }, user: { findUnique } } }));
 
 beforeEach(() => {
   findMany.mockReset();
@@ -42,6 +44,15 @@ describe("shiftGroupScopeWhere (regla única de R8)", () => {
 
   it("rol desconocido: ningún grupo", () => {
     expect(shiftGroupScopeWhere(unknown)).toEqual({ id: "__NO_ACCESS__" });
+  });
+
+  it("Nivel 3 restringido: sus filas propias que además tenga un Nivel 2 ACTIVO que lo supervisa", () => {
+    expect(shiftGroupScopeWhere({ ...joaquin, shiftGroupRestriction: { supervisorUserIds: ["u-eugenia"] } })).toEqual({
+      AND: [
+        { userScopes: { some: { user: { role: "NIVEL_2_SUPERVISION", status: "ACTIVO", supervisionsAsSupervisor: { some: { supervisedUserId: "u-joaquin" } } } } } },
+        { userScopes: { some: { userId: "u-joaquin" } } },
+      ],
+    });
   });
 });
 
@@ -127,5 +138,22 @@ describe("filtros y huella", () => {
     expect(shiftGroupScopeCacheKey({ all: false, groupIds: new Set(["g-a"]) })).not.toBe(shiftGroupScopeCacheKey(partial));
     expect(shiftGroupScopeCacheKey({ all: false, groupIds: new Set() })).toBe("groups:");
     expect(shiftGroupScopeCacheKey(ALL_SHIFT_GROUPS)).toBe("groups:all");
+  });
+});
+
+describe("withShiftGroupRestriction", () => {
+  it("sólo consulta para Nivel 3", async () => {
+    expect(await withShiftGroupRestriction(stefi)).toBe(stefi);
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+
+  it("Nivel 3 sin restricción: sin cambios (herencia completa)", async () => {
+    findUnique.mockResolvedValueOnce({ shiftGroupScopeRestricted: false, supervisionsAsSupervised: [{ supervisorUserId: "u-eugenia" }] });
+    expect(await withShiftGroupRestriction(joaquin)).toEqual(joaquin);
+  });
+
+  it("Nivel 3 restringido: adjunta los candidatos a supervisor", async () => {
+    findUnique.mockResolvedValueOnce({ shiftGroupScopeRestricted: true, supervisionsAsSupervised: [{ supervisorUserId: "u-eugenia" }] });
+    expect(await withShiftGroupRestriction(joaquin)).toEqual({ ...joaquin, shiftGroupRestriction: { supervisorUserIds: ["u-eugenia"] } });
   });
 });

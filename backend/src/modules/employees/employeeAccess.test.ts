@@ -95,3 +95,39 @@ describe("withoutEffectiveTimeResponsibleWhere (KPI «Sin responsable»)", () =>
     });
   });
 });
+
+describe("employeeAccessWhere — Nivel 3 restringido por grupos de turnos", () => {
+  const restricted = (supervisorUserIds: string[]) =>
+    ({ id: "n3-joaquin", role: roles.cargaHoraria, shiftGroupRestriction: { supervisorUserIds } }) as unknown as Express.AuthUser;
+  type Clause = Record<string, unknown>;
+  const clauses = (where: unknown) => (where as { assignments: { some: { type: string; AND: Clause[] } } }).assignments.some;
+
+  it("sin supervisores: ningún legajo (nunca vuelve a la herencia completa)", () => {
+    expect(employeeAccessWhere(restricted([]))).toEqual({ id: "__NO_ACCESS__" });
+  });
+
+  it("correlaciona por supervisor: responsable y grupo del MISMO Nivel 2, y grupo propio del Nivel 3", () => {
+    const some = clauses(employeeAccessWhere(restricted(["n2-eugenia", "n2-stefi"]), new Date("2026-12-15T12:00:00Z")));
+    expect(some.type).toBe("TIME_RESPONSIBLE");
+    expect(some.AND).toContainEqual({ user: { role: roles.supervision, status: "ACTIVO", supervisionsAsSupervisor: { some: { supervisedUserId: "n3-joaquin" } } } });
+    const perSupervisor = (some.AND.find((clause) => "OR" in clause && Array.isArray(clause.OR) && (clause.OR as Clause[])[0]?.employee) as { OR: Clause[] }).OR;
+    expect(perSupervisor.map((branch) => branch.userId)).toEqual(["n2-eugenia", "n2-stefi"]);
+    const group = { AND: [{ userScopes: { some: { userId: "n2-eugenia" } } }, { userScopes: { some: { userId: "n3-joaquin" } } }] };
+    const current = { effectiveFrom: { lte: expect.any(Date) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: expect.any(Date) } }] };
+    expect(perSupervisor[0]!.employee).toEqual({
+      OR: [
+        { shiftAssignments: { some: { ...current, status: "HABILITADO", shiftTemplate: { shiftGroup: group } } } },
+        { shiftRotationMemberships: { some: { ...current, crew: { rotation: { shiftGroup: group } } } } },
+      ],
+    });
+  });
+
+  it("mantiene la clave raíz `assignments` (se combina igual que el caso general)", () => {
+    expect(Object.keys(employeeAccessWhere(restricted(["n2-eugenia"])))).toEqual(["assignments"]);
+  });
+
+  it("Nivel 3 sin restricción: comportamiento previo intacto", () => {
+    expect(employeeAccessWhere({ id: "n3-x", role: roles.cargaHoraria } as unknown as Express.AuthUser))
+      .toEqual(employeeAccessWhere({ id: "n3-x", role: roles.cargaHoraria, shiftGroupRestriction: undefined } as unknown as Express.AuthUser));
+  });
+});

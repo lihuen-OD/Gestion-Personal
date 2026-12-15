@@ -124,12 +124,43 @@ async function applySupervisionChange(
  * los administra todos sin filas). Los grupos tienen que existir; uno que se
  * agrega tiene que estar ACTIVO (uno INACTIVO ya asignado se puede conservar).
  */
-async function resolveShiftGroups(db: PrismaTransactionClient, finalRole: RoleName, ids: string[] | undefined, current: ShiftGroupItem[]) {
+/**
+ * Nivel 3: si su alcance por grupos de turnos queda restringido. Sólo un
+ * Nivel 3 puede estarlo; omitido, conserva el valor actual.
+ */
+function resolveShiftGroupRestriction(finalRole: RoleName, requested: boolean | undefined, current?: { role: RoleName; shiftGroupScopeRestricted: boolean }) {
+  if (finalRole !== roles.cargaHoraria) {
+    if (requested) {
+      throw new AppError("Sólo un usuario Nivel 3 - Administrativo de Carga Horaria puede restringirse por grupos de turnos.", 400, "USER_SHIFT_GROUP_RESTRICTION_REQUIRES_N3");
+    }
+    return false;
+  }
+  return requested ?? (current?.role === roles.cargaHoraria && current.shiftGroupScopeRestricted);
+}
+
+/**
+ * Grupos de turnos pedidos para `finalRole`. Un Nivel 2 elige entre todos los
+ * activos; un Nivel 3 restringido sólo entre los que hoy heredaría de sus
+ * Nivel 2 ACTIVOS (`inheritedIds`): nunca fuera del alcance de sus supervisores.
+ * Un grupo ya asignado puede conservarse aunque el supervisor lo haya perdido:
+ * no da acceso (la regla de alcance lo vuelve a exigir en cada request).
+ */
+async function resolveShiftGroups(
+  db: PrismaTransactionClient,
+  finalRole: RoleName,
+  ids: string[] | undefined,
+  current: ShiftGroupItem[],
+  restricted = false,
+  inheritedIds: ReadonlySet<string> = new Set(),
+) {
   if (ids === undefined) return undefined;
-  if (finalRole !== roles.supervision) {
+  const restrictedN3 = finalRole === roles.cargaHoraria && restricted;
+  if (finalRole !== roles.supervision && !restrictedN3) {
     if (ids.length) {
       throw new AppError(
-        "Sólo un usuario Nivel 2 - Supervisión / Gestión puede tener grupos de turnos asignados. Un Nivel 3 los hereda de sus supervisores.",
+        finalRole === roles.cargaHoraria
+          ? "Para elegir grupos de turnos de un Nivel 3, activá la restricción por grupos. Sin ella hereda todos los de sus supervisores."
+          : "Sólo un usuario Nivel 2 - Supervisión / Gestión o un Nivel 3 restringido puede tener grupos de turnos asignados.",
         400,
         "USER_SHIFT_GROUPS_REQUIRE_SUPERVISOR_ROLE",
       );
@@ -141,6 +172,14 @@ async function resolveShiftGroups(db: PrismaTransactionClient, finalRole: RoleNa
     throw new AppError("Uno de los grupos de turnos seleccionados ya no existe. Recargá la pantalla e intentá nuevamente.", 400, "USER_SHIFT_GROUP_INVALID");
   }
   const currentIds = new Set(current.map((group) => group.id));
+  const outside = restrictedN3 ? found.find((group) => !inheritedIds.has(group.id) && !currentIds.has(group.id)) : undefined;
+  if (outside) {
+    throw new AppError(
+      `El grupo de turnos ${outside.code} - ${outside.name} no pertenece a ningún Nivel 2 activo que supervise a este usuario.`,
+      400,
+      "USER_SHIFT_GROUP_OUTSIDE_SUPERVISOR_SCOPE",
+    );
+  }
   const inactive = found.find((group) => group.status !== "ACTIVO" && !currentIds.has(group.id));
   if (inactive) {
     throw new AppError(`El grupo de turnos ${inactive.code} - ${inactive.name} está inactivo: no se puede asignar.`, 409, "SHIFT_GROUP_INACTIVE");
@@ -247,8 +286,10 @@ export const usersService = {
 
     const user = await usersRepository.transaction(async (db) => {
       const supervised = await resolveSupervisedUsers(db, input.role, input.supervisedUserIds);
-      const shiftGroups = await resolveShiftGroups(db, input.role, input.shiftGroupIds, []);
-      const created = await usersRepository.create({ ...input, email, passwordHash }, db);
+      const restricted = resolveShiftGroupRestriction(input.role, input.shiftGroupScopeRestricted);
+      // Un usuario nuevo todavía no tiene supervisores: un Nivel 3 restringido nace sin grupos.
+      const shiftGroups = await resolveShiftGroups(db, input.role, input.shiftGroupIds, [], restricted);
+      const created = await usersRepository.create({ ...input, email, passwordHash, shiftGroupScopeRestricted: restricted }, db);
       await auditService.registerWithin(db, {
         ...audit,
         action: "CREATE",
@@ -280,15 +321,29 @@ export const usersService = {
     if (email) await ensureUniqueEmail(email, id);
     if (input.companyId !== undefined) await assertAssignableCompany(input.companyId);
     if (input.employeeId !== undefined) await assertEmployeeLinkable(input.employeeId, id);
-    const finalRole = input.role ?? before.role;
 
     const user = await usersRepository.transaction(async (db) => {
       // Relaciones leídas dentro de la transacción: el diff y la auditoría
-      // parten del estado real al momento de escribir.
+      // parten del estado real al momento de escribir. El bloqueo de la fila
+      // serializa ediciones concurrentes del mismo usuario: ninguna escribe
+      // permisos (restricción y grupos) calculados sobre una lectura vieja.
+      await usersRepository.lockForUpdate(db, id);
       const current = (await usersRepository.findById(id, db))!;
+      // Rol efectivo sobre el estado bloqueado: una lectura previa a la
+      // transacción podría estar vieja y decidir permisos con otro rol.
+      const finalRole = input.role ?? current.role;
       const supervised = await resolveSupervisedUsers(db, finalRole, input.supervisedUserIds, id);
-      const shiftGroups = await resolveShiftGroups(db, finalRole, input.shiftGroupIds, current.shiftGroups);
-      const updated = await usersRepository.update(id, { ...input, ...(email !== undefined ? { email } : {}) }, db);
+      const restricted = resolveShiftGroupRestriction(finalRole, input.shiftGroupScopeRestricted, current);
+      // Sólo se conservan grupos dentro del mismo rol con efecto (Nivel 2 → Nivel 2,
+      // Nivel 3 restringido → Nivel 3 restringido): un cambio de rol parte de cero.
+      const keepsGroups = current.role === finalRole && (finalRole === roles.supervision || (restricted && current.shiftGroupScopeRestricted));
+      const heldGroups = keepsGroups ? current.shiftGroups : [];
+      const inheritedIds = new Set(current.inheritedShiftGroups.map((item) => item.group.id));
+      const shiftGroups = await resolveShiftGroups(db, finalRole, input.shiftGroupIds, heldGroups, restricted, inheritedIds);
+      // La restricción sólo se escribe si se pidió o si cambia el rol: omitida, se conserva tal cual.
+      const writesRestriction = input.shiftGroupScopeRestricted !== undefined || current.role !== finalRole;
+      const { shiftGroupScopeRestricted: _requested, ...fields } = input;
+      const updated = await usersRepository.update(id, { ...fields, ...(writesRestriction ? { shiftGroupScopeRestricted: restricted } : {}), ...(email !== undefined ? { email } : {}) }, db);
 
       let supervisionChanged = false;
       // Sin basura de autorización: quien deja de ser Nivel 2 deja de
@@ -312,14 +367,18 @@ export const usersService = {
         supervisionChanged = true;
       }
 
-      // R8.4: quien deja de ser Nivel 2 pierde sus grupos (misma transacción,
-      // auditado). Inactivar no los borra: la regla de alcance exige ACTIVO y
-      // vuelven a regir al reactivarlo.
+      // R8.4: quien deja de ser Nivel 2 (o Nivel 3 restringido) pierde sus
+      // grupos (misma transacción, auditado); un cambio de rol nunca traslada
+      // grupos de un rol a otro. Inactivar no los borra: la regla de alcance
+      // exige ACTIVO y vuelven a regir al reactivarlo.
       let groupsChanged = false;
-      if (finalRole !== roles.supervision && current.shiftGroups.length) {
-        groupsChanged = await applyShiftGroupScopeChange(db, updated, current.shiftGroups, [], audit, "El usuario dejó de ser Nivel 2 - Supervisión / Gestión.");
-      } else if (finalRole === roles.supervision && shiftGroups) {
-        groupsChanged = await applyShiftGroupScopeChange(db, updated, current.shiftGroups, shiftGroups, audit);
+      const nextGroups = finalRole === roles.supervision || restricted ? shiftGroups ?? (keepsGroups ? undefined : []) : [];
+      if (nextGroups) {
+        const reason = finalRole === roles.supervision || restricted ? undefined
+          : current.role === roles.supervision ? "El usuario dejó de ser Nivel 2 - Supervisión / Gestión."
+          : finalRole === roles.cargaHoraria ? "El usuario Nivel 3 dejó de estar restringido por grupos de turnos."
+          : "El usuario dejó de ser Nivel 3 - Administrativo de Carga Horaria.";
+        groupsChanged = await applyShiftGroupScopeChange(db, updated, current.shiftGroups, nextGroups, audit, reason);
       }
 
       const after = supervisionChanged || groupsChanged ? (await usersRepository.findById(id, db))! : updated;
