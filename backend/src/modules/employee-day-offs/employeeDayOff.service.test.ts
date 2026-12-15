@@ -16,13 +16,33 @@ beforeEach(() => {
   vi.mocked(employeeAccessWhere).mockReturnValue(SCOPE as never);
 });
 
-describe("employeeDayOffService — francos manuales históricos (EMPLOYEE_DAY_OFF.md §19)", () => {
-  it("sólo expone lectura: no hay guardado ni consulta para gestionar francos", () => {
-    expect(Object.keys(employeeDayOffService)).toEqual(["list"]);
+describe("employeeDayOffService — gestión individual de francos (EMPLOYEE_DAY_OFF.md §20)", () => {
+  it("expone lectura, guardado por fecha y traslado", () => {
+    expect(Object.keys(employeeDayOffService)).toEqual(["list", "byDate", "save", "transfer"]);
+  });
+
+  it("rechaza con 403 un lote con alguna persona fuera del alcance, antes de escribir", async () => {
+    vi.mocked(employeeDayOffRepository.countEmployeesInScope).mockResolvedValue(1 as never);
+    await expect(
+      employeeDayOffService.save({ date: "2026-11-05", employees: [{ employeeId: "emp-1", dayOff: true, blocks: [] }, { employeeId: "emp-2", dayOff: true, blocks: [] }] }, supervision),
+    ).rejects.toMatchObject({ statusCode: 403, code: "EMPLOYEE_SCOPE_FORBIDDEN" });
+    expect(employeeDayOffRepository.countEmployeesInScope).toHaveBeenCalledWith(["emp-1", "emp-2"], SCOPE);
+  });
+
+  it("rechaza una persona repetida en el mismo guardado", async () => {
+    await expect(
+      employeeDayOffService.save({ date: "2026-11-05", employees: [{ employeeId: "emp-1", dayOff: true, blocks: [] }, { employeeId: "emp-1", dayOff: false, blocks: [] }] }, supervision),
+    ).rejects.toMatchObject({ statusCode: 400, code: "DAY_OFF_DUPLICATE_EMPLOYEE" });
+    expect(employeeDayOffRepository.countEmployeesInScope).not.toHaveBeenCalled();
+  });
+
+  it("verifica el alcance antes de trasladar", async () => {
+    vi.mocked(employeeDayOffRepository.countEmployeesInScope).mockResolvedValue(0 as never);
+    await expect(employeeDayOffService.transfer({ employeeId: "emp-9", fromDate: "2026-11-05", toDate: "2026-11-06", blocks: [] }, supervision)).rejects.toMatchObject({ statusCode: 403 });
   });
 
   it("lista los francos del período dentro del alcance de la persona, con la fecha calendario", async () => {
-    const row = { id: "dayoff-1", employeeId: "emp-1", date: new Date("2026-11-05T00:00:00.000Z"), status: "ACTIVO", notes: null, createdAt: new Date(), updatedAt: new Date(), employee: { id: "emp-1", legajo: "10", firstName: "Ana", lastName: "Pérez" } };
+    const row = { id: "dayoff-1", employeeId: "emp-1", date: new Date("2026-11-05T00:00:00.000Z"), status: "ACTIVO", kind: "DAY_OFF", excludesAutomaticHours: true, transferId: null, blocks: [], notes: null, createdAt: new Date(), updatedAt: new Date(), employee: { id: "emp-1", legajo: "10", firstName: "Ana", lastName: "Pérez" } };
     vi.mocked(employeeDayOffRepository.findForPeriod).mockResolvedValue([[row], 1] as never);
 
     const result = await employeeDayOffService.list({ period: "2026-11", page: 1, take: 200 }, supervision);

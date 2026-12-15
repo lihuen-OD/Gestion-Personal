@@ -22,7 +22,7 @@ import { activeRegimeKindOn, applicableFixedAssignments, type FixedAssignment } 
 import { loadRotationConfiguration, type RotationLoaderReader } from "./rotationPlan.loader";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason } from "./rotationPlan";
 
-export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
+export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
 
 export type ConvocationScheduleBlock = { templateId: string; code: string; name: string | null; startTime: string; endTime: string };
 
@@ -84,6 +84,7 @@ export async function resolveConvocationSchedules(db: ConvocationScheduleReader,
     if (!plan) continue;
     if (plan.kind === "SHIFTS") result.set(employeeId, { kind: "ROTATION_SHIFTS", blocks: plan.blocks.map((block) => toBlock(block.template)), planReason: null });
     else if (plan.kind === "REST") result.set(employeeId, { kind: "ROTATION_REST", blocks: [], planReason: null });
+    else if (plan.kind === "CONTINUATION") result.set(employeeId, { kind: "ROTATION_CONTINUATION", blocks: [], planReason: null });
     else result.set(employeeId, { kind: plan.kind === "MISSING" ? "ROTATION_MISSING" : "ROTATION_CONFLICT", blocks: [], planReason: plan.reason });
   }
 

@@ -1,7 +1,7 @@
 /**
- * Francos manuales históricos (docs/decisions/EMPLOYEE_DAY_OFF.md §19, sólo lectura) contra
+ * Francos históricos (§19) y gestión individual (docs/decisions/EMPLOYEE_DAY_OFF.md §20) contra
  * PostgreSQL REAL: fichada real por la app (createApp → /clock/photo-punch), post-proceso durable
- * real y contabilidad real de la grilla. Los francos se insertan directo (ya no hay escritura). Sólo el object storage primario se reemplaza por uno en memoria.
+ * real y contabilidad real de la grilla. Los francos históricos se insertan directo; los nuevos, por el servicio. Sólo el object storage primario se reemplaza por uno en memoria.
  *
  * Opt-in: sólo corre con `DAY_OFF_IT_DATABASE_URL` → `localhost`, base `clock_it*` PROPIA con el
  * schema de este commit (migraciones aplicadas con `prisma db execute`, nunca `db push`). VACÍA la
@@ -21,7 +21,7 @@ vi.mock("../../shared/storage/neonObjectStorage.provider", async () => ({
 
 const PHOTO = `data:image/jpeg;base64,${Buffer.alloc(6000, 1).toString("base64")}`;
 const MINUTE = 60_000;
-const EMPLOYEES = ["before", "concurrent", "holiday", "outside"] as const;
+const EMPLOYEES = ["before", "concurrent", "holiday", "outside", "individual", "transfer", "closed", "neighbor"] as const;
 type EmployeeKey = (typeof EMPLOYEES)[number];
 
 type Modules = {
@@ -159,7 +159,7 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
   it("franco ANTES de fichar: la fichada se acepta y se conserva, sus horas no computan, el post-proceso alerta y notifica una sola vez; corregir las horas las reconoce", async () => {
     const { workShiftId, dateKey } = await workOneHour("before", async (key) => {
       // El franco ya existía cuando se procesa el ingreso.
-      await holder.employeeDayOff.create({ data: { employeeId: employeeId("before"), date: m.datetime.argentinaCalendarDate(key), createdByUserId: supervisor.id } });
+      await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: employeeId("before"), date: m.datetime.argentinaCalendarDate(key), createdByUserId: supervisor.id } });
     });
 
     // Evidencia intacta: fichadas, jornada, tramos y horas (TimeEntry.hours nunca se reescribe).
@@ -195,19 +195,162 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
     const feriado = await holder.doubleHourRule.create({ data: { name: "Navidad", recurrenceType: "FECHA", fromDate: m.datetime.argentinaCalendarDate(date), toDate: m.datetime.argentinaCalendarDate(date), multiplier: 2, kind: "FERIADO", reason: "it" } });
     await holder.specialHourRuleDate.create({ data: { ruleId: feriado.id, date: m.datetime.argentinaCalendarDate(date) } });
     const guardia = await holder.shiftTemplate.create({ data: { code: "GUARDIA-IT", name: "Guardia", startTime: "08:00", endTime: "16:00", expectedMinutes: 480 } });
-    await holder.employeeDayOff.create({ data: { employeeId: employeeId("holiday"), date: m.datetime.argentinaCalendarDate(date), createdByUserId: rrhh.id } });
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: employeeId("holiday"), date: m.datetime.argentinaCalendarDate(date), createdByUserId: rrhh.id } });
 
     await expect(m.holiday.save({ date: m.datetime.argentinaCalendarDate(date), assignments: [{ employeeId: employeeId("holiday"), status: "ACTIVA", shiftTemplateId: guardia.id }] } as never, rrhh)).rejects.toMatchObject({ statusCode: 409 });
     expect(await holder.holidayWorkAssignment.count({ where: { employeeId: employeeId("holiday"), status: "ACTIVA" } })).toBe(0);
   });
 
-  it("sólo lectura: el listado histórico respeta el alcance y no existe guardado", async () => {
+  const dayKey = (key: EmployeeKey, dateKey: string) => holder.employeeDayOff.findUnique({ where: { employeeId_date: { employeeId: employeeId(key), date: m.datetime.argentinaCalendarDate(dateKey) } }, include: { blocks: true } });
+  const saveOne = (key: EmployeeKey, date: string, dayOff: boolean, blocks: Array<{ shiftTemplateId: string }> = [], user = supervisor) =>
+    m.dayOffs.save({ date, employees: [{ employeeId: employeeId(key), dayOff, blocks }] }, user, { userId: user.id });
+
+  it("franco individual nuevo (§20): sus horas computan, la alerta es informativa; quitarlo la resuelve y reasignarlo la reabre, todo auditado", async () => {
+    const { workShiftId, dateKey } = await workOneHour("individual", async (key) => {
+      await saveOne("individual", key, true);
+    });
+    expect(await dayKey("individual", dateKey)).toMatchObject({ status: "ACTIVO", kind: "DAY_OFF", excludesAutomaticHours: false });
+    expect(await gridTotals("individual")).toEqual({ worked: 60, uncounted: 0 });
+    expect(await dayOffAlerts(workShiftId)).toEqual([expect.objectContaining({ status: "PENDIENTE", severity: "INFO" })]);
+
+    // Quitar: la alerta pendiente se resuelve; las horas siguen computando.
+    const removed = await saveOne("individual", dateKey, false);
+    expect(removed.summary.changed).toBe(1);
+    expect(await dayKey("individual", dateKey)).toMatchObject({ status: "CANCELADO" });
+    expect(await dayOffAlerts(workShiftId)).toEqual([expect.objectContaining({ status: "RESUELTA" })]);
+    expect(await gridTotals("individual")).toEqual({ worked: 60, uncounted: 0 });
+
+    // Reasignar después de fichar: la misma alerta se reabre (sin duplicar).
+    await saveOne("individual", dateKey, true);
+    expect(await dayOffAlerts(workShiftId)).toEqual([expect.objectContaining({ status: "PENDIENTE", severity: "INFO" })]);
+    // Guardar el mismo estado no escribe ni audita.
+    expect((await saveOne("individual", dateKey, true)).summary).toMatchObject({ changed: 0, unchanged: 1 });
+    const row = (await dayKey("individual", dateKey))!;
+    expect((await holder.auditLog.findMany({ where: { entity: "EmployeeDayOff", entityId: row.id }, orderBy: { createdAt: "asc" } })).map((log) => log.action)).toEqual(["CREATE", "DEACTIVATE", "ACTIVATE"]);
+  });
+
+  it("sin rotación no hay horario que elegir: turnos al asignar o quitar se rechazan (422) y un quitar sin franco no escribe", async () => {
+    const template = await holder.shiftTemplate.create({ data: { code: "MANIANA-IT", name: "Mañana", startTime: "06:00", endTime: "14:00", expectedMinutes: 480 } });
+    await expect(saveOne("concurrent", "2026-12-09", true, [{ shiftTemplateId: template.id }])).rejects.toMatchObject({ statusCode: 422, code: "DAY_OFF_BLOCKS_NOT_ALLOWED" });
+    await expect(saveOne("concurrent", "2026-12-09", false, [{ shiftTemplateId: template.id }])).rejects.toMatchObject({ statusCode: 422, code: "DAY_OFF_BLOCKS_NOT_ALLOWED" });
+    expect((await saveOne("concurrent", "2026-12-09", false)).summary).toMatchObject({ changed: 0 });
+    expect(await dayKey("concurrent", "2026-12-09")).toBeNull();
+  });
+
+  it("traslado atómico: el origen deja de ser franco y el destino lo es, con el mismo transferId; orígenes o destinos inválidos no escriben nada", async () => {
+    await saveOne("transfer", "2026-12-10", true);
+    const result = await m.dayOffs.transfer({ employeeId: employeeId("transfer"), fromDate: "2026-12-10", toDate: "2026-12-11", blocks: [], notes: "Cambio pedido" }, supervisor, { userId: supervisor.id });
+    const [from, to] = [await dayKey("transfer", "2026-12-10"), await dayKey("transfer", "2026-12-11")];
+    expect(from).toMatchObject({ status: "CANCELADO", transferId: result.transferId });
+    expect(to).toMatchObject({ status: "ACTIVO", kind: "DAY_OFF", transferId: result.transferId, notes: "Cambio pedido" });
+    const logs = await holder.auditLog.findMany({ where: { entity: "EmployeeDayOff", entityId: { in: [from!.id, to!.id] }, description: { contains: "Traslado de franco del 10/12/2026 al 11/12/2026" } } });
+    expect(logs).toHaveLength(2);
+
+    await expect(m.dayOffs.transfer({ employeeId: employeeId("transfer"), fromDate: "2026-12-10", toDate: "2026-12-12", blocks: [] }, supervisor)).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_TRANSFER_SOURCE_NOT_DAY_OFF" });
+    await saveOne("transfer", "2026-12-12", true);
+    await expect(m.dayOffs.transfer({ employeeId: employeeId("transfer"), fromDate: "2026-12-11", toDate: "2026-12-12", blocks: [] }, supervisor)).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_TRANSFER_TARGET_ALREADY_DAY_OFF" });
+    expect(await dayKey("transfer", "2026-12-11")).toMatchObject({ status: "ACTIVO" });
+
+    const byDate = await m.dayOffs.byDate({ date: "2026-12-11", employeeId: employeeId("transfer"), page: 1, take: 50 } as never, supervisor);
+    expect(byDate.items).toEqual([expect.objectContaining({ dayOff: true, dayOffSource: "INDIVIDUAL", periodLocked: false })]);
+    const legacy = await m.dayOffs.byDate({ date: "2026-12-25", employeeId: employeeId("holiday"), page: 1, take: 50 } as never, rrhh);
+    expect(legacy.items).toEqual([expect.objectContaining({ dayOff: true, dayOffSource: "MANUAL" })]);
+  });
+
+  it("período cerrado (409 PERIOD_CLOSED), convocatoria al feriado (409) y persona fuera del alcance (403) no escriben nada", async () => {
+    await holder.monthlyTimeClosure.create({ data: { employeeId: employeeId("closed"), period: "2027-01", status: "CERRADO" } });
+    await expect(saveOne("closed", "2027-01-05", true)).rejects.toMatchObject({ statusCode: 409, code: "PERIOD_CLOSED" });
+    expect(await dayKey("closed", "2027-01-05")).toBeNull();
+
+    const date = "2026-12-08";
+    const feriado = await holder.doubleHourRule.create({ data: { name: "Inmaculada", recurrenceType: "FECHA", fromDate: m.datetime.argentinaCalendarDate(date), toDate: m.datetime.argentinaCalendarDate(date), multiplier: 2, kind: "FERIADO", reason: "it" } });
+    await holder.specialHourRuleDate.create({ data: { ruleId: feriado.id, date: m.datetime.argentinaCalendarDate(date) } });
+    const guardia = await holder.shiftTemplate.create({ data: { code: "GUARDIA-IT-2", name: "Guardia", startTime: "08:00", endTime: "16:00", expectedMinutes: 480 } });
+    await m.holiday.save({ date: m.datetime.argentinaCalendarDate(date), assignments: [{ employeeId: employeeId("closed"), status: "ACTIVA", shiftTemplateId: guardia.id }] } as never, rrhh);
+    await expect(saveOne("closed", date, true, [], rrhh)).rejects.toMatchObject({ statusCode: 409, code: "DAY_OFF_CONFLICTS_HOLIDAY_WORK" });
+    expect(await dayKey("closed", date)).toBeNull();
+
+    await expect(saveOne("outside", "2026-12-16", true)).rejects.toMatchObject({ statusCode: 403, code: "EMPLOYEE_SCOPE_FORBIDDEN" });
+  });
+
+  it("Codex P1 — quitar un franco histórico del último día del mes protege y recalcula el mes vecino de su nocturno", async () => {
+    const concept = await holder.hourConcept.findFirstOrThrow({ where: { code: "HC-NORMAL" } });
+    const employee = employeeId("neighbor");
+    await holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: employee, date: m.datetime.argentinaCalendarDate("2026-11-30") } });
+    const startAt = new Date("2026-11-30T23:00:00-03:00");
+    const endAt = new Date("2026-12-01T07:00:00-03:00");
+    const midnight = new Date("2026-12-01T00:00:00-03:00");
+    const shift = await holder.workShift.create({ data: { employeeId: employee, startAt, endAt, status: "PROCESADO", source: "KIOSK", totalMinutes: 480 } });
+    await holder.timeSegment.createMany({ data: [
+      { workShiftId: shift.id, employeeId: employee, date: m.datetime.argentinaCalendarDate("2026-11-30"), fromDateTime: startAt, toDateTime: midnight, minutes: 60, hourConceptId: concept.id, hourConceptName: concept.name },
+      { workShiftId: shift.id, employeeId: employee, date: m.datetime.argentinaCalendarDate("2026-12-01"), fromDateTime: midnight, toDateTime: endAt, minutes: 420, hourConceptId: concept.id, hourConceptName: concept.name },
+    ] });
+    const closure = await holder.monthlyTimeClosure.create({ data: { employeeId: employee, period: "2026-12", status: "CERRADO", snapshot: { marker: "previo" } } });
+
+    await expect(saveOne("neighbor", "2026-11-30", false, [], rrhh)).rejects.toMatchObject({ statusCode: 409, code: "PERIOD_CLOSED" });
+    expect(await dayKey("neighbor", "2026-11-30")).toMatchObject({ status: "ACTIVO", excludesAutomaticHours: true });
+
+    await holder.monthlyTimeClosure.update({ where: { id: closure.id }, data: { status: "ABIERTO" } });
+    await saveOne("neighbor", "2026-11-30", false, [], rrhh);
+    expect(await dayKey("neighbor", "2026-11-30")).toMatchObject({ status: "CANCELADO" });
+    expect((await holder.monthlyTimeClosure.findUniqueOrThrow({ where: { id: closure.id } })).snapshot).not.toEqual({ marker: "previo" });
+  });
+
+  it("el listado respeta el alcance", async () => {
     const date = m.datetime.argentinaCalendarDate("2026-12-16");
     await holder.employeeDayOff.createMany({ data: [{ employeeId: employeeId("concurrent"), date }, { employeeId: employeeId("outside"), date }] });
 
     const listed = await m.dayOffs.list({ period: "2026-12", page: 1, take: 200 }, supervisor);
     expect(listed.items.map((item) => item.employeeId)).not.toContain(employeeId("outside"));
     expect(listed.items.map((item) => item.employeeId)).toContain(employeeId("concurrent"));
-    expect("save" in m.dayOffs).toBe(false);
   });
+
+  it("Codex ronda 3 P2 — un cambio posterior desvincula el traslado en ambas filas; la auditoría conserva la relación", async () => {
+    const transferOf = async (fromDate: string, toDate: string) => (await m.dayOffs.transfer({ employeeId: employeeId("transfer"), fromDate, toDate, blocks: [] }, supervisor, { userId: supervisor.id })).transferId;
+    await saveOne("transfer", "2026-12-20", true);
+    const first = await transferOf("2026-12-20", "2026-12-21");
+    // Restituir el franco del origen: ambas filas dejan de representar el traslado.
+    await saveOne("transfer", "2026-12-20", true);
+    const [origin, target] = [await dayKey("transfer", "2026-12-20"), await dayKey("transfer", "2026-12-21")];
+    expect(origin).toMatchObject({ status: "ACTIVO", transferId: null });
+    expect(target).toMatchObject({ status: "ACTIVO", transferId: null });
+    const unlinkLog = await holder.auditLog.findFirstOrThrow({ where: { entity: "EmployeeDayOff", entityId: target!.id, description: { contains: "Se desvinculó el traslado" } } });
+    expect(unlinkLog.before).toMatchObject({ transferId: first });
+    expect(unlinkLog.after).toMatchObject({ transferId: null });
+
+    // Trasladar otra vez el destino: el origen anterior queda sin un identificador huérfano.
+    await saveOne("transfer", "2026-12-22", true);
+    await transferOf("2026-12-22", "2026-12-23");
+    const second = await transferOf("2026-12-23", "2026-12-24");
+    expect(await dayKey("transfer", "2026-12-22")).toMatchObject({ status: "CANCELADO", transferId: null });
+    expect(await dayKey("transfer", "2026-12-23")).toMatchObject({ status: "CANCELADO", transferId: second });
+    expect(await dayKey("transfer", "2026-12-24")).toMatchObject({ status: "ACTIVO", transferId: second });
+  });
+
+  it("Codex ronda 3 P1 — lote de 500 personas: escritura agrupada, atómica y con una auditoría por fila", async () => {
+    const BATCH = 500;
+    await holder.employee.createMany({ data: Array.from({ length: BATCH }, (_, index) => ({ legajo: `LOTE-${index}`, cuil: `27-${index}`, dni: `9${index}`, firstName: "Lote", lastName: `Persona ${String(index).padStart(3, "0")}` })) });
+    const people = (await holder.employee.findMany({ where: { legajo: { startsWith: "LOTE-" } }, select: { id: true } })).map((item) => item.id);
+    await holder.employeeAssignment.createMany({ data: people.map((id) => ({ employeeId: id, userId: supervisor.id, type: "TIME_RESPONSIBLE" as const, status: "ACTIVO" as const })) });
+    const date = "2026-12-28";
+    const save = (dayOff: boolean) => m.dayOffs.save({ date, employees: people.map((id) => ({ employeeId: id, dayOff, blocks: [], notes: dayOff ? "Lote" : undefined })) }, supervisor, { userId: supervisor.id });
+
+    let started = Date.now();
+    const assigned = await save(true);
+    const assignMs = Date.now() - started;
+    expect(assigned.summary.changed).toBe(BATCH);
+    expect(await holder.employeeDayOff.count({ where: { employeeId: { in: people }, date: m.datetime.argentinaCalendarDate(date), status: "ACTIVO", kind: "DAY_OFF", notes: "Lote" } })).toBe(BATCH);
+
+    started = Date.now();
+    const removed = await save(false);
+    const removeMs = Date.now() - started;
+    expect(removed.summary.changed).toBe(BATCH);
+    expect(await holder.employeeDayOff.count({ where: { employeeId: { in: people }, status: "CANCELADO" } })).toBe(BATCH);
+    expect(await holder.auditLog.count({ where: { entity: "EmployeeDayOff", entityId: { in: (await holder.employeeDayOff.findMany({ where: { employeeId: { in: people } }, select: { id: true } })).map((row) => row.id) } } })).toBe(BATCH * 2);
+    console.info(`[lote ${BATCH}] alta ${assignMs} ms · baja ${removeMs} ms`);
+
+    // Atómico: una persona fuera del alcance en el lote no deja escrito a nadie.
+    await expect(m.dayOffs.save({ date: "2026-12-29", employees: [...people.slice(1), employeeId("outside")].map((id) => ({ employeeId: id, dayOff: true, blocks: [] })) }, supervisor)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await holder.employeeDayOff.count({ where: { date: m.datetime.argentinaCalendarDate("2026-12-29") } })).toBe(0);
+  }, 120_000);
 });

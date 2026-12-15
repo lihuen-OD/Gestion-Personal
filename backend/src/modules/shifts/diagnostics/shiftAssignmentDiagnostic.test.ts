@@ -79,7 +79,7 @@ function assignment(employeeId: string, shift: DiagnosticTemplate, overrides: Pa
 function fakeReader(input: {
   templates: DiagnosticTemplate[];
   assignments: DiagnosticAssignment[];
-  dayOffs?: Array<{ employeeId: string; date: Date }>;
+  dayOffs?: Array<{ employeeId: string; date: Date; kind?: "DAY_OFF" | "WORKDAY"; blocks?: unknown[] }>;
   convocations?: Array<{ employeeId: string; date: Date }>;
   regimes?: Array<{ employeeId: string; kind: "TURNO_OBLIGATORIO" | "TURNO_FLEXIBLE" | "SIN_TURNO" }>;
 }) {
@@ -285,7 +285,7 @@ describe("B2/B3 — conflictos y comportamiento actual", () => {
       {
         templates: [MANANA, TARDE],
         assignments: [assignment("e1", MANANA), assignment("e1", TARDE), assignment("e2", MANANA), assignment("e2", TARDE)],
-        dayOffs: [{ employeeId: "e1", date: new Date(`${MONDAY}T00:00:00.000Z`) }],
+        dayOffs: [{ employeeId: "e1", date: new Date(`${MONDAY}T00:00:00.000Z`), kind: "DAY_OFF", blocks: [] }],
         regimes: [{ employeeId: "e2", kind: "SIN_TURNO" }],
       },
       { from: MONDAY, to: MONDAY },

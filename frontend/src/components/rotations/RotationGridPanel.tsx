@@ -1,4 +1,4 @@
-import { AlertTriangle, Coffee, Pencil, Plus, Trash2, XCircle } from "lucide-react";
+import { AlertTriangle, Coffee, MoonStar, Pencil, Plus, Trash2, XCircle } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
@@ -185,6 +185,7 @@ export function RotationGridPanel({ rotation, reloadToken, canEdit = false, onVe
             <li><span className="rotation-legend-sample is-shift">07:00–19:00</span>Turno: horario y código</li>
             <li><span className="rotation-legend-sample is-shift">19:00–07:00<abbr className="rotation-next-day" title="Termina al día siguiente">+1</abbr></span>Termina al día siguiente</li>
             <li><span className="rotation-legend-sample is-rest"><Coffee size={12} aria-hidden="true" />Descanso</span>Día libre del equipo</li>
+            <li><span className="rotation-legend-sample is-continuation"><MoonStar size={12} aria-hidden="true" />Continuación</span>Termina la jornada nocturna anterior</li>
             <li><span className="rotation-legend-sample is-missing"><AlertTriangle size={12} aria-hidden="true" />Sin configurar</span>Día sin definir en esta versión</li>
           </ul>
           {sections.length ? (

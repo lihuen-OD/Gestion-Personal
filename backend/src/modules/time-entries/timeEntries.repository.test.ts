@@ -3268,7 +3268,7 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
 
     it("franco + novedad el mismo día: el día trae ambos, el franco no oculta la novedad", async () => {
       mockedPrisma.novelty.findMany.mockResolvedValueOnce([coveringNovelty(14, { id: "nt-vacaciones", name: "Vacaciones", uiColor: "teal" })]);
-      mockedPrisma.employeeDayOff.findMany.mockResolvedValueOnce([{ id: "dayoff-14", employeeId: "employee-1", date: august(14), notes: null }]);
+      mockedPrisma.employeeDayOff.findMany.mockResolvedValueOnce([{ id: "dayoff-14", excludesAutomaticHours: true, employeeId: "employee-1", date: august(14), notes: null }]);
       mockedPrisma.workShift.findMany.mockResolvedValueOnce([]);
 
       const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);

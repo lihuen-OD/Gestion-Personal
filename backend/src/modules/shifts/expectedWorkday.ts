@@ -31,6 +31,7 @@ import { buildActiveDatesByRule, ruleMatchesDate, type RecurrenceType } from "..
 import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftPolicy, type ExpectedShiftResolution, type HolidayScopeStatus, type RegimePeriod } from "./expectedShiftResolver";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason, type RotationConfiguration } from "./rotationPlan";
+import { ACTIVE_EXCEPTION } from "../employee-day-offs/dayOffFilters";
 import { loadRotationConfiguration, type LoadedRotationTemplate } from "./rotationPlan.loader";
 
 // ── Resultado ───────────────────────────────────────────────────────────────
@@ -140,6 +141,8 @@ export type EmployeeWorkdayContext = {
   employeeId: string;
   assignments: WorkdayShiftAssignment[];
   dayOffDates: ReadonlySet<string>;
+  /** Excepciones WORKDAY ACTIVAS por fecha, con sus plantillas en orden (EMPLOYEE_DAY_OFF.md §20). */
+  workdays?: ReadonlyMap<string, WorkdayShiftTemplate[]>;
   convocations: ReadonlyMap<string, WorkdayConvocation>;
   regimes: WorkdayRegimePeriod[];
   holidays: ReadonlyMap<string, HolidayScopeStatus>;
@@ -270,10 +273,17 @@ export function resolveEmployeeExpectedShift(
       convocation: context.convocations.get(dateKey) ?? null,
       regimeKind: activeRegimeKindOn(context.regimes, date),
       convocationTemplate: convocationTemplateOf(context, dateKey),
+      workday: workdayOf(context, dateKey),
       ...(context.rotation ? { rotationPlan: resolveRotationDayPlan(context.employeeId, dateKey, context.rotation) } : {}),
     },
     policy,
   );
+}
+
+/** Excepción WORKDAY del día con sus plantillas (las del cargador siempre traen `code`). */
+function workdayOf(context: EmployeeWorkdayContext, dateKey: string) {
+  const templates = context.workdays?.get(dateKey);
+  return templates ? { templates: templates.map((template) => ({ ...template, code: template.code ?? "" })) } : null;
 }
 
 /** Plantilla de la convocatoria del día (P8, §20: reemplaza al turno habitual en fijos y rotaciones). */
@@ -380,6 +390,12 @@ export function projectExpectedWorkday(resolution: WorkdayResolution): ExpectedW
       if (resolution.obligation === "SHIFT") return rotationBlocksWorkday("SHIFT_ROTATION");
       if (resolution.obligation === "NO_OBLIGATION") return confirmedZero("NO_WORK_OBLIGATION", "SHIFT_ROTATION");
       return unresolved("SCHEDULE_MISSING", "SHIFT_ROTATION");
+
+    case "OVERRIDE":
+      // Excepción individual WORKDAY (EMPLOYEE_DAY_OFF.md §20): sus bloques, o
+      // sin horario (no se puede afirmar cuánta jornada tenía).
+      if (resolution.obligation === "SHIFT") return rotationBlocksWorkday("SHIFT_ROTATION");
+      return unresolved("EXPECTED_MINUTES_UNKNOWN", "SHIFT_ROTATION");
   }
 }
 
@@ -425,7 +441,10 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
       where: { employeeId: { in: ids }, status: "HABILITADO", effectiveFrom: { lte: to }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }] },
       select: { employeeId: true, status: true, effectiveFrom: true, effectiveTo: true, weekdays: true, shiftTemplate: { select: templateSelect } },
     }),
-    db.employeeDayOff.findMany({ where: { employeeId: { in: ids }, status: "ACTIVO", date: { gte: from, lte: to } }, select: { employeeId: true, date: true } }),
+    db.employeeDayOff.findMany({
+      where: { employeeId: { in: ids }, ...ACTIVE_EXCEPTION, date: { gte: from, lte: to } },
+      select: { employeeId: true, date: true, kind: true, blocks: { orderBy: { blockIndex: "asc" }, select: { shiftTemplate: { select: templateSelect } } } },
+    }),
     db.holidayWorkAssignment.findMany({
       where: { employeeId: { in: ids }, status: "ACTIVA", date: { gte: from, lte: to } },
       select: { employeeId: true, date: true, expectedStartTime: true, expectedEndTime: true, shiftTemplate: { select: templateSelect } },
@@ -451,7 +470,8 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
       assignments: assignments
         .filter((row) => row.employeeId === employeeId)
         .map((row) => ({ status: row.status, effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo, weekdays: row.weekdays, template: row.shiftTemplate })),
-      dayOffDates: new Set(dayOffs.filter((row) => row.employeeId === employeeId).map((row) => calendarDateKey(row.date))),
+      dayOffDates: new Set(dayOffs.filter((row) => row.employeeId === employeeId && row.kind === "DAY_OFF").map((row) => calendarDateKey(row.date))),
+      workdays: new Map(dayOffs.filter((row) => row.employeeId === employeeId && row.kind === "WORKDAY").map((row) => [calendarDateKey(row.date), row.blocks.map((block) => block.shiftTemplate)])),
       convocations: new Map(
         convocations
           .filter((row) => row.employeeId === employeeId)

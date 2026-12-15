@@ -118,10 +118,10 @@ describe("buildEmployeeTimeGrid", () => {
       excludedWorkShiftIds: new Set(["shift-1"]),
       dayOffDates: new Set(["emp-1|2026-11-05"]),
       dayOffs: [
-        { id: "d1", employeeId: "emp-1", dateKey: "2026-11-05", notes: "Pedido", activityShifts: 1, activityMinutes: 480 },
-        { id: "d2", employeeId: "emp-1", dateKey: "2026-11-06", notes: null, activityShifts: 0, activityMinutes: 0 },
+        { id: "d1", employeeId: "emp-1", dateKey: "2026-11-05", notes: "Pedido", excludesAutomaticHours: true, activityShifts: 1, activityMinutes: 480 },
+        { id: "d2", employeeId: "emp-1", dateKey: "2026-11-06", notes: null, excludesAutomaticHours: true, activityShifts: 0, activityMinutes: 0 },
         // Margen del índice (día anterior al período): no se muestra.
-        { id: "d0", employeeId: "emp-1", dateKey: "2026-10-31", notes: null, activityShifts: 0, activityMinutes: 0 },
+        { id: "d0", employeeId: "emp-1", dateKey: "2026-10-31", notes: null, excludesAutomaticHours: true, activityShifts: 0, activityMinutes: 0 },
       ],
     };
     const result = buildEmployeeTimeGrid(normal, [], [
@@ -143,7 +143,7 @@ describe("buildEmployeeTimeGrid", () => {
       excludedBaseMinutes: new Map(),
       excludedWorkShiftIds: new Set<string>(),
       dayOffDates: new Set(["emp-1|2026-11-12"]),
-      dayOffs: [{ id: "d1", employeeId: "emp-1", dateKey: "2026-11-12", notes: null, activityShifts: 0, activityMinutes: 0 }],
+      dayOffs: [{ id: "d1", employeeId: "emp-1", dateKey: "2026-11-12", notes: null, excludesAutomaticHours: true, activityShifts: 0, activityMinutes: 0 }],
     };
     const rotationRest = new Set(["emp-1|2026-11-10", "emp-1|2026-11-11", "emp-1|2026-11-12", "emp-1|2026-10-31"]);
     const result = buildEmployeeTimeGrid(normal, [], [entry(11, 8, { date: new Date("2026-11-11T00:00:00.000Z"), source: "KIOSK" })], [], manual, "2026-11", undefined, undefined, rotationRest);
@@ -163,7 +163,7 @@ describe("buildEmployeeTimeGrid", () => {
       excludedBaseMinutes: new Map([["emp-1|2026-11-05", 480]]),
       excludedWorkShiftIds: new Set(["shift-1"]),
       dayOffDates: new Set(["emp-1|2026-11-05"]),
-      dayOffs: [{ id: "d1", employeeId: "emp-1", dateKey: "2026-11-05", notes: null, activityShifts: 1, activityMinutes: 480 }],
+      dayOffs: [{ id: "d1", employeeId: "emp-1", dateKey: "2026-11-05", notes: null, excludesAutomaticHours: true, activityShifts: 1, activityMinutes: 480 }],
     };
     const result = buildEmployeeTimeGrid(normal, [], [entry(5, 8, { date: new Date("2026-11-05T00:00:00.000Z"), source: "ADMIN" })], [], dayOffs, "2026-11");
 

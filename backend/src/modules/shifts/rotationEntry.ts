@@ -20,7 +20,7 @@ export const ROTATION_DIAGNOSIS_VERSION = 2;
 
 /** ¿La jornada tiene un bloque de rotación congelado en su ingreso? (null en jornadas legacy). */
 export function isRotationBlockShift<S extends { shiftTemplateSource?: string | null; scheduledStartAt?: Date | null; shiftTemplateId: string | null }>(shift: S): shift is S & { scheduledStartAt: Date; shiftTemplateId: string } {
-  return (shift.shiftTemplateSource === "ROTATION" || shift.shiftTemplateSource === "HOLIDAY_CONVOCATION") && Boolean(shift.scheduledStartAt) && Boolean(shift.shiftTemplateId);
+  return (shift.shiftTemplateSource === "ROTATION" || shift.shiftTemplateSource === "HOLIDAY_CONVOCATION" || shift.shiftTemplateSource === "OVERRIDE") && Boolean(shift.scheduledStartAt) && Boolean(shift.shiftTemplateId);
 }
 
 type Block = ExpectedBlock<LoadedRotationTemplate>;

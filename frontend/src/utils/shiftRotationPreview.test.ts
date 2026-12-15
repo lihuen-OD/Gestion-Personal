@@ -75,3 +75,24 @@ describe("textos del detalle", () => {
     expect(previewLabels.regime(null)).toBe("Sin régimen asignado");
   });
 });
+
+describe("excepciones individuales (Codex ronda 3)", () => {
+  it("Descanso quitado sin horario: no se muestra como Descanso y el detalle se traduce", () => {
+    const cell = previewCell("2026-12-16", { kind: "REST", effective: { obligation: "NO_OBLIGATION", source: "OVERRIDE", reason: "INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE", blocks: [] } });
+    const view = previewCellView(cell);
+    expect(view.kind).toBe("WORKDAY_NO_SCHEDULE");
+    expect(view.tags).toContain("Sin franco (excepción)");
+    expect(previewCellLabel(previewRow("1", "Pérez", "Ana", "1", [cell]), cell, view)).toContain("Trabaja sin horario programado");
+    expect(previewLabels.source("OVERRIDE")).toBe("Excepción individual");
+    expect(previewLabels.reason("INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE")).toBe("Se le quitó el franco de la rotación sin elegir horario.");
+  });
+
+  it("Descanso quitado con turnos: muestra los bloques de la excepción", () => {
+    const block = previewBlock("2026-12-16", "P-0711", "07:00", "11:00", 0);
+    const view = previewCellView(previewCell("2026-12-16", { kind: "REST", effective: { obligation: "SHIFT", source: "OVERRIDE", reason: null, blocks: [block] } }));
+    expect(view.kind).toBe("REST");
+    expect(view.blocks).toHaveLength(1);
+    expect(view.suppressed).toBe(false);
+    expect(view.tags).toContain("Sin franco (excepción)");
+  });
+});

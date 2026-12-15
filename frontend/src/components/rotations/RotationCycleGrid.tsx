@@ -1,15 +1,21 @@
-import { AlertTriangle, Coffee } from "lucide-react";
+import { AlertTriangle, Coffee, MoonStar } from "lucide-react";
 import { Badge } from "../ui/Badge";
 import { TableShell } from "../ui/TableShell";
 import { blockCrossesMidnight, blockDescription, cellDescription, GRID_WEEKDAYS, type GridCell, type GridCrewSection } from "../../utils/shiftRotationGrid";
 
 export type GridCellTarget = { crewId: string; crewName: string; cycleWeekIndex: number; weekLabel: string; weekday: number; weekdayName: string };
 
+/** Día en que termina el nocturno del día anterior: no es franco (también la usa la vista previa). */
+export function ContinuationMark() {
+  return <span className="rotation-continuation"><MoonStar size={13} aria-hidden="true" />Continuación</span>;
+}
+
 // Sólo elementos de texto (span): la celda editable es un <button>, que no admite listas adentro.
 function CellContent({ cell }: { cell: GridCell }) {
   if (cell.kind === "REST") {
     return <span className="rotation-rest"><Coffee size={13} aria-hidden="true" />Descanso</span>;
   }
+  if (cell.kind === "CONTINUATION") return <ContinuationMark />;
   if (cell.kind === "MISSING") {
     return <span className="rotation-missing"><AlertTriangle size={13} aria-hidden="true" />Sin configurar</span>;
   }

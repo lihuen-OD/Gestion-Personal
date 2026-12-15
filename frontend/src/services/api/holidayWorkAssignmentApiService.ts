@@ -19,7 +19,7 @@ export type HolidayWorkAssignmentStatus = "ACTIVA" | "CANCELADA";
 // Turno REAL del feriado sin la convocatoria (§20): fijo vigente ese día,
 // bloques de la rotación, descanso, día sin configurar, conflicto o ninguno.
 export type HolidayWorkExpectedSchedule = {
-  kind: "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
+  kind: "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
   blocks: Array<{ templateId: string; code: string; name: string | null; startTime: string; endTime: string }>;
   planReason: string | null;
 };

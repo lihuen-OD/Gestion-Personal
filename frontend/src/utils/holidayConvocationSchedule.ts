@@ -24,6 +24,8 @@ export function expectedScheduleLabel(schedule: HolidayWorkExpectedSchedule | nu
       return `Rotación: ${blocksLabel(schedule)}`;
     case "ROTATION_REST":
       return "Descanso de su rotación (sin plantilla, se controla sólo la ausencia del día)";
+    case "ROTATION_CONTINUATION":
+      return "Continuación de jornada de su rotación (sin plantilla, se controla sólo la ausencia del día)";
     case "ROTATION_MISSING":
       return `Rotación sin turno ese día${schedule.planReason ? ` (${previewLabels.planIssue(schedule.planReason)?.replace(/\.$/, "")})` : ""}; sin plantilla, se controla sólo la ausencia del día`;
     case "ROTATION_CONFLICT":

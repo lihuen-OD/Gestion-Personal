@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   BarChart3,
   CalendarCheck,
+  CalendarOff,
   Clock3,
   Eye,
   FileBarChart,
@@ -22,7 +23,9 @@ import { formatMultiplier } from "../components/attendance/segmentDisplay";
 import type { Employee } from "../types";
 import { displayLegajo, fullName } from "../utils/employee";
 import { currentMonthPeriod, getMonthDays, getWeekdayAbbr, monthDate } from "../utils/period";
+import { argentinaDateKey } from "../utils/argentinaDateKey";
 import { roleLevel } from "../utils/roles";
+import { DayOffManagerDialog } from "../components/hours/DayOffManagerDialog";
 import { HolidayWorkAssignmentDialog } from "../components/hours/HolidayWorkAssignmentDialog";
 import { DayOffMark, dayOffDescription } from "../components/hours/DayOffMark";
 import { ManualHoursConflictDialog, manualHoursDecisionText } from "../components/hours/ManualHoursConflictDialog";
@@ -66,6 +69,7 @@ function DayCell({
   accounting,
   employeeId,
   period,
+  onManageDayOff,
   manualHoursConflict,
   onReviewManualHours,
   onCoverageResolved,
@@ -75,6 +79,8 @@ function DayCell({
   accounting?: DayAccounting;
   employeeId: string;
   period: string;
+  // Abre "Gestionar francos" con este día y esta persona (mismo modal y servicio que el encabezado).
+  onManageDayOff?: () => void;
   // Fichada sobre horas cargadas a mano cuya fecha operativa es este día
   // (docs/decisions/MANUAL_HOURS_VS_CLOCK_PUNCH.md).
   manualHoursConflict?: ManualHoursConflict;
@@ -175,10 +181,14 @@ function DayCell({
                     : `Fichada sobre horas cargadas manualmente: ${manualHoursDecisionText(manualHoursConflict)}`}
                 </span>
               ) : null}
-              {dayOff?.source === "ROTATION" ? (
-                <span className="day-cell-day-off">
-                  Franco: descanso de su rotación.{workedMinutes > 0 ? ` Trabajó ${formatDurationMinutes(workedMinutes)}: las horas computan normalmente.` : ""}
-                </span>
+              {dayOff?.source === "ROTATION" || dayOff?.source === "INDIVIDUAL" ? (
+                <>
+                  <span className="day-cell-day-off">
+                    {dayOff.source === "ROTATION" ? "Franco: descanso de su rotación." : "Franco individual asignado."}
+                    {workedMinutes > 0 ? ` Trabajó ${formatDurationMinutes(workedMinutes)}: las horas computan normalmente.` : ""}
+                  </span>
+                  {dayOff.notes ? <span>Observación: {dayOff.notes}</span> : null}
+                </>
               ) : dayOff ? (
                 <>
                   <span className="day-cell-day-off">Franco asignado: no debía trabajar.</span>
@@ -253,6 +263,18 @@ function DayCell({
                     {reviewPending ? "Revisar" : "Ver revisión"}
                   </Button>
                 ) : null}
+                {onManageDayOff ? (
+                  <Button
+                    variant="subtle"
+                    icon={CalendarOff}
+                    onClick={() => {
+                      setOpen(false);
+                      onManageDayOff();
+                    }}
+                  >
+                    Gestionar franco
+                  </Button>
+                ) : null}
               </div>
             </div>,
             document.body,
@@ -287,6 +309,9 @@ export function HoursPage() {
   const resetGridPage = useCallback(() => setPage(1), []);
   const { sort: gridSort, toggleSort: toggleGridSort } = useSortState<EmployeeRowSortKey>(resetGridPage);
   const [refresh, setRefresh] = useState(0);
+  // "Gestionar francos": abierto desde el encabezado (fecha sugerida) o desde
+  // el detalle de un día (esa fecha y esa persona preseleccionada).
+  const [dayOffDialog, setDayOffDialog] = useState<{ date: string; search?: string; employeeId?: string } | null>(null);
   // "Gestionar feriados" (convocatorias): también se abre desde la dirección
   // anterior de Configuración, que redirige con ?gestionar=feriados.
   const holidayDialogOpen = searchParams.get("gestionar") === "feriados";
@@ -422,6 +447,9 @@ export function HoursPage() {
   // Una revisión por jornada, marcada en su fecha operativa (una nocturna no
   // aparece en dos días).
   const manualConflictByDay = new Map(manualConflicts.map((conflict) => [`${conflict.employee.id}|${conflict.operationalDate}`, conflict]));
+  // Hoy si cae en el período elegido; si no, el primer día del período.
+  const todayKey = argentinaDateKey(new Date());
+  const defaultDayOffDate = todayKey.startsWith(period) ? todayKey : monthDate(period, 1);
   const dailyFor = (employeeId: string) => {
     const map = new Map<number, EmployeePeriodDay>();
     for (const entry of summary(employeeId).dailyBreakdown) map.set(entry.day, entry);
@@ -466,6 +494,9 @@ export function HoursPage() {
         description="Las fichadas correctas se contabilizan automáticamente. Las horas especiales se muestran separadas y sólo las incidencias requieren revisión."
         action={
           <>
+            <Button variant="subtle" icon={CalendarOff} onClick={() => setDayOffDialog({ date: defaultDayOffDate })}>
+              Gestionar francos
+            </Button>
             <Button variant="subtle" icon={CalendarCheck} onClick={() => setHolidayDialogOpen(true)}>
               Gestionar feriados
             </Button>
@@ -643,6 +674,7 @@ export function HoursPage() {
                         accounting={periodSummary.accounting.days[String(day)]}
                         employeeId={employee.id}
                         period={period}
+                        onManageDayOff={() => setDayOffDialog({ date: monthDate(period, day), search: displayLegajo(employee), employeeId: employee.id })}
                         manualHoursConflict={manualConflictByDay.get(`${employee.id}|${monthDate(period, day)}`)}
                         onReviewManualHours={() => {
                           const conflict = manualConflictByDay.get(`${employee.id}|${monthDate(period, day)}`);
@@ -673,6 +705,18 @@ export function HoursPage() {
             setManualConflicts((current) => current.map((item) => (item.id === resolved.id ? resolved : item)));
             setRefresh((value) => value + 1);
           }}
+        />
+      ) : null}
+
+      {dayOffDialog ? (
+        <DayOffManagerDialog
+          initialDate={dayOffDialog.date}
+          initialSearch={dayOffDialog.search}
+          initialSelectedEmployeeId={dayOffDialog.employeeId}
+          close={() => setDayOffDialog(null)}
+          // El servicio ya invalidó las cachés derivadas: la grilla y el
+          // resumen se vuelven a pedir sin recargar la página.
+          onSaved={() => setRefresh((value) => value + 1)}
         />
       ) : null}
 

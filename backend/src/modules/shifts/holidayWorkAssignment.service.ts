@@ -1,3 +1,4 @@
+import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { AppError } from "../../shared/errors/AppError";
@@ -126,11 +127,11 @@ export const holidayWorkAssignmentService = {
       await lockEmployeeDays(tx, employeeIds.map((employeeId) => ({ employeeId, dateKey: dateKey(input.date) })));
       const convoked = input.assignments.filter((item) => item.status === "ACTIVA").map((item) => item.employeeId);
       const dayOffConflicts = convoked.length
-        ? await tx.employeeDayOff.findMany({ where: { date: input.date, status: "ACTIVO", employeeId: { in: convoked } }, select: { employee: { select: { legajo: true, firstName: true, lastName: true } } } })
+        ? await tx.employeeDayOff.findMany({ where: { date: input.date, ...ACTIVE_DAY_OFF, employeeId: { in: convoked } }, select: { employee: { select: { legajo: true, firstName: true, lastName: true } } } })
         : [];
       if (dayOffConflicts.length) {
         throw new AppError(
-          `No se puede convocar: ${dayOffConflicts.map((item) => formatEmployeeReference(item.employee)).join("; ")} tiene un franco manual asignado el ${dateLabel}.`,
+          `No se puede convocar: ${dayOffConflicts.map((item) => formatEmployeeReference(item.employee)).join("; ")} tiene un franco individual asignado el ${dateLabel}.`,
           409,
           "HOLIDAY_WORK_CONFLICTS_DAY_OFF",
         );

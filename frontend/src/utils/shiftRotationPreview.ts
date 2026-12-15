@@ -64,7 +64,7 @@ export function cycleWeekByDate(dates: string[], rows: PreviewRow[]): Array<{ la
   return result;
 }
 
-export type PreviewCellKind = "SHIFTS" | "REST" | "MISSING" | "CONFLICT" | "FIXED" | "NONE";
+export type PreviewCellKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED" | "WORKDAY_NO_SCHEDULE" | "NONE";
 
 export type PreviewCellView = {
   kind: PreviewCellKind;
@@ -78,10 +78,13 @@ export type PreviewCellView = {
 
 /** Resumen visible de una celda: el plan del backend, sus hechos y la cantidad de advertencias. */
 export function previewCellView(cell: PreviewCell): PreviewCellView {
-  const kind: PreviewCellKind = cell.planning.kind === "FIXED_ASSIGNMENT" ? "FIXED" : cell.planning.kind;
+  // Excepción individual (OVERRIDE): quitó el Descanso de la grilla; sin turnos elegidos no es Descanso.
+  const individual = cell.effective.source === "OVERRIDE";
   const blocks = cell.planning.blocks.length ? cell.planning.blocks : cell.effective.blocks;
+  const kind: PreviewCellKind = individual && !blocks.length ? "WORKDAY_NO_SCHEDULE" : cell.planning.kind === "FIXED_ASSIGNMENT" ? "FIXED" : cell.planning.kind;
   const suppressed = blocks.length > 0 && cell.effective.obligation === "NO_OBLIGATION";
   const tags: string[] = [];
+  if (individual) tags.push("Sin franco (excepción)");
   if (cell.facts.dayOff) tags.push("Franco");
   if (cell.facts.holidayScope === "IN_SCOPE") tags.push(cell.facts.convoked ? "Feriado convocado" : "Feriado");
   if (cell.facts.holidayScope === "SCOPE_HISTORY_MISSING") tags.push("Feriado sin ámbito");
@@ -100,9 +103,11 @@ export function previewCellView(cell: PreviewCell): PreviewCellView {
 const KIND_TEXT: Record<PreviewCellKind, string> = {
   SHIFTS: "Turno de rotación",
   REST: "Descanso",
+  CONTINUATION: "Continuación de jornada",
   MISSING: "Sin configurar",
   CONFLICT: "Configuración contradictoria",
   FIXED: "Turno fijo",
+  WORKDAY_NO_SCHEDULE: "Trabaja sin horario programado",
   NONE: "Sin programación",
 };
 
@@ -152,6 +157,7 @@ const SOURCE: Record<string, string> = {
   REGIME: "Régimen laboral",
   FIXED_ASSIGNMENT: "Turno fijo",
   ROTATION: "Rotación",
+  OVERRIDE: "Excepción individual",
   NONE: "Sin datos de turno",
 };
 const REASON: Record<string, string> = {
@@ -164,9 +170,11 @@ const REASON: Record<string, string> = {
   SCHEDULE_MISSING: "Falta el horario del turno.",
   PLAN_EXCLUDES_DAY: "Su turno no incluye ese día de la semana.",
   ROTATION_REST_DAY: "Descanso según la grilla.",
+  ROTATION_CONTINUATION_DAY: "Continuación de jornada: termina el turno nocturno del día anterior (no es franco).",
   ROTATION_DAY_MISSING: "El día no está configurado en la grilla.",
   ROTATION_CONFIG_CONFLICT: "La configuración de la rotación es contradictoria.",
   HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE: "Está convocado al feriado sin horario definido.",
+  INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE: "Se le quitó el franco de la rotación sin elegir horario.",
 };
 const WORKDAY: Record<string, string> = { WORKDAY: "Jornada laboral", NO_WORK_OBLIGATION: "Sin obligación", HOLIDAY_NOT_CONVOKED: "Feriado sin convocatoria", DAY_OFF: "Franco", UNRESOLVED: "Sin resolver" };
 const UNRESOLVED: Record<string, string> = {
@@ -194,7 +202,7 @@ const PLAN_ISSUE: Record<string, string> = {
   OVERLAPPING_BLOCKS: "Los bloques del día se superponen.",
 };
 const HOLIDAY: Record<string, string> = { IN_SCOPE: "Feriado que le aplica", OUT_OF_SCOPE: "Feriado de otro ámbito (no le aplica)", SCOPE_HISTORY_MISSING: "Feriado sin historial de ámbito" };
-const BLOCK_SOURCE: Record<string, string> = { ROTATION: "Rotación", FIXED_ASSIGNMENT: "Turno fijo", HOLIDAY_CONVOCATION: "Convocatoria a feriado" };
+const BLOCK_SOURCE: Record<string, string> = { ROTATION: "Rotación", FIXED_ASSIGNMENT: "Turno fijo", HOLIDAY_CONVOCATION: "Convocatoria a feriado", OVERRIDE: "Excepción individual" };
 
 export const previewLabels = {
   obligation: (value: string) => label(OBLIGATION, value, "No se puede determinar")!,

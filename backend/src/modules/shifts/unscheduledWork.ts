@@ -12,6 +12,7 @@
  * régimen — A2/A4 de la caracterización) y el cargador mínimo de hechos del
  * día. La rotación se clasifica en `rotationEntry.ts` con el mismo criterio.
  */
+import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { argentinaCalendarDate, calendarDateKey, calendarWeekdayOfKey, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
 import { prisma } from "../../shared/prisma/client";
 import { workforceService } from "../workforce-management/workforce.service";
@@ -78,7 +79,7 @@ export async function loadEntryDayFacts(employeeId: string, dateKey: string): Pr
   // Mismas formas de consulta que la obligación (findMany + filtro por persona).
   const [holidayDays, dayOffs] = await Promise.all([
     workforceService.holidayDatesInRange(date, date),
-    prisma.employeeDayOff.findMany({ where: { employeeId, date, status: "ACTIVO" }, select: { employeeId: true } }),
+    prisma.employeeDayOff.findMany({ where: { employeeId, date, ...ACTIVE_DAY_OFF }, select: { employeeId: true } }),
   ]);
   const holiday = holidayDays.some((day) => (typeof day.date === "string" ? day.date.slice(0, 10) : calendarDateKey(day.date as Date)) === dateKey);
   const convocations = holiday

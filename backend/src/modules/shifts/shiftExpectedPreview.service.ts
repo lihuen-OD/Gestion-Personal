@@ -28,7 +28,7 @@ type PreviewWarning = {
 type InternalBlock = {
   operationalDate: string;
   blockIndex: number;
-  source: "ROTATION" | "FIXED_ASSIGNMENT" | "HOLIDAY_CONVOCATION";
+  source: "ROTATION" | "FIXED_ASSIGNMENT" | "HOLIDAY_CONVOCATION" | "OVERRIDE";
   template: { id: string; code: string; startTime: string; endTime: string; crossesMidnight: boolean };
   scheduledStartAt: Date;
   scheduledEndAt: Date;

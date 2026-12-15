@@ -1,6 +1,6 @@
 # Franco por empleado y fecha (`EmployeeDayOff`)
 
-**Estado:** implementado en `feat/francos-carga-horaria` (2026-11-03). **Desde 2026-12-14 (§19) ya no se asignan francos manuales:** el franco es el Descanso de la rotación; lo de abajo describe los francos manuales históricos, que conservan su comportamiento. Migración `20261103120000_add_employee_day_off` validada sólo contra PostgreSQL local desechable. **No aplicada** en staging, demo ni producción.
+**Estado:** implementado en `feat/francos-carga-horaria` (2026-11-03). **Desde 2026-12-14 (§19)** el franco base es el Descanso de la rotación y **desde 2026-12-15 (§20)** se gestionan excepciones individuales (asignar, quitar, trasladar) cuyas horas computan; §1–§18 describen los francos históricos, que conservan su comportamiento. Migración `20261103120000_add_employee_day_off` validada sólo contra PostgreSQL local desechable. **No aplicada** en staging, demo ni producción.
 
 ## 1. Problema
 
@@ -218,7 +218,7 @@ Ver `backend/prisma/migrations/20261103120000_add_employee_day_off/ROLLBACK.md`.
 
 ## 19. Franco = Descanso de la rotación (2026-12-14, `feat/unify-rotation-rest-days`)
 
-**Regla vigente.** La única forma de asignar un franco nuevo es el **Descanso** de la grilla de la rotación. "Gestionar francos" (Carga de horas) y su escritura (`PUT /api/employee-day-offs`, `GET /by-date`) se retiraron.
+**Regla de 2026-12-14 (reemplazada en parte por §20).** La única forma de asignar un franco nuevo era el **Descanso** de la grilla de la rotación. "Gestionar francos" (Carga de horas) y su escritura (`PUT /api/employee-day-offs`, `GET /by-date`) se retiraron.
 
 | Situación (día de Descanso de la rotación) | Resultado |
 |---|---|
@@ -234,3 +234,24 @@ Ver `backend/prisma/migrations/20261103120000_add_employee_day_off/ROLLBACK.md`.
 
 **Francos manuales históricos.** Las filas `EmployeeDayOff` se conservan (nunca se borran) con su semántica de §1–§18 (obligación, exclusión de horas automáticas, alerta `ADVERTENCIA`), para no modificar retroactivamente liquidaciones. Se leen por `GET /api/employee-day-offs` y en las grillas con `source: "MANUAL"`. Siguen bloqueando la convocatoria al feriado de ese día (`409 HOLIDAY_WORK_CONFLICTS_DAY_OFF`). Límite: un franco manual futuro cargado antes de este cambio ya no se puede cancelar desde la aplicación.
 
+
+## 20. Excepciones individuales sobre la rotación (2026-12-15, `feat/rotation-continuation-day-off`)
+
+**Regla vigente** (reemplaza la gestión retirada en §19). Desde Carga de horas («Gestionar francos», encabezado y detalle del día) se **asigna, quita o traslada** el franco de una persona, también el que viene de la rotación. La excepción es sólo de esa persona y fecha: el resto del equipo sigue su grilla. Prevalece sobre la rotación; la convocatoria a feriado sigue bloqueando un franco (y viceversa). El franco de rotación es el **Descanso efectivo** (mismo criterio que `isRotationRestDay`): un feriado no convocado, una convocatoria o el régimen `SIN_TURNO` lo reemplazan, así que ese día no se muestra como franco ni se puede trasladar.
+
+**Modelo** (`EmployeeDayOff`, una fila por persona + fecha, nunca se borra):
+
+| Fila | Significado |
+|---|---|
+| `DAY_OFF` `ACTIVO` | Franco individual. Sin obligación ese día. |
+| `WORKDAY` `ACTIVO` | Se quitó el Descanso de la rotación. 0..10 turnos en `EmployeeDayOffBlock` (FK compuesta `(dayOffId, dayOffKind)` → sólo filas `WORKDAY`). Con turnos, rigen como bloques `OVERRIDE` (fichada, puntualidad, faltas); sin turnos trabaja sin obligación de horario. |
+| `CANCELADO` | Rige la rotación / el turno fijo. |
+| `transferId` | Las dos filas de un traslado vigente (origen deja de ser franco; destino lo es), escritas en la misma transacción. Un cambio posterior de cualquiera de ellas (otro guardado u otro traslado) desvincula ambas filas y audita la desvinculación; la relación histórica queda en la auditoría. |
+
+**Horas.** `excludesAutomaticHours` distingue la contabilidad: las filas anteriores a esta etapa quedaron en `true` (franco histórico, §1–§18: horas automáticas excluidas, alerta `ADVERTENCIA`, grilla `source: "MANUAL"`); las nuevas en `false` (CHECK: un `WORKDAY` nunca excluye) → lo trabajado **computa normalmente**, alerta `ACTIVIDAD_EN_FRANCO` `INFO`, grilla `source: "INDIVIDUAL"`. No se reinterpretan liquidaciones anteriores.
+
+**Continuación de jornada** (`SHIFT_ROTATION_AUDIT_PLAN.md` §27): un franco individual en un día de continuación no afecta al nocturno anterior (su fecha operativa es el día previo).
+
+**Guardado** (`employeeDayOff.service.ts`, una transacción, timeout 30 s): lock por persona + día (`lockEmployeeDays`) → lock de cobertura → turnos activos (`422 DAY_OFF_TEMPLATE_INVALID`) → estado deseado (`nextState`; turnos sólo al quitar un Descanso de rotación, si no `422 DAY_OFF_BLOCKS_NOT_ALLOWED`) → período cerrado (`409 PERIOD_CLOSED`; al quitar un franco histórico también los meses de los tramos de sus jornadas, p. ej. el nocturno del último día, que además se recalculan) → convocatoria (`409 DAY_OFF_CONFLICTS_HOLIDAY_WORK`) → escritura en lote (consultas acotadas, independientes del tamaño; hasta 500 personas) → superposición entre los turnos elegidos y con los bloques efectivos vecinos, también cuando quitar un franco restituye el turno de la rotación (`409 DAY_OFF_BLOCKS_OVERLAP`; una resolución de bloques por fecha, sin N+1) → alertas de actividad (crea/reabre `INFO` al ganar franco, resuelve al perderlo), incidentes de inactividad (al ganar franco, todos los pendientes de la fecha; al cambiar o quitar el horario de un día sin franco, sólo los de inicios que dejaron de ser obligación), cobertura de novedades y snapshots de cierres. Auditoría `EmployeeDayOff` (CREATE/ACTIVATE/DEACTIVATE/UPDATE, con antes/después y el traslado en la descripción) después del commit. El controlador invalida cobertura, alertas y notificaciones; el frontend, las familias derivadas de horas + `shift-alerts` + `notifications`. Un ítem que no cambia no escribe ni audita. Alcance: `403 EMPLOYEE_SCOPE_FORBIDDEN` si alguna persona del lote está fuera de `employeeAccessWhere`.
+
+**Rollback.** `prisma/rollbacks/20261215190000_employee_day_off_exceptions.down.sql` se niega si hay filas `WORKDAY`, no históricas, con `transferId` o turnos; sin ellas, vuelve al esquema anterior conservando los francos históricos.

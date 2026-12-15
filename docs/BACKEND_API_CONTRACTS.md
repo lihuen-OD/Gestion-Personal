@@ -1445,7 +1445,7 @@ Sin endpoints nuevos ni cambios de forma en las respuestas. Estos endpoints reca
 - `PATCH /api/workforce/shift-templates/:id` cuando cambia la jornada y `POST /api/workforce/shift-templates/:id/replace-schedule` desde la fecha efectiva;
 - escrituras de rotaciones que alteran versión, membresía, activación o finalización (`source: SHIFT_ROTATION_CHANGED`);
 - `POST/PATCH /api/employees/:employeeId/work-regimes` (asignación, edición y cierre de vigencia) y `PATCH /api/work-regimes/:id` cuando cambia el tipo (ahora transaccionales);
-- `PUT /api/shifts/holiday-work/assignments` (convocatorias a feriado; el guardado de francos `PUT /api/employee-day-offs` se retiró el 2026-12-14);
+- `PUT /api/shifts/holiday-work/assignments` (convocatorias a feriado; el guardado de francos `PUT /api/employee-day-offs` volvió el 2026-12-15 como excepciones individuales, EMPLOYEE_DAY_OFF.md §20);
 - alta, edición, inactivación y eliminación de reglas de Horas Especiales (`/api/workforce/double-hour-rules`);
 - `PATCH /api/novelty-types/:id` cuando cambia un campo de cobertura.
 
@@ -2068,7 +2068,7 @@ Fuente: `docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md` §25.9. Lecturas: RRHH, Su
 
 `crewCycleWeeks` asigna de 1 a 12 semanas por ID de equipo en cada versión. Si se envía, debe cubrir a todos los equipos activos y a los equipos con días en la grilla. Vigencia y lunes de semana A se comparten. Las solicitudes anteriores siguen aceptando `cycleLengthWeeks` como única duración. Las versiones con ciclos por equipo requieren `crewCycleWeeks` al editarlas.
 
-Las versiones son contiguas y la grilla se guarda completa: cada día `SHIFT` tiene bloques, cada `REST` no los tiene, todos los turnos están `ACTIVO` y pertenecen al mismo `ShiftGroup`. `DAY_MISSING` es bloqueante para un equipo con miembros. Las escrituras toman lock de la rotación, revalidan el estado, serializan la cobertura por legajo, recalculan Novedades y auditan en la misma transacción. Conflictos de vigencia, `SIN_TURNO`, fijo superpuesto, configuración incompleta y transiciones nocturnas responden 409 con código de dominio. Restricciones reales P2002/P2003, SQLSTATE 23P01/23001 quedan como última defensa y se traducen, nunca se exponen como errores Prisma/PostgreSQL.
+Las versiones son contiguas y la grilla se guarda completa: cada día `SHIFT` tiene bloques, cada `REST` y cada `CONTINUATION` (continuación de jornada: el día en que termina el nocturno del día anterior; sin obligación y sin franco) no los tienen, una `CONTINUATION` exige que el día anterior del ciclo del equipo tenga un bloque que pase la medianoche (`422 ROTATION_GRID_INVALID` con `CONTINUATION_WITHOUT_PREVIOUS_NIGHT`), todos los turnos están `ACTIVO` y pertenecen al mismo `ShiftGroup`. `DAY_MISSING` es bloqueante para un equipo con miembros. Las escrituras toman lock de la rotación, revalidan el estado, serializan la cobertura por legajo, recalculan Novedades y auditan en la misma transacción. Conflictos de vigencia, `SIN_TURNO`, fijo superpuesto, configuración incompleta y transiciones nocturnas responden 409 con código de dominio. Restricciones reales P2002/P2003, SQLSTATE 23P01/23001 quedan como última defensa y se traducen, nunca se exponen como errores Prisma/PostgreSQL.
 
 La finalización es una confirmación de dos pasos. El token SHA-256 no es un secreto: representa el conjunto canónico y sus `updatedAt`. Las versiones/membresías futuras se auditan con snapshot completo antes de borrarse; si auditoría, recálculo o cualquier escritura falla, se revierte toda la operación. La rotación permanece `ACTIVO` y su finalización se deriva de que no tiene versión/membresía abierta.
 
@@ -2122,13 +2122,16 @@ POST /api/time-entries/manual-hours-conflicts/:id/resolve
 
 ### Francos (`employee-day-offs`, montado en `/api/employee-day-offs`)
 
-`docs/decisions/EMPLOYEE_DAY_OFF.md` §19. Desde 2026-12-14 un franco nuevo se define sólo como **Descanso de la rotación**; los francos manuales (`EmployeeDayOff`) son historia de sólo lectura y conservan su contabilidad. `GET /by-date` y `PUT /` se retiraron (responden 404). Requiere `requireAuth`, roles RRHH/Supervisión/Carga Horaria, dentro de `employeeAccessWhere(user)`. Sin caché backend propia.
+`docs/decisions/EMPLOYEE_DAY_OFF.md` §19–§20. Excepciones individuales sobre la rotación: franco (`DAY_OFF`) o día trabajado en un Descanso (`WORKDAY`, con 0..10 turnos). Requiere `requireAuth`, roles RRHH/Supervisión/Carga Horaria, dentro de `employeeAccessWhere(user)`. Sin caché backend propia; las escrituras invalidan cobertura de novedades, alertas y notificaciones.
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| GET | `/?period=YYYY-MM&status?&page&take` | Francos manuales históricos (`ACTIVO`/`CANCELADO`) del período visibles para el usuario. `{ data: [{ id, employeeId, date, status, notes, createdAt, updatedAt, employee }], meta }`. `take` ≤ 500. |
+| GET | `/?period=YYYY-MM&status?&page&take` | Excepciones del período (`ACTIVO`/`CANCELADO`). `{ data: [{ id, employeeId, date, status, kind, excludesAutomaticHours, transferId, notes, blocks: [{ blockIndex, shiftTemplate }], createdAt, updatedAt, employee }], meta }`. `take` ≤ 500. |
+| GET | `/by-date?date=YYYY-MM-DD&search?&employeeId?&page&take` | Personas activas del alcance para esa fecha: `{ data: { date, items: [{ employee, dayOff, effectiveRest, dayOffSource: MANUAL\|INDIVIDUAL\|ROTATION\|null, exception, rotation: { planKind, blocks: [{ shiftTemplateId, code, startTime, endTime }] } \| null, holidayWork, periodLocked }] }, meta }`. `rotation` es la grilla sin excepciones (sugiere el horario); `effectiveRest` indica un Descanso no reemplazado por feriado no convocado, convocatoria ni `SIN_TURNO` (sólo entonces es franco de rotación y admite horario). `take` ≤ 200. |
+| PUT | `/` | `{ date, employees: [{ employeeId, dayOff: boolean, blocks?: [{ shiftTemplateId }] (≤10), notes? }] }` (1..500). Estado deseado por persona; los turnos sólo al quitar un Descanso de rotación. `{ data: { date, items, summary: { changed, unchanged, activityAlerts, resolvedActivityAlerts, resolvedInactivityIncidents } } }`. Errores: 400 validación/`DAY_OFF_DUPLICATE_EMPLOYEE`, 403 `EMPLOYEE_SCOPE_FORBIDDEN`, 409 `PERIOD_CLOSED`/`DAY_OFF_CONFLICTS_HOLIDAY_WORK`/`DAY_OFF_BLOCKS_OVERLAP`/`DAY_OFF_CONCURRENT_UPDATE`, 422 `DAY_OFF_BLOCKS_NOT_ALLOWED`/`DAY_OFF_TEMPLATE_INVALID`. |
+| POST | `/transfer` | `{ employeeId, fromDate, toDate (≠ fromDate), blocks?, notes? }`. Atómico: `fromDate` deja de ser franco (con turnos opcionales si era Descanso) y `toDate` pasa a serlo, con el mismo `transferId`. `{ data: { transferId, items, summary } }`. Además de los errores de `PUT`: 409 `DAY_OFF_TRANSFER_SOURCE_NOT_DAY_OFF`/`DAY_OFF_TRANSFER_TARGET_ALREADY_DAY_OFF`. |
 
-Grillas (`time-grid` y `period-employees`): los días de Descanso de la rotación se informan como franco con `source: "ROTATION"` (sólo marca; sus horas computan normalmente y nunca entran en `dayOffUncountedMinutes`). Los francos manuales históricos llevan `source: "MANUAL"`; si coinciden, gana el manual.
+Grillas (`time-grid` y `period-employees`): franco con `source: "ROTATION"` (Descanso sin excepción), `"INDIVIDUAL"` (franco nuevo) o `"MANUAL"` (histórico). Sólo los `MANUAL` excluyen horas automáticas (`dayOffUncountedMinutes`); un `WORKDAY` quita la marca del Descanso.
 
 ### Gestión de fuerza laboral (`workforce-management`, montado en `/api/workforce`)
 

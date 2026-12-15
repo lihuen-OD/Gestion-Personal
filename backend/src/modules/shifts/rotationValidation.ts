@@ -7,7 +7,8 @@
  * membresías y versiones superpuestas, con EXCLUDE. Esta función cubre lo que
  * necesita horarios o cruzar datos (superposición entre bloques en la línea de
  * tiempo del ciclo, equipo de otra rotación, semana fuera del ciclo, plantilla
- * inválida, día SHIFT sin bloques, grilla incompleta) y repite las defensas de
+ * inválida, día SHIFT sin bloques, continuación sin nocturno previo, grilla
+ * incompleta) y repite las defensas de
  * la base para snapshots armados a mano. El servicio de R4.6 la llamará al
  * guardar/activar y traducirá los problemas a errores de la API.
  */
@@ -22,6 +23,7 @@ export type RotationGridIssueCode =
   | "DUPLICATE_DAY"
   | "SHIFT_DAY_WITHOUT_BLOCKS"
   | "REST_DAY_WITH_BLOCKS"
+  | "CONTINUATION_WITHOUT_PREVIOUS_NIGHT"
   | "BLOCK_INDEX_DUPLICATED"
   | "TEMPLATE_NOT_FOUND"
   | "TEMPLATE_INACTIVE"
@@ -82,6 +84,7 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
   }
   const seenCells = new Set<string>();
   const timelines = new Map<string, TimelineBlock[]>();
+  const continuations: Array<{ crewId: string; week: number; weekday: number; dayPosition: number }> = [];
 
   for (const day of version.days) {
     const at = { crewId: day.crewId, cycleWeekIndex: day.cycleWeekIndex, weekday: day.weekday };
@@ -97,8 +100,11 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
     if (seenCells.has(cellKey)) error({ ...at, code: "DUPLICATE_DAY", message: `El ${where} está configurado más de una vez para el mismo equipo.` });
     seenCells.add(cellKey);
 
-    if (day.kind === "REST") {
-      if (day.blocks.length) error({ ...at, code: "REST_DAY_WITH_BLOCKS", message: `El ${where} es descanso y no puede tener bloques.` });
+    if (day.kind === "REST" || day.kind === "CONTINUATION") {
+      if (day.blocks.length) error({ ...at, code: "REST_DAY_WITH_BLOCKS", message: `El ${where} es ${day.kind === "REST" ? "descanso" : "continuación de jornada"} y no puede tener bloques.` });
+      if (day.kind === "CONTINUATION" && weekInCycle && Number.isInteger(day.weekday) && day.weekday >= 0 && day.weekday <= 6) {
+        continuations.push({ crewId: day.crewId, week: day.cycleWeekIndex, weekday: day.weekday, dayPosition: day.cycleWeekIndex * 7 + mondayPosition(day.weekday) });
+      }
       continue;
     }
     if (!day.blocks.length) {
@@ -158,6 +164,25 @@ export function validateRotationGrid<T extends RotationTemplateRef>(input: {
         const last = sorted[sorted.length - 1]!;
         const first = sorted[0]!;
         if (last.end > first.start + cycleMinutes) report(last, first, true);
+      }
+    }
+
+    // Continuación de jornada: el día anterior del ciclo del equipo (también a
+    // través del cambio de semana y del reinicio del ciclo) tiene que tener un
+    // bloque que pase la medianoche y termine en este día.
+    for (const cell of continuations) {
+      const cycleMinutes = cycleWeeksForCrew(version, cell.crewId) * 7 * DAY_MINUTES;
+      const midnight = cell.dayPosition * DAY_MINUTES;
+      const covered = (timelines.get(cell.crewId) ?? []).some((block) =>
+        (block.start < midnight && block.end > midnight) || (block.start < midnight + cycleMinutes && block.end > midnight + cycleMinutes));
+      if (!covered) {
+        error({
+          crewId: cell.crewId,
+          cycleWeekIndex: cell.week,
+          weekday: cell.weekday,
+          code: "CONTINUATION_WITHOUT_PREVIOUS_NIGHT",
+          message: `El ${cellLabel(cell.week, cell.weekday)} es continuación de jornada, pero el día anterior no tiene un turno nocturno que termine ese día.`,
+        });
       }
     }
 

@@ -155,7 +155,7 @@ export type TimeGridSpecialHourDay = {
 // la rotación (sus horas computan normalmente).
 export type TimeGridDayOff = {
   status: "ACTIVO";
-  source: "MANUAL" | "ROTATION";
+  source: "MANUAL" | "INDIVIDUAL" | "ROTATION";
   notes: string | null;
   activityShifts: number;
   activityMinutes: number;

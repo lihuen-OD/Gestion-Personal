@@ -57,6 +57,13 @@ describe("borrador", () => {
     });
   });
 
+  it("una continuación de jornada se copia y se envía sin bloques", () => {
+    const version = { ...VERSION, days: [...VERSION.days, { id: "3", crewId: "a", crew: null, cycleWeekIndex: 0, weekday: 6, weekLabel: "A", weekdayName: null, kind: "CONTINUATION" as const, blocks: [] }] };
+    const draft = draftFromVersion(version);
+    expect(draft.cells[draftCellKey("a", 0, 6)]).toEqual({ kind: "CONTINUATION" });
+    expect(draftPayload(draft, [crew("a")]).days).toContainEqual({ crewId: "a", cycleWeekIndex: 0, weekday: 6, kind: "CONTINUATION", blocks: [] });
+  });
+
   it("conserva el ciclo explícito de un equipo inactivo sin celdas al guardar cambios", () => {
     const draft = draftFromVersion({ ...VERSION, crewCycleWeeks: { a: 2, b: 4, ajeno: 3 } });
     const edited = setDraftCell(draft, draftCellKey("a", 0, 5), { kind: "REST" });
