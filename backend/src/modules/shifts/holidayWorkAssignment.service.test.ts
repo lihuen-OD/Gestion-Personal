@@ -381,7 +381,7 @@ describe("holidayWorkAssignmentService.save — franco el mismo día (docs/decis
 
     const attempt = holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA" }] }, rrhh);
 
-    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene franco asignado") });
+    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene un franco manual asignado") });
     expect(repo.createMany).not.toHaveBeenCalled();
     expect(mockedAudit).not.toHaveBeenCalled();
   });

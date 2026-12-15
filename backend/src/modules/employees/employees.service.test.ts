@@ -133,8 +133,28 @@ describe("buildEmployeeTimeGrid", () => {
     expect(result.totalWorkedMinutes).toBe(360);
     expect(result.accounting.days["5"]).toMatchObject({ baseMinutes: 0, dayOffUncountedMinutes: 480 });
     expect(result.dayOffsByDay).toEqual({
-      "5": { status: "ACTIVO", notes: "Pedido", activityShifts: 1, activityMinutes: 480 },
-      "6": { status: "ACTIVO", notes: null, activityShifts: 0, activityMinutes: 0 },
+      "5": { status: "ACTIVO", source: "MANUAL", notes: "Pedido", activityShifts: 1, activityMinutes: 480 },
+      "6": { status: "ACTIVO", source: "MANUAL", notes: null, activityShifts: 0, activityMinutes: 0 },
+    });
+  });
+
+  it("franco de rotación: se ve como Franco (sin fichada, 0) y lo fichado computa completo, sin exclusión; si coincide con un franco manual histórico, gana el manual", () => {
+    const manual = {
+      excludedBaseMinutes: new Map(),
+      excludedWorkShiftIds: new Set<string>(),
+      dayOffDates: new Set(["emp-1|2026-11-12"]),
+      dayOffs: [{ id: "d1", employeeId: "emp-1", dateKey: "2026-11-12", notes: null, activityShifts: 0, activityMinutes: 0 }],
+    };
+    const rotationRest = new Set(["emp-1|2026-11-10", "emp-1|2026-11-11", "emp-1|2026-11-12", "emp-1|2026-10-31"]);
+    const result = buildEmployeeTimeGrid(normal, [], [entry(11, 8, { date: new Date("2026-11-11T00:00:00.000Z"), source: "KIOSK" })], [], manual, "2026-11", undefined, undefined, rotationRest);
+
+    expect(result.rows[0]!.minutesByDay).toEqual({ "11": 480 });
+    expect(result.totalWorkedMinutes).toBe(480);
+    expect(result.accounting.days["11"]).toMatchObject({ baseMinutes: 480, dayOffUncountedMinutes: 0 });
+    expect(result.dayOffsByDay).toEqual({
+      "10": { status: "ACTIVO", source: "ROTATION", notes: null, activityShifts: 0, activityMinutes: 0 },
+      "11": { status: "ACTIVO", source: "ROTATION", notes: null, activityShifts: 0, activityMinutes: 0 },
+      "12": { status: "ACTIVO", source: "MANUAL", notes: null, activityShifts: 0, activityMinutes: 0 },
     });
   });
 

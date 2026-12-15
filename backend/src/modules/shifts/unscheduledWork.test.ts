@@ -132,7 +132,6 @@ describe("unscheduledWorkNote — texto visible sin ids", () => {
   it.each([
     ["DIA_NO_PROGRAMADO", SATURDAY, "Informativa: trabajo sin turno programado el sábado 07/11/2026 (día no incluido en su turno asignado). No requiere revisión."],
     ["FERIADO_NO_CONVOCADO", MONDAY, "Informativa: trabajo sin turno programado el lunes 09/11/2026 (feriado sin convocatoria). No requiere revisión."],
-    ["DESCANSO_ROTACION", SUNDAY, "Informativa: trabajo sin turno programado el domingo 08/11/2026 (día de descanso de su rotación). No requiere revisión."],
     ["FUERA_DEL_TURNO", MONDAY, "Informativa: trabajo sin turno programado el lunes 09/11/2026 (fuera de los turnos programados del día). No requiere revisión."],
   ] as const)("%s", (reason, dateKey, text) => {
     expect(unscheduledWorkNote(reason, dateKey)).toBe(text);
@@ -311,8 +310,28 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
   const block = { obligationKey: `${EMPLOYEE}|x`, operationalDate: MONDAY, templateCode: "PLANTA-17-03", scheduledStartAt: art(MONDAY, "17:00"), scheduledEndAt: art(MONDAY, "03:00") };
   const entry = (rotationEntry: Record<string, unknown>) => evaluateShiftEntry(EMPLOYEE, "shift-r", art(MONDAY, "11:30"), { rotationEntry: { version: 2, evaluatedAt: art(MONDAY, "11:30"), ...rotationEntry } as never });
 
+  it("UNSCHEDULED REST (franco de rotación) → una ACTIVIDAD_EN_FRANCO informativa con su aviso; las horas no se tocan", async () => {
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO", severity: "INFO" }) })]);
+    expect(upserts().some((call) => call.create.type === "TRABAJO_NO_PROGRAMADO")).toBe(false);
+    expect(notifyUsers).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(notifyUsers).mock.calls[0]![1]).toMatchObject({ message: expect.stringContaining("se contabilizan normalmente y no requieren aprobación") });
+  });
+
+  it("UNSCHEDULED REST con la alerta ya creada (reintento, o resuelta por una persona): no la toca ni vuelve a avisar", async () => {
+    db.shiftAlert.findUnique.mockResolvedValue({ id: "alert-1" });
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([]);
+    expect(notifyUsers).not.toHaveBeenCalled();
+  });
+
+  it("UNSCHEDULED REST con alertOnOutOfShift=false: el franco de rotación igual alerta (no es una alerta de turno)", async () => {
+    db.employeeWorkRegime.findFirst.mockResolvedValue({ workRegime: { kind: "TURNO_OBLIGATORIO", alertOnOutOfShift: false } });
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO" }) })]);
+  });
+
   it.each([
-    ["REST", "día de descanso de su rotación"],
     ["HOLIDAY_NOT_CONVOKED", "feriado sin convocatoria"],
     ["NO_BLOCKS", "fuera de los turnos programados del día"],
   ])("UNSCHEDULED %s → TRABAJO_NO_PROGRAMADO informativo, sin aviso", async (reason, text) => {
@@ -324,7 +343,7 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
   it("UNSCHEDULED de régimen SIN_TURNO, o con alertOnOutOfShift=false: ninguna fila", async () => {
     await entry({ kind: "UNSCHEDULED", reason: "REGIME_SIN_TURNO" });
     db.employeeWorkRegime.findFirst.mockResolvedValue({ workRegime: { kind: "TURNO_OBLIGATORIO", alertOnOutOfShift: false } });
-    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    await entry({ kind: "UNSCHEDULED", reason: "NO_BLOCKS" });
     expect(upserts()).toEqual([]);
   });
 

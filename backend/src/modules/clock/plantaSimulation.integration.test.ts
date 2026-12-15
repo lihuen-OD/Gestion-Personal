@@ -835,9 +835,10 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
 
   // ── 12 — franco y trabajo no programado ─────────────────────────────────────────────────────
 
-  it("franco: sin falta si no viene; si ficha → ACTIVIDAD_EN_FRANCO con un aviso. Descanso de rotación con trabajo → informativa sin aviso", async () => {
-    const saved = await call("PUT", "/employee-day-offs", { date: TUE_B, employees: [{ employeeId: id(PLANTA_EMPLOYEES.JOHANNA), status: "ACTIVO" }, { employeeId: id(PLANTA_EMPLOYEES.JOSE), status: "ACTIVO" }] });
-    expect(saved.status, JSON.stringify(saved.error)).toBe(200);
+  it("franco manual histórico: sin falta si no viene; si ficha → ACTIVIDAD_EN_FRANCO con un aviso. Descanso de rotación con trabajo → franco: horas que computan y una ACTIVIDAD_EN_FRANCO con su aviso", async () => {
+    // Ya no se asignan francos desde Carga de horas (EMPLOYEE_DAY_OFF.md §19): el endpoint de escritura no existe.
+    expect((await call("PUT", "/employee-day-offs", { date: TUE_B, employees: [{ employeeId: id(PLANTA_EMPLOYEES.JOHANNA), status: "ACTIVO" }] })).status).toBe(404);
+    await holder.employeeDayOff.createMany({ data: [{ employeeId: id(PLANTA_EMPLOYEES.JOHANNA), date: day(TUE_B) }, { employeeId: id(PLANTA_EMPLOYEES.JOSE), date: day(TUE_B) }] });
     await ticks(at(TUE_B, "06:30"), at(TUE_B, "08:00"), 30);
     expect(await incidentsOf(PLANTA_EMPLOYEES.JOHANNA, TUE_B)).toEqual([]);
     expect(await incidentsOf(PLANTA_EMPLOYEES.JOSE, TUE_B)).toEqual([]);
@@ -853,9 +854,12 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
     await punch(PLANTA_EMPLOYEES.CARLOS, "OUT", at(FRI_A, "13:30"));
     const [rest] = await newShiftsOf(PLANTA_EMPLOYEES.CARLOS);
     expect(rest).toMatchObject({ shiftTemplateId: null, totalMinutes: 270 });
-    expect((await alertsOf(rest!.id)).map((alert) => [alert.type, alert.status])).toEqual([["TRABAJO_NO_PROGRAMADO", "RESUELTA"]]);
+    expect(await minutesOf(rest!.id)).toBe(270);
+    expect((await alertsOf(rest!.id)).map((alert) => [alert.type, alert.severity, alert.status])).toEqual([["ACTIVIDAD_EN_FRANCO", "INFO", "PENDIENTE"]]);
     const restAlertIds = (await alertsOf(rest!.id)).map((alert) => alert.id);
-    expect(await holder.systemNotification.count({ where: { entityId: { in: [rest!.id, ...restAlertIds] } } })).toBe(0);
+    const restNotices = await holder.systemNotification.findMany({ where: { entityId: { in: restAlertIds } }, select: { recipientUserId: true } });
+    expect(restNotices.length).toBeGreaterThan(0);
+    expect(new Set(restNotices.map((notice) => notice.recipientUserId)).size).toBe(restNotices.length);
   });
 
   // ── 13 — Juanjo fuera de la rotación ───────────────────────────────────────────────────────

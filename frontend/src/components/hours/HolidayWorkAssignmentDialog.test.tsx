@@ -335,7 +335,7 @@ describe("Gestionar feriados (HolidayWorkAssignmentDialog) — Etapa 12D + §20"
 
     const blocked = screen.getByLabelText(/Trabaja este feriado — Gómez, Ana/i) as HTMLInputElement;
     expect(blocked).toBeDisabled();
-    expect(blocked).toHaveAttribute("title", expect.stringContaining("cancelá el franco primero"));
+    expect(blocked).toHaveAttribute("title", expect.stringContaining("franco manual asignado ese día"));
     expect(screen.getByText("Franco")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Seleccionar todos los visibles" }));

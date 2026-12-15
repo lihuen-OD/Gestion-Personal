@@ -59,11 +59,11 @@ function sameAssignmentFields(left: EmployeeDetails, right: EmployeeDetails) {
 
 
 const personLabel = (candidate: HolidayWorkAssignmentCandidate) => `${candidate.lastName}, ${candidate.firstName}`;
-const DAY_OFF_BLOCKED = "Tiene franco asignado ese día: cancelá el franco primero (Gestionar francos).";
+const DAY_OFF_BLOCKED = "Tiene un franco manual asignado ese día (carga anterior): no se puede convocar.";
 const PERIOD_BLOCKED = "El período está cerrado: reabrilo desde Cierres mensuales para modificarlo.";
 
 /**
- * "Gestionar feriados" (Gestión Horaria, junto a "Gestionar francos"):
+ * "Gestionar feriados" (Gestión Horaria):
  * feriado → personas del alcance → quiénes deben trabajarlo. La convocatoria
  * sólo define la obligación de asistir (docs/decisions/
  * WORKED_TIME_ACCOUNTING_MODEL.md §20); cuánto vale la hora del feriado lo

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clockPhotoPunchSchema, createTimeEntrySchema, updateTimeEntrySchema } from "./timeEntries.schemas";
+import { clockPhotoPunchSchema, createTimeEntrySchema, timeEntriesPeriodEmployeesQuerySchema, updateTimeEntrySchema } from "./timeEntries.schemas";
 
 function basePunch(overrides: Partial<Record<string, unknown>> = {}) {
   return {
@@ -73,5 +73,15 @@ describe("create/updateTimeEntrySchema — duración en minutos exactos (MANUAL_
     expect(parsed).not.toHaveProperty("minutes");
     expect(updateTimeEntrySchema.parse({ minutes: 556 })).toMatchObject({ minutes: 556 });
     expect(updateTimeEntrySchema.safeParse({ hours: 9, minutes: 540 }).success).toBe(false);
+  });
+});
+
+describe("timeEntriesPeriodEmployeesQuerySchema.period — regresión Codex P1", () => {
+  it("acepta períodos válidos dentro del rango admitido", () => {
+    for (const period of ["2026-11", "1900-01", "9998-12"]) expect(timeEntriesPeriodEmployeesQuerySchema.safeParse({ period }).success).toBe(true);
+  });
+
+  it("rechaza 9999-12 (fin de mes en el año 10000) y meses inválidos", () => {
+    for (const period of ["9999-12", "2026-13", "2026-00", "1899-12", "10000-01"]) expect(timeEntriesPeriodEmployeesQuerySchema.safeParse({ period }).success).toBe(false);
   });
 });

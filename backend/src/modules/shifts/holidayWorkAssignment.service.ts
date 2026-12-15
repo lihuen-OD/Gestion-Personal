@@ -130,7 +130,7 @@ export const holidayWorkAssignmentService = {
         : [];
       if (dayOffConflicts.length) {
         throw new AppError(
-          `No se puede convocar: ${dayOffConflicts.map((item) => formatEmployeeReference(item.employee)).join("; ")} tiene franco asignado el ${dateLabel}. Cancelá el franco primero.`,
+          `No se puede convocar: ${dayOffConflicts.map((item) => formatEmployeeReference(item.employee)).join("; ")} tiene un franco manual asignado el ${dateLabel}.`,
           409,
           "HOLIDAY_WORK_CONFLICTS_DAY_OFF",
         );
