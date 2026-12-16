@@ -104,6 +104,15 @@ describe("alta de versión", () => {
     expect(within(screen.getByRole("dialog")).queryByLabelText("Bloque 1")).not.toBeInTheDocument();
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Aplicar" }));
     expect(cellButton(/^Equipo A, semana A, martes: Descanso/)).toBeInTheDocument();
+
+    // Continuación de jornada: sin bloques, distinta del descanso.
+    await user.click(cellButton(/^Equipo A, semana A, miércoles/));
+    await user.click(within(screen.getByRole("dialog")).getByRole("radio", { name: /Continuación de jornada/ }));
+    expect(within(screen.getByRole("dialog")).queryByLabelText("Bloque 1")).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Aplicar" }));
+    const continuation = cellButton(/^Equipo A, semana A, miércoles: Continuación de jornada/);
+    expect(within(continuation).getByText("Continuación")).toBeInTheDocument();
+    expect(screen.getByText(/Faltan 11 días por configurar/)).toBeInTheDocument();
   });
 
   it("acortar el ciclo con días cargados pide confirmación", async () => {

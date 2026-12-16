@@ -22,6 +22,8 @@ vi.mock("../../../shared/prisma/client", () => ({
     // R4.3b: sin membresías de rotación (camino legacy).
     shiftRotationCrewMember: { findMany: vi.fn(async () => []) },
     holidayWorkAssignment: { findMany: vi.fn() },
+    // Sin política: convocatoria expresa (modelo histórico).
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
     shiftAssignment: { findMany: vi.fn() },
     employeeDayOff: { findMany: vi.fn() },
     employeeWorkRegime: { findMany: vi.fn() },
@@ -79,7 +81,7 @@ function assignment(employeeId: string, shift: DiagnosticTemplate, overrides: Pa
 function fakeReader(input: {
   templates: DiagnosticTemplate[];
   assignments: DiagnosticAssignment[];
-  dayOffs?: Array<{ employeeId: string; date: Date }>;
+  dayOffs?: Array<{ employeeId: string; date: Date; kind?: "DAY_OFF" | "WORKDAY"; blocks?: unknown[] }>;
   convocations?: Array<{ employeeId: string; date: Date }>;
   regimes?: Array<{ employeeId: string; kind: "TURNO_OBLIGATORIO" | "TURNO_FLEXIBLE" | "SIN_TURNO" }>;
 }) {
@@ -96,6 +98,7 @@ function fakeReader(input: {
       }),
     },
     employeeDayOff: { findMany: vi.fn().mockResolvedValue(input.dayOffs ?? []) },
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
     holidayWorkAssignment: { findMany: vi.fn().mockResolvedValue((input.convocations ?? []).map((row) => ({ ...row, expectedStartTime: null, expectedEndTime: null, shiftTemplate: null }))) },
     employeeWorkRegime: {
       findMany: vi.fn().mockResolvedValue((input.regimes ?? []).map((row) => ({ employeeId: row.employeeId, effectiveFrom: new Date("2026-01-01T00:00:00.000Z"), effectiveTo: null, workRegime: { kind: row.kind } }))),
@@ -285,7 +288,7 @@ describe("B2/B3 — conflictos y comportamiento actual", () => {
       {
         templates: [MANANA, TARDE],
         assignments: [assignment("e1", MANANA), assignment("e1", TARDE), assignment("e2", MANANA), assignment("e2", TARDE)],
-        dayOffs: [{ employeeId: "e1", date: new Date(`${MONDAY}T00:00:00.000Z`) }],
+        dayOffs: [{ employeeId: "e1", date: new Date(`${MONDAY}T00:00:00.000Z`), kind: "DAY_OFF", blocks: [] }],
         regimes: [{ employeeId: "e2", kind: "SIN_TURNO" }],
       },
       { from: MONDAY, to: MONDAY },
@@ -294,6 +297,19 @@ describe("B2/B3 — conflictos y comportamiento actual", () => {
     expect(first!.groups[0]).toMatchObject({ dayOff: true, workObligation: { code: null, reason: "DAY_OFF" }, expectedWorkday: { obligation: "DAY_OFF", expectedMinutes: 0 } });
     expect(second!.groups[0]).toMatchObject({ regimeKind: "SIN_TURNO", workObligation: { code: null, reason: "REGIME_SIN_TURNO" }, expectedWorkday: { obligation: "UNRESOLVED", unresolvedReason: "REGIME_WITHOUT_SCHEDULE" } });
     expect(report.summary.conflictDaysWithObligation).toBe(0);
+  });
+
+  it("feriado por defecto: sólo figura convocado quien debía trabajar, no por la política de la fecha", () => {
+    const date = new Date(`${MONDAY}T00:00:00.000Z`);
+    const cases = { e1: {}, e2: { dayOffDates: new Set([MONDAY]) }, e3: { regimes: [{ kind: "SIN_TURNO" as const, effectiveFrom: date, effectiveTo: null }] }, e4: { defaultConvokedDates: new Set<string>() } };
+    const assignments = Object.keys(cases).flatMap((id) => [assignment(id, MANANA), assignment(id, TARDE)]);
+    const workdayContexts = new Map(Object.entries(cases).map(([employeeId, overrides]) => [employeeId, {
+      employeeId,
+      assignments: assignments.filter((row) => row.employeeId === employeeId).map((row) => ({ ...row, template: row.shiftTemplateId === MANANA.id ? MANANA : TARDE })),
+      dayOffDates: new Set<string>(), convocations: new Map(), defaultConvokedDates: new Set([MONDAY]), regimes: [], holidays: new Map([[MONDAY, "IN_SCOPE" as const]]), ...overrides,
+    }]));
+    const report = buildShiftAssignmentDiagnostic({ from: MONDAY, to: MONDAY, templates: [MANANA, TARDE], assignments, workdayContexts });
+    expect(Object.fromEntries(report.conflicts.map((conflict) => [conflict.employeeId, [conflict.groups[0]!.convoked, conflict.groups[0]!.workObligation.code]]))).toEqual({ e1: [true, "PLANTA-M"], e2: [false, null], e3: [false, null], e4: [false, null] });
   });
 
   it("el contexto de Novedades se carga sólo para empleados con 2+ HABILITADAS", async () => {

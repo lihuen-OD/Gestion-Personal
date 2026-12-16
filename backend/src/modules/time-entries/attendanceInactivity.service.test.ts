@@ -2,7 +2,8 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { resolveWorkObligationCandidates } from "../shifts/workObligation.service";
-import { detectAttendanceInactivity } from "./attendanceInactivity.service";
+import { HOLIDAY_RELEASED_NOTE, loadHolidayObligations, SCHEDULE_CHANGED_NOTE } from "../shifts/holidayObligation";
+import { detectAttendanceInactivity, restoreIncidentsWithObligation } from "./attendanceInactivity.service";
 
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
@@ -27,6 +28,11 @@ vi.mock("../../shared/prisma/client", () => ({
 vi.mock("../shifts/workObligation.service", () => ({
   resolveWorkObligationCandidates: vi.fn(),
   resolveRotationBlockCandidates: vi.fn(async () => ({ rotation: new Map(), candidates: [] })),
+}));
+
+vi.mock("../shifts/holidayObligation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shifts/holidayObligation")>()),
+  loadHolidayObligations: vi.fn(),
 }));
 
 const mockedPrisma = prisma as unknown as {
@@ -338,5 +344,121 @@ describe("detectAttendanceInactivity — convocados al feriado sin turno", () =>
     await detectAttendanceInactivity(dateKey);
 
     expect(mockedPrisma.employee.findMany.mock.calls[0]![0].where.id.in).toEqual(["employee-1"]);
+  });
+});
+
+type Incident = { id: string; employeeId: string; scheduledStartAt: Date | null; status: string; reviewedByUserId: string | null; reviewNote: string | null; notifiedAt: Date | null };
+
+/** Transacción con las filas dadas; `reopened` y `created` informan qué escribió el generador. */
+function holidayTx(rows: Array<Partial<Incident>>, claimCount = 1) {
+  const incidents = rows.map((row, index): Incident => ({ id: `incident-${index + 1}`, employeeId: "employee-1", scheduledStartAt: null, status: "PENDIENTE", reviewedByUserId: null, reviewNote: null, notifiedAt: null, ...row }));
+  const createMany = vi.fn();
+  const updateMany = vi.fn(async (_args: { where: Record<string, unknown>; data: Record<string, unknown> }) => ({ count: claimCount }));
+  const notify = vi.fn();
+  const findMany = vi.fn(async (args: { where: { status?: string } }) => incidents.filter((row) => !args.where.status || (row.status === args.where.status && row.scheduledStartAt)));
+  const reader = () => ({ findMany: vi.fn(async (): Promise<unknown[]> => []) });
+  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader() };
+  const tx = { ...evidence, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
+  mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+  const written = (status: string) => updateMany.mock.calls.filter(([args]) => args.data.status === status).map(([args]) => args.where.id);
+  return { tx, createMany, notify, reopened: () => written("PENDIENTE"), resolved: () => written("RESUELTA") };
+}
+
+describe("detectAttendanceInactivity — feriado con convocatoria por defecto", () => {
+  const eight = new Date("2026-08-27T11:00:00.000Z");
+  const two = new Date("2026-08-27T17:00:00.000Z");
+  const obligations = loadHolidayObligations as unknown as Mock;
+
+  beforeEach(() => {
+    mockedObligation.mockResolvedValue({ isHoliday: true, defaultConvocation: true, candidates: [{ ...obligationCandidate("employee-1"), defaultConvocation: true }] });
+    mockedPrisma.employee.findMany.mockResolvedValue([employeeRow()]);
+    mockedPrisma.user.findMany.mockResolvedValue([{ id: "user-rrhh" }]);
+    obligations.mockResolvedValue(new Map([["employee-1", [eight]]]));
+  });
+
+  it("exclusión guardada mientras detectaba: con el lock tomado relee la obligación; no crea ni avisa", async () => {
+    const { tx, createMany, notify } = holidayTx([]);
+    obligations.mockResolvedValue(new Map());
+
+    expect(await detectAttendanceInactivity(dateKey)).toEqual({ date: dateKey, detected: 0, notified: 0 });
+    expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(obligations.mock.invocationCallOrder[0]!);
+    expect(createMany).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("sin incidente previo: crea el del día, sin inicio programado", async () => {
+    const { createMany } = holidayTx([]);
+    await detectAttendanceInactivity(dateKey);
+    expect(createMany.mock.calls[0]![0].data).toEqual([{ employeeId: "employee-1", operationalDate, observation: expect.any(String) }]);
+  });
+
+  it.each<[string, Partial<Incident>, boolean]>([
+    ["falta de ingreso vigente", { scheduledStartAt: eight }, false],
+    ["falta revisada por una persona", { scheduledStartAt: eight, status: "RESUELTA", reviewedByUserId: "rrhh" }, false],
+    ["falta descartada", { scheduledStartAt: eight, status: "DESCARTADA", reviewedByUserId: "rrhh" }, false],
+    ["falta resuelta por una exclusión ya quitada", { scheduledStartAt: eight, status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE }, true],
+  ])("%s: no agrega la inactividad del día a la misma ausencia", async (_name, row, reopens) => {
+    const { createMany, reopened } = holidayTx([row]);
+    await detectAttendanceInactivity(dateKey);
+    expect(createMany).not.toHaveBeenCalled();
+    expect(reopened()).toEqual(reopens ? [{ in: ["incident-1"] }] : []);
+  });
+
+  it("falta de ingreso resuelta por una exclusión: si ese turno tiene su ingreso (la víspera), el chequeo diario no la reabre", async () => {
+    const { tx, createMany, reopened } = holidayTx([{ scheduledStartAt: eight, status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE }]);
+    tx.attendancePunch.findMany.mockResolvedValue([{ employeeId: "employee-1", timestamp: new Date("2026-08-27T02:50:00.000Z") }]);
+    await detectAttendanceInactivity(dateKey);
+    expect(reopened()).toEqual([]);
+    expect(createMany).not.toHaveBeenCalled();
+  });
+
+  it("la falta de un horario anterior no cubre la obligación vigente", async () => {
+    obligations.mockResolvedValue(new Map([["employee-1", [two]]]));
+    const { createMany, reopened } = holidayTx([{ scheduledStartAt: eight, status: "RESUELTA", reviewNote: SCHEDULE_CHANGED_NOTE }]);
+    await detectAttendanceInactivity(dateKey);
+    expect(createMany).toHaveBeenCalledTimes(1);
+    expect(reopened()).toEqual([]);
+  });
+
+  it("incidente resuelto antes del aviso: el reclamo exige PENDIENTE y no se notifica", async () => {
+    const { tx, notify } = holidayTx([], 0);
+    mockedPrisma.attendanceInactivityIncident.findMany.mockResolvedValue([{ id: "incident-1", employeeId: "employee-1", employee: employeeRow() }]);
+
+    expect(await detectAttendanceInactivity(dateKey)).toMatchObject({ notified: 0 });
+    expect(tx.attendanceInactivityIncident.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "incident-1", notifiedAt: null, status: "PENDIENTE" } }));
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  describe("restitución al volver a existir la obligación", () => {
+    const released: Partial<Incident> = { scheduledStartAt: eight, status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE };
+    const restore = async (rows: Array<Partial<Incident>>, evidence: Partial<Record<"attendancePunch" | "workShift" | "timeEntry" | "novelty", unknown[]>> = {}) => {
+      const context = holidayTx(rows);
+      for (const [model, items] of Object.entries(evidence)) context.tx[model as keyof typeof evidence].findMany.mockResolvedValue(items);
+      await restoreIncidentsWithObligation(context.tx as unknown as Parameters<typeof restoreIncidentsWithObligation>[0], dateKey, new Map([["employee-1", [eight]]]));
+      return context.reopened();
+    };
+
+    it("sin evidencia ni novedad: vuelve a quedar pendiente, con y sin inicio programado", async () => {
+      expect(await restore([released])).toEqual([{ in: ["incident-1"] }]);
+      expect(await restore([{ ...released, scheduledStartAt: null }])).toEqual([{ in: ["incident-1"] }]);
+    });
+
+    it.each<[string, Partial<Incident>]>([
+      ["revisión humana", { ...released, reviewedByUserId: "rrhh" }],
+      ["ingreso registrado", { ...released, reviewNote: "Resuelto automáticamente: se registró el ingreso correspondiente a la obligación." }],
+      ["franco", { ...released, reviewNote: "Resuelto automáticamente: se asignó franco para esa fecha." }],
+      ["inicio que ya no rige", { ...released, scheduledStartAt: two }],
+    ])("no restituye: %s", async (_name, row) => expect(await restore([row])).toEqual([]));
+
+    it("no restituye con novedad vigente, ingreso de ese turno o actividad del día", async () => {
+      expect(await restore([released], { novelty: [{ employeeId: "employee-1", fromDate: operationalDate, toDate: null }] })).toEqual([]);
+      expect(await restore([released], { attendancePunch: [{ employeeId: "employee-1", timestamp: new Date("2026-08-27T11:05:00.000Z") }] })).toEqual([]);
+      expect(await restore([{ ...released, scheduledStartAt: null }], { timeEntry: [{ employeeId: "employee-1" }] })).toEqual([]);
+    });
+
+    it("una ausencia con dos filas restituye sólo una", async () => {
+      expect(await restore([{ ...released, scheduledStartAt: null }, released])).toEqual([{ in: ["incident-2"] }]);
+      expect(await restore([{ scheduledStartAt: null }, released])).toEqual([]);
+    });
   });
 });

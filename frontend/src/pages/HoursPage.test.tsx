@@ -4,13 +4,13 @@ import { MemoryRouter } from "react-router-dom";
 import { HoursPage } from "./HoursPage";
 import { orgStructureApiService } from "../services/api/orgStructureApiService";
 import { timeEntryApiService } from "../services/api/timeEntryApiService";
-import { employeeDayOffApiService } from "../services/api/employeeDayOffApiService";
 import { holidayWorkAssignmentApiService } from "../services/api/holidayWorkAssignmentApiService";
 import { manualHoursConflictApiService, type ManualHoursConflict } from "../services/api/manualHoursConflictApiService";
 import type { EmployeePeriodDay } from "../services/api/timeEntryApiService";
 import type { DayAccounting, NoveltyCoverageItem } from "../types/workedTimeAccounting.types";
 import { dayAccounting, periodAccounting } from "../test/workedTimeAccountingFixtures";
 import type { Employee } from "../types";
+import { employeeDayOffApiService } from "../services/api/employeeDayOffApiService";
 
 const mockUseAuth = vi.fn();
 vi.mock("../context/AuthContext", () => ({
@@ -47,9 +47,8 @@ vi.mock("../services/api/timeEntryApiService", async (importOriginal) => {
 
 vi.mock("../services/api/employeeDayOffApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/api/employeeDayOffApiService")>();
-  return { ...actual, employeeDayOffApiService: { getByDate: vi.fn(), save: vi.fn() } };
+  return { ...actual, employeeDayOffApiService: { getByDate: vi.fn(), save: vi.fn(), transfer: vi.fn() } };
 });
-
 vi.mock("../services/api/holidayWorkAssignmentApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/api/holidayWorkAssignmentApiService")>();
   return { ...actual, holidayWorkAssignmentApiService: { getHolidayDates: vi.fn().mockResolvedValue([]), getCandidates: vi.fn(), getAssignmentsByDate: vi.fn(), saveAssignments: vi.fn() } };
@@ -431,12 +430,9 @@ describe("HoursPage — grilla de período con el modelo de tiempo trabajado", (
   });
 });
 
-// docs/decisions/EMPLOYEE_DAY_OFF.md §15: celda "Franco" en la grilla de
-// período y "Gestionar francos" (encabezado y detalle del día, mismo modal).
+// docs/decisions/EMPLOYEE_DAY_OFF.md §15/§19: celda "Franco" en la grilla de
+// período (franco manual histórico y descanso de la rotación).
 describe("HoursPage — francos", () => {
-  beforeEach(() => {
-    vi.mocked(employeeDayOffApiService.getByDate).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 50, hasMore: false } });
-  });
 
   it("día con franco y sin horas reconocidas: 'Franco 0 h' (no '-'), con la actividad registrada en el detalle", async () => {
     authAs("Nivel 3 - Administrativo de Carga Horaria");
@@ -462,30 +458,57 @@ describe("HoursPage — francos", () => {
     expect(popover.getByText("Observación: Compensatorio")).toBeInTheDocument();
   });
 
+  it("franco de rotación: 'Franco' con 0 h sin fichada y, con fichada, las horas trabajadas computan sin reconocimiento", async () => {
+    authAs("Nivel 3 - Administrativo de Carga Horaria");
+    const rest = { notes: null, activityShifts: 0, activityMinutes: 0, source: "ROTATION" as const };
+    vi.mocked(timeEntryApiService.getPeriodEmployees).mockResolvedValue({
+      items: [buildPeriodRow({
+        days: [dayAccounting(6, { base: 8, sereno: 0, colectivo: 0 })],
+        dailyBreakdown: [
+          { day: 5, novelty: null, dayOff: rest, specialHourRuleNames: [], specialHourConflict: false, totalWorkedMinutes: 0, noveltyCoveredMinutes: 0, computableMinutes: 0, novelties: [] },
+          { day: 6, novelty: null, dayOff: rest, specialHourRuleNames: [], specialHourConflict: false, totalWorkedMinutes: 480, noveltyCoveredMinutes: 0, computableMinutes: 480, novelties: [] },
+        ],
+      })],
+      meta: { total: 1, page: 1, pageSize: 25, hasMore: false },
+    });
+    renderGrid();
+
+    const idle = await screen.findByRole("button", { name: /Detalle del .* 5: Franco: descanso de la rotación · Computa 0 h/ });
+    expect(idle).toHaveTextContent("Franco");
+    expect(idle).toHaveTextContent("0 h");
+    const worked = screen.getByRole("button", { name: /Detalle del .* 6: Franco: descanso de la rotación · Horas trabajadas: 8 h/ });
+    expect(worked).toHaveTextContent("8h");
+
+    worked.click();
+    const popover = await waitFor(() => currentDayPopover());
+    expect(popover.getByText(/Franco: descanso de su rotación\. Trabajó 8 h: las horas computan normalmente\./)).toBeInTheDocument();
+  });
+
+  // EMPLOYEE_DAY_OFF.md §20: "Gestionar francos" (encabezado y detalle del día, mismo modal).
   it("'Gestionar francos' del encabezado abre el modal con la fecha sugerida del período", async () => {
     authAs("Nivel 2 - Supervisión / Gestión");
+    vi.mocked(employeeDayOffApiService.getByDate).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 50, hasMore: false } });
     renderGrid();
 
     (await screen.findByRole("button", { name: "Gestionar francos" })).click();
-
     expect(await screen.findByRole("heading", { name: "Gestionar francos" })).toBeInTheDocument();
     await waitFor(() => expect(employeeDayOffApiService.getByDate).toHaveBeenCalledWith(expect.objectContaining({ date: expect.stringMatching(/^2026-08-\d{2}$/) })));
   });
 
   it("desde el detalle de un día: mismo modal, esa fecha y esa persona", async () => {
     authAs("Nivel 1 - RRHH");
+    vi.mocked(employeeDayOffApiService.getByDate).mockResolvedValue({ items: [], meta: { total: 0, page: 1, pageSize: 50, hasMore: false } });
     vi.mocked(timeEntryApiService.getPeriodEmployees).mockResolvedValue({ items: [buildPeriodRow()], meta: { total: 1, page: 1, pageSize: 25, hasMore: false } });
     renderGrid();
 
     (await screen.findByRole("button", { name: /Detalle del .* 1$/ })).click();
     (await waitFor(() => currentDayPopover().getByRole("button", { name: "Gestionar franco" }))).click();
-
     await waitFor(() => expect(employeeDayOffApiService.getByDate).toHaveBeenCalledWith({ date: "2026-08-01", search: "100", page: 1, take: 50 }));
   });
 });
 
 // "Gestionar feriados" (convocatorias, WORKED_TIME_ACCOUNTING_MODEL.md §20):
-// junto a "Gestionar francos", para Nivel 1, 2 y 3; la dirección anterior de
+// para Nivel 1, 2 y 3; la dirección anterior de
 // Configuración redirige con ?gestionar=feriados.
 describe("HoursPage — gestionar feriados", () => {
   beforeEach(() => {

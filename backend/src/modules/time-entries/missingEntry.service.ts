@@ -1,8 +1,10 @@
 import { prisma } from "../../shared/prisma/client";
 import { argentinaDayRange, formatArgentinaDate, previousCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { resolveRotationBlockCandidates, resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
+import { isStillObligated, loadHolidayObligations } from "../shifts/holidayObligation";
 import { lateEntryThresholdMs } from "../shifts/workShiftEvaluation.service";
 import {
   claimAndNotifyInactivityIncidents,
@@ -14,6 +16,7 @@ import {
   INACTIVITY_CANDIDATE_SELECT,
   operationalDateRanges,
   persistAndNotifyInactivityIncidents,
+  restoreIncidentsWithObligation,
 } from "./attendanceInactivity.service";
 
 /**
@@ -135,6 +138,7 @@ async function createMissingEntryIncidents(dateKey: string, candidates: WorkObli
   if (!missing.length) return 0;
 
   const templateById = new Map(missing.map((candidate) => [candidate.employeeId, candidate.template]));
+  const startByEmployee = new Map(missing.map((candidate) => [candidate.employeeId, candidate.scheduledStartAt]));
   const employees = await prisma.employee.findMany({
     where: { id: { in: missing.map((candidate) => candidate.employeeId) } },
     select: INACTIVITY_CANDIDATE_SELECT,
@@ -153,6 +157,7 @@ async function createMissingEntryIncidents(dateKey: string, candidates: WorkObli
       const template = templateById.get(employee.id)!;
       return `${employee.lastName}, ${employee.firstName} · Legajo ${employee.legajo} no fichó su ingreso dentro de la tolerancia del turno ${template.code} (${template.startTime}).`;
     },
+    missing.some((candidate) => candidate.defaultConvocation) ? { scheduledStartOf: (employeeId) => startByEmployee.get(employeeId) } : undefined,
   );
   return result.detected;
 }
@@ -161,8 +166,9 @@ async function createMissingEntryIncidents(dateKey: string, candidates: WorkObli
 // R4.3b (docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §25.5): falta de ingreso
 // POR BLOQUE para obligaciones de rotación. Los candidatos sin `block`
 // (turnos fijos) siguen exactamente el camino legacy de arriba; estas
-// funciones sólo corren cuando hay candidatos por bloque, y son las únicas que
-// leen/escriben `scheduledStartAt`.
+// funciones sólo corren cuando hay candidatos por bloque. Fuera de los feriados
+// con convocatoria por defecto son las únicas que leen/escriben
+// `scheduledStartAt`.
 // ---------------------------------------------------------------------------
 
 type BlockCandidate = WorkObligationCandidate & { block: NonNullable<WorkObligationCandidate["block"]> };
@@ -224,12 +230,19 @@ async function createMissingBlockIncidents(due: readonly BlockCandidate[], now: 
   const persisted: BlockCandidate[] = [];
   for (const group of groupByEmployeeDate(missing)) {
     const operationalDate = operationalDateRanges(group.dateKey).operationalDate;
-    const starts = group.blocks.map((candidate) => candidate.block.scheduledStartAt);
     const skipped = await prisma.$transaction(async (tx) => {
       await lockEmployeeDays(tx, [{ employeeId: group.employeeId, dateKey: group.dateKey }]);
       // Orden compartido con francos y revisión humana: día → cobertura.
       // Las altas/activaciones toman sólo cobertura y releen después de ella.
       await lockEmployeeCoverage(tx, [group.employeeId]);
+      if (group.blocks[0]!.defaultConvocation) {
+        // Una exclusión o un cambio de turno guardado después de detectar: esos bloques ya no obligan.
+        const obligations = await loadHolidayObligations(tx, [group.employeeId], group.dateKey);
+        group.blocks = group.blocks.filter((candidate) => isStillObligated(obligations, group.employeeId, candidate.block.scheduledStartAt));
+        if (!group.blocks.length) return null;
+        await employeeDayOffRepository.resolveStaleScheduledInactivity(tx, operationalDate, obligations);
+      }
+      const starts = group.blocks.map((candidate) => candidate.block.scheduledStartAt);
       const dayIncident = await tx.attendanceInactivityIncident.findFirst({
         where: { employeeId: group.employeeId, operationalDate, scheduledStartAt: null },
         select: { id: true, status: true, reviewedByUserId: true },
@@ -251,6 +264,8 @@ async function createMissingBlockIncidents(due: readonly BlockCandidate[], now: 
           data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: DAY_REPLACED_BY_BLOCKS_NOTE },
         });
       }
+      // Resueltos por una exclusión o un cambio de horario ya revertidos: la ausencia es la misma fila.
+      if (group.blocks[0]!.defaultConvocation) await restoreIncidentsWithObligation(tx, group.dateKey, new Map([[group.employeeId, starts]]));
       return null;
     });
     if (skipped) {

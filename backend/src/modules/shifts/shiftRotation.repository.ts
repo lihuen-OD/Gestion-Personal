@@ -45,7 +45,7 @@ export type RotationVersionRow = Prisma.ShiftRotationVersionGetPayload<{ include
 export type RotationMemberRow = RotationFullRow["crews"][number]["members"][number];
 export type RotationMembershipCoverage = { employeeId: string; effectiveFrom: string; effectiveTo: string | null };
 
-export type VersionDayData = { crewId: string; cycleWeekIndex: number; weekday: number; kind: "SHIFT" | "REST"; blocks: Array<{ blockIndex: number; shiftTemplateId: string }> };
+export type VersionDayData = { crewId: string; cycleWeekIndex: number; weekday: number; kind: "SHIFT" | "REST" | "CONTINUATION"; blocks: Array<{ blockIndex: number; shiftTemplateId: string }> };
 
 export const shiftRotationRepository = {
   /** Serializa toda escritura sobre una rotación (FOR UPDATE sobre su fila). */

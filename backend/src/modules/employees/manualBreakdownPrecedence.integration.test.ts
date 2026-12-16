@@ -81,7 +81,7 @@ describe.skipIf(!url)("Corrección manual por concepto: precedencia contra Postg
   const alerts = (key: EmployeeKey) => holder.shiftAlert.count({ where: { employeeId: employeeId(key), type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
 
   const franco = (key: EmployeeKey, dateKey = DATE) =>
-    holder.employeeDayOff.create({ data: { employeeId: employeeId(key), date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO" } });
+    holder.employeeDayOff.create({ data: { excludesAutomaticHours: true, employeeId: employeeId(key), date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO" } });
   // Camino SQL del resumen de Carga de horas y del dashboard: suma de filas
   // computables menos lo que el franco deja sin computar.
   async function sqlCountedBase(key: EmployeeKey) {

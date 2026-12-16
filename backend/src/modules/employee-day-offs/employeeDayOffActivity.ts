@@ -5,14 +5,18 @@ import { createShiftAlert } from "../shifts/workShiftEvaluationRunner";
 import { lockEmployeeDays } from "./employeeDayLock";
 
 /**
- * Actividad registrada en un día de franco (docs/decisions/EMPLOYEE_DAY_OFF.md
- * §8-§9). Nunca bloquea ni modifica la fichada: sólo deja la alerta
- * `ACTIVIDAD_EN_FRANCO` (y su notificación) para que un responsable decida si
- * reconoce horas. Todo corre dentro de la transacción del llamador.
+ * Actividad registrada en un franco individual (docs/decisions/EMPLOYEE_DAY_OFF.md
+ * §8-§9 y §20). Nunca bloquea ni modifica la fichada: sólo deja la alerta
+ * `ACTIVIDAD_EN_FRANCO` (y su notificación). Franco nuevo: INFO, sus horas
+ * computan. Franco histórico (`excludesAutomaticHours`): ADVERTENCIA, sus horas
+ * no computan sin reconocimiento. El franco de rotación alerta desde la
+ * evaluación de ingreso (workShiftEvaluationRunner). Todo corre dentro de la
+ * transacción del llamador.
  */
 
 export const DAY_OFF_ACTIVITY_ALERT_TYPE = "ACTIVIDAD_EN_FRANCO" as const;
-export const DAY_OFF_CANCELED_ALERT_NOTE = "Resuelta automáticamente: se canceló el franco de esa fecha.";
+export const DAY_OFF_CANCELED_ALERT_NOTE = "Resuelta automáticamente: se quitó el franco de esa fecha.";
+export const INDIVIDUAL_DAY_OFF_ACTIVITY_MESSAGE = "La persona registró actividad en un día de franco asignado. Las horas trabajadas se contabilizan normalmente y no requieren aprobación.";
 
 type Db = PrismaTransactionClient;
 type ShiftTemplateTimes = { startTime: string; endTime: string; crossesMidnight: boolean } | null;
@@ -37,12 +41,12 @@ export async function findClockWorkShiftsForOperationalDate(db: Db, employeeIds:
 
 /**
  * Crea la alerta de la jornada (con notificación a los destinatarios de
- * asistencia, `createShiftAlert`) o reabre la que había resuelto la
- * cancelación del franco. Si ya existe cualquier otra, no la toca: un
- * reintento no duplica la notificación y nunca se reabre una alerta que una
- * persona resolvió o descartó (mismo guard que flagOpenShiftOverflowForReview).
+ * asistencia, `createShiftAlert`) o reabre la que había resuelto la quita del
+ * franco. Si ya existe cualquier otra, no la toca: un reintento no duplica la
+ * notificación y nunca se reabre una alerta que una persona resolvió o
+ * descartó (mismo guard que flagOpenShiftOverflowForReview).
  */
-export async function ensureDayOffActivityAlert(db: Db, shift: Pick<DayOffActivityShift, "id" | "employeeId" | "startAt">): Promise<boolean> {
+export async function ensureDayOffActivityAlert(db: Db, shift: Pick<DayOffActivityShift, "id" | "employeeId" | "startAt">, legacy = true): Promise<boolean> {
   const existing = await db.shiftAlert.findUnique({
     where: { workShiftId_type: { workShiftId: shift.id, type: DAY_OFF_ACTIVITY_ALERT_TYPE } },
     select: { id: true, status: true, resolutionNote: true },
@@ -50,11 +54,18 @@ export async function ensureDayOffActivityAlert(db: Db, shift: Pick<DayOffActivi
   const reopensCanceled = existing?.status === "RESUELTA" && existing.resolutionNote === DAY_OFF_CANCELED_ALERT_NOTE;
   if (existing && !reopensCanceled) return false;
   if (existing) await db.shiftAlert.update({ where: { id: existing.id }, data: { resolvedAt: null, resolvedByUserId: null, resolutionNote: null } });
-  await createShiftAlert({ employeeId: shift.employeeId, workShiftId: shift.id, type: DAY_OFF_ACTIVITY_ALERT_TYPE, actualAt: shift.startAt, db });
+  await createShiftAlert({
+    employeeId: shift.employeeId,
+    workShiftId: shift.id,
+    type: DAY_OFF_ACTIVITY_ALERT_TYPE,
+    actualAt: shift.startAt,
+    ...(legacy ? {} : { severity: "INFO" as const, message: INDIVIDUAL_DAY_OFF_ACTIVITY_MESSAGE }),
+    db,
+  });
   return true;
 }
 
-/** Al cancelar el franco: resuelve (sin borrar) las alertas pendientes de esas jornadas. */
+/** Al quitar el franco: resuelve (sin borrar) las alertas pendientes de esas jornadas. */
 export async function resolveDayOffActivityAlerts(db: Db, workShiftIds: string[]): Promise<number> {
   if (!workShiftIds.length) return 0;
   const result = await db.shiftAlert.updateMany({
@@ -76,8 +87,8 @@ export async function evaluateWorkShiftDayOff(workShiftId: string, options: { db
   await lockEmployeeDays(options.db, [{ employeeId: shift.employeeId, dateKey }]);
   const dayOff = await options.db.employeeDayOff.findUnique({
     where: { employeeId_date: { employeeId: shift.employeeId, date: argentinaCalendarDate(dateKey) } },
-    select: { status: true },
+    select: { status: true, kind: true, excludesAutomaticHours: true },
   });
-  if (dayOff?.status !== "ACTIVO") return false;
-  return ensureDayOffActivityAlert(options.db, shift);
+  if (dayOff?.status !== "ACTIVO" || dayOff.kind !== "DAY_OFF") return false;
+  return ensureDayOffActivityAlert(options.db, shift, dayOff.excludesAutomaticHours);
 }

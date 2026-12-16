@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { resolveWorkObligationCandidates } from "../shifts/workObligation.service";
+import { HOLIDAY_RELEASED_NOTE, loadHolidayObligations } from "../shifts/holidayObligation";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
 
 vi.mock("../../shared/prisma/client", () => ({
@@ -25,6 +26,11 @@ vi.mock("../../shared/prisma/client", () => ({
 vi.mock("../shifts/workObligation.service", () => ({
   resolveWorkObligationCandidates: vi.fn(),
   resolveRotationBlockCandidates: vi.fn(async () => ({ rotation: new Map(), candidates: [] })),
+}));
+
+vi.mock("../shifts/holidayObligation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shifts/holidayObligation")>()),
+  loadHolidayObligations: vi.fn(),
 }));
 
 const mockedPrisma = prisma as unknown as {
@@ -270,5 +276,120 @@ describe("checkMissingExpectedEntries — Etapa 15M.19B", () => {
       expect(result.created).toBe(1);
       expect(mockedPrisma.attendanceInactivityIncident.createMany).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+type Incident = { id: string; employeeId: string; scheduledStartAt: Date | null; status: string; reviewedByUserId: string | null; reviewNote: string | null; notifiedAt: Date | null };
+
+/** Transacción con las filas dadas; `reopened` y `created` informan qué escribió el generador. */
+function holidayTx(rows: Array<Partial<Incident>>, claimCount = 1) {
+  const incidents = rows.map((row, index): Incident => ({ id: `incident-${index + 1}`, employeeId: "employee-1", scheduledStartAt: null, status: "PENDIENTE", reviewedByUserId: null, reviewNote: null, notifiedAt: null, ...row }));
+  const createMany = vi.fn();
+  const updateMany = vi.fn(async (_args: { where: Record<string, unknown>; data: Record<string, unknown> }) => ({ count: claimCount }));
+  const notify = vi.fn();
+  const findMany = vi.fn(async (args: { where: { status?: string } }) => incidents.filter((row) => !args.where.status || (row.status === args.where.status && row.scheduledStartAt)));
+  const reader = () => ({ findMany: vi.fn(async (): Promise<unknown[]> => []) });
+  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader() };
+  const tx = { ...evidence, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
+  mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
+  const written = (status: string) => updateMany.mock.calls.filter(([args]) => args.data.status === status).map(([args]) => args.where.id);
+  return { tx, createMany, notify, reopened: () => written("PENDIENTE"), resolved: () => written("RESUELTA") };
+}
+
+describe("checkMissingExpectedEntries — turno fijo en feriado con convocatoria por defecto", () => {
+  const now = new Date("2026-09-18T11:11:00.000Z");
+  const eight = new Date("2026-09-18T11:00:00.000Z");
+  const two = new Date("2026-09-18T17:00:00.000Z");
+  const obligations = loadHolidayObligations as unknown as Mock;
+
+  beforeEach(() => {
+    mockedObligation.mockResolvedValue({ isHoliday: true, defaultConvocation: true, candidates: [{ ...candidate("employee-1"), defaultConvocation: true }] });
+    mockedPrisma.employee.findMany.mockResolvedValue([employeeRow("employee-1")]);
+    mockedPrisma.user.findMany.mockResolvedValue([{ id: "user-rrhh" }]);
+    obligations.mockResolvedValue(new Map([["employee-1", [eight]]]));
+  });
+
+  it("guarda el inicio programado que originó la falta; en un día común conserva la identidad por día", async () => {
+    const { createMany } = holidayTx([]);
+    await checkMissingExpectedEntries(now);
+    expect(createMany.mock.calls[0]![0]).toMatchObject({ data: [{ employeeId: "employee-1", scheduledStartAt: eight }], skipDuplicates: true });
+
+    mockedObligation.mockResolvedValue({ isHoliday: false, candidates: [candidate("employee-1")] });
+    await checkMissingExpectedEntries(now);
+    expect(mockedPrisma.attendanceInactivityIncident.createMany.mock.calls[0]![0].data[0]).not.toHaveProperty("scheduledStartAt");
+  });
+
+  it.each([
+    ["exclusión", new Map<string, Date[]>()],
+    ["cambio de horario", new Map([["employee-1", [two]]])],
+  ])("%s guardada mientras detectaba: relee con el lock tomado; no crea ni avisa", async (_name, current) => {
+    obligations.mockResolvedValue(current);
+    const { tx, createMany, notify } = holidayTx([]);
+    expect(await checkMissingExpectedEntries(now)).toMatchObject({ due: 1, created: 0 });
+    expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(obligations.mock.invocationCallOrder[0]!);
+    expect(createMany).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("falta pendiente de otro inicio: se resuelve y se registra la vigente", async () => {
+    const { createMany, resolved } = holidayTx([{ scheduledStartAt: two }]);
+    await checkMissingExpectedEntries(now);
+    expect(resolved()).toEqual([{ in: ["incident-1"] }]);
+    expect(createMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("inactividad diaria (o registro histórico sin inicio) ya vigente: no agrega otra falta ni la modifica", async () => {
+    const { createMany, resolved, reopened } = holidayTx([{ scheduledStartAt: null }]);
+    await checkMissingExpectedEntries(now);
+    expect(createMany).not.toHaveBeenCalled();
+    expect([...resolved(), ...reopened()]).toEqual([]);
+  });
+
+  it("resuelta por una exclusión ya quitada: restituye la misma fila; no crea otra", async () => {
+    const { createMany, reopened } = holidayTx([{ scheduledStartAt: eight, status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE, notifiedAt: now }]);
+    await checkMissingExpectedEntries(now);
+    expect(reopened()).toEqual([{ in: ["incident-1"] }]);
+    expect(createMany).not.toHaveBeenCalled();
+  });
+
+  describe("inactividad diaria resuelta por una exclusión ya quitada", () => {
+    const daily: Partial<Incident> = { scheduledStartAt: null, status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE };
+
+    it("sin actividad: se restituye esa fila; no agrega una falta", async () => {
+      const { createMany, reopened } = holidayTx([daily]);
+      await checkMissingExpectedEntries(now);
+      expect(reopened()).toEqual([{ in: ["incident-1"] }]);
+      expect(createMany).not.toHaveBeenCalled();
+    });
+
+    it("con horas cargadas pero sin ingreso: no se reabre; registra la falta de ingreso con su inicio", async () => {
+      const { tx, createMany, reopened } = holidayTx([daily]);
+      tx.timeEntry.findMany.mockResolvedValue([{ employeeId: "employee-1" }]);
+      await checkMissingExpectedEntries(now);
+      expect(reopened()).toEqual([]);
+      expect(createMany.mock.calls[0]![0].data).toEqual([expect.objectContaining({ employeeId: "employee-1", scheduledStartAt: eight })]);
+    });
+
+    it("con una novedad cargada mientras detectaba: ni se reabre ni registra otra falta", async () => {
+      const { tx, createMany, reopened } = holidayTx([daily]);
+      tx.novelty.findMany.mockResolvedValue([{ employeeId: "employee-1", fromDate: new Date("2026-09-18T00:00:00.000Z"), toDate: null }]);
+      await checkMissingExpectedEntries(now);
+      expect(reopened()).toEqual([]);
+      expect(createMany).not.toHaveBeenCalled();
+    });
+
+    it("revisada por una persona: no se toca ni se duplica", async () => {
+      const { createMany, reopened } = holidayTx([{ ...daily, reviewedByUserId: "rrhh" }]);
+      await checkMissingExpectedEntries(now);
+      expect(reopened()).toEqual([]);
+      expect(createMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it("resuelta antes del aviso: no se notifica", async () => {
+    const { notify } = holidayTx([], 0);
+    mockedPrisma.attendanceInactivityIncident.findMany.mockResolvedValueOnce([{ id: "incident-1", employeeId: "employee-1", employee: employeeRow("employee-1") }]);
+    await checkMissingExpectedEntries(now);
+    expect(notify).not.toHaveBeenCalled();
   });
 });

@@ -1,14 +1,19 @@
 import { EmployeeStatus } from "@prisma/client";
 import { env } from "../../config/env";
-import { prisma } from "../../shared/prisma/client";
-import { argentinaCalendarDate, argentinaDateParts, argentinaDayRange, formatArgentinaDate, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
+import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
+import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
+import { argentinaCalendarDate, argentinaDateParts, argentinaDayRange, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
 import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
+import { isStillObligated, loadHolidayObligations, type HolidayObligations } from "../shifts/holidayObligation";
 import { closestOccurrence } from "../shifts/workShiftEvaluation.service";
 import { assignInstantToBlock, DEFAULT_BLOCK_EARLY_WINDOW_MINUTES } from "../shifts/blockAssignment";
-import { effectiveBlocksAround } from "../shifts/rotationObligation.service";
+import { effectiveBlocksAround, resolveRotationObligations, type RotationObligationReader } from "../shifts/rotationObligation.service";
 import type { LoadedRotationTemplate } from "../shifts/rotationPlan.loader";
 import type { ExpectedBlock } from "../shifts/rotationPlan";
+import { isRestorable, loadCurrentHolidayIncidents, reopenIncidents, restorableIncidents, type HolidayIncident } from "./holidayIncidents";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
 
@@ -36,6 +41,10 @@ export function operationalDateRanges(dateKey: string) {
 
 export type OperationalDateRanges = ReturnType<typeof operationalDateRanges>;
 
+/** Lo que necesita la evidencia precisa de una obligación de ingreso. */
+type EntryObligation = Pick<WorkObligationCandidate, "employeeId" | "scheduledStartAt"> & { template: Pick<WorkObligationCandidate["template"], "startTime"> };
+type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShift" | "timeEntry">;
+
 /**
  * Etapa 15M.19B: qué cuenta como "evidencia de actividad" para un conjunto
  * de empleados en una fecha operativa — extraído del `where` que antes vivía
@@ -48,12 +57,12 @@ export type OperationalDateRanges = ReturnType<typeof operationalDateRanges>;
  * siempre: fichada, jornada iniciada o carga horaria manual/automática
  * cualquiera cuenta como "hubo actividad" — no distingue tipo ni fuente.
  */
-export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[], ranges: OperationalDateRanges): Promise<Set<string>> {
+export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[], ranges: OperationalDateRanges, db: EvidenceReader = prisma): Promise<Set<string>> {
   if (!employeeIds.length) return new Set();
   const [punches, workShifts, timeEntries] = await Promise.all([
-    prisma.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    prisma.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    prisma.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate } }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate } }, select: { employeeId: true }, distinct: ["employeeId"] }),
   ]);
   return new Set([...punches, ...workShifts, ...timeEntries].map((row) => row.employeeId));
 }
@@ -93,7 +102,7 @@ export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[],
  *   (ShiftAlert), un sistema totalmente independiente que esta función no
  *   toca.
  */
-export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: WorkObligationCandidate[]): Promise<Set<string>> {
+export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: EntryObligation[], db: Pick<PrismaTransactionClient, "attendancePunch"> = prisma): Promise<Set<string>> {
   if (!candidates.length) return new Set();
   const employeeIds = candidates.map((candidate) => candidate.employeeId);
   const times = candidates.map((candidate) => candidate.scheduledStartAt.getTime());
@@ -101,7 +110,7 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: WorkO
   const windowStart = new Date(Math.min(...times) - oneDayMs);
   const windowEnd = new Date(Math.max(...times) + oneDayMs);
 
-  const punches = await prisma.attendancePunch.findMany({
+  const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
     select: { employeeId: true, timestamp: true },
   });
@@ -137,7 +146,7 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: WorkO
  * Devuelve las `obligationKey` con evidencia. Asignar no es puntualidad
  * (eso es R4.4). Consultas: resolución efectiva en lote + una de fichadas.
  */
-export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<ExpectedBlock<LoadedRotationTemplate>>): Promise<Set<string>> {
+export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pick<ExpectedBlock<LoadedRotationTemplate>, "employeeId" | "operationalDate">>, db: Pick<PrismaTransactionClient, "attendancePunch"> & RotationObligationReader = prisma): Promise<Set<string>> {
   const satisfied = new Set<string>();
   if (!blocks.length) return satisfied;
   const employeeIds = [...new Set(blocks.map((block) => block.employeeId))];
@@ -147,12 +156,12 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Exp
     dates.add(block.operationalDate);
     dates.add(nextCalendarDateKey(block.operationalDate));
   }
-  const { blocksByEmployee: candidatesByEmployee } = await effectiveBlocksAround(employeeIds, [...dates]);
+  const { blocksByEmployee: candidatesByEmployee } = await effectiveBlocksAround(employeeIds, [...dates], db);
   const allCandidates = [...candidatesByEmployee.values()].flat();
   if (!allCandidates.length) return satisfied;
   const windowStart = new Date(Math.min(...allCandidates.map((block) => block.scheduledStartAt.getTime())) - DEFAULT_BLOCK_EARLY_WINDOW_MINUTES * 60_000);
   const windowEnd = new Date(Math.max(...allCandidates.map((block) => block.scheduledEndAt.getTime())));
-  const punches = await prisma.attendancePunch.findMany({
+  const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
     select: { employeeId: true, timestamp: true },
   });
@@ -227,9 +236,9 @@ export async function findInFlightBlockObligationKeys(blocks: ReadonlyArray<Expe
  * criterio en cualquier llamador nuevo, nunca una política paralela (ver
  * docs/decisions/MISSING_EXPECTED_ENTRY_15M19B.md §Novedades).
  */
-export async function findEmployeeIdsExcludedByNovelty(employeeIds: string[], operationalDate: Date): Promise<Set<string>> {
+export async function findEmployeeIdsExcludedByNovelty(employeeIds: string[], operationalDate: Date, db: Pick<PrismaTransactionClient, "novelty"> = prisma): Promise<Set<string>> {
   if (!employeeIds.length) return new Set();
-  const novelties = await prisma.novelty.findMany({
+  const novelties = await db.novelty.findMany({
     where: {
       employeeId: { in: employeeIds },
       status: { not: "RECHAZADO" },
@@ -263,7 +272,8 @@ export const INACTIVITY_CANDIDATE_SELECT = {
 /**
  * Avisos internos de incidentes de inactividad (legacy por día y R4.3b por
  * bloque). R4.3b (§25.5): por incidente, una transacción que PRIMERO reclama
- * el aviso con un único UPDATE … WHERE notifiedAt IS NULL y sólo si lo ganó
+ * el aviso con un único UPDATE … WHERE notifiedAt IS NULL (y sigue PENDIENTE:
+ * una exclusión o franco posterior ya lo resolvió) y sólo si lo ganó
  * crea las filas `SystemNotification` — se confirman juntos o ninguno. Dos
  * ejecuciones concurrentes nunca avisan dos veces; un fallo antes de confirmar
  * deja `notifiedAt` en NULL y el próximo tick/catch-up lo reintenta.
@@ -288,7 +298,7 @@ export async function claimAndNotifyInactivityIncidents<I extends { id: string; 
     const recipients = recipientsByEmployee.get(incident.employeeId) ?? [];
     let claimed = false;
     await prisma.$transaction(async (tx) => {
-      const claim = await tx.attendanceInactivityIncident.updateMany({ where: { id: incident.id, notifiedAt: null }, data: { notifiedAt: new Date() } });
+      const claim = await tx.attendanceInactivityIncident.updateMany({ where: { id: incident.id, notifiedAt: null, status: "PENDIENTE" }, data: { notifiedAt: new Date() } });
       if (claim.count !== 1) return;
       claimed = true;
       if (recipients.length) {
@@ -330,20 +340,57 @@ export async function persistAndNotifyInactivityIncidents(
   dateKey: string,
   type: "SIN_ACTIVIDAD_REGISTRADA" | "FALTA_INGRESO",
   title: string,
-  candidates: InactivityCandidate[],
+  detected: InactivityCandidate[],
   buildObservation: (candidate: InactivityCandidate) => string,
   buildMessage: (candidate: InactivityCandidate) => string,
+  // Feriado con convocatoria por defecto: revalida la obligación antes de crear.
+  // Si la falta es de un turno, además valida y guarda su inicio programado.
+  revalidate?: { scheduledStartOf?: (employeeId: string) => Date | undefined },
 ): Promise<PersistInactivityResult> {
-  if (!candidates.length) return { detected: 0, notified: 0 };
+  if (!detected.length) return { detected: 0, notified: 0 };
 
-  await prisma.attendanceInactivityIncident.createMany({
-    data: candidates.map((employee) => ({
-      employeeId: employee.id,
-      operationalDate,
-      observation: buildObservation(employee),
-    })),
-    skipDuplicates: true,
-  });
+  const create = (db: Pick<PrismaTransactionClient, "attendanceInactivityIncident">, people: InactivityCandidate[]) =>
+    db.attendanceInactivityIncident.createMany({
+      data: people.map((employee) => {
+        const scheduledStartAt = revalidate?.scheduledStartOf?.(employee.id);
+        return { employeeId: employee.id, operationalDate, ...(scheduledStartAt ? { scheduledStartAt } : {}), observation: buildObservation(employee) };
+      }),
+      skipDuplicates: true,
+    });
+  let candidates = detected;
+  if (revalidate) {
+    // Mismo lock de jornada que el guardado de exclusiones: o el guardado ve el
+    // incidente y lo resuelve, o acá se ve la exclusión y no se crea.
+    candidates = await prisma.$transaction(async (tx) => {
+      const ids = detected.map((employee) => employee.id);
+      await lockEmployeeDays(tx, ids.map((employeeId) => ({ employeeId, dateKey })));
+      // Y mismo lock que el guardado de una regla de feriado (exclusión general).
+      // Orden compartido: día → cobertura.
+      await lockEmployeeCoverage(tx, ids);
+      const obligations = await loadHolidayObligations(tx, ids, dateKey);
+      const current = detected.filter((employee) => isStillObligated(obligations, employee.id, revalidate.scheduledStartOf?.(employee.id)));
+      if (!current.length) return current;
+      const starts: HolidayObligations = new Map(current.map((employee) => [employee.id, obligations.get(employee.id)!]));
+      await employeeDayOffRepository.resolveStaleScheduledInactivity(tx, operationalDate, starts);
+      // Falta de ingreso e inactividad diaria son filas distintas: si la ausencia
+      // ya tiene una, no se crea otra (a lo sumo se restituye).
+      const existing = await loadCurrentHolidayIncidents(tx, operationalDate, starts);
+      // Cada fila se restituye según su propia evidencia, no la de este chequeo.
+      const { restored, justified } = await restoreAbsences(tx, dateKey, [...existing.values()].flatMap(restorableIncidents));
+      const unregistered = current.filter((employee) => {
+        const rows = existing.get(employee.id);
+        if (!rows) return true;
+        // Inactividad diaria que ya no corresponde (hubo actividad, p. ej. horas
+        // cargadas) pero sin el ingreso del turno: es otra falta, con su inicio.
+        return Boolean(revalidate.scheduledStartOf?.(employee.id)) && !justified.has(employee.id) && rows.every((row) => !row.scheduledStartAt && isRestorable(row) && !restored.has(row.id));
+      });
+      if (unregistered.length) await create(tx, unregistered);
+      return current;
+    }, { timeout: 30_000 });
+    if (!candidates.length) return { detected: 0, notified: 0 };
+  } else {
+    await create(prisma, detected);
+  }
 
   const pendingNotification = await prisma.attendanceInactivityIncident.findMany({
     where: { operationalDate, notifiedAt: null, employeeId: { in: candidates.map((employee) => employee.id) } },
@@ -351,6 +398,46 @@ export async function persistAndNotifyInactivityIncidents(
   });
   const notified = await claimAndNotifyInactivityIncidents(pendingNotification, dateKey, type, title, (incident) => buildMessage(incident.employee));
   return { detected: candidates.length, notified };
+}
+
+/**
+ * Feriado con convocatoria por defecto: vuelve a dejar pendientes los
+ * incidentes que resolvió una exclusión (o un cambio de horario) posterior, si
+ * la obligación existe otra vez y la ausencia sigue siendo real: sin novedad
+ * que la justifique ni evidencia, con los mismos criterios que la detección.
+ * Corre dentro del guardado porque en una fecha ya transcurrida ningún chequeo
+ * vuelve a mirarla.
+ */
+export async function restoreIncidentsWithObligation(tx: PrismaTransactionClient, dateKey: string, obligations: HolidayObligations): Promise<void> {
+  const ranges = operationalDateRanges(dateKey);
+  const existing = await loadCurrentHolidayIncidents(tx, ranges.operationalDate, obligations);
+  await restoreAbsences(tx, dateKey, [...existing.values()].flatMap(restorableIncidents));
+}
+
+/**
+ * Reabre, de las filas restituibles, sólo las que siguen siendo una ausencia:
+ * la inactividad diaria exige cero actividad en el día; la falta de ingreso, que
+ * no haya un ingreso de ese turno o bloque. Una novedad vigente justifica ambas
+ * (`justified`).
+ */
+async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, restorable: HolidayIncident[]): Promise<{ restored: Set<string>; justified: Set<string> }> {
+  if (!restorable.length) return { restored: new Set(), justified: new Set() };
+  const ranges = operationalDateRanges(dateKey);
+  const daily = restorable.filter((row) => !row.scheduledStartAt).map((row) => row.employeeId);
+  const scheduled = restorable.flatMap((row) => (row.scheduledStartAt ? [{ id: row.id, employeeId: row.employeeId, operationalDate: dateKey, scheduledStartAt: row.scheduledStartAt }] : []));
+  const rotation = scheduled.length ? await resolveRotationObligations({ dateKeys: [dateKey], employeeIds: scheduled.map((row) => row.employeeId) }, tx) : new Map<string, unknown>();
+  const fixed = scheduled.filter((row) => !rotation.has(row.employeeId));
+  const justified = await findEmployeeIdsExcludedByNovelty(restorable.map((row) => row.employeeId), ranges.operationalDate, tx);
+  const active = await findEmployeeIdsWithActivityEvidence(daily, ranges, tx);
+  const entered = await findEmployeeIdsWithMatchingEntryEvidence(fixed.map((row) => ({ ...row, template: { startTime: formatArgentinaTime(row.scheduledStartAt) } })), tx);
+  const satisfied = await findSatisfiedBlockObligationKeys(scheduled.filter((row) => rotation.has(row.employeeId)), tx);
+  const absent = restorable.filter((row) => {
+    if (justified.has(row.employeeId)) return false;
+    if (!row.scheduledStartAt) return !active.has(row.employeeId);
+    return rotation.has(row.employeeId) ? !satisfied.has(`${row.employeeId}|${row.scheduledStartAt.toISOString()}`) : !entered.has(row.employeeId);
+  });
+  if (absent.length) await reopenIncidents(tx, absent.map((row) => row.id));
+  return { restored: new Set(absent.map((row) => row.id)), justified };
 }
 
 // Etapa 12E: en una fecha feriado (DoubleHourRule.kind=FERIADO — nunca por
@@ -374,7 +461,7 @@ export async function persistAndNotifyInactivityIncidents(
 // novedad vigente que lo exima.
 export async function detectAttendanceInactivity(dateKey: string): Promise<{ date: string } & PersistInactivityResult> {
   const ranges = operationalDateRanges(dateKey);
-  const { isHoliday, candidates: allCandidates, convokedWithoutSchedule = [] } = await resolveWorkObligationCandidates(dateKey);
+  const { isHoliday, candidates: allCandidates, convokedWithoutSchedule = [], defaultConvocation } = await resolveWorkObligationCandidates(dateKey);
   // R4.3b (§25.5): una obligación por BLOQUES de rotación registra sus
   // ausencias sólo por bloque (falta de ingreso por bloque) — nunca
   // SIN_ACTIVIDAD_REGISTRADA. Se excluye desde el principio, así el resultado
@@ -412,6 +499,7 @@ export async function detectAttendanceInactivity(dateKey: string): Promise<{ dat
       isHoliday
         ? `${employee.lastName}, ${employee.firstName} · Legajo ${employee.legajo} estaba convocado a trabajar el feriado del ${formatArgentinaDate(dateKey)} y no registra actividad.`
         : `${employee.lastName}, ${employee.firstName} · Legajo ${employee.legajo} no registra actividad para el ${formatArgentinaDate(dateKey)}.`,
+    defaultConvocation ? {} : undefined,
   );
   return { date: dateKey, ...result };
 }

@@ -27,7 +27,6 @@ type Modules = {
   typeSchemas: typeof import("../novelty-types/noveltyTypes.schemas");
   recalculation: typeof import("./noveltyCoverageRecalculation");
   employees: typeof import("../employees/employees.service").employeesService;
-  dayOffs: typeof import("../employee-day-offs/employeeDayOff.service").employeeDayOffService;
   holidays: typeof import("../shifts/holidayWorkAssignment.service").holidayWorkAssignmentService;
   holidaySchemas: typeof import("../shifts/holidayWorkAssignment.schemas");
   assignments: typeof import("../shifts/shiftAssignment.service").shiftAssignmentService;
@@ -73,7 +72,7 @@ describe.skipIf(!url)("Recálculo automático de la cobertura de novedades contr
     }
     process.env.DATABASE_URL = url;
     delete (globalThis as { prisma?: unknown }).prisma;
-    const [{ prisma }, { noveltiesService }, noveltySchemas, { noveltyTypesService }, typeSchemas, recalculation, { employeesService }, { employeeDayOffService }, { holidayWorkAssignmentService }, holidaySchemas, { shiftAssignmentService }, { workRegimesService }, { workforceService }, workforceSchemas] = await Promise.all([
+    const [{ prisma }, { noveltiesService }, noveltySchemas, { noveltyTypesService }, typeSchemas, recalculation, { employeesService }, { holidayWorkAssignmentService }, holidaySchemas, { shiftAssignmentService }, { workRegimesService }, { workforceService }, workforceSchemas] = await Promise.all([
       import("../../shared/prisma/client"),
       import("./novelties.service"),
       import("./novelties.schemas"),
@@ -81,7 +80,6 @@ describe.skipIf(!url)("Recálculo automático de la cobertura de novedades contr
       import("../novelty-types/noveltyTypes.schemas"),
       import("./noveltyCoverageRecalculation"),
       import("../employees/employees.service"),
-      import("../employee-day-offs/employeeDayOff.service"),
       import("../shifts/holidayWorkAssignment.service"),
       import("../shifts/holidayWorkAssignment.schemas"),
       import("../shifts/shiftAssignment.service"),
@@ -89,7 +87,7 @@ describe.skipIf(!url)("Recálculo automático de la cobertura de novedades contr
       import("../workforce-management/workforce.service"),
       import("../workforce-management/workforce.schemas"),
     ]);
-    m = { prisma, novelties: noveltiesService, noveltySchemas, types: noveltyTypesService, typeSchemas, recalculation, employees: employeesService, dayOffs: employeeDayOffService, holidays: holidayWorkAssignmentService, holidaySchemas, assignments: shiftAssignmentService, regimes: workRegimesService, workforce: workforceService, workforceSchemas };
+    m = { prisma, novelties: noveltiesService, noveltySchemas, types: noveltyTypesService, typeSchemas, recalculation, employees: employeesService, holidays: holidayWorkAssignmentService, holidaySchemas, assignments: shiftAssignmentService, regimes: workRegimesService, workforce: workforceService, workforceSchemas };
     const [connected] = await prisma.$queryRawUnsafe<Array<{ db: string }>>("SELECT current_database() AS db");
     if (!connected?.db.startsWith("clock_it")) throw new Error(`La app quedó conectada a ${connected?.db}, no a clock_it*: se aborta sin escribir.`);
     holder = new PrismaClient({ datasourceUrl: url });
@@ -112,26 +110,6 @@ describe.skipIf(!url)("Recálculo automático de la cobertura de novedades contr
   afterAll(async () => {
     await holder?.$disconnect();
     await m?.prisma.$disconnect();
-  });
-
-  it("francos: asignar → 0 (DAY_OFF) sólo ese día, sin reescribir los demás; cancelar → restaura; el snapshot abierto se reconstruye", async () => {
-    const emp = await employee({ template: templates.lv, weekdays: [1, 2, 3, 4, 5] });
-    const novelty = await createNovelty(emp, types.vacaciones, "2027-03-01", "2027-03-05");
-    await closure(emp, "2027-03", "ABIERTO");
-    const before = await rows(novelty);
-    expect([...before.values()].every((row) => row.outcome === "COVERED" && row.baseMinutes === 480)).toBe(true);
-
-    await m.dayOffs.save({ date: "2027-03-03", employees: [{ employeeId: emp, status: "ACTIVO" }] } as never, user(), audit());
-    const withDayOff = await rows(novelty);
-    expect(withDayOff.get("2027-03-03")).toMatchObject({ outcome: "DAY_OFF", baseMinutes: 0 });
-    // Diferencia: los días que no cambiaron conservan su fila (no se reescriben).
-    expect(withDayOff.get("2027-03-01")!.id).toBe(before.get("2027-03-01")!.id);
-    expect(withDayOff.get("2027-03-01")!.calculatedAt).toEqual(before.get("2027-03-01")!.calculatedAt);
-    expect((await snapshotOf(emp, "2027-03")).accounting).toMatchObject({ noveltyCoveredMinutes: 4 * 480 });
-
-    await m.dayOffs.save({ date: "2027-03-03", employees: [{ employeeId: emp, status: "CANCELADO" }] } as never, user(), audit());
-    expect((await rows(novelty)).get("2027-03-03")).toMatchObject({ outcome: "COVERED", baseMinutes: 480 });
-    expect((await snapshotOf(emp, "2027-03")).accounting).toMatchObject({ noveltyCoveredMinutes: 5 * 480 });
   });
 
   it("convocatoria a feriado: convocar → 480 × 2; cancelar → 0 (HOLIDAY_NOT_CONVOKED)", async () => {

@@ -5,6 +5,7 @@ import { CLOCK_SEARCH_MIN_LENGTH } from "./timeEntries.schemas";
 import { ClockPunchAttemptNotProcessing, clockDniSearchDigits, duplicateTimeEntryError, resolveDoubleHourMultipliersByDate, timeEntriesRepository } from "./timeEntries.repository";
 import { createShiftAlert, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
 import { ClockPunchCooldownConflict } from "./clockPunchCooldown";
+import { loadRotationRestDayKeys } from "../shifts/rotationObligation.service";
 
 import { calendarDateKey } from "../../shared/datetime/argentinaTime";
 vi.mock("../shifts/workShiftEvaluationRunner", () => ({
@@ -12,6 +13,12 @@ vi.mock("../shifts/workShiftEvaluationRunner", () => ({
   resolveOpenShiftOverflowAlert: vi.fn().mockResolvedValue(undefined),
   createShiftAlert: vi.fn().mockResolvedValue({ id: "alert-manual-hours" }),
   notifyShiftAlert: vi.fn().mockResolvedValue(undefined),
+}));
+
+// Francos de rotación de la grilla de período: por defecto, ninguno.
+vi.mock("../shifts/rotationObligation.service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shifts/rotationObligation.service")>()),
+  loadRotationRestDayKeys: vi.fn(async () => new Set<string>()),
 }));
 
 vi.mock("../../shared/prisma/client", () => {
@@ -1528,7 +1535,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     await timeEntriesRepository.createFromWorkShift(oneSegmentInput(sunday));
 
     const where = (mockedPrisma.__tx.doubleHourRule.findMany.mock.calls[0]![0] as { where: { AND: unknown[] } }).where;
-    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]);
+    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]);
     expect(JSON.stringify(where)).not.toMatch(/companyId|sectorId|costCenterId|positionId/);
   });
 
@@ -1541,7 +1548,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     expect(mockedPrisma.__tx.doubleHourRule.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          AND: expect.arrayContaining([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]),
+          AND: expect.arrayContaining([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]),
         }),
       }),
     );
@@ -1731,7 +1738,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     await timeEntriesRepository.createFromWorkShift(oneSegmentInput(sunday));
 
     const where = (mockedPrisma.__tx.doubleHourRule.findMany.mock.calls[0]![0] as { where: { AND: unknown[] } }).where;
-    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]);
+    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]);
     expect(mockedPrisma.__tx.specialHourRuleApplication.create).toHaveBeenCalledTimes(1);
     expect(mockedPrisma.__tx.specialHourRuleApplication.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ doubleHourRuleId: "lista-odwyer-panol" }) }));
   });
@@ -3261,7 +3268,7 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
 
     it("franco + novedad el mismo día: el día trae ambos, el franco no oculta la novedad", async () => {
       mockedPrisma.novelty.findMany.mockResolvedValueOnce([coveringNovelty(14, { id: "nt-vacaciones", name: "Vacaciones", uiColor: "teal" })]);
-      mockedPrisma.employeeDayOff.findMany.mockResolvedValueOnce([{ id: "dayoff-14", employeeId: "employee-1", date: august(14), notes: null }]);
+      mockedPrisma.employeeDayOff.findMany.mockResolvedValueOnce([{ id: "dayoff-14", excludesAutomaticHours: true, employeeId: "employee-1", date: august(14), notes: null }]);
       mockedPrisma.workShift.findMany.mockResolvedValueOnce([]);
 
       const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
@@ -3269,7 +3276,7 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
       expect(dayOf(result, 14)).toEqual({
         day: 14,
         novelty: { label: "Vacaciones", uiColor: "teal", noveltyTypeId: "nt-vacaciones" },
-        dayOff: { notes: null, activityShifts: 0, activityMinutes: 0 },
+        dayOff: { source: "MANUAL", notes: null, activityShifts: 0, activityMinutes: 0 },
         specialHourRuleNames: [],
         specialHourConflict: false,
         totalWorkedMinutes: 0,
@@ -3277,6 +3284,24 @@ describe("findPeriodEmployees — total=Normal, adicionales desde HourConceptBre
         computableMinutes: 0,
         novelties: [],
       });
+    });
+  });
+
+  describe("franco de rotación (descanso de la grilla)", () => {
+    const dayOf = (result: Awaited<ReturnType<typeof timeEntriesRepository.findPeriodEmployees>>, day: number) =>
+      result.items[0]!.summary.dailyBreakdown.find((entry) => entry.day === day);
+    beforeEach(() => {
+      mockedPrisma.hourConceptBreakdown.findMany.mockResolvedValue([]);
+      mockedPrisma.novelty.findMany.mockResolvedValue([]);
+    });
+
+    it("el día de descanso trae Franco (source ROTATION) aunque no haya horas; el rango pedido es el del período", async () => {
+      vi.mocked(loadRotationRestDayKeys).mockResolvedValueOnce(new Set(["employee-1|2026-08-16", "employee-1|2026-09-01"]));
+
+      const result = await timeEntriesRepository.findPeriodEmployees(baseQuery, employeeAccessWhere);
+
+      expect(loadRotationRestDayKeys).toHaveBeenCalledWith({ employeeIds: ["employee-1"], fromKey: "2026-08-01", toKey: "2026-08-31" });
+      expect(dayOf(result, 16)).toMatchObject({ day: 16, dayOff: { source: "ROTATION", notes: null, activityShifts: 0, activityMinutes: 0 }, totalWorkedMinutes: 0 });
     });
   });
 

@@ -39,7 +39,7 @@ export async function loadRotationPunchContext(employeeId: string, now: Date): P
 export function adoptionFor(block: Block, capturedAt: Date = new Date()): WorkShiftBlockAdoption {
   return {
     shiftTemplateId: block.template.id,
-    shiftTemplateSource: block.source === "HOLIDAY_CONVOCATION" ? "HOLIDAY_CONVOCATION" : "ROTATION",
+    shiftTemplateSource: block.source,
     scheduledStartAt: block.scheduledStartAt,
     maxAllowedMinutes: block.template.absoluteOpenShiftLimitMinutes,
     // R4.6 (§25.9): las reglas del bloque quedan congeladas en la apertura.

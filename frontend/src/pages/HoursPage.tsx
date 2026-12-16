@@ -181,7 +181,15 @@ function DayCell({
                     : `Fichada sobre horas cargadas manualmente: ${manualHoursDecisionText(manualHoursConflict)}`}
                 </span>
               ) : null}
-              {dayOff ? (
+              {dayOff?.source === "ROTATION" || dayOff?.source === "INDIVIDUAL" ? (
+                <>
+                  <span className="day-cell-day-off">
+                    {dayOff.source === "ROTATION" ? "Franco: descanso de su rotación." : "Franco individual asignado."}
+                    {workedMinutes > 0 ? ` Trabajó ${formatDurationMinutes(workedMinutes)}: las horas computan normalmente.` : ""}
+                  </span>
+                  {dayOff.notes ? <span>Observación: {dayOff.notes}</span> : null}
+                </>
+              ) : dayOff ? (
                 <>
                   <span className="day-cell-day-off">Franco asignado: no debía trabajar.</span>
                   {dayOff.activityShifts > 0 ? (

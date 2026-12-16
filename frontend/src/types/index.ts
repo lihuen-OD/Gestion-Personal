@@ -18,8 +18,14 @@ export interface User {
    * y el backend los conserva; `[]` los quita todos. Nunca viene del backend.
    */
   shiftGroupIds?: string[];
-  /** R8: grupos de turnos asignados (Nivel 2). */
+  /** R8: grupos de turnos asignados (Nivel 2, o Nivel 3 restringido). */
   shiftGroups?: UserShiftGroup[];
+  /**
+   * Nivel 3: `true` = sólo ve los legajos de los grupos de `shiftGroups`
+   * (vacío = ninguno); `false` = hereda todos los de sus Nivel 2. En el
+   * borrador del formulario, `undefined` = no se tocó (el backend la conserva).
+   */
+  shiftGroupScopeRestricted?: boolean;
   /** R8: grupos heredados (Nivel 3), con los Nivel 2 activos de los que provienen. */
   inheritedShiftGroups?: UserInheritedShiftGroup[];
   /**

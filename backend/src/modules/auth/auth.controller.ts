@@ -22,6 +22,8 @@ export const authController = {
   // R8.4: agrega el alcance por grupo de turnos, resuelto en esta request (no
   // se cachea con el usuario: una revocación se ve en la siguiente llamada).
   me: (async (req, res) => {
-    res.json({ data: { ...req.user, shiftGroupAccess: toShiftGroupAccess(await requestShiftGroupScope(req)) } });
+    // La restricción interna de Nivel 3 no forma parte del contrato público.
+    const { shiftGroupRestriction: _restriction, ...user } = req.user!;
+    res.json({ data: { ...user, shiftGroupAccess: toShiftGroupAccess(await requestShiftGroupScope(req)) } });
   }) satisfies RequestHandler,
 };

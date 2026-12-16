@@ -76,7 +76,24 @@ describe("userApiService — grupos de turnos (R8)", () => {
   });
 
   it("otro rol nunca envía grupos (el backend los quita a quien deja de ser Nivel 2)", async () => {
-    await userApiService.update(draft({ role: "Nivel 3 - Administrativo de Carga Horaria", shiftGroupIds: ["g-planta"] }));
+    await userApiService.update(draft({ role: "Nivel 1 - RRHH", shiftGroupIds: ["g-planta"] }));
     expect(vi.mocked(apiRequest).mock.calls[0]![1]!.body).not.toHaveProperty("shiftGroupIds");
+  });
+
+  it("un Nivel 3 sólo envía la restricción si se cambió: un formulario viejo no pisa permisos", async () => {
+    const n3 = "Nivel 3 - Administrativo de Carga Horaria" as const;
+    await userApiService.update(draft({ role: n3, name: "Otro nombre" }));
+    expect(vi.mocked(apiRequest).mock.calls[0]![1]!.body).not.toHaveProperty("shiftGroupScopeRestricted");
+    await userApiService.update(draft({ role: n3, shiftGroupScopeRestricted: true, shiftGroupIds: ["g-forest"] }));
+    expect(vi.mocked(apiRequest).mock.calls[1]![1]).toMatchObject({ body: { shiftGroupScopeRestricted: true, shiftGroupIds: ["g-forest"] } });
+    await userApiService.update(draft({ role: n3, shiftGroupScopeRestricted: false, shiftGroupIds: ["g-forest"] }));
+    expect(vi.mocked(apiRequest).mock.calls[2]![1]).toMatchObject({ body: { shiftGroupScopeRestricted: false } });
+    expect(vi.mocked(apiRequest).mock.calls[2]![1]!.body).not.toHaveProperty("shiftGroupIds");
+  });
+
+  it("updateStatus envía sólo el estado", async () => {
+    vi.mocked(apiRequest).mockResolvedValueOnce({ data: { id: "u-1", name: "A", email: "a@test.com", role: "NIVEL_3_CARGA_HORARIA", status: "INACTIVO" } });
+    await userApiService.updateStatus("u-1", "Inactivo");
+    expect(vi.mocked(apiRequest).mock.calls.at(-1)).toEqual(["/users/u-1", { method: "PATCH", body: { status: "INACTIVO" }, silentErrors: true }]);
   });
 });

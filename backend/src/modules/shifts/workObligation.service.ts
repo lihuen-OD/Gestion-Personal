@@ -1,3 +1,4 @@
+import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
@@ -6,6 +7,7 @@ import { resolveActiveWorkRegimesForDate } from "../work-regimes/workRegimes.ser
 import { applicableFixedAssignments, pickEarliestFixedCandidate, resolveExpectedShift, type FixedAssignment } from "./expectedShiftResolver";
 import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
 import { toTemplateRef } from "./workShiftEvaluationRunner";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveRotationObligations } from "./rotationObligation.service";
 import type { LoadedRotationTemplate } from "./rotationPlan.loader";
 import type { ExpectedBlock } from "./rotationPlan";
@@ -20,6 +22,8 @@ export interface WorkObligationCandidate {
    * fijos NO tienen esta clave (forma idéntica a la previa).
    */
   block?: ExpectedBlock<LoadedRotationTemplate>;
+  /** Feriado con convocatoria por defecto: crear un incidente exige revalidar (holidayObligation.ts). */
+  defaultConvocation?: true;
 }
 
 export interface WorkObligationResolution {
@@ -33,6 +37,8 @@ export interface WorkObligationResolution {
    * no registran actividad ni novedad). Vacío fuera de un feriado.
    */
   convokedWithoutSchedule?: string[];
+  /** Feriado con convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md). */
+  defaultConvocation?: true;
 }
 
 /**
@@ -44,9 +50,11 @@ export interface WorkObligationResolution {
  * sí solo: la asignación debe estar HABILITADO, vigente para esta fecha,
  * aplicable a este día de la semana (`ShiftAssignment.weekdays`), su
  * `ShiftTemplate` debe estar ACTIVO, el empleado debe estar ACTIVO, su
- * régimen (si tiene uno vigente) no puede ser `SIN_TURNO` — y si la fecha es
- * feriado, sólo cuenta si además está convocado explícitamente
- * (`HolidayWorkAssignment` ACTIVA, Etapa 12D/12E, sin tocar esa lógica).
+ * régimen (si tiene uno vigente) no puede ser `SIN_TURNO`. Si la fecha es
+ * feriado decide su política (HOLIDAY_DEFAULT_CONVOCATION.md): con convocatoria
+ * expresa sólo cuentan los convocados (`HolidayWorkAssignment` ACTIVA, Etapa
+ * 12D/12E); por defecto todos conservan la obligación de un día común, salvo
+ * los EXCLUIDA, y una ACTIVA obliga igual a quien ese día no trabajaba.
  *
  * `TURNO_FLEXIBLE` y la ausencia de régimen vigente NO se excluyen acá: 15M.7D
  * ya estableció que una `ShiftAssignment` propia HABILITADA y aplicable es,
@@ -74,35 +82,57 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   const referenceDate = argentinaCalendarDate(dateKey);
 
   // Feriado por calendario, sin alcance de la regla (P7 resuelto, §20): para la
-  // obligación, todo feriado alcanza a todos. Sin ningún convocado corta antes
-  // de leer asignaciones.
+  // obligación, todo feriado alcanza a todos. Con convocatoria expresa y sin
+  // ningún convocado corta antes de leer asignaciones.
   const holidayDays = await workforceService.holidayDatesInRange(referenceDate, referenceDate);
   const isHoliday = holidayDays.length > 0;
   let convokedEmployeeIds: string[] | null = null;
+  let convokedByDefault = false;
+  const excludedEmployeeIds: string[] = [];
   // P8 (§20): plantilla de cada convocatoria (null = sin plantilla, con su turno habitual).
   const convocationTemplates = new Map<string, Prisma.ShiftTemplateGetPayload<object> | null>();
   if (isHoliday) {
-    const assignments = await prisma.holidayWorkAssignment.findMany({
-      where: { date: referenceDate, status: "ACTIVA", employee: { status: "ACTIVO" } },
-      select: { employeeId: true, shiftTemplate: true },
-    });
+    const [rows, defaultDates] = await Promise.all([
+      prisma.holidayWorkAssignment.findMany({
+        where: { date: referenceDate, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES }, employee: { status: "ACTIVO" } },
+        select: { employeeId: true, status: true, shiftTemplate: true },
+      }),
+      loadDefaultConvocationDates(prisma, [dateKey]),
+    ]);
+    convokedByDefault = defaultDates.has(dateKey);
+    excludedEmployeeIds.push(...rows.filter((item) => item.status === "EXCLUIDA").map((item) => item.employeeId));
+    const assignments = rows.filter((item) => item.status !== "EXCLUIDA");
     for (const item of assignments) convocationTemplates.set(item.employeeId, item.shiftTemplate);
     convokedEmployeeIds = assignments.map((item) => item.employeeId);
-    if (!convokedEmployeeIds.length) return { isHoliday, candidates: [], convokedWithoutSchedule: [] };
+    // Exclusión general de la regla de feriado: no obliga, salvo convocatoria expresa.
+    const ruleExclusions = convokedByDefault ? await loadHolidayRuleExclusions(prisma, [dateKey]) : new Set<string>();
+    for (const key of ruleExclusions) {
+      const employeeId = key.slice(0, key.indexOf("|"));
+      if (!convocationTemplates.has(employeeId)) excludedEmployeeIds.push(employeeId);
+    }
+    if (!convokedByDefault && !convokedEmployeeIds.length) return { isHoliday, candidates: [], convokedWithoutSchedule: [] };
   }
 
   // R4.3b (docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §25.5): miembros
   // vigentes de rotaciones ACTIVAS — un candidato por bloque efectivo (0..N).
   // La rotación reemplaza a sus asignaciones fijas ese día. Sin membresías
   // (hoy, todos los entornos) es una sola consulta vacía y nada más cambia.
-  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, convokedEmployeeIds ?? undefined);
+  // Por defecto el universo es el de un día común menos los excluidos.
+  const defaultConvocation = convokedByDefault ? { defaultConvocation: true as const } : {};
+  const onlyEmployeeIds = convokedByDefault ? null : convokedEmployeeIds;
+  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined);
+  // Una continuación nocturna nunca exige un ingreso nuevo: sin turno propio no
+  // agrega la obligación de día (sólo en el modelo por defecto).
+  const dayConvokedIds = convokedByDefault
+    ? convokedEmployeeIds!.filter((employeeId) => rotation.get(employeeId)?.get(dateKey)?.plan.kind !== "CONTINUATION")
+    : convokedEmployeeIds;
 
   const assignments = await prisma.shiftAssignment.findMany({
     where: {
       status: "HABILITADO",
       employee: { status: "ACTIVO" },
       shiftTemplate: { status: "ACTIVO" },
-      ...(convokedEmployeeIds ? { employeeId: { in: convokedEmployeeIds } } : {}),
+      ...(onlyEmployeeIds ? { employeeId: { in: onlyEmployeeIds } } : excludedEmployeeIds.length ? { employeeId: { notIn: excludedEmployeeIds } } : {}),
     },
     include: { shiftTemplate: true },
   });
@@ -134,11 +164,11 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   // La rotación reemplaza a los turnos fijos: quien tiene plan de rotación ese
   // día no aporta candidatos fijos (defensa de la Opción C, §24.11).
   for (const employeeId of rotation.keys()) applicableByEmployee.delete(employeeId);
-  if (!applicableByEmployee.size) return { isHoliday, candidates: rotationCandidates, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, convokedEmployeeIds, rotationCandidates) };
+  if (!applicableByEmployee.size) return { isHoliday, candidates: rotationCandidates, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, rotationCandidates), ...defaultConvocation };
 
   const [regimes, dayOffs] = await Promise.all([
     resolveActiveWorkRegimesForDate(referenceDate),
-    prisma.employeeDayOff.findMany({ where: { date: referenceDate, status: "ACTIVO", employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
+    prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
   ]);
   const withDayOff = new Set(dayOffs.map((item) => item.employeeId));
   const candidates: WorkObligationCandidate[] = [];
@@ -150,9 +180,10 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
         employeeId,
         assignments: employeeAssignments,
         dayOff: withDayOff.has(employeeId),
-        // Sólo los convocados llegan hasta acá en un feriado.
+        // En un feriado llegan hasta acá los convocados: expresos o por defecto.
         holiday: isHoliday ? "IN_SCOPE" : null,
-        convocation: isHoliday ? { employeeId } : null,
+        convocation: isHoliday && (!convokedByDefault || convocationTemplates.has(employeeId)) ? { employeeId } : null,
+        convokedByDefault,
         regimeKind: regimes.get(employeeId)?.kind ?? null,
         convocationTemplate,
       },
@@ -162,16 +193,16 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
     // Convocatoria con plantilla: su bloque (mismo inicio programado que el fichador y la evidencia).
     const block = resolution.blocks[0];
     if (block && convocationTemplate) {
-      candidates.push({ employeeId, template: toTemplateRef(convocationTemplate), scheduledStartAt: block.scheduledStartAt });
+      candidates.push({ employeeId, template: toTemplateRef(convocationTemplate), scheduledStartAt: block.scheduledStartAt, ...defaultConvocation });
       continue;
     }
     // Selección LEGACY entre varias aplicables: inicio más temprano (P1).
     const earliest = pickEarliestFixedCandidate(dateKey, resolution.fixedCandidates);
-    if (earliest) candidates.push({ employeeId, template: earliest.template, scheduledStartAt: earliest.scheduledStartAt });
+    if (earliest) candidates.push({ employeeId, template: earliest.template, scheduledStartAt: earliest.scheduledStartAt, ...defaultConvocation });
   }
 
   const all = [...candidates, ...rotationCandidates];
-  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, convokedEmployeeIds, all) };
+  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, all), ...defaultConvocation };
 }
 
 /** Convocados sin ningún candidato con horario y sin franco ACTIVO ese día (una consulta, sólo en feriados con convocados). */
@@ -180,7 +211,7 @@ async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeI
   const withSchedule = new Set(candidates.map((candidate) => candidate.employeeId));
   const leftover = convokedEmployeeIds.filter((employeeId) => !withSchedule.has(employeeId));
   if (!leftover.length) return [];
-  const dayOffs = await prisma.employeeDayOff.findMany({ where: { date: referenceDate, status: "ACTIVO", employeeId: { in: leftover } }, select: { employeeId: true } });
+  const dayOffs = await prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: leftover } }, select: { employeeId: true } });
   const withDayOff = new Set(dayOffs.map((row) => row.employeeId));
   return leftover.filter((employeeId) => !withDayOff.has(employeeId));
 }
@@ -199,7 +230,7 @@ export async function resolveRotationBlockCandidates(dateKey: string, employeeId
     const obligation = byDate.get(dateKey);
     if (!obligation) continue;
     for (const block of obligation.blocks) {
-      candidates.push({ employeeId: obligation.employeeId, template: toTemplateRef(block.template), scheduledStartAt: block.scheduledStartAt, block });
+      candidates.push({ employeeId: obligation.employeeId, template: toTemplateRef(block.template), scheduledStartAt: block.scheduledStartAt, block, ...(obligation.defaultConvocation ? { defaultConvocation: true as const } : {}) });
     }
   }
   return { rotation, candidates };

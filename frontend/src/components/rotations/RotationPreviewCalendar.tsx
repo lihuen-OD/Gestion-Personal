@@ -2,6 +2,7 @@ import { AlertTriangle, Coffee, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Badge } from "../ui/Badge";
 import { TableShell } from "../ui/TableShell";
+import { ContinuationMark } from "./RotationCycleGrid";
 import type { PreviewCell, PreviewRow } from "../../services/api/shiftRotationApiService";
 import { blockCodeText, blockTimeText, cycleWeekByDate, dayHeader, previewCellLabel, previewCellView, type PreviewCellView } from "../../utils/shiftRotationPreview";
 
@@ -27,6 +28,10 @@ function CellContent({ view }: { view: PreviewCellView }) {
     );
   } else if (view.kind === "REST") {
     main = <span className="rotation-rest"><Coffee size={13} aria-hidden="true" />Descanso</span>;
+  } else if (view.kind === "WORKDAY_NO_SCHEDULE") {
+    main = <span className="rotation-unscheduled">Sin horario</span>;
+  } else if (view.kind === "CONTINUATION") {
+    main = <ContinuationMark />;
   } else if (view.kind === "MISSING") {
     main = <span className="rotation-missing"><AlertTriangle size={13} aria-hidden="true" />Sin configurar</span>;
   } else if (view.kind === "CONFLICT") {

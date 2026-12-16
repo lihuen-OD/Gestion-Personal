@@ -7,7 +7,7 @@ import type { LoginInput, RefreshTokenInput } from "./auth.schemas";
 import { authRepository } from "./auth.repository";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
-import { resolveShiftGroupScope, toShiftGroupAccess } from "../shifts/shiftGroupAccess";
+import { resolveShiftGroupScope, toShiftGroupAccess, withShiftGroupRestriction } from "../shifts/shiftGroupAccess";
 
 function signAccessToken(payload: { sub: string; email: string; role: string }) {
   const options: SignOptions = { expiresIn: env.JWT_ACCESS_EXPIRES_IN as SignOptions["expiresIn"] };
@@ -77,7 +77,7 @@ export const authService = {
     const tokens = issueTokens(user);
     const { passwordHash: _passwordHash, refreshTokenVersion: _refreshTokenVersion, ...safeUser } = user;
     // R8.4: alcance por grupo de turnos para la UI (no es autoridad).
-    const shiftGroupAccess = toShiftGroupAccess(await resolveShiftGroupScope(user));
+    const shiftGroupAccess = toShiftGroupAccess(await resolveShiftGroupScope(await withShiftGroupRestriction(user)));
 
     await auditService.register({
       ...audit,
@@ -117,7 +117,7 @@ export const authService = {
       }
 
       const { refreshTokenVersion: _refreshTokenVersion, ...safeUser } = user;
-      const shiftGroupAccess = toShiftGroupAccess(await resolveShiftGroupScope(user));
+      const shiftGroupAccess = toShiftGroupAccess(await resolveShiftGroupScope(await withShiftGroupRestriction(user)));
       return { user: { ...safeUser, shiftGroupAccess }, ...issueTokens(user) };
     } catch (error) {
       if (error instanceof AppError) throw error;

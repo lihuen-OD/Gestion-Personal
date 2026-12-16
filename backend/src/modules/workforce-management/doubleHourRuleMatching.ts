@@ -111,13 +111,16 @@ export type ScopeShape = {
   // Vacío = sin restricción por persona (alcanza a cualquiera dentro del
   // resto del alcance configurado).
   employeeIds: string[];
+  /** Feriado: quiénes no participan. Prevalece sobre `employeeIds`. */
+  excludedEmployeeIds?: string[];
 };
 
 // Heurístico ADVISORIO para el calendario de configuración (no es la
 // resolución real, que siempre corre en el motor con el empleado concreto):
 // dos alcances se consideran mutuamente excluyentes sólo si alguna dimensión
 // está seteada distinta en ambas, o si ambas restringen por empleados
-// específicos y esas listas no comparten a nadie. Cualquier otra
+// específicos y esas listas no comparten a nadie (sin contar a quienes alguna
+// de las dos excluye del feriado). Cualquier otra
 // combinación (una sin restricción en esa dimensión, o dimensiones que
 // coinciden) se considera "podrían superponerse".
 export function scopesCouldOverlap(a: ScopeShape, b: ScopeShape): boolean {
@@ -125,9 +128,12 @@ export function scopesCouldOverlap(a: ScopeShape, b: ScopeShape): boolean {
   for (const dimension of dimensions) {
     if (a[dimension] && b[dimension] && a[dimension] !== b[dimension]) return false;
   }
+  const excluded = new Set([...(a.excludedEmployeeIds ?? []), ...(b.excludedEmployeeIds ?? [])]);
+  const [reachedByA, reachedByB] = [a, b].map((scope) => scope.employeeIds.filter((employeeId) => !excluded.has(employeeId))) as [string[], string[]];
+  if ((a.employeeIds.length && !reachedByA.length) || (b.employeeIds.length && !reachedByB.length)) return false;
   if (a.employeeIds.length && b.employeeIds.length) {
-    const employeesInB = new Set(b.employeeIds);
-    if (!a.employeeIds.some((employeeId) => employeesInB.has(employeeId))) return false;
+    const employeesInB = new Set(reachedByB);
+    if (!reachedByA.some((employeeId) => employeesInB.has(employeeId))) return false;
   }
   return true;
 }

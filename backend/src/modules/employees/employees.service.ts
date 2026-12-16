@@ -15,7 +15,7 @@ import { extensionFromMimeType, fileExtension } from "../../shared/storage/stora
 import { redactPiiForRole } from "../../shared/security/piiRedaction";
 import { canAccessDocumentCategory } from "../../shared/security/documentCategoryAccess";
 import { isMonthlyClosureLocked } from "../../shared/monthlyClosure/closureLock";
-import { calendarDateKey, formatArgentinaDate, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { calendarDateKey, formatArgentinaDate, nextCalendarDateKey, periodCalendarBounds, previousCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
 import { roles } from "../../shared/security/roles";
 import { employeeAccessWhere } from "./employeeAccess";
@@ -24,7 +24,8 @@ import { resolveDoubleHourMultipliersByDate } from "../time-entries/timeEntries.
 import { laborHistoryService, mapLaborHistoryPersistenceError, type EmployeeLaborChanges, type RecordedHistoryChange } from "../labor-history/laborHistory.service";
 import { sameIdSet } from "../labor-history/laborHistory.periods";
 import { accountEmployeePeriod, isDayOffExcludedBreakdown, prismaBreakdownPrecedenceView, resolveEffectiveBreakdowns, toAccountingBaseEntry, toAccountingBreakdown, withinBaseCoverageMinutes, type WorkTreatment } from "../time-entries/workedTimeAccounting";
-import { dayOffsWithin, emptyDayOffAccounting, loadDayOffAccounting, type DayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
+import { dayOffMarksWithin, emptyDayOffAccounting, loadDayOffAccounting, type DayOffAccounting } from "../employee-day-offs/employeeDayOffAccounting";
+import { loadRotationRestDayKeys } from "../shifts/rotationObligation.service";
 import type {
   CreateEmployeeDocumentInput,
   CreateEmployeeBlockHistoryInput,
@@ -150,8 +151,11 @@ export type TimeGridSpecialHourDay = {
 // Franco del día (docs/decisions/EMPLOYEE_DAY_OFF.md §15): sólo los ACTIVO.
 // `activityMinutes` es lo que registró el fichador en las jornadas de esa
 // fecha operativa (evidencia); lo que computa está en `accounting.days[day]`.
+// `source`: MANUAL = franco histórico de Carga de horas; ROTATION = descanso de
+// la rotación (sus horas computan normalmente).
 export type TimeGridDayOff = {
   status: "ACTIVO";
+  source: "MANUAL" | "INDIVIDUAL" | "ROTATION";
   notes: string | null;
   activityShifts: number;
   activityMinutes: number;
@@ -176,6 +180,8 @@ export function buildEmployeeTimeGrid(
   // Cobertura de novedades del período (NOVELTY_COVERAGE_ENGINE.md §12).
   coverage: LoadedNoveltyCoverage = { coverages: [], types: new Map() },
   contemplatedByDate: ReadonlyMap<string, string[]> = new Map(),
+  // Francos de rotación (`employeeId|dateKey`, loadRotationRestDayKeys): sólo marca.
+  rotationRestKeys: ReadonlySet<string> = new Set(),
 ) {
   if (!normalConcept) {
     throw new AppError("Canonical normal hour concept not found", 500, "NORMAL_HOUR_CONCEPT_NOT_FOUND");
@@ -188,8 +194,8 @@ export function buildEmployeeTimeGrid(
   const dayOffsByDay: Record<string, TimeGridDayOff> = {};
   if (period) {
     const { start, end } = periodCalendarBounds(period);
-    for (const item of dayOffsWithin(dayOffs, start, end)) {
-      dayOffsByDay[String(Number(item.dateKey.slice(8, 10)))] = { status: "ACTIVO", notes: item.notes, activityShifts: item.activityShifts, activityMinutes: item.activityMinutes };
+    for (const item of dayOffMarksWithin(dayOffs, rotationRestKeys, start, end)) {
+      dayOffsByDay[String(Number(item.dateKey.slice(8, 10)))] = { status: "ACTIVO", source: item.source, notes: item.notes, activityShifts: item.activityShifts, activityMinutes: item.activityMinutes };
     }
   }
 
@@ -780,11 +786,13 @@ export const employeesService = {
     const { start, end } = periodCalendarBounds(query.period);
     // El índice de francos no depende del alcance: si el legajo es ajeno,
     // findTimeGrid devuelve null y se descarta.
-    const [grid, dayOffs, coverage] = await Promise.all([
+    const [grid, dayOffs, coverage, rotationRestKeys] = await Promise.all([
       employeesRepository.findTimeGrid(id, query, employeeAccessWhere(user)),
       loadDayOffAccounting({ employeeIds: [id], from: start, to: end }),
       // Cobertura de novedades: 1 consulta (NOVELTY_COVERAGE_ENGINE.md §12).
       loadNoveltyCoverageForAccounting({ period: query.period, employeeIds: [id] }),
+      // Francos de rotación: sólo marca en la grilla (sus horas computan).
+      loadRotationRestDayKeys({ employeeIds: [id], fromKey: calendarDateKey(start), toKey: previousCalendarDateKey(calendarDateKey(end)) }),
     ]);
     if (!grid) throw new AppError("Employee not found", 404, "EMPLOYEE_NOT_FOUND");
     const { contemplatedByDate, ...publicGrid } = grid;
@@ -797,6 +805,7 @@ export const employeesService = {
       query.period,
       coverage,
       contemplatedByDate,
+      rotationRestKeys,
     );
     return redactPiiForRole({ ...publicGrid, ...timeGrid }, user);
   },

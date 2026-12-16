@@ -95,7 +95,7 @@ export type ShiftRotation = {
   updatedAt: string;
 };
 
-export type ShiftRotationDayKind = "SHIFT" | "REST";
+export type ShiftRotationDayKind = "SHIFT" | "REST" | "CONTINUATION";
 
 export type ShiftRotationBlock = {
   blockIndex: number;
@@ -171,7 +171,7 @@ export type PreviewBlock = {
   durationMinutes: number;
 };
 
-export type PreviewPlanningKind = "SHIFTS" | "REST" | "MISSING" | "CONFLICT" | "FIXED_ASSIGNMENT" | "NONE";
+export type PreviewPlanningKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED_ASSIGNMENT" | "NONE";
 
 export type PreviewWarning = { code: string; severity: "ERROR" | "WARNING"; message: string; relatedDate?: string };
 

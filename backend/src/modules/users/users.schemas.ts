@@ -38,6 +38,9 @@ export const createUserSchema = z.object({
   employeeId: z.string().uuid().optional().nullable(),
   supervisedUserIds: supervisedUserIdsSchema,
   shiftGroupIds: shiftGroupIdsSchema,
+  // Nivel 3: true = sólo los grupos de `shiftGroupIds` (vacío = sin acceso);
+  // false = hereda todos los de sus Nivel 2. Omitirlo lo conserva.
+  shiftGroupScopeRestricted: z.boolean().optional(),
 });
 
 export const updateUserSchema = z.object({
@@ -49,6 +52,9 @@ export const updateUserSchema = z.object({
   employeeId: z.string().uuid().optional().nullable(),
   supervisedUserIds: supervisedUserIdsSchema,
   shiftGroupIds: shiftGroupIdsSchema,
+  // Nivel 3: true = sólo los grupos de `shiftGroupIds` (vacío = sin acceso);
+  // false = hereda todos los de sus Nivel 2. Omitirlo lo conserva.
+  shiftGroupScopeRestricted: z.boolean().optional(),
 });
 
 export const resetPasswordSchema = z.object({

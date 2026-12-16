@@ -403,6 +403,10 @@ settlement.totalMinutes = normal + dentro de la jornada + adicionales + noveltyM
 
 ## 20. FERIADO y convocatoria: regla vigente (2026-11-27, reemplaza §16)
 
+> **2026-12-16:** una regla `FERIADO` puede tener empleados que no participan: no reciben su multiplicador ni quedan obligados por defecto. Ver `HOLIDAY_DEFAULT_CONVOCATION.md` §7.
+
+> **Actualización 2026-12-15:** desde la fecha de corte todos quedan convocados por defecto y se excluye a quien no debe trabajar: ver `HOLIDAY_DEFAULT_CONVOCATION.md`. Esta sección sigue vigente para las fechas anteriores, para las convocatorias expresas y para el valor de la hora.
+
 **Regla fundamental (decidida por negocio el 2026-11-27):**
 - La **convocatoria** (`HolidayWorkAssignment` ACTIVA) define **sólo la obligación de asistir** al feriado. Sin convocatoria no hay obligación ni falta, aunque la persona tenga turno o rotación. Una fecha sin convocatorias no obliga a nadie.
 - La **regla FERIADO** (`DoubleHourRule`, administrada por RRHH) define el **multiplicador de las horas efectivamente trabajadas según su alcance**, para quien trabaje, convocado o no. Un no convocado alcanzado por la regla que trabaja cobra ×2; un convocado fuera del alcance de la regla cobra ×1.

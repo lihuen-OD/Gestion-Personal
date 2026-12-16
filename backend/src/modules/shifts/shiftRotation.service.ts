@@ -87,10 +87,12 @@ export async function assertNoAttendanceHistoryConflicts(
   coverages: RotationMembershipCoverage[],
   employeeLabels: ReadonlyMap<string, string>,
   db: PrismaTransactionClient,
+  rotationShiftGroupId: string,
 ) {
   const conflicts = await shiftRotationRepository.reviewedDailyIncidentConflicts(coverages, db);
   if (!conflicts.length) return;
-  throw new AppError(
+  // El grupo de la rotación permite redactar las personas con el alcance de administración de rotaciones.
+  throw withErrorScope(new AppError(
     "No se puede aplicar la rotación: hay decisiones de asistencia ya revisadas dentro de la vigencia solicitada.",
     409,
     "ROTATION_ATTENDANCE_HISTORY_CONFLICT",
@@ -103,7 +105,7 @@ export async function assertNoAttendanceHistoryConflicts(
         operationalDate: keyOf(conflict.operationalDate),
       })),
     },
-  );
+  ), { shiftGroupIds: [rotationShiftGroupId] });
 }
 
 function versionSummary(rotation: RotationFullRow, today: string) {
@@ -190,7 +192,7 @@ async function requireActorRotation(id: string, actor: ShiftActor, db: PrismaTra
 
 /** Respuesta de una escritura tal como la puede ver el actor (personas y avisos). */
 async function responseForActor(rotation: RotationFullRow, issues: ReadinessIssue[], actor: ShiftActor) {
-  const viewer = isGlobalActor(actor) ? UNRESTRICTED_ROTATION_VIEWER : await rotationViewerForActor(actor, allMembers(rotation).map((member) => member.employeeId));
+  const viewer = isGlobalActor(actor) ? UNRESTRICTED_ROTATION_VIEWER : await rotationViewerForActor(actor, allMembers(rotation).map((member) => member.employeeId), rotation.shiftGroupId);
   return toResponse(rotation, issues, viewer);
 }
 
@@ -287,15 +289,20 @@ export const shiftRotationService = {
   /** R8: sólo rotaciones de grupos administrables; personas según el alcance de legajos. */
   async list(query: ListRotationsQuery, user: Express.AuthUser, scope: ShiftGroupScope) {
     const rows = await shiftRotationRepository.list(query, shiftRotationWhereForScope(scope));
-    const viewer = await rotationViewerFor(user, scope, rows.flatMap((row) => allMembers(row).map((member) => member.employeeId)));
-    return Promise.all(rows.map(async (row) => toResponse(row, await assessRotationRow(row), viewer)));
+    // Un visor por grupo: las personas visibles dependen del grupo de cada rotación (Nivel 3 restringido).
+    const viewers = new Map<string, Promise<RotationViewer>>();
+    const viewerOf = (groupId: string) => {
+      if (!viewers.has(groupId)) viewers.set(groupId, rotationViewerFor(user, scope, rows.filter((row) => row.shiftGroupId === groupId).flatMap((row) => allMembers(row).map((member) => member.employeeId)), groupId));
+      return viewers.get(groupId)!;
+    };
+    return Promise.all(rows.map(async (row) => toResponse(row, await assessRotationRow(row), await viewerOf(row.shiftGroupId))));
   },
 
   /** R8: una rotación de un grupo no administrable responde igual que una inexistente (404). */
   async detail(id: string, user: Express.AuthUser, scope: ShiftGroupScope) {
     const rotation = await requireRotation(id);
     if (!canAccessShiftGroup(scope, rotation.shiftGroupId)) throw notFound();
-    const viewer = await rotationViewerFor(user, scope, allMembers(rotation).map((member) => member.employeeId));
+    const viewer = await rotationViewerFor(user, scope, allMembers(rotation).map((member) => member.employeeId), rotation.shiftGroupId);
     return toResponse(rotation, await assessRotationRow(rotation), viewer);
   },
 
@@ -355,7 +362,7 @@ export const shiftRotationService = {
       const rotation = await requireActorRotation(id, actor, tx);
       // R8.3: activar hace regir la rotación para sus membresías vigentes o
       // futuras (ninguna puede haber empezado: ROTATION_ACTIVATION_RETROACTIVE).
-      await assertEmployeesWritable(actor, openMemberIds(rotation), tx);
+      await assertEmployeesWritable(actor, openMemberIds(rotation), tx, rotation.shiftGroupId);
       if (rotation.status === "ACTIVO") throw new AppError(`La rotación ${describeRotation(rotation)} ya está activa.`, 409, "ROTATION_ALREADY_ACTIVE");
       const { today, tomorrow } = todayAndTomorrow();
       const started = allMembers(rotation).filter((member) => keyOf(member.effectiveFrom) <= today);
@@ -378,6 +385,7 @@ export const shiftRotationService = {
         members.map((member) => ({ employeeId: member.employeeId, effectiveFrom: keyOf(member.effectiveFrom), effectiveTo: keyOrNull(member.effectiveTo) })),
         new Map(members.map((member) => [member.employeeId, employeeLabel(member.employee)])),
         tx,
+        rotation.shiftGroupId,
       );
       const issues = await assessRotationRow(rotation, tx);
       if (hasBlockingIssues(issues)) {
@@ -400,7 +408,7 @@ export const shiftRotationService = {
       const rotation = await requireActorRotation(id, actor, tx);
       // R8.3: sólo se desactiva lo que no rigió; sus membresías vigentes o
       // futuras vuelven al legacy.
-      await assertEmployeesWritable(actor, openMemberIds(rotation), tx);
+      await assertEmployeesWritable(actor, openMemberIds(rotation), tx, rotation.shiftGroupId);
       if (rotation.status === "INACTIVO") throw new AppError(`La rotación ${describeRotation(rotation)} ya está inactiva.`, 409, "ROTATION_ALREADY_INACTIVE");
       const { today } = todayAndTomorrow();
       if (rotationHasRuled(rotation, today)) {
@@ -426,7 +434,7 @@ export const shiftRotationService = {
   async finalizePreview(id: string, lastDay: string, actor: ShiftActor) {
     return withShiftActorErrors(actor, async () => {
       const rotation = await requireActorRotation(id, actor);
-      await assertEmployeesWritable(actor, finalizeAffectedEmployees(rotation, lastDay));
+      await assertEmployeesWritable(actor, finalizeAffectedEmployees(rotation, lastDay), undefined, rotation.shiftGroupId);
       const { plan: _plan, ...preview } = await finalizePreviewOf(rotation, lastDay, prisma, new Date());
       return { ...preview, transitionOverlaps: overlapsForActor(preview.transitionOverlaps, actor) };
     });
@@ -436,7 +444,7 @@ export const shiftRotationService = {
     return withShiftActorErrors(actor, () => withRotationErrors(() => prisma.$transaction(async (tx) => {
       await shiftRotationRepository.lockRotation(tx, id);
       const rotation = await requireActorRotation(id, actor, tx);
-      await assertEmployeesWritable(actor, finalizeAffectedEmployees(rotation, input.lastDay), tx);
+      await assertEmployeesWritable(actor, finalizeAffectedEmployees(rotation, input.lastDay), tx, rotation.shiftGroupId);
       const preview = await finalizePreviewOf(rotation, input.lastDay, tx, new Date());
       const { plan: _plan, ...visible } = preview;
       if (preview.confirmationToken !== input.confirmationToken) {
@@ -507,7 +515,7 @@ export const shiftRotationService = {
       // R8.3: activar o inactivar un equipo de una rotación ACTIVA cambia lo que
       // rige para sus miembros vigentes o futuros.
       if (input.status !== undefined && input.status !== before.status && rotation.status === "ACTIVO") {
-        await assertEmployeesWritable(actor, openMemberIds(rotation, crewId), tx);
+        await assertEmployeesWritable(actor, openMemberIds(rotation, crewId), tx, rotation.shiftGroupId);
       }
       if (input.status === "INACTIVO" && before.status !== "INACTIVO" && before.members.length) {
         throw new AppError(`El equipo ${describeCrew(before)} tuvo membresías: inactivarlo cambiaría también los días pasados. Cerrá o mové sus membresías en su lugar.`, 409, "ROTATION_CREW_HAS_MEMBERS");

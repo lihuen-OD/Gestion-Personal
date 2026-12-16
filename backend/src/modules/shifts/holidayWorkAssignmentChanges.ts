@@ -5,7 +5,7 @@ import type { HolidayWorkAssignmentItemInput } from "./holidayWorkAssignment.sch
  * Campos editables de una convocatoria, normalizados exactamente como los
  * escribe el guardado: un campo omitido se guarda como `null` (cancelar sin
  * detalle limpia turno, horario y notas, igual que antes del procesamiento en
- * lote).
+ * lote). Una exclusión sólo conserva la observación: nunca lleva turno.
  */
 export type HolidayWorkAssignmentFields = {
   status: HolidayWorkAssignmentStatus;
@@ -25,6 +25,7 @@ export type HolidayWorkAssignmentChange<Existing extends ExistingHolidayWorkAssi
   | { kind: "SKIP"; employeeId: string };
 
 export function requestedHolidayWorkAssignmentFields(item: HolidayWorkAssignmentItemInput): HolidayWorkAssignmentFields {
+  if (item.status === "EXCLUIDA") return { status: item.status, shiftTemplateId: null, expectedStartTime: null, expectedEndTime: null, notes: item.notes ?? null };
   return {
     status: item.status,
     shiftTemplateId: item.shiftTemplateId ?? null,
