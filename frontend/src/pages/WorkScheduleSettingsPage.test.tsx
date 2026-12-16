@@ -882,3 +882,59 @@ describe("ruleSectorOptions — sectores admitidos en reglas (A7)", () => {
     expect(ruleSectorOptions(sectors, "old-off").map((sector) => sector.id)).toEqual(["old", "old-off", "new"]);
   });
 });
+
+describe("WorkScheduleSettingsPage — empleados que no participan del feriado", () => {
+  const person = (id: string, lastName: string) => ({ id, legajo: id.slice(-1), firstName: "Ana", lastName });
+  const excludedGroup = () => screen.queryByRole("group", { name: "Empleados que no participan del feriado" });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    authAsRrhh();
+    vi.mocked(workforceApiService.doubleHourRules).mockResolvedValue([]);
+    vi.mocked(workforceApiService.doubleHourRulesCalendar).mockResolvedValue([]);
+    vi.mocked(orgStructureApiService.getCatalog).mockResolvedValue(catalog as never);
+    vi.mocked(positionApiService.getAll).mockResolvedValue([]);
+    vi.mocked(employeeApiService.getOptions).mockResolvedValue({ items: [{ ...person("emp-1", "Pérez"), dni: "1", cuil: "1", status: "Activo" }], meta: { total: 1, page: 1, pageSize: 20, hasMore: false } } as never);
+    vi.mocked(workforceApiService.createDoubleHourRule).mockResolvedValue(existingRule());
+    vi.mocked(workforceApiService.updateDoubleHourRule).mockResolvedValue(existingRule());
+  });
+
+  it("el selector aparece sólo con clasificación Feriado y lo elegido viaja al crear", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await fillRequiredBaseFields(user);
+    expect(excludedGroup()).toBeNull();
+    await user.selectOptions(classificationSelect(), "FERIADO");
+    await user.click(await within(excludedGroup()!).findByRole("button", { name: /Pérez/ }));
+    await user.click(screen.getByRole("button", { name: "Crear regla" }));
+    await waitFor(() => expect(workforceApiService.createDoubleHourRule).toHaveBeenCalledWith(expect.objectContaining({ kind: "FERIADO", employeeIds: [], excludedEmployeeIds: ["emp-1"] })));
+    // El formulario queda limpio para la regla siguiente.
+    await user.selectOptions(classificationSelect(), "FERIADO");
+    expect(within(excludedGroup()!).getByText("No hay empleados seleccionados.")).toBeInTheDocument();
+  });
+
+  it("editar precarga a los excluidos sin mezclarlos con «Limitar a empleados específicos»; quitar uno y guardar manda el resto", async () => {
+    vi.mocked(workforceApiService.doubleHourRules).mockResolvedValue([existingRule({ kind: "FERIADO", employees: [{ employee: person("emp-3", "Sosa") }], excludedEmployees: [{ employee: person("emp-1", "Pérez") }, { employee: person("emp-2", "Gómez") }] })]);
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText("1 persona(s) · 2 no participan")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Editar Domingo" }));
+    expect(within(excludedGroup()!).queryByRole("button", { name: /Quitar .*Sosa/ })).toBeNull();
+    await user.click(within(excludedGroup()!).getByRole("button", { name: /Quitar .*Pérez/ }));
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(workforceApiService.updateDoubleHourRule).toHaveBeenCalledWith("rule-1", expect.objectContaining({ employeeIds: ["emp-3"], excludedEmployeeIds: ["emp-2"] })));
+  });
+
+  it("cambiar la clasificación avisa que se quitan y manda la lista vacía; activar o inactivar no la toca", async () => {
+    vi.mocked(workforceApiService.doubleHourRules).mockResolvedValue([existingRule({ kind: "FERIADO", excludedEmployees: [{ employee: person("emp-1", "Pérez") }] })]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Inactivar Domingo" }));
+    await waitFor(() => expect(workforceApiService.updateDoubleHourRule).toHaveBeenCalledWith("rule-1", { status: "INACTIVO" }));
+    await user.click(await screen.findByRole("button", { name: "Editar Domingo" }));
+    await user.selectOptions(classificationSelect(), "DOMINGO");
+    expect(screen.getByText(/Sólo un feriado puede tener empleados que no participan/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    await waitFor(() => expect(workforceApiService.updateDoubleHourRule).toHaveBeenLastCalledWith("rule-1", expect.objectContaining({ kind: "DOMINGO", excludedEmployeeIds: [] })));
+  });
+});

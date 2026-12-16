@@ -1535,7 +1535,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     await timeEntriesRepository.createFromWorkShift(oneSegmentInput(sunday));
 
     const where = (mockedPrisma.__tx.doubleHourRule.findMany.mock.calls[0]![0] as { where: { AND: unknown[] } }).where;
-    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]);
+    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]);
     expect(JSON.stringify(where)).not.toMatch(/companyId|sectorId|costCenterId|positionId/);
   });
 
@@ -1548,7 +1548,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     expect(mockedPrisma.__tx.doubleHourRule.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          AND: expect.arrayContaining([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]),
+          AND: expect.arrayContaining([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]),
         }),
       }),
     );
@@ -1738,7 +1738,7 @@ describe("SpecialHourRuleApplication y multiplicador efectivo (Etapa 3)", () => 
     await timeEntriesRepository.createFromWorkShift(oneSegmentInput(sunday));
 
     const where = (mockedPrisma.__tx.doubleHourRule.findMany.mock.calls[0]![0] as { where: { AND: unknown[] } }).where;
-    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] }]);
+    expect(where.AND).toEqual([{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } }]);
     expect(mockedPrisma.__tx.specialHourRuleApplication.create).toHaveBeenCalledTimes(1);
     expect(mockedPrisma.__tx.specialHourRuleApplication.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ doubleHourRuleId: "lista-odwyer-panol" }) }));
   });

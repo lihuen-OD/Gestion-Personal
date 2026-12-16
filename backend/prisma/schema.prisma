@@ -1071,6 +1071,7 @@ model Employee {
   shiftAlerts               ShiftAlert[]
   inactivityIncidents       AttendanceInactivityIncident[]
   doubleHourAssignments     DoubleHourRuleEmployee[]
+  doubleHourExclusions      DoubleHourRuleExcludedEmployee[]
   shiftAssignments          ShiftAssignment[]
   shiftRotationMemberships  ShiftRotationCrewMember[]
   holidayWorkAssignments    HolidayWorkAssignment[]
@@ -2244,9 +2245,23 @@ model ShiftRotationBlock {
   @@index([shiftTemplateId])
 }
 
+// ACTIVA: convocatoria expresa (con o sin turno propio). EXCLUIDA: no trabaja
+// el feriado (sólo en fechas con convocatoria por defecto). CANCELADA: la fila
+// no rige y decide la política de la fecha (HolidayConvocationPolicy).
 enum HolidayWorkAssignmentStatus {
   ACTIVA
   CANCELADA
+  EXCLUIDA
+}
+
+// Política de convocatoria a feriados, versionada por fecha operativa
+// (docs/decisions/HOLIDAY_DEFAULT_CONVOCATION.md). Rige la fila con el mayor
+// `effectiveFrom` <= fecha; sin fila, sólo se convoca expresamente (modelo
+// histórico). La escribe la migración: nunca se reinterpreta una fecha previa.
+model HolidayConvocationPolicy {
+  effectiveFrom     DateTime @id @db.Date
+  convokedByDefault Boolean
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
 }
 
 // Etapa 12D: registra que un empleado fue convocado a trabajar un feriado
@@ -2506,6 +2521,7 @@ model DoubleHourRule {
   createdAt                   DateTime                     @default(now()) @db.Timestamptz(3)
   updatedAt                   DateTime                     @updatedAt @db.Timestamptz(3)
   employees                   DoubleHourRuleEmployee[]
+  excludedEmployees           DoubleHourRuleExcludedEmployee[]
   dates                       SpecialHourRuleDate[]
   // ORG_LOCATION_REORGANIZATION.md §6: RESTRICT (antes SET NULL). Un NULL en
   // estas dimensiones significa "sin restricción": dejar que la base las
@@ -2521,6 +2537,19 @@ model DoubleHourRule {
 }
 
 model DoubleHourRuleEmployee {
+  ruleId     String
+  employeeId String
+  rule       DoubleHourRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  employee   Employee       @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@id([ruleId, employeeId])
+  @@index([employeeId])
+}
+
+// Empleados que no participan del feriado (HOLIDAY_DEFAULT_CONVOCATION.md §7),
+// sólo en reglas FERIADO: no reciben su multiplicador ni quedan obligados por
+// defecto en sus fechas. Prevalece sobre `employees` y el resto del alcance.
+model DoubleHourRuleExcludedEmployee {
   ruleId     String
   employeeId String
   rule       DoubleHourRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)

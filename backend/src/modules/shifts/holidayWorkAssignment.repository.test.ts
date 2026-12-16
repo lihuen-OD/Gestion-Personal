@@ -139,15 +139,15 @@ describe("findCandidates — Etapa 12D", () => {
 });
 
 describe("findByDate — Etapa 12D", () => {
-  it("filtra por fecha, status ACTIVA y el alcance del empleado", async () => {
+  it("filtra por fecha, los estados pedidos y el alcance del empleado", async () => {
     mockedPrisma.holidayWorkAssignment.findMany.mockResolvedValue([]);
     const date = new Date("2026-08-27");
     const accessWhere = { assignments: { some: { userId: "user-1" } } };
 
-    await holidayWorkAssignmentRepository.findByDate(date, accessWhere);
+    await holidayWorkAssignmentRepository.findByDate(date, ["ACTIVA"], accessWhere);
 
     expect(mockedPrisma.holidayWorkAssignment.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { date, status: "ACTIVA", employee: accessWhere } }),
+      expect.objectContaining({ where: { date, status: { in: ["ACTIVA"] }, employee: accessWhere } }),
     );
   });
 });

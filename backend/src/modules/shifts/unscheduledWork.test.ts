@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { notifyUsers, workforceService } from "../workforce-management/workforce.service";
@@ -20,6 +20,9 @@ vi.mock("../../shared/prisma/client", () => ({
     employeeHourConcept: { findFirst: vi.fn() },
     employeeDayOff: { findMany: vi.fn() },
     holidayWorkAssignment: { findMany: vi.fn() },
+    // Sin política: convocatoria expresa (modelo histórico).
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
+    doubleHourRule: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
   },
 }));
 
@@ -38,6 +41,8 @@ type MockedPrisma = {
   employeeHourConcept: { findFirst: Mock };
   employeeDayOff: { findMany: Mock };
   holidayWorkAssignment: { findMany: Mock };
+  holidayConvocationPolicy: { findMany: Mock };
+  doubleHourRule: { findMany: Mock };
 };
 const db = prisma as unknown as MockedPrisma;
 const holidayDates = workforceService.holidayDatesInRange as unknown as Mock;
@@ -148,9 +153,38 @@ describe("loadEntryDayFacts — mismos criterios que la obligación", () => {
     givenDayOff(MONDAY);
     db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: "otra-persona" }]);
     expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: true, holiday: true, convoked: false });
-    expect(db.holidayWorkAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ employeeId: EMPLOYEE, status: "ACTIVA" }) }));
+    expect(db.holidayWorkAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ employeeId: EMPLOYEE, status: { in: ["ACTIVA", "EXCLUIDA"] } }) }));
     givenConvoked();
     expect((await loadEntryDayFacts(EMPLOYEE, MONDAY)).convoked).toBe(true);
+  });
+});
+
+describe("convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md)", () => {
+  beforeEach(() => void db.holidayConvocationPolicy.findMany.mockResolvedValue([{ effectiveFrom: new Date("2026-11-01T00:00:00.000Z"), convokedByDefault: true }]));
+  afterEach(() => void db.holidayConvocationPolicy.findMany.mockResolvedValue([]));
+
+  it("sin excepción: convocado; excluido: no convocado; expreso: como siempre", async () => {
+    givenHoliday(MONDAY);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true, convokedByDefault: true });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "EXCLUIDA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: false });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "ACTIVA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true });
+  });
+
+  it("no participa del feriado según la regla: no convocado, salvo convocatoria expresa", async () => {
+    givenHoliday(MONDAY);
+    db.doubleHourRule.findMany.mockResolvedValueOnce([{ id: "r", recurrenceType: "RANGO", fromDate: new Date(`${MONDAY}T00:00:00.000Z`), toDate: null, weekdays: [], dates: [], excludedEmployees: [{ employeeId: EMPLOYEE }] }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: false });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "ACTIVA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true });
+  });
+
+  it("la fichada sin turno que coincida se clasifica como un día común", () => {
+    const facts = { dayOff: false, holiday: true, convoked: true, convokedByDefault: true };
+    expect(classifyFixedEntry({ match: { case: "NO_MATCH" }, facts, hasVigentEnabledAssignment: true })).toEqual({ kind: "UNSCHEDULED", reason: "DIA_NO_PROGRAMADO" });
+    expect(classifyFixedEntry({ match: { case: "NO_MATCH" }, facts, hasVigentEnabledAssignment: false })).toEqual({ kind: "NO_ASSIGNMENTS" });
+    expect(classifyFixedEntry({ match: { case: "ENABLED" }, facts, hasVigentEnabledAssignment: true })).toEqual({ kind: "ASSIGNED" });
   });
 });
 

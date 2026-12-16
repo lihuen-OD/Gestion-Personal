@@ -140,20 +140,21 @@ export async function computeNoveltyCoverage(db: Db, specs: NoveltyCoverageSpec[
     try {
       result.set(
         spec.key,
-        keys.map((dateKey) =>
-          evaluateNoveltyCoverageDay({
+        keys.map((dateKey) => {
+          const workday = context ? evaluateEmployeeWorkday(context, dateKey) : NO_CONTEXT_WORKDAY(dateKey);
+          return evaluateNoveltyCoverageDay({
             dateKey,
             type: spec.type,
             quantityMinutes: spec.quantityMinutes,
             employment: context ? employmentOf(laborRelationOnDate(employeeMovements, dateKey)) : "UNKNOWN",
-            workday: context ? evaluateEmployeeWorkday(context, dateKey) : NO_CONTEXT_WORKDAY(dateKey),
+            workday,
             dayOff: context?.dayOffDates.has(dateKey) ?? false,
             holiday: context?.holidays.get(dateKey) ?? null,
-            convoked: context?.convocations.has(dateKey) ?? false,
+            convoked: workday.convoked,
             specialHours: specialHours.get(spec.employeeId)?.get(dateKey) ?? null,
             previous: spec.previous?.get(dateKey) ?? null,
-          }),
-        ),
+          });
+        }),
       );
     } catch (error) {
       // Quien llama traduce el error con la identidad de este legajo.

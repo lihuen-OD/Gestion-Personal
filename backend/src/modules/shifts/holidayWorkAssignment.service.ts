@@ -1,6 +1,6 @@
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
-import { Prisma } from "@prisma/client";
-import { prisma } from "../../shared/prisma/client";
+import { Prisma, type HolidayWorkAssignmentStatus } from "@prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { AppError } from "../../shared/errors/AppError";
 import { formatArgentinaDate, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { assertPeriodsNotClosed } from "../../shared/monthlyClosure/protectedPeriodCorrection";
@@ -21,10 +21,19 @@ const HOLIDAY_WORK_TRANSACTION_OPTIONS = { timeout: 30_000 };
 import type { HolidayWorkCandidatesQuery, SaveHolidayWorkAssignmentsInput } from "./holidayWorkAssignment.schemas";
 import { activatedHolidayWorkAssignmentChanges, groupHolidayWorkAssignmentUpdates, planHolidayWorkAssignmentChanges } from "./holidayWorkAssignmentChanges";
 import { validateConvocationSchedules } from "./holidayConvocationValidation";
-import { resolveConvocationSchedules } from "./holidayConvocationSchedule";
+import { resolveConvocationSchedules, resolveOrdinaryWorkdays } from "./holidayConvocationSchedule";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, holidayExclusionKey, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
+import { reconcileIncidentsWithObligation } from "./holidayIncidentReconciliation";
 
 function dateKey(date: Date) {
   return date.toISOString().slice(0, 10);
+}
+
+function describeUpdate(before: HolidayWorkAssignmentStatus, after: HolidayWorkAssignmentStatus, legajo: string, dateLabel: string) {
+  if (before === after) return `Se actualizó la ${after === "EXCLUIDA" ? "exclusión" : "convocatoria"} de ${legajo} para el feriado del ${dateLabel}.`;
+  if (after === "EXCLUIDA") return `Se excluyó a ${legajo} de trabajar el feriado del ${dateLabel}.`;
+  if (after === "CANCELADA") return `Se ${before === "EXCLUIDA" ? "quitó la exclusión" : "canceló la convocatoria"} de ${legajo} para el feriado del ${dateLabel}.`;
+  return before === "EXCLUIDA" ? `Se convocó a ${legajo} a trabajar el feriado del ${dateLabel}; estaba excluido.` : `Se reactivó la convocatoria de ${legajo} para el feriado del ${dateLabel}.`;
 }
 
 function mapPrismaError(error: unknown) {
@@ -75,18 +84,27 @@ export const holidayWorkAssignmentService = {
     // Franco ACTIVO ese día: no se puede convocar sin cancelarlo antes
     // (EMPLOYEE_DAY_OFF.md §5); la pantalla lo muestra bloqueado.
     // Período enviado/aprobado: sólo RRHH lo corrige, con motivo (como francos).
+    // Convocatoria por defecto: quién trabajaría el feriado sin ninguna excepción.
+    const byDefault = query.date && (await loadDefaultConvocationDates(prisma, [dateKey(query.date)])).size > 0;
+    const ordinary = byDefault ? await resolveOrdinaryWorkdays(prisma, rows.map((row) => row.id), dateKey(query.date!)) : null;
+    // Excluidos del feriado por RRHH en la regla: sólo trabajan con convocatoria expresa.
+    const ruleExclusions = byDefault ? await loadHolidayRuleExclusions(prisma, [dateKey(query.date!)], rows.map((row) => row.id)) : new Set<string>();
+    const excludedByRule = (employeeId: string) => Boolean(query.date) && ruleExclusions.has(holidayExclusionKey(employeeId, dateKey(query.date!)));
     const items = rows.map(({ dayOffs, monthlyClosures, ...employee }) => ({
       ...employee,
       dayOff: dayOffs.length > 0,
       periodLocked: isMonthlyClosureLocked(monthlyClosures[0] ?? null),
-      expectedSchedule: schedules?.get(employee.id) ?? null,
+      expectedSchedule: ordinary?.get(employee.id)?.individualSchedule ?? schedules?.get(employee.id) ?? null,
+      worksByDefault: (ordinary?.get(employee.id)?.works ?? false) && !excludedByRule(employee.id),
+      excludedByRule: excludedByRule(employee.id),
     }));
     return { items, meta: { total, page: query.page, pageSize: query.take, hasMore: query.page * query.take < total } };
   },
 
   async listByDate(date: Date, user: Express.AuthUser) {
-    const assignments = await holidayWorkAssignmentRepository.findByDate(date, employeeAccessWhere(user));
-    return { date: dateKey(date), assignments };
+    const convokedByDefault = (await loadDefaultConvocationDates(prisma, [dateKey(date)])).size > 0;
+    const assignments = await holidayWorkAssignmentRepository.findByDate(date, convokedByDefault ? EFFECTIVE_HOLIDAY_WORK_STATUSES : ["ACTIVA"], employeeAccessWhere(user));
+    return { date: dateKey(date), convokedByDefault, assignments };
   },
 
   // Cada entrada del array es un upsert independiente por (date, employeeId)
@@ -113,10 +131,16 @@ export const holidayWorkAssignmentService = {
     // existe fuera del alcance. Antes de la transacción, para todo el lote.
     const inScope = await employeeDayOffRepository.countEmployeesInScope(employeeIds, employeeAccessWhere(user));
     if (inScope !== uniqueEmployeeIds.size) throw new AppError("Employee not found or outside your scope", 403, "EMPLOYEE_SCOPE_FORBIDDEN");
+    // Excluir sólo tiene sentido donde todos están convocados por defecto: en un
+    // feriado con convocatoria expresa, no convocar ya es no trabajar.
+    const convokedByDefault = (await loadDefaultConvocationDates(prisma, [dateKey(input.date)])).size > 0;
+    if (!convokedByDefault && input.assignments.some((item) => item.status === "EXCLUIDA")) {
+      throw new AppError(`El feriado del ${formatArgentinaDate(input.date)} se gestiona por convocatoria: sólo trabajan los convocados, no hay a quién excluir.`, 422, "HOLIDAY_WORK_EXCLUSION_NOT_AVAILABLE");
+    }
     // Sólo se convoca a un feriado del calendario (§20, P7): una convocatoria
     // en otra fecha no tendría efecto. Cancelar siempre se permite.
-    if (input.assignments.some((item) => item.status === "ACTIVA") && !(await workforceService.holidayDatesInRange(input.date, input.date)).length) {
-      throw new AppError(`El ${formatArgentinaDate(input.date)} no es feriado: sólo se convoca a fechas de feriado del calendario.`, 422, "HOLIDAY_WORK_DATE_NOT_HOLIDAY");
+    if (input.assignments.some((item) => item.status !== "CANCELADA") && !(await workforceService.holidayDatesInRange(input.date, input.date)).length) {
+      throw new AppError(`El ${formatArgentinaDate(input.date)} no es feriado: sólo se convoca o excluye en fechas de feriado del calendario.`, 422, "HOLIDAY_WORK_DATE_NOT_HOLIDAY");
     }
 
     const dateLabel = formatArgentinaDate(input.date);
@@ -149,7 +173,7 @@ export const holidayWorkAssignmentService = {
       const period = periodFromCalendarDate(input.date);
       await assertPeriodsNotClosed(tx, changedIds.map((employeeId) => ({ employeeId, period })), "El período está cerrado. Reabrilo antes de modificar convocatorias.");
       // §20 (D9): ninguna convocatoria ACTIVA sin horario resoluble.
-      const scheduleWarnings = await validateConvocationSchedules(tx, dateKey(input.date), activatedHolidayWorkAssignmentChanges(changes));
+      const scheduleWarnings = await validateConvocationSchedules(tx, dateKey(input.date), activatedHolidayWorkAssignmentChanges(changes), { convokedByDefault });
       const auditSuffix = (employeeId: string) => (scheduleWarnings.has(employeeId) ? ` ${scheduleWarnings.get(employeeId)}` : "");
       // Orden de locks (NOVELTY_COVERAGE_ENGINE.md §13.6): día → cobertura.
       await lockNoveltyCoverageForEmployees(tx, changedIds);
@@ -179,7 +203,7 @@ export const holidayWorkAssignmentService = {
             action: "CREATE",
             entity: "HolidayWorkAssignment",
             entityId: change.employeeId,
-            description: `Se convocó a ${row.employee.legajo} a trabajar el feriado del ${dateLabel}.${auditSuffix(change.employeeId)}`,
+            description: `${change.fields.status === "EXCLUIDA" ? `Se excluyó a ${row.employee.legajo} de trabajar` : `Se convocó a ${row.employee.legajo} a trabajar`} el feriado del ${dateLabel}.${auditSuffix(change.employeeId)}`,
             after: row as unknown as Prisma.InputJsonValue,
           });
           continue;
@@ -190,9 +214,7 @@ export const holidayWorkAssignmentService = {
           action: statusChanged ? (status === "CANCELADA" ? "DEACTIVATE" : "ACTIVATE") : "UPDATE",
           entity: "HolidayWorkAssignment",
           entityId: change.employeeId,
-          description: (statusChanged
-            ? `Se ${status === "CANCELADA" ? "canceló" : "reactivó"} la convocatoria de ${row.employee.legajo} para el feriado del ${dateLabel}.`
-            : `Se actualizó la convocatoria de ${row.employee.legajo} para el feriado del ${dateLabel}.`) + auditSuffix(change.employeeId),
+          description: describeUpdate(change.existing.status, status, row.employee.legajo, dateLabel) + auditSuffix(change.employeeId),
           before: change.existing as unknown as Prisma.InputJsonValue,
           after: row as unknown as Prisma.InputJsonValue,
         });
@@ -200,6 +222,8 @@ export const holidayWorkAssignmentService = {
       // Sin ningún cambio efectivo la cobertura es idéntica a la de antes:
       // recalcular no cambiaría nada. La validación de francos ya se aplicó.
       if (!changedIds.length) return { results: saved, audits: pendingAudits, coverage: null };
+      // Los feriados por convocatoria expresa conservan exactamente su comportamiento.
+      if (convokedByDefault) await reconcileIncidentsWithObligation(tx, input.date, changedIds);
       // Sólo los legajos que cambiaron: la convocatoria de uno nunca toca la
       // cobertura, las horas ni los cierres de otro (§20).
       const coverageReason = { source: "HOLIDAY_WORK_ASSIGNMENT_CHANGED" as const, label: `cambio de la convocatoria del feriado del ${dateLabel}` };

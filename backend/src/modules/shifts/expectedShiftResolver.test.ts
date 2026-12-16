@@ -190,6 +190,46 @@ describe("resolveExpectedShift — casos", () => {
   });
 });
 
+describe("convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md)", () => {
+  const holiday = { holiday: "IN_SCOPE" as const, convokedByDefault: true };
+
+  it("obliga como un día común, marcado como feriado convocado", () => {
+    for (const resolution of Object.values(both(holiday))) expect(resolution).toMatchObject({ obligation: "SHIFT", source: "FIXED_ASSIGNMENT", isHoliday: true, convoked: true, convocation: null });
+  });
+
+  it.each([
+    ["franco", { dayOff: true }, "DAY_OFF"],
+    ["día sin turno", { dateKey: SATURDAY }, "NO_APPLICABLE_ASSIGNMENT"],
+    ["régimen SIN_TURNO", { regimeKind: "SIN_TURNO" as const }, "REGIME_SIN_TURNO"],
+  ])("%s: no obliga ni cuenta como convocado", (_name, overrides, reason) => {
+    expect(both({ ...holiday, ...overrides }).obligation).toMatchObject({ obligation: "NO_OBLIGATION", reason, isHoliday: true, convoked: false });
+  });
+
+  it.each(["REST", "CONTINUATION"] as const)("rotación %s: sin obligación", (kind) => {
+    const rotationPlan = { kind, employeeId: "e", dateKey: MONDAY, blocks: [], origin: {} } as never;
+    for (const resolution of Object.values(both({ ...holiday, rotationPlan }))) expect(resolution).toMatchObject({ obligation: "NO_OBLIGATION", source: "ROTATION", convoked: false });
+  });
+
+  it.each([
+    ["SIN_TURNO", { regimeKind: "SIN_TURNO" as const }],
+    ["flexible sin turno", { regimeKind: "TURNO_FLEXIBLE" as const, assignments: [] }],
+    ["sin asignación vigente", { assignments: [] }],
+  ])("%s: la jornada sin resolver de Novedades no convoca", (_name, overrides) => {
+    const { obligation, workday } = both({ ...holiday, ...overrides });
+    expect(workday).toMatchObject({ obligation: "UNRESOLVED", isHoliday: true, convoked: false });
+    expect(obligation).toMatchObject({ obligation: "NO_OBLIGATION", convoked: false });
+  });
+
+  it("una convocatoria expresa prevalece y sin la marca rige el modelo histórico", () => {
+    expect(both({ ...holiday, convocation: CONVOCATION }).obligation).toMatchObject({ source: "HOLIDAY_CONVOCATION", convoked: true });
+    expect(both({ holiday: "IN_SCOPE" }).obligation).toMatchObject({ reason: "HOLIDAY_NOT_CONVOKED", convoked: false });
+  });
+
+  it("sin feriado la marca no tiene efecto", () => {
+    expect(both({ convokedByDefault: true })).toEqual(both());
+  });
+});
+
 describe("selección legacy por consumidor", () => {
   it("obligación: inicio más temprano; empate exacto → el primero leído", () => {
     expect(pickEarliestFixedCandidate(MONDAY, [TARDE, MANANA])?.template).toBe(MANANA);

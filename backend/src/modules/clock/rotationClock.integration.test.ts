@@ -188,6 +188,36 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
     delete (globalThis as { prisma?: unknown }).prisma;
   });
 
+  // ── Feriado con convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md) ───
+
+  it("feriado por defecto: el no excluido fichó su bloque como siempre; el excluido que trabaja computa sus horas, sin alertas de turno", async () => {
+    const rule = await holder.doubleHourRule.create({ data: { name: "Feriado", recurrenceType: "FECHA", fromDate: day(FRI_A), toDate: day(FRI_A), multiplier: 2, kind: "FERIADO", reason: "it" } });
+    await holder.specialHourRuleDate.create({ data: { ruleId: rule.id, date: day(FRI_A) } });
+    await holder.holidayConvocationPolicy.create({ data: { effectiveFrom: day(MON_A), convokedByDefault: true } });
+    const juanjo = employee[PLANTA_EMPLOYEES.JUANJO]!;
+
+    await punch(jose(), "IN", at(FRI_A, "07:00"));
+    await punch(jose(), "OUT", at(FRI_A, "11:00"));
+    await punch(juanjo, "IN", at(FRI_A, "07:40"));
+    await drain(jose());
+    await drain(juanjo);
+    const [joseShift] = await shiftsOf(jose());
+    expect(joseShift).toMatchObject({ shiftTemplateSource: "ROTATION", scheduledStartAt: at(FRI_A, "07:00") });
+    expect(await alertsOf(joseShift!.id)).toEqual([]);
+    expect((await alertsOf((await shiftsOf(juanjo))[0]!.id)).map((alert) => alert.type)).toEqual(["INGRESO_TARDE"]);
+
+    const excluded = employee[PLANTA_EMPLOYEES.JOHANNA]!;
+    await holder.holidayWorkAssignment.create({ data: { employeeId: excluded, date: day(FRI_A), status: "EXCLUIDA" } });
+    await punch(excluded, "IN", at(FRI_A, "12:00"));
+    await punch(excluded, "OUT", at(FRI_A, "15:00"));
+    await drain(excluded);
+    const [shift] = await shiftsOf(excluded);
+    expect(shift).toMatchObject({ status: "PROCESADO", totalMinutes: 180 });
+    expect(await minutesOf(shift!.id)).toBe(180);
+    expect((await holder.timeEntry.findMany({ where: { workShiftId: shift!.id } })).map((entry) => Number(entry.appliedMultiplier))).toEqual([2]);
+    expect((await alertsOf(shift!.id)).map((alert) => [alert.type, alert.status])).toEqual([["TRABAJO_NO_PROGRAMADO", "RESUELTA"]]);
+  });
+
   // ── José, viernes A: B1 07:00–11:00 y B2 19:00–07:00 ────────────────────────
 
   it("José con dos bloques correctos: dos jornadas independientes, cada una con su bloque congelado, sin alertas", async () => {

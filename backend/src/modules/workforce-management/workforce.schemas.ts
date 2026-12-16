@@ -105,6 +105,8 @@ const doubleRuleBaseSchema = z.object({
   positionId: z.string().uuid().optional().nullable(),
   dates: z.array(z.object({ date: z.coerce.date(), isActive: z.boolean().default(true) })).max(500).optional(),
   employeeIds: z.array(z.string().uuid()).max(1000).default([]),
+  // Sólo reglas FERIADO (lo valida el servicio contra la clasificación resultante).
+  excludedEmployeeIds: z.array(z.string().uuid()).max(1000).default([]),
   reason: z.string().trim().min(2).max(600),
   status: z.enum(["ACTIVO", "INACTIVO"]).default("ACTIVO"),
 });

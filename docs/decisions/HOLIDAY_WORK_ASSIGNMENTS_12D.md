@@ -2,6 +2,8 @@
 
 > **Actualización 2026-10-05:** la convocatoria (`HolidayWorkAssignment`) **sí** interviene en la liquidación de reglas FERIADO: si la fecha tiene convocados, el feriado aplica sólo a ellos. Ver `WORKED_TIME_ACCOUNTING_MODEL.md` §16. Lo que sigue describe la decisión original de esta etapa.
 
+> **Actualización 2026-12-15:** quién debe trabajar el feriado se define ahora en `HOLIDAY_DEFAULT_CONVOCATION.md`.
+
 Fecha: 2026-08-31
 Estado: implementado, validado, pendiente de aprobación para commitear
 Continúa: `docs/decisions/SPECIAL_HOUR_RULE_CLASSIFICATION_12A.md`, `docs/decisions/SPECIAL_HOUR_RULE_CLASSIFICATION_12B.md` (commit `c6864b0`), `docs/decisions/SPECIAL_HOUR_RULE_CLASSIFICATION_UX_12C.md` (commit `34aee9f`)

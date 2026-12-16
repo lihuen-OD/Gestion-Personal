@@ -10,6 +10,7 @@
  * | Descanso o día sin configurar   | OK (obligación de día, sin horario)   | OK                              |
  * | Sin turno aplicable / SIN_TURNO | OK (obligación de día, sin horario)   | OK                              |
  * | Rotación con conflicto          | 422 HOLIDAY_WORK_ROTATION_CONFLICT    | OK + aviso (no se oculta)       |
+ * | Continuación (por defecto)      | 422 …_CONTINUATION_TEMPLATE_REQUIRED  | OK                              |
  * | Plantilla inactiva / sin horario| —                                     | 422 HOLIDAY_WORK_TEMPLATE_INVALID |
  */
 import { AppError } from "../../shared/errors/AppError";
@@ -22,7 +23,7 @@ import { isTemplateUsable } from "./rotationPlan";
 type Db = ConvocationScheduleReader & Pick<PrismaTransactionClient, "shiftTemplate" | "employee">;
 
 /** Devuelve el aviso por legajo (rotación con conflicto resuelta con plantilla explícita). */
-export async function validateConvocationSchedules(db: Db, dateKey: string, activated: Array<{ employeeId: string; shiftTemplateId: string | null }>): Promise<Map<string, string>> {
+export async function validateConvocationSchedules(db: Db, dateKey: string, activated: Array<{ employeeId: string; shiftTemplateId: string | null }>, options: { convokedByDefault?: boolean } = {}): Promise<Map<string, string>> {
   const warnings = new Map<string, string>();
   if (!activated.length) return warnings;
   const dateLabel = formatArgentinaDate(dateKey);
@@ -46,6 +47,14 @@ export async function validateConvocationSchedules(db: Db, dateKey: string, acti
     }
     const detail = conflictWithout.map((item) => `${reference(item.employeeId)} (${conflictText(schedules.get(item.employeeId)!.planReason)})`).join("; ");
     throw new AppError(`La rotación de ${detail} tiene un conflicto el ${dateLabel}: elegí el turno de la convocatoria o corregí la rotación.`, 422, "HOLIDAY_WORK_ROTATION_CONFLICT");
+  }
+
+  // Modelo por defecto: quien termina una jornada nocturna ese día no tiene un
+  // ingreso nuevo; convocarlo expresamente exige decir a qué turno.
+  const continuationWithout = options.convokedByDefault ? activated.filter((item) => !item.shiftTemplateId && schedules.get(item.employeeId)?.kind === "ROTATION_CONTINUATION") : [];
+  if (continuationWithout.length) {
+    const reference = await loadEmployeeReferences(db, continuationWithout.map((item) => item.employeeId));
+    throw new AppError(`El ${dateLabel} es continuación de la jornada anterior para ${continuationWithout.map((item) => reference(item.employeeId)).join("; ")}: elegí el turno si además debe ingresar.`, 422, "HOLIDAY_WORK_CONTINUATION_TEMPLATE_REQUIRED");
   }
 
   for (const item of activated) {
