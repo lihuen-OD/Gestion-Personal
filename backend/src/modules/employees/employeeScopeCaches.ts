@@ -6,6 +6,7 @@ import { clearShiftAssignmentSummaryCache } from "../shifts/shiftAssignment.cach
 import { clearTimeEntriesReadCaches } from "../time-entries/timeEntries.cache";
 import { clearMonthlyClosuresReadCaches } from "../workforce-management/workforce.cache";
 import { clearEmployeeReadCaches } from "./employees.controller";
+import { nextArgentinaMidnightUtc } from "../../shared/datetime/argentinaTime";
 
 /**
  * Única invalidación para un cambio de ALCANCE de legajos: lo que altera el
@@ -16,6 +17,9 @@ import { clearEmployeeReadCaches } from "./employees.controller";
  *   un TIME_RESPONSIBLE, que cambia el alcance del Nivel 2 responsable y el
  *   de todo Nivel 3 que él supervise.
  * - Usuarios → alta/edición: rol, estado y supervisión Nivel 2 → Nivel 3.
+ * - Turnos fijos, rotaciones (miembros, vigencias, grupo) y plantillas: definen
+ *   el grupo de un legajo, que restringe a un Nivel 3 restringido.
+ * - `startDailyEmployeeScopeInvalidation`: al cambiar el día (vigencias por fecha).
  *
  * Limpia, completas, las cachés de lectura con clave por usuario cuya
  * respuesta sale de `employeeAccessWhere` (las claves no permiten ubicar a
@@ -40,4 +44,25 @@ export function invalidateEmployeeScopeCaches() {
   clearShiftAssignmentSummaryCache();
   clearMonthlyClosuresReadCaches();
   clearDashboardMetricsCache();
+}
+
+/**
+ * El alcance depende de vigencias por fecha (TIME_RESPONSIBLE, turnos fijos,
+ * membresías de rotación) que cambian solas al empezar el día en Argentina,
+ * sin ninguna escritura que invalide. Cada proceso web limpia sus cachés de
+ * alcance a esa hora (+1 s de margen). Devuelve cómo detenerlo.
+ */
+export function startDailyEmployeeScopeInvalidation(now: () => Date = () => new Date()): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = () => {
+    const current = now();
+    const delay = Math.max(nextArgentinaMidnightUtc(current).getTime() - current.getTime() + 1_000, 1_000);
+    timer = setTimeout(() => {
+      invalidateEmployeeScopeCaches();
+      arm();
+    }, delay);
+    timer.unref?.();
+  };
+  arm();
+  return () => clearTimeout(timer);
 }

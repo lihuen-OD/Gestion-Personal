@@ -208,10 +208,30 @@ async function recalculateTemplateCoverage(tx: PrismaTransactionClient, shiftTem
 const SPECIAL_HOUR_RULE_TRANSACTION_OPTIONS = { timeout: 30_000 };
 const CLOSURE_TRANSACTION_OPTIONS = { timeout: 30_000 };
 
-type RuleForChange = RuleCalendar & { name: string; kind: DoubleHourRuleKind; multiplier: Prisma.Decimal | number; status: string };
+type RuleForChange = RuleCalendar & { name: string; kind: DoubleHourRuleKind; multiplier: Prisma.Decimal | number; status: string; excludedEmployees: Array<{ employeeId: string }> };
 
-function ruleCalendar(rule: RuleForChange): RuleCalendar & { kind: DoubleHourRuleKind } {
-  return { id: rule.id, recurrenceType: rule.recurrenceType, fromDate: rule.fromDate, toDate: rule.toDate, weekdays: rule.weekdays, dates: rule.dates, kind: rule.kind };
+function ruleCalendar(rule: RuleForChange) {
+  return { id: rule.id, recurrenceType: rule.recurrenceType, fromDate: rule.fromDate, toDate: rule.toDate, weekdays: rule.weekdays, dates: rule.dates, kind: rule.kind, status: rule.status, excludedEmployeeIds: rule.excludedEmployees.map((item) => item.employeeId) };
+}
+
+/** Sólo un feriado tiene quien no participe: en otra clasificación la lista no tendría efecto en la obligación. */
+function assertExclusionsAllowed(kind: DoubleHourRuleKind, excludedEmployeeIds: string[]) {
+  if (kind !== "FERIADO" && excludedEmployeeIds.length) {
+    throw new AppError("Sólo una regla clasificada como Feriado puede tener empleados que no participan. Quitalos para guardar la regla con otra clasificación.", 400, "DOUBLE_HOUR_RULE_EXCLUSION_REQUIRES_HOLIDAY");
+  }
+}
+
+const excludedRows = (employeeIds: string[]) => [...new Set(employeeIds)].map((employeeId) => ({ employeeId }));
+const peopleCount = (count: number) => `${count} ${count === 1 ? "empleado" : "empleados"}`;
+
+/** Cambio de la exclusión en lenguaje de negocio, sin identificadores. */
+function describeExclusionChange(before: string[], after: string[]) {
+  const added = after.filter((id) => !before.includes(id)).length;
+  const removed = before.filter((id) => !after.includes(id)).length;
+  return [
+    added ? ` ${added === 1 ? "Deja" : "Dejan"} de participar del feriado ${peopleCount(added)}.` : "",
+    removed ? ` ${removed === 1 ? "Vuelve" : "Vuelven"} a participar ${peopleCount(removed)}.` : "",
+  ].join("");
 }
 
 const WEEKDAY_PLURALS = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"];
@@ -250,7 +270,7 @@ function describeRuleSchedule(rule: RuleForChange) {
 async function planDoubleRuleDeletionWithin(tx: PrismaTransactionClient, id: string) {
   // Cambio que alcanza a cualquier legajo: lock global de cobertura primero (NOVELTY_COVERAGE_ENGINE.md §13.6).
   await lockNoveltyCoverageGlobally(tx);
-  const before = await tx.doubleHourRule.findUnique({ where: { id }, include: { employees: true, dates: true } });
+  const before = await tx.doubleHourRule.findUnique({ where: { id }, include: { employees: true, excludedEmployees: true, dates: true } });
   if (!before) throw new AppError("No encontramos la regla solicitada", 404, "DOUBLE_HOUR_RULE_NOT_FOUND");
   if (before.status === "ACTIVO") await tx.doubleHourRule.update({ where: { id }, data: { status: "INACTIVO" } });
   const reinterpretation = await reinterpretSpecialHours(tx, { before: ruleCalendar(before), after: null }, { doubleHourRuleId: id, doubleHourRuleName: before.name });
@@ -259,7 +279,7 @@ async function planDoubleRuleDeletionWithin(tx: PrismaTransactionClient, id: str
   const pairs = new Map(changedRows.map((row) => [`${row.employeeId}:${row.date.slice(0, 7)}`, `${reference(row.employeeId)} · ${humanizePeriodEs(row.date.slice(0, 7))}`]));
   const noun = ruleNoun(before);
   const builder = new DeletionPlanBuilder()
-    .add("doubleHourRule.delete", "DELETE", before.kind === "FERIADO" ? "Feriado que se elimina" : "Regla que se elimina", `Se borra con su configuración propia: ${before.dates.length} ${before.dates.length === 1 ? "fecha" : "fechas"} y ${before.employees.length} ${before.employees.length === 1 ? "persona elegida" : "personas elegidas"}.`, [{ id, name: before.name }])
+    .add("doubleHourRule.delete", "DELETE", before.kind === "FERIADO" ? "Feriado que se elimina" : "Regla que se elimina", `Se borra con su configuración propia: ${before.dates.length} ${before.dates.length === 1 ? "fecha" : "fechas"} y ${before.employees.length} ${before.employees.length === 1 ? "persona elegida" : "personas elegidas"}${before.excludedEmployees.length ? `, más ${peopleCount(before.excludedEmployees.length)} que no ${before.excludedEmployees.length === 1 ? "participa" : "participan"} del feriado` : ""}.`, [{ id, name: before.name }])
     .add("hours.recalculate", "RECALCULATE", "Personas y períodos que se recalculan", `Se recalculan como si ${noun} no existiera: ${reinterpretation.timeEntries} cargas, ${reinterpretation.breakdowns} desgloses y ${reinterpretation.segments} tramos de fichada. Cambia sólo el multiplicador, nunca los minutos; ${reinterpretation.rebuiltClosures.length} cierres abiertos se reconstruyen. Los períodos enviados o aprobados no se tocan.`, [...pairs.entries()].map(([pairId, name]) => ({ id: pairId, name })), { affectsPeople: true })
     .add("hours.rows", "RECALCULATE", "Registros horarios que cambian de multiplicador", "Detalle técnico de la reinterpretación (cargas, desgloses y tramos).", [...changedRows, ...reinterpretation.changes.segments].map((row) => ({ id: row.id, name: row.id })), { listed: false });
   const protectedPeriods = reinterpretation.protectedPeriods.filter((period) => period.timeEntries + period.breakdowns + period.segments + period.missingHistory > 0);
@@ -725,11 +745,13 @@ export const workforceService = {
   },
   // Etapa 8B: se agregan dates (calendario FECHA) y los 4 nombres de scope
   // (empresa/sector/centro de costo/puesto) para que el frontend no necesite
-  // otra consulta para mostrarlos.
-  doubleRules() {
+  // otra consulta para mostrarlos. Quiénes no participan del feriado se
+  // devuelven según el alcance de legajos de quien consulta.
+  doubleRules(user: Express.AuthUser) {
     return prisma.doubleHourRule.findMany({
       include: {
         employees: { include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } } },
+        excludedEmployees: { where: { employee: employeeAccessWhere(user) }, include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } } },
         dates: { orderBy: { date: "asc" } },
         company: { select: { id: true, name: true } },
         sector: { select: { id: true, name: true } },
@@ -740,9 +762,10 @@ export const workforceService = {
     });
   },
   async createDoubleRule(input: any, user: Express.AuthUser, audit?: AuditContext) {
+    const { employeeIds, excludedEmployeeIds = [], dates, ...data } = input;
+    assertExclusionsAllowed(data.kind ?? "OTRO", excludedEmployeeIds);
     await assertRuleDestinationsNotArchived(prisma, input);
     await assertRuleSectorSupported(input.sectorId);
-    const { employeeIds, dates, ...data } = input;
     const { item, reinterpretation } = await execute(() => prisma.$transaction(async (tx) => {
       await lockNoveltyCoverageGlobally(tx);
       await assertRuleDestinationsNotArchived(tx, input, null, { lock: true });
@@ -752,16 +775,17 @@ export const workforceService = {
           ...(data.recurrenceType === "FECHA" && dates?.length ? fechaVigencyFromDates(dates) : {}),
           createdByUserId: user.id,
           employees: { create: employeeIds.map((employeeId: string) => ({ employeeId })) },
+          ...(excludedEmployeeIds.length ? { excludedEmployees: { create: excludedRows(excludedEmployeeIds) } } : {}),
           ...(dates ? { dates: { create: dates.map((entry: { date: Date; isActive?: boolean }) => ({ date: entry.date, isActive: entry.isActive ?? true })) } } : {}),
         },
-        include: { employees: true, dates: true },
+        include: { employees: true, excludedEmployees: true, dates: true },
       });
       const result = await reinterpretSpecialHours(tx, { before: null, after: ruleCalendar(created) }, { doubleHourRuleId: created.id, doubleHourRuleName: created.name });
       return { item: created, reinterpretation: result };
     }, SPECIAL_HOUR_RULE_TRANSACTION_OPTIONS));
     await auditService.register({
       ...audit, action: "CREATE", entity: "DoubleHourRule", entityId: item.id,
-      description: `Se creó ${ruleNoun(item)} ${item.name} (${describeRuleSchedule(item)}, ${formatMultiplierLabel(item.multiplier)}). ${describeReinterpretation(reinterpretation)}`,
+      description: `Se creó ${ruleNoun(item)} ${item.name} (${describeRuleSchedule(item)}, ${formatMultiplierLabel(item.multiplier)}).${describeExclusionChange([], item.excludedEmployees.map((row) => row.employeeId))} ${describeReinterpretation(reinterpretation)}`,
       after: { ...item, reinterpretation: reinterpretationMetadata(reinterpretation) } as Prisma.InputJsonValue,
     });
     await auditSpecialHourRuleClosures(item, reinterpretation, audit);
@@ -769,30 +793,34 @@ export const workforceService = {
     return item;
   },
   async updateDoubleRule(id: string, input: any, audit?: AuditContext) {
-    const before = await prisma.doubleHourRule.findUnique({ where: { id }, include: { employees: true, dates: true } });
-    if (!before) throw new AppError("No encontramos la regla solicitada", 404, "DOUBLE_HOUR_RULE_NOT_FOUND");
+    const initial = await prisma.doubleHourRule.findUnique({ where: { id }, select: { companyId: true, sectorId: true, positionId: true } });
+    if (!initial) throw new AppError("No encontramos la regla solicitada", 404, "DOUBLE_HOUR_RULE_NOT_FOUND");
     // Sólo se rechazan asignaciones NUEVAS: conservar sin cambio una FK ya
     // apuntando a un archivado es admitido (§12.4).
-    await assertRuleDestinationsNotArchived(prisma, input, before);
-    await assertRuleSectorSupported(input.sectorId, before.sectorId);
-    const { employeeIds, dates, ...data } = input;
-    const recurrenceType = data.recurrenceType ?? before.recurrenceType;
-    const { item, reinterpretation } = await execute(() => prisma.$transaction(async (tx) => {
+    await assertRuleDestinationsNotArchived(prisma, input, initial);
+    await assertRuleSectorSupported(input.sectorId, initial.sectorId);
+    const { employeeIds, excludedEmployeeIds, dates, ...data } = input;
+    const { before, item, reinterpretation } = await execute(() => prisma.$transaction(async (tx) => {
       await lockNoveltyCoverageGlobally(tx);
-      // Autoritativa: contra las FKs de la regla leídas en esta transacción.
-      const current = await tx.doubleHourRule.findUnique({ where: { id }, select: { companyId: true, sectorId: true, positionId: true } });
+      // Autoritativo: la regla leída en esta transacción, con el lock tomado.
+      // Dos ediciones seguidas comparan cada una contra la anterior.
+      const current = await tx.doubleHourRule.findUnique({ where: { id }, include: { employees: true, excludedEmployees: true, dates: true } });
       if (!current) throw new AppError("No encontramos la regla solicitada", 404, "DOUBLE_HOUR_RULE_NOT_FOUND");
       await assertRuleDestinationsNotArchived(tx, input, current, { lock: true });
+      assertExclusionsAllowed(data.kind ?? current.kind, excludedEmployeeIds ?? current.excludedEmployees.map((row) => row.employeeId));
+      const recurrenceType = data.recurrenceType ?? current.recurrenceType;
       const updated = await tx.doubleHourRule.update({
       where: { id },
       data: {
         ...data,
         ...(recurrenceType === "FECHA" && dates?.length ? fechaVigencyFromDates(dates) : {}),
         ...(employeeIds ? { employees: { deleteMany: {}, create: employeeIds.map((employeeId: string) => ({ employeeId })) } } : {}),
+        ...(excludedEmployeeIds ? { excludedEmployees: { deleteMany: {}, create: excludedRows(excludedEmployeeIds) } } : {}),
         ...(dates ? { dates: { deleteMany: {}, create: dates.map((entry: { date: Date; isActive?: boolean }) => ({ date: entry.date, isActive: entry.isActive ?? true })) } } : {}),
       },
       include: {
         employees: { include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } } },
+        excludedEmployees: { include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } } },
         dates: { orderBy: { date: "asc" } },
         company: { select: { id: true, name: true } },
         sector: { select: { id: true, name: true } },
@@ -802,8 +830,8 @@ export const workforceService = {
       });
       // before y after: un cambio de fechas/alcance alcanza tanto lo que
       // dejó de matchear como lo que empezó a matchear.
-      const result = await reinterpretSpecialHours(tx, { before: ruleCalendar(before), after: ruleCalendar(updated) }, { doubleHourRuleId: id, doubleHourRuleName: updated.name });
-      return { item: updated, reinterpretation: result };
+      const result = await reinterpretSpecialHours(tx, { before: ruleCalendar(current), after: ruleCalendar(updated) }, { doubleHourRuleId: id, doubleHourRuleName: updated.name });
+      return { before: current, item: updated, reinterpretation: result };
     }, SPECIAL_HOUR_RULE_TRANSACTION_OPTIONS));
     const changes = [
       Number(before.multiplier) !== Number(item.multiplier) ? `de ${formatMultiplierLabel(before.multiplier)} a ${formatMultiplierLabel(item.multiplier)}` : null,
@@ -811,7 +839,7 @@ export const workforceService = {
     ].filter(Boolean).join(", ");
     await auditService.register({
       ...audit, action: "UPDATE", entity: "DoubleHourRule", entityId: id,
-      description: `Se actualizó ${ruleNoun(item)} ${item.name} (${describeRuleSchedule(item)})${changes ? ` ${changes}` : ""}. ${describeReinterpretation(reinterpretation)}`,
+      description: `Se actualizó ${ruleNoun(item)} ${item.name} (${describeRuleSchedule(item)})${changes ? ` ${changes}` : ""}.${describeExclusionChange(before.excludedEmployees.map((row) => row.employeeId), item.excludedEmployees.map((row) => row.employeeId))} ${describeReinterpretation(reinterpretation)}`,
       before: before as Prisma.InputJsonValue,
       after: { ...item, reinterpretation: reinterpretationMetadata(reinterpretation) } as Prisma.InputJsonValue,
     });
@@ -833,14 +861,14 @@ export const workforceService = {
   async calendarPreview(from: Date, to: Date, kind?: DoubleHourRuleKind) {
     const rules = await prisma.doubleHourRule.findMany({
       where: { status: "ACTIVO", fromDate: { lte: to }, OR: [{ toDate: null }, { toDate: { gte: from } }], ...(kind ? { kind } : {}) },
-      include: { employees: { select: { employeeId: true } }, dates: true },
+      include: { employees: { select: { employeeId: true } }, excludedEmployees: { select: { employeeId: true } }, dates: true },
     });
     const activeDatesByRule = buildActiveDatesByRule(rules);
     const days: Array<{ date: string; rules: Array<{ id: string; name: string; priority: number; multiplier: number; kind: DoubleHourRuleKind }>; hasOverlap: boolean; hasConflict: boolean }> = [];
     for (let cursor = new Date(from); cursor <= to; cursor = new Date(cursor.getTime() + 86_400_000)) {
       const matched = rules.filter((rule) => ruleMatchesDate(rule, cursor, activeDatesByRule));
       if (!matched.length) continue;
-      const scopes = matched.map((rule) => ({ companyId: rule.companyId, sectorId: rule.sectorId, costCenterId: rule.costCenterId, positionId: rule.positionId, employeeIds: rule.employees.map((item) => item.employeeId) }));
+      const scopes = matched.map((rule) => ({ companyId: rule.companyId, sectorId: rule.sectorId, costCenterId: rule.costCenterId, positionId: rule.positionId, employeeIds: rule.employees.map((item) => item.employeeId), excludedEmployeeIds: rule.excludedEmployees.map((item) => item.employeeId) }));
       let hasOverlap = false;
       for (let i = 0; i < matched.length && !hasOverlap; i++) {
         for (let j = i + 1; j < matched.length; j++) {

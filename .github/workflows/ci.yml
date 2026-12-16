@@ -138,7 +138,7 @@ jobs:
           DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci_migrations"
         run: >-
           npx tsx scripts/ci/migrate-clean-database.ts
-          --clone=clock_it_ci,clock_it_ci_devices,clock_it_ci_maint,clock_it_ci_perf,clock_it_ci_postprocess,clock_it_ci_dayoff,clock_it_ci_manual,deletion_it_ci,clock_it_ci_employee_minimal,clock_it_ci_novelty_coverage,clock_it_ci_novelty_recalc,clock_it_ci_user_supervision,clock_it_ci_notification_recipients,clock_it_ci_rotation_attendance,clock_it_ci_rotation_clock,clock_it_ci_rotation_admin,clock_it_ci_planta_sim,clock_it_ci_holiday_work,clock_it_ci_shift_group_scope,clock_it_ci_missing_exit_date,clock_it_ci_manual_precedence
+          --clone=clock_it_ci,clock_it_ci_devices,clock_it_ci_maint,clock_it_ci_perf,clock_it_ci_postprocess,clock_it_ci_dayoff,clock_it_ci_manual,deletion_it_ci,clock_it_ci_employee_minimal,clock_it_ci_novelty_coverage,clock_it_ci_novelty_recalc,clock_it_ci_user_supervision,clock_it_ci_notification_recipients,clock_it_ci_rotation_attendance,clock_it_ci_rotation_clock,clock_it_ci_rotation_admin,clock_it_ci_planta_sim,clock_it_ci_holiday_work,clock_it_ci_shift_group_scope,clock_it_ci_missing_exit_date,clock_it_ci_manual_precedence,clock_it_ci_holiday_default
 
       # Suites opt-in que corren contra el schema actual, cada una en su propia
       # copia de la base recien migrada. Quedan afuera, a proposito, las dos de
@@ -171,6 +171,8 @@ jobs:
           MISSING_EXIT_DATE_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_missing_exit_date"
           # Precedencia de la corrección manual por concepto (MANUAL_BREAKDOWN_PRECEDENCE.md).
           MANUAL_PRECEDENCE_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_manual_precedence"
+          # Convocatoria a feriados por defecto (HOLIDAY_DEFAULT_CONVOCATION.md)
+          HOLIDAY_DEFAULT_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_holiday_default"
         run: >-
           npx vitest run
           src/modules/clock/clock.integration.test.ts
@@ -185,6 +187,7 @@ jobs:
           src/modules/novelties/noveltyCoverage.integration.test.ts
           src/modules/novelties/noveltyCoverageRecalculation.integration.test.ts
           src/modules/shifts/holidayWorkAssignment.integration.test.ts
+          src/modules/shifts/holidayDefaultConvocation.integration.test.ts
           src/modules/users/userSupervision.integration.test.ts
           src/modules/workforce-management/employeeNotificationRecipients.integration.test.ts
           src/modules/time-entries/rotationAttendance.integration.test.ts

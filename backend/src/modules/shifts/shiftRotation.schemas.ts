@@ -63,11 +63,11 @@ const daySchema = z
     crewId: uuid,
     cycleWeekIndex: z.number().int().min(0).max(MAX_ROTATION_CYCLE_WEEKS - 1),
     weekday: z.number().int().min(0, "Día de semana: 0 = domingo … 6 = sábado").max(6, "Día de semana: 0 = domingo … 6 = sábado"),
-    kind: z.enum(["SHIFT", "REST"]),
+    kind: z.enum(["SHIFT", "REST", "CONTINUATION"]),
     blocks: z.array(blockSchema).max(10).default([]),
   })
-  .refine((day) => (day.kind === "REST" ? day.blocks.length === 0 : day.blocks.length > 0), {
-    message: "Un día de trabajo necesita al menos un bloque y un día de descanso no puede tener bloques",
+  .refine((day) => (day.kind === "SHIFT" ? day.blocks.length > 0 : day.blocks.length === 0), {
+    message: "Un día de trabajo necesita al menos un bloque; un descanso o una continuación de jornada no pueden tener bloques",
   });
 
 const versionBody = {

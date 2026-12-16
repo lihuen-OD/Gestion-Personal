@@ -112,6 +112,26 @@ export function plantaDays(): RotationDaySnapshot[] {
   return days;
 }
 
+/**
+ * Días de Planta en que termina un nocturno y que la especificación real carga
+ * como descanso: misma semana (Carlos/Walter viernes A, Roberto/Ariel viernes
+ * B), cambio de semana (José lunes B, tras el domingo A 19–07) y reinicio del
+ * ciclo (Juanchi lunes A, tras el domingo B 19–07). `[equipo, semana, weekday]`.
+ */
+export const PLANTA_NIGHT_TAIL_CELLS: ReadonlyArray<readonly [string, number, number]> = [
+  [PLANTA_CREWS.CARLOS_WALTER, 0, 5],
+  [PLANTA_CREWS.ROBERTO_ARIEL, 1, 5],
+  [PLANTA_CREWS.JOSE, 1, 1],
+  [PLANTA_CREWS.JUANCHI, 0, 1],
+];
+
+/** La grilla de Planta con esos días como "Continuación de jornada". */
+export function plantaDaysWithContinuations(): RotationDaySnapshot[] {
+  return plantaDays().map((day) =>
+    PLANTA_NIGHT_TAIL_CELLS.some(([crewId, week, weekday]) => day.crewId === crewId && day.cycleWeekIndex === week && day.weekday === weekday) ? { ...day, kind: "CONTINUATION" } : day,
+  );
+}
+
 export function plantaVersion(overrides: Partial<RotationVersionSnapshot> = {}): RotationVersionSnapshot {
   return { id: PLANTA_VERSION_ID, rotationId: PLANTA_ROTATION_ID, cycleLengthWeeks: 2, anchorWeekStart: PLANTA_ANCHOR, effectiveFrom: PLANTA_ANCHOR, effectiveTo: null, days: plantaDays(), ...overrides };
 }

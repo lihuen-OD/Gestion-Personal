@@ -127,7 +127,7 @@ describe("buildClosureSnapshots — francos (docs/decisions/EMPLOYEE_DAY_OFF.md 
         { employeeId: "emp-1", day: 6, date: new Date("2026-11-06T00:00:00.000Z"), hours: 8, appliedMultiplier: 1, source: "KIOSK" },
       ],
     });
-    client.employeeDayOff.findMany.mockResolvedValue([{ id: "d1", employeeId: "emp-1", date: new Date("2026-11-05T00:00:00.000Z"), notes: null }]);
+    client.employeeDayOff.findMany.mockResolvedValue([{ id: "d1", excludesAutomaticHours: true, employeeId: "emp-1", date: new Date("2026-11-05T00:00:00.000Z"), notes: null }]);
     Object.assign(client, {
       workShift: {
         findMany: vi.fn().mockResolvedValue([{ id: "shift-5", employeeId: "emp-1", startAt: new Date("2026-11-05T11:00:00.000Z"), status: "PROCESADO", shiftTemplate: null, timeSegments: [{ date: new Date("2026-11-05T00:00:00.000Z"), minutes: 480 }] }]),

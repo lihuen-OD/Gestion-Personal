@@ -138,6 +138,17 @@ describe("celdas", () => {
     expect(within(grid).getAllByText(/Fijo · F-0715/).length).toBe(5);
   });
 
+  it("Descanso quitado sin horario (excepción individual): se ve «Sin horario», no «Descanso»", async () => {
+    const days = joseDays();
+    days[6] = previewCell(dates[6]!, { kind: "REST", effective: { obligation: "NO_OBLIGATION", source: "OVERRIDE", reason: "INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE", blocks: [] } });
+    vi.mocked(shiftRotationApiService.preview).mockResolvedValue(previewResponse([previewRow("e-jose", "Gómez", "José", "19", days)], { from: FROM, days: 14 }));
+    renderPanel();
+    const grid = await screen.findByRole("grid");
+    const sunday = within(grid).getByRole("button", { name: /domingo 29\/11\/2026, semana A: Trabaja sin horario programado \(Sin franco \(excepción\)\)/ });
+    expect(within(sunday).getByText("Sin horario")).toBeInTheDocument();
+    expect(within(sunday).queryByText("Descanso")).not.toBeInTheDocument();
+  });
+
   it("el detalle muestra plan, bloques reales, obligación, jornada, hechos, descanso y advertencias sin códigos internos", async () => {
     const user = userEvent.setup();
     renderPanel();

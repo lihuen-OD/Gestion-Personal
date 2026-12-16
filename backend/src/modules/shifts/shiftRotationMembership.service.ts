@@ -78,7 +78,7 @@ async function requireActorRotation(id: string, actor: ShiftActor, db: Db) {
 /** R8.3: una membresía de una persona fuera del alcance de legajos responde como inexistente. */
 async function actorMemberRow(rotation: RotationFullRow, memberId: string, actor: ShiftActor, db: Db) {
   const row = memberRow(rotation, memberId);
-  if (await employeesOutsideScope(actor, [row.member.employeeId], db)) throw notFound("la membresía solicitada");
+  if (await employeesOutsideScope(actor, [row.member.employeeId], db, rotation.shiftGroupId)) throw notFound("la membresía solicitada");
   return row;
 }
 
@@ -118,7 +118,7 @@ export const shiftRotationMembershipService = {
         .filter((member) => query.history || isOpenOnOrAfter(keyOrNull(member.effectiveTo), at))
         .map((member) => memberResponse(member, crew)),
     );
-    const viewer = await rotationViewerFor(user, scope, listed.map((member) => member.employeeId));
+    const viewer = await rotationViewerFor(user, scope, listed.map((member) => member.employeeId), rotation.shiftGroupId);
     const items = listed.filter((member) => canSeeEmployee(viewer, member.employeeId));
     return { items, hiddenCount: listed.length - items.length };
   },
@@ -140,7 +140,7 @@ export const shiftRotationMembershipService = {
       const from = input.effectiveFrom;
       const to = input.effectiveTo ?? null;
       const employeeIds = [...new Set(input.employeeIds)];
-      await assertEmployeesWritable(actor, employeeIds, tx);
+      await assertEmployeesWritable(actor, employeeIds, tx, rotation.shiftGroupId);
 
       const employees = await shiftRotationRepository.employeesByIds(employeeIds, tx);
       if (employees.length !== employeeIds.length) throw new AppError("Uno o más empleados no existen.", 404, "EMPLOYEE_NOT_FOUND");
@@ -156,6 +156,7 @@ export const shiftRotationMembershipService = {
         employeeIds.map((employeeId) => ({ employeeId, effectiveFrom: from, effectiveTo: to })),
         labels,
         tx,
+        rotation.shiftGroupId,
       );
 
       const overlapping = await shiftRotationRepository.overlappingMemberships(employeeIds, from, to, tx);

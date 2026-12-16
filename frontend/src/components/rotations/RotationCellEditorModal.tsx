@@ -9,7 +9,7 @@ import { blockCrossesMidnight } from "../../utils/shiftRotationGrid";
 import { draftTemplateOf, MAX_BLOCKS_PER_DAY, type DraftBlock, type DraftCell } from "../../utils/shiftRotationDraft";
 import type { GridCellTarget } from "./RotationCycleGrid";
 
-type DayKind = "SHIFT" | "REST" | "MISSING";
+type DayKind = "SHIFT" | "REST" | "CONTINUATION" | "MISSING";
 
 function templateOptionLabel(template: { code: string; name: string; startTime: string; endTime: string }) {
   return `${template.code} · ${template.name} · ${template.startTime}–${template.endTime}${blockCrossesMidnight(template) ? " (+1, termina al día siguiente)" : ""}`;
@@ -18,7 +18,8 @@ function templateOptionLabel(template: { code: string; name: string; startTime: 
 /**
  * Editor de un día de la grilla (R4.8B2). Cambia sólo el borrador: nada se
  * guarda hasta "Guardar versión". Un día de trabajo tiene uno o más bloques
- * (hasta el máximo del contrato) y un descanso no tiene ninguno. Sólo se
+ * (hasta el máximo del contrato); un descanso o una continuación de jornada
+ * no tienen ninguno. Sólo se
  * ofrecen turnos activos del grupo de la rotación; un turno ya cargado que
  * dejó de ser elegible se conserva visible y se pide reemplazarlo.
  */
@@ -60,7 +61,7 @@ export function RotationCellEditorModal({ target, cell, templates, groupName, cl
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (kind === "MISSING") return onApply(null);
-    if (kind === "REST") return onApply({ kind: "REST" });
+    if (kind === "REST" || kind === "CONTINUATION") return onApply({ kind });
     const nextErrors: Record<number, string> = {};
     blocks.forEach((block, index) => {
       if (!block.shiftTemplateId) nextErrors[index] = `Elegí el turno del bloque ${index + 1}.`;
@@ -76,12 +77,13 @@ export function RotationCellEditorModal({ target, cell, templates, groupName, cl
       <form className="form-stack rotation-cell-form" onSubmit={submit} noValidate>
         <ChoiceGroup<DayKind>
           legend="¿Qué hace el equipo este día?"
-          columns={3}
+          columns={4}
           value={kind}
           onChange={chooseKind}
           options={[
             { value: "SHIFT", label: "Trabaja", description: "Uno o más bloques de turno." },
             { value: "REST", label: "Descanso", description: "Día libre del equipo, sin bloques." },
+            { value: "CONTINUATION", label: "Continuación de jornada", description: "Termina el turno nocturno del día anterior. Sin bloques, sin ingreso nuevo y sin franco." },
             { value: "MISSING", label: "Sin configurar", description: "Queda pendiente. La versión no se puede guardar con días sin configurar." },
           ]}
         />

@@ -165,6 +165,47 @@ export function periodCalendarBounds(period: string): { start: Date; end: Date }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
+/**
+ * Período "YYYY-MM" admitido por las APIs: mes 01–12 y año 1900–9998, de modo
+ * que su fin exclusivo (`periodCalendarBounds(...).end`) siga siendo una fecha
+ * "YYYY-MM-DD" de 4 dígitos (el año 10000 no se puede representar como clave).
+ */
+export const MIN_SUPPORTED_PERIOD_YEAR = 1900;
+export const MAX_SUPPORTED_PERIOD_YEAR = 9998;
+export function isSupportedPeriod(period: string): boolean {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) return false;
+  const year = Number(period.slice(0, 4));
+  return year >= MIN_SUPPORTED_PERIOD_YEAR && year <= MAX_SUPPORTED_PERIOD_YEAR;
+}
+
+/** ¿Es una fecha calendario "YYYY-MM-DD" real (vuelve igual al reconstruirla)? */
+export function isCalendarDateKey(dateKey: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
+  const date = argentinaCalendarDate(dateKey);
+  return !Number.isNaN(date.getTime()) && calendarDateKey(date) === dateKey;
+}
+
+/**
+ * Fechas calendario de `fromKey` a `toKey`, ambos inclusive. Iteración acotada:
+ * rechaza (RangeError) claves inválidas o un rango de más de `maxDays` días, y
+ * corta si una clave no avanza; nunca queda en un bucle. `fromKey > toKey` → [].
+ */
+export function calendarDateKeysBetween(fromKey: string, toKey: string, maxDays: number): string[] {
+  if (!isCalendarDateKey(fromKey) || !isCalendarDateKey(toKey)) throw new RangeError(`Invalid calendar date range: ${fromKey}..${toKey}`);
+  if (fromKey > toKey) return [];
+  if (calendarDaysBetweenKeys(fromKey, toKey) + 1 > maxDays) throw new RangeError(`Calendar date range too long: ${fromKey}..${toKey} (max ${maxDays} days)`);
+  const keys: string[] = [];
+  for (let key = fromKey; ; ) {
+    keys.push(key);
+    if (key === toKey) break;
+    const next = nextCalendarDateKey(key);
+    // Defensa explícita: la iteración debe avanzar, no saltear `toKey` y no superar el tope.
+    if (!(next > key) || next > toKey || keys.length >= maxDays) throw new RangeError(`Calendar date iteration did not advance after ${key}`);
+    key = next;
+  }
+  return keys;
+}
+
 /** Día calendario siguiente a `dateKey` (ambos "YYYY-MM-DD"), sin corrimiento de huso horario. */
 export function nextCalendarDateKey(dateKey: string): string {
   return calendarDateKey(new Date(argentinaCalendarDate(dateKey).getTime() + MS_PER_DAY));

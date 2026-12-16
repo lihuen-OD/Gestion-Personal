@@ -5,10 +5,13 @@
  *
  * - Nivel 1 (RRHH): todos los grupos, sin filas.
  * - Nivel 2: los grupos de sus filas `UserShiftGroupScope`.
- * - Nivel 3: no tiene filas propias. Hereda, en vivo, la unión de los grupos
- *   de los Nivel 2 ACTIVOS que lo supervisan (`UserSupervisionAssignment`).
- *   El supervisor tiene que seguir siendo Nivel 2: una relación desfasada
- *   nunca abre alcance.
+ * - Nivel 3 sin restricción (`shiftGroupScopeRestricted = false`): hereda, en
+ *   vivo, la unión de los grupos de los Nivel 2 ACTIVOS que lo supervisan
+ *   (`UserSupervisionAssignment`). El supervisor tiene que seguir siendo
+ *   Nivel 2: una relación desfasada nunca abre alcance.
+ * - Nivel 3 restringido: sólo sus filas `UserShiftGroupScope` que además
+ *   tenga hoy alguno de esos Nivel 2 (si el supervisor pierde el grupo, el
+ *   Nivel 3 también). Sin filas = ningún grupo.
  * - Cualquier otro rol, o sin filas: ningún grupo. Nunca acceso global por
  *   defecto.
  *
@@ -28,6 +31,7 @@ import type { Prisma } from "@prisma/client";
 import type { Express, Request } from "express";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
+import { activeSupervisorOf } from "../employees/employeeAccess";
 
 export type ShiftGroupScope =
   | { readonly all: true }
@@ -38,29 +42,38 @@ export const ALL_SHIFT_GROUPS: ShiftGroupScope = Object.freeze({ all: true as co
 const NO_ACCESS_ID = "__NO_ACCESS__";
 
 /** Filtro de `ShiftGroup` administrables por `user`, para combinar en una query. */
-export function shiftGroupScopeWhere(user: Pick<Express.AuthUser, "id" | "role">): Prisma.ShiftGroupWhereInput {
+export function shiftGroupScopeWhere(user: ScopeUser): Prisma.ShiftGroupWhereInput {
   if (user.role === roles.rrhh) return {};
   if (user.role === roles.supervision) return { userScopes: { some: { userId: user.id } } };
   if (user.role === roles.cargaHoraria) {
-    return {
-      userScopes: {
-        some: {
-          user: {
-            role: roles.supervision,
-            status: "ACTIVO",
-            supervisionsAsSupervisor: { some: { supervisedUserId: user.id } },
-          },
-        },
-      },
-    };
+    const inherited: Prisma.ShiftGroupWhereInput = { userScopes: { some: { user: activeSupervisorOf(user.id) } } };
+    if (!user.shiftGroupRestriction) return inherited;
+    return { AND: [inherited, { userScopes: { some: { userId: user.id } } }] };
   }
   return { id: NO_ACCESS_ID };
+}
+
+type ScopeUser = Pick<Express.AuthUser, "id" | "role" | "shiftGroupRestriction">;
+
+/**
+ * Completa `user` con la restricción de grupos de un Nivel 3 (una query, sólo
+ * para Nivel 3). Lo llaman la autenticación por request y el login: nunca se
+ * cachea, así que un cambio rige en la request siguiente.
+ */
+export async function withShiftGroupRestriction<T extends Pick<Express.AuthUser, "id" | "role">>(user: T): Promise<T & Pick<Express.AuthUser, "shiftGroupRestriction">> {
+  if (user.role !== roles.cargaHoraria) return user;
+  const row = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { shiftGroupScopeRestricted: true, supervisionsAsSupervised: { select: { supervisorUserId: true } } },
+  });
+  if (!row?.shiftGroupScopeRestricted) return user;
+  return { ...user, shiftGroupRestriction: { supervisorUserIds: row.supervisionsAsSupervised.map((item) => item.supervisorUserId) } };
 }
 
 type ScopeDb = Pick<PrismaTransactionClient, "shiftGroup">;
 
 /** Resuelve los grupos administrables (una query; ninguna para Nivel 1). */
-export async function resolveShiftGroupScope(user: Pick<Express.AuthUser, "id" | "role">, db: ScopeDb = prisma): Promise<ShiftGroupScope> {
+export async function resolveShiftGroupScope(user: ScopeUser, db: ScopeDb = prisma): Promise<ShiftGroupScope> {
   if (user.role === roles.rrhh) return ALL_SHIFT_GROUPS;
   const where = shiftGroupScopeWhere(user);
   if ("id" in where && where.id === NO_ACCESS_ID) return { all: false, groupIds: new Set() };

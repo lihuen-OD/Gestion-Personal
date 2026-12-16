@@ -50,6 +50,7 @@ vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     employee: { count: vi.fn() },
     $transaction: vi.fn(),
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
   },
 }));
 
@@ -62,7 +63,9 @@ vi.mock("../../shared/monthlyClosure/closurePeriodGuard", async (importOriginal)
 
 // §20 (D9): la validación del horario se prueba en holidayConvocationValidation.test.ts.
 vi.mock("./holidayConvocationValidation", () => ({ validateConvocationSchedules: vi.fn() }));
-vi.mock("./holidayConvocationSchedule", () => ({ resolveConvocationSchedules: vi.fn() }));
+vi.mock("./holidayConvocationSchedule", () => ({ resolveConvocationSchedules: vi.fn(), resolveOrdinaryWorkdays: vi.fn() }));
+// La obligación efectiva y los incidentes se prueban contra PostgreSQL (holidayDefaultConvocation.integration.test.ts).
+vi.mock("./expectedWorkday", async (importOriginal) => ({ ...(await importOriginal<typeof import("./expectedWorkday")>()), loadEmployeeWorkdayContext: vi.fn(async () => new Map()) }));
 
 vi.mock("../audit/audit.service", () => ({
   auditService: { register: vi.fn().mockResolvedValue(null) },
@@ -79,10 +82,10 @@ type Row = HolidayWorkAssignmentFields & { id: string; employeeId: string; creat
 const repo = holidayWorkAssignmentRepository as unknown as {
   findCandidates: Mock; findByDate: Mock; findExistingForEmployees: Mock; createMany: Mock; updateMany: Mock; findForEmployeesWithRelations: Mock;
 };
-const mockedPrisma = prisma as unknown as { employee: { count: Mock }; $transaction: Mock };
+const mockedPrisma = prisma as unknown as { employee: { count: Mock }; $transaction: Mock; holidayConvocationPolicy: { findMany: Mock } };
 // EMPLOYEE_DAY_OFF.md §5: el guardado toma el lock por empleado + fecha y
 // verifica francos activos; sin francos por default.
-const TX = { holidayWorkAssignment: {}, $executeRaw: vi.fn(), employeeDayOff: { findMany: vi.fn() } };
+const TX = { holidayWorkAssignment: {}, attendanceInactivityIncident: { updateMany: vi.fn(async () => ({ count: 0 })) }, $executeRaw: vi.fn(), employeeDayOff: { findMany: vi.fn() } };
 const mockedAudit = auditService.register as unknown as Mock;
 const mockedHolidayDates = workforceService.holidayDatesInRange as unknown as Mock;
 
@@ -381,7 +384,7 @@ describe("holidayWorkAssignmentService.save — franco el mismo día (docs/decis
 
     const attempt = holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA" }] }, rrhh);
 
-    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene franco asignado") });
+    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "HOLIDAY_WORK_CONFLICTS_DAY_OFF", message: expect.stringContaining("Pérez, Ana · Legajo 100 tiene un franco individual asignado") });
     expect(repo.createMany).not.toHaveBeenCalled();
     expect(mockedAudit).not.toHaveBeenCalled();
   });
@@ -397,7 +400,7 @@ describe("holidayWorkAssignmentService.save — franco el mismo día (docs/decis
     await holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA" }, { employeeId: "employee-2", status: "CANCELADA" }] }, rrhh);
 
     expect(TX.$executeRaw).toHaveBeenCalledTimes(1);
-    expect(TX.employeeDayOff.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { date, status: "ACTIVO", employeeId: { in: ["employee-1"] } } }));
+    expect(TX.employeeDayOff.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { date, status: "ACTIVO", kind: "DAY_OFF", employeeId: { in: ["employee-1"] } } }));
   });
 });
 
@@ -416,7 +419,11 @@ describe("holidayWorkAssignmentService.candidates/listByDate — permisos y scop
 
     await holidayWorkAssignmentService.listByDate(date, rrhh);
 
-    expect(repo.findByDate).toHaveBeenCalledWith(date, {});
+    expect(repo.findByDate).toHaveBeenCalledWith(date, ["ACTIVA"], {});
+
+    mockedPrisma.holidayConvocationPolicy.findMany.mockResolvedValueOnce([{ effectiveFrom: date, convokedByDefault: true }]);
+    expect(await holidayWorkAssignmentService.listByDate(date, rrhh)).toMatchObject({ convokedByDefault: true });
+    expect(repo.findByDate).toHaveBeenLastCalledWith(date, ["ACTIVA", "EXCLUIDA"], {});
   });
 });
 
@@ -523,7 +530,7 @@ describe("holidayWorkAssignmentService.save — horario resoluble (§20)", () =>
 
     await holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "ACTIVA", shiftTemplateId: "tpl" }, { employeeId: "employee-2", status: "ACTIVA" }, { employeeId: "employee-3", status: "CANCELADA" }] }, rrhh);
 
-    expect(validateConvocationSchedules).toHaveBeenCalledWith(TX, "2026-08-27", [{ employeeId: "employee-1", shiftTemplateId: "tpl" }]);
+    expect(validateConvocationSchedules).toHaveBeenCalledWith(TX, "2026-08-27", [{ employeeId: "employee-1", shiftTemplateId: "tpl" }], { convokedByDefault: false });
   });
 
   it("si la validación rechaza, no escribe ni audita", async () => {
@@ -553,9 +560,34 @@ describe("holidayWorkAssignmentService.candidates — turno real del feriado (§
     const result = await holidayWorkAssignmentService.candidates({ date, page: 1, take: 100 }, rrhh);
 
     expect(resolveConvocationSchedules).toHaveBeenCalledWith(prisma, ["employee-1"], "2026-12-08");
-    expect(result.items).toEqual([{ id: "employee-1", legajo: "1", dayOff: true, periodLocked: true, expectedSchedule: { kind: "ROTATION_REST", blocks: [], planReason: null } }]);
+    expect(result.items).toEqual([{ id: "employee-1", legajo: "1", dayOff: true, periodLocked: true, expectedSchedule: { kind: "ROTATION_REST", blocks: [], planReason: null }, worksByDefault: false, excludedByRule: false }]);
 
     repo.findCandidates.mockResolvedValue([[{ id: "employee-1", legajo: "1", dayOffs: [], monthlyClosures: [] }], 1]);
     expect((await holidayWorkAssignmentService.candidates({ page: 1, take: 100 }, rrhh)).items[0]).toMatchObject({ expectedSchedule: null, dayOff: false, periodLocked: false });
+  });
+});
+
+describe("holidayWorkAssignmentService.save — convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md)", () => {
+  const date = new Date("2027-03-24T00:00:00.000Z");
+  const byDefault = () => mockedPrisma.holidayConvocationPolicy.findMany.mockResolvedValueOnce([{ effectiveFrom: new Date("2027-01-01T00:00:00.000Z"), convokedByDefault: true }]);
+
+  it("excluye, quita la exclusión y convoca a un excluido, con auditoría propia de cada cambio", async () => {
+    seed("employee-2", { status: "EXCLUIDA" });
+    seed("employee-3", { status: "EXCLUIDA" });
+    byDefault();
+    await holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "EXCLUIDA", shiftTemplateId: "tpl", notes: "Viaje" }, { employeeId: "employee-2", status: "CANCELADA" }, { employeeId: "employee-3", status: "ACTIVA" }] }, rrhh);
+
+    expect(stored.get("employee-1")).toMatchObject({ status: "EXCLUIDA", shiftTemplateId: null, notes: "Viaje" });
+    expect(stored.get("employee-2")).toMatchObject({ status: "CANCELADA" });
+    expect(mockedAudit.mock.calls.map(([entry]) => [entry.action, entry.description])).toEqual([
+      ["CREATE", "Se excluyó a 1 de trabajar el feriado del 24/03/2027."],
+      ["DEACTIVATE", "Se quitó la exclusión de 2 para el feriado del 24/03/2027."],
+      ["ACTIVATE", "Se convocó a 3 a trabajar el feriado del 24/03/2027; estaba excluido."],
+    ]);
+  });
+
+  it("un feriado con convocatoria expresa no admite exclusiones (422, sin escribir)", async () => {
+    await expect(holidayWorkAssignmentService.save({ date, assignments: [{ employeeId: "employee-1", status: "EXCLUIDA" }] }, rrhh)).rejects.toMatchObject({ statusCode: 422, code: "HOLIDAY_WORK_EXCLUSION_NOT_AVAILABLE" });
+    expect(mockedPrisma.$transaction).not.toHaveBeenCalled();
   });
 });

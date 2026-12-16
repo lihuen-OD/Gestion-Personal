@@ -176,7 +176,7 @@ export function UsersPage() {
     setEditingUserId(user.id);
     // `shiftGroupIds` queda sin definir hasta que se toque el selector: así
     // editar otro dato nunca reenvía (ni pisa) los grupos del usuario.
-    setDraft({ ...user, password: "", supervisedUserIds: user.supervisedUserIds ?? [], shiftGroupIds: undefined });
+    setDraft({ ...user, password: "", supervisedUserIds: user.supervisedUserIds ?? [], shiftGroupIds: undefined, shiftGroupScopeRestricted: undefined });
     setError(focusPassword ? "Completa la nueva contrasena y guarda los cambios." : "");
     setOpen(true);
     ensureCatalogLoaded();
@@ -253,9 +253,9 @@ export function UsersPage() {
       },
     );
     if (!confirmed) return;
-    const next: User = { ...user, password: "", status: user.status === "Activo" ? "Inactivo" : "Activo" };
     try {
-      await userApiService.update(next);
+      // Sólo el estado: la fila de la lista puede estar vieja y no debe reenviar permisos.
+      await userApiService.updateStatus(user.id, activating ? "Activo" : "Inactivo");
       reload();
     } catch (statusError) {
       setError(getUserErrorMessage(statusError, "No pudimos cambiar el estado del usuario. Intentá nuevamente."));
@@ -277,9 +277,20 @@ export function UsersPage() {
     .filter((user) => user.employeeId && user.id !== editingUserId)
     .map((user) => [user.employeeId!, user.name])), [users, editingUserId]);
   // R8: grupos de turnos.
+  // `storedGroups`: los grupos de Nivel 2 que tenía (para advertir pérdidas).
   const storedGroups = editingUser?.role === SUPERVISION_ROLE ? editingUser.shiftGroups ?? [] : [];
-  const selectedGroupIds = draft.shiftGroupIds ?? storedGroups.map((group) => group.id);
-  const groupOptions = shiftGroupOptions(shiftGroupCatalog, new Set([...selectedGroupIds, ...storedGroups.map((group) => group.id)]), storedGroups);
+  // Nivel 3: restricción efectiva del borrador (`undefined` = la guardada).
+  const storedRestricted = editingUser?.role === CARGA_ROLE && Boolean(editingUser.shiftGroupScopeRestricted);
+  const draftRestricted = draft.shiftGroupScopeRestricted ?? storedRestricted;
+  // Grupos que conserva el rol del borrador: un cambio de rol parte de cero (igual que el backend).
+  const draftStoredGroups = editingUser && editingUser.role === draft.role && (draft.role === SUPERVISION_ROLE || (draftRestricted && storedRestricted))
+    ? editingUser.shiftGroups ?? []
+    : [];
+  const selectedGroupIds = draft.shiftGroupIds ?? draftStoredGroups.map((group) => group.id);
+  const groupOptions = shiftGroupOptions(shiftGroupCatalog, new Set([...selectedGroupIds, ...draftStoredGroups.map((group) => group.id)]), draftStoredGroups);
+  // Nivel 3 restringido: sólo los grupos que hereda (o que ya tiene, para poder quitarlos).
+  const inheritedGroupIds = new Set((editingUser?.role === CARGA_ROLE ? editingUser.inheritedShiftGroups ?? [] : []).map((entry) => entry.group.id));
+  const cargaGroupOptions = groupOptions.filter((option) => inheritedGroupIds.has(option.id) || draftStoredGroups.some((group) => group.id === option.id));
   const groupsById = new Map<string, UserShiftGroup>([
     ...storedGroups.map((group) => [group.id, group] as const),
     ...shiftGroupCatalog.map((group) => [group.id, { id: group.id, code: group.code, name: group.name, status: group.status === "ACTIVO" ? "Activo" : "Inactivo" } as UserShiftGroup] as const),
@@ -301,7 +312,16 @@ export function UsersPage() {
         })),
       ])
     : [];
+  // Nivel 3 que sigue siendo Nivel 3: grupos que hoy le dan legajos y dejaría de tener.
+  const editingCarga = editingUser?.role === CARGA_ROLE && draft.role === CARGA_ROLE ? editingUser : null;
+  const inheritedGroups = (editingCarga?.inheritedShiftGroups ?? []).map((entry) => entry.group);
+  const effectiveCargaGroups = (restricted: boolean, ids: readonly string[]) => (restricted ? inheritedGroups.filter((group) => ids.includes(group.id)) : inheritedGroups);
+  const cargaBefore = editingCarga ? effectiveCargaGroups(storedRestricted, (editingCarga.shiftGroups ?? []).map((group) => group.id)) : [];
+  const cargaAfter = editingCarga ? effectiveCargaGroups(draftRestricted, selectedGroupIds) : [];
+  const cargaLost = cargaBefore.filter((group) => !cargaAfter.some((kept) => kept.id === group.id));
   const accessLosses = [
+    ...(cargaLost.length ? [`${editingCarga!.name} deja de ver los legajos de ${groupList(cargaLost)}.`] : []),
+    ...(editingCarga && draftRestricted && !cargaAfter.length && cargaBefore.length ? [`${editingCarga.name} queda sin acceso a ningún legajo.`] : []),
     ...(losesShiftGroups ? [`${editingUser!.name} pierde sus grupos de turnos (${groupList(storedGroups)}) al dejar de ser Nivel 2.`] : []),
     ...(removedGroups.length ? [`${editingUser!.name} deja de administrar ${groupList(removedGroups)}.`] : []),
     ...(suspendsShiftGroups ? [`Mientras esté inactivo, sus grupos de turnos (${groupList(storedGroups)}) quedan suspendidos.`] : []),
@@ -379,7 +399,7 @@ export function UsersPage() {
           <Field label="Nombre y apellido *" value={draft.name} set={(name) => setDraft({ ...draft, name })} />
           <Field label="Email de acceso *" type="email" value={draft.email} set={(email) => setDraft({ ...draft, email })} />
           <Field label={editingUserId ? "Nueva contrasena (opcional)" : "Contrasena inicial *"} type="password" value={draft.password} set={(password) => setDraft({ ...draft, password })} />
-          <Select label="Rol *" value={draft.role} set={(role) => setDraft({ ...draft, role: role as Role })} options={userRoleOptions(draft.role)} />
+          <Select label="Rol *" value={draft.role} set={(role) => setDraft({ ...draft, role: role as Role, shiftGroupIds: undefined, shiftGroupScopeRestricted: undefined })} options={userRoleOptions(draft.role)} />
           <Select label="Estado" value={draft.status} set={(status) => setDraft({ ...draft, status: status as User["status"] })} options={["Activo", "Inactivo"]} />
           <Select label="Empresa administrativa" value={draft.company || ""} set={(company) => setDraft({ ...draft, company })} options={companyOptions} disabled={catalogStatus === "loading"} />
           {catalogStatus === "loading" ? <p className="muted small user-form-wide">Cargando opciones de empresa y empleados...</p> : null}
@@ -407,6 +427,31 @@ export function UsersPage() {
               inherited={editingUser?.role === CARGA_ROLE ? editingUser.inheritedShiftGroups ?? [] : []}
               supervisors={editingUser?.role === CARGA_ROLE ? editingUser.supervisorUsers ?? [] : []}
               stored={editingUser?.role === CARGA_ROLE}
+              authorizedIds={draftRestricted ? new Set(selectedGroupIds) : null}
+              orphanGroups={draftRestricted ? groupOptions.filter((option) => selectedGroupIds.includes(option.id) && !inheritedGroupIds.has(option.id)).map((option) => option.label) : []}
+            />
+          ) : null}
+          {draft.role === CARGA_ROLE ? (
+            <label className="check-card user-form-wide">
+              <input
+                type="checkbox"
+                checked={draftRestricted}
+                // Sin catálogo no se puede elegir grupos: activar la restricción dejaría al usuario sin legajos.
+                disabled={isSaving || (!draftRestricted && shiftGroupsStatus !== "ready")}
+                onChange={(event) => setDraft({ ...draft, shiftGroupScopeRestricted: event.target.checked, shiftGroupIds: undefined })}
+              />
+              Restringir a grupos de turnos autorizados (sin marcar, ve todos los legajos de sus supervisores)
+            </label>
+          ) : null}
+          {draft.role === CARGA_ROLE && draftRestricted ? (
+            <ShiftGroupsSelector
+              variant="carga"
+              options={cargaGroupOptions}
+              selectedIds={selectedGroupIds}
+              onChange={(shiftGroupIds) => setDraft({ ...draft, shiftGroupIds })}
+              disabled={isSaving}
+              status={shiftGroupsStatus}
+              onRetry={loadShiftGroups}
             />
           ) : null}
           {draft.role === RRHH_ROLE ? (

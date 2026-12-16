@@ -16,7 +16,7 @@
 import type { Express } from "express";
 import { prisma } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
-import { employeeAccessWhere } from "../employees/employeeAccess";
+import { employeeAccessWhere, employeeRotationAccessWhere } from "../employees/employeeAccess";
 import { canAccessShiftGroup, type ShiftGroupScope } from "./shiftGroupAccess";
 import { toPublicIssue, type ReadinessIssue, type ReadinessIssueCode } from "./shiftRotationReadiness";
 
@@ -33,11 +33,13 @@ export const UNRESTRICTED_ROTATION_VIEWER: RotationViewer = Object.freeze({ scop
  * Resuelve qué legajos de `employeeIds` puede ver `user` (una query; ninguna
  * para Nivel 1 o sin legajos).
  */
-export async function rotationViewerFor(user: Express.AuthUser, scope: ShiftGroupScope, employeeIds: readonly string[]): Promise<RotationViewer> {
+export async function rotationViewerFor(user: Express.AuthUser, scope: ShiftGroupScope, employeeIds: readonly string[], shiftGroupId?: string): Promise<RotationViewer> {
   if (user.role === roles.rrhh) return { scope, visibleEmployeeIds: null };
   const ids = [...new Set(employeeIds)];
   if (!ids.length) return { scope, visibleEmployeeIds: new Set() };
-  const rows = await prisma.employee.findMany({ where: { AND: [{ id: { in: ids } }, employeeAccessWhere(user)] }, select: { id: true } });
+  // Con el grupo de la rotación: alcance de administración de rotaciones (Nivel 3 restringido: miembros futuros y altas).
+  const access = shiftGroupId ? employeeRotationAccessWhere(user, shiftGroupId) : employeeAccessWhere(user);
+  const rows = await prisma.employee.findMany({ where: { AND: [{ id: { in: ids } }, access] }, select: { id: true } });
   return { scope, visibleEmployeeIds: new Set(rows.map((row) => row.id)) };
 }
 

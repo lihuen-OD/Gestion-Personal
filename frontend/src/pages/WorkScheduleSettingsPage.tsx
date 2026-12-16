@@ -95,7 +95,9 @@ function todayDateInput() {
 function scopeLabel(item: DoubleHourRule) {
   const parts = [item.company?.name, item.sector?.name, item.costCenter?.name, item.position?.name].filter(Boolean);
   if (item.employees.length) parts.push(`${item.employees.length} persona(s)`);
-  return parts.length ? parts.join(" · ") : "General (todos los que trabajen)";
+  const scope = parts.length ? parts.join(" · ") : "General (todos los que trabajen)";
+  const excluded = item.excludedEmployees?.length ?? 0;
+  return excluded ? `${scope} · ${excluded} no ${excluded === 1 ? "participa" : "participan"}` : scope;
 }
 
 // D-4: sectores nuevos y anteriores activos son configurables. Para los
@@ -111,6 +113,7 @@ export function WorkScheduleSettingsPage() {
   const [positions, setPositions] = useState<Position[]>([]);
   const [selectedRuleEmployees, setSelectedRuleEmployees] = useState<Employee[]>([]);
   const [limitToEmployees, setLimitToEmployees] = useState(false);
+  const [excludedRuleEmployees, setExcludedRuleEmployees] = useState<Employee[]>([]);
   // Separados a propósito: cada uno se muestra pegado a la sección que
   // corresponde (formulario / listado / carga general de la pantalla) en
   // vez de un único mensaje de error suelto arriba de toda la página.
@@ -170,6 +173,7 @@ export function WorkScheduleSettingsPage() {
     setRule(emptyRuleForm);
     setSelectedRuleEmployees([]);
     setLimitToEmployees(false);
+    setExcludedRuleEmployees([]);
     setNewDateInput("");
   };
 
@@ -238,6 +242,7 @@ export function WorkScheduleSettingsPage() {
         positionId: rule.positionId || null,
         dates: rule.recurrenceType === "FECHA" ? rule.dates : undefined,
         employeeIds: limitToEmployees ? selectedRuleEmployees.map((employee) => employee.id) : [],
+        excludedEmployeeIds: rule.kind === "FERIADO" ? excludedRuleEmployees.map((employee) => employee.id) : [],
         reason: rule.reason,
       };
       if (editingRuleId) await workforceApiService.updateDoubleHourRule(editingRuleId, payload);
@@ -273,6 +278,7 @@ export function WorkScheduleSettingsPage() {
     });
     setSelectedRuleEmployees(item.employees.map(({ employee }) => employee as Employee));
     setLimitToEmployees(item.employees.length > 0);
+    setExcludedRuleEmployees((item.excludedEmployees ?? []).map(({ employee }) => employee as Employee));
     setFormError("");
     document.getElementById("double-hour-rule-form")?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
@@ -490,6 +496,15 @@ export function WorkScheduleSettingsPage() {
               </div>
             ) : null}
             <small className="rule-scope-help">Si no seleccionás empleados, la regla aplica a todos los empleados dentro del alcance configurado que efectivamente registren horas en esas fechas.</small>
+            {rule.kind === "FERIADO" ? (
+              <div className="rule-people-field" role="group" aria-labelledby="rule-excluded-title">
+                <span id="rule-excluded-title">Empleados que no participan del feriado</span>
+                <EmployeeRemoteSelector selected={excludedRuleEmployees} multiple showStatusFilter wide={false} onChange={setExcludedRuleEmployees} />
+                <small>Vale para todos los feriados de esta regla: no están obligados a asistir, no generan alertas por ausencia y, si trabajan, se cuentan sus horas sin este multiplicador. Un encargado puede convocarlos para una fecha puntual. Al guardar se recalculan las horas ya cargadas de los períodos abiertos, incluidos los feriados pasados.</small>
+              </div>
+            ) : excludedRuleEmployees.length ? (
+              <small className="rule-scope-help">Sólo un feriado puede tener empleados que no participan: al guardar con esta clasificación se quita a los {excludedRuleEmployees.length} que estaban elegidos.</small>
+            ) : null}
           </div>
 
           {formError ? (

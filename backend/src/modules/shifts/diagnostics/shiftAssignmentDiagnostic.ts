@@ -210,6 +210,7 @@ export function currentWorkObligationPick(input: {
   applicable: Array<Pick<ShiftTemplateRef, "code" | "startTime">>;
   isHolidayByCalendar: boolean;
   convoked: boolean;
+  convokedByDefault?: boolean;
   regimeKind: WorkRegimeKind | null;
   dayOff: boolean;
 }): WorkObligationPick {
@@ -221,6 +222,7 @@ export function currentWorkObligationPick(input: {
       dayOff: input.dayOff,
       holiday: input.isHolidayByCalendar ? "IN_SCOPE" : null,
       convocation: input.convoked ? { convoked: true } : null,
+      convokedByDefault: input.convokedByDefault,
       regimeKind: input.regimeKind,
     },
     "WORK_OBLIGATION",
@@ -327,16 +329,19 @@ export function buildShiftAssignmentDiagnostic(input: DiagnosticInput): ShiftAss
       conflictDays += 1;
 
       const holidayStatus = context?.holidays.get(dateKey) ?? null;
-      const convoked = Boolean(context?.convocations.get(dateKey));
+      const explicitlyConvoked = Boolean(context?.convocations.get(dateKey));
+      const convokedByDefault = !explicitlyConvoked && Boolean(context?.defaultConvokedDates?.has(dateKey));
       const dayOff = Boolean(context?.dayOffDates.has(dateKey));
       const regimeKind = context ? activeRegimeKindOn(context.regimes, date) : null;
       const applicableTemplates = applicable.map((row) => row.template);
-      const workObligation = currentWorkObligationPick({ dateKey, applicable: applicableTemplates, isHolidayByCalendar: holidayStatus !== null, convoked, regimeKind, dayOff });
+      const workObligation = currentWorkObligationPick({ dateKey, applicable: applicableTemplates, isHolidayByCalendar: holidayStatus !== null, convoked: explicitlyConvoked, convokedByDefault, regimeKind, dayOff });
       // Mismos candidatos y mismo orden que el matching real (habilitadas primero).
       const entryCandidates = entryReferenceCandidates({ referenceDate: date, assignments: rows, activeTemplates: input.templates.filter((template) => template.status === "ACTIVO") }).map(
         (candidate) => ({ code: candidate.template.code, status: candidate.enabled ? ("HABILITADO" as const) : ("DESHABILITADO" as const) }),
       );
       const workday = context ? evaluateEmployeeWorkday(context, dateKey) : null;
+      // Convocatoria efectiva del resolver: la política de la fecha no convoca a quien no debía trabajar.
+      const convoked = workday?.convoked ?? false;
       const minutes = expectedMinutesForTemplates(applicableTemplates);
       const overlap = "unresolved" in minutes && minutes.unresolved === "SHIFT_ASSIGNMENTS_OVERLAP";
       const expectedWorkday = workday

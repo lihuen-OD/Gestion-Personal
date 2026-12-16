@@ -11,6 +11,7 @@ import type { ListNotificationsQuery } from "./workforce.schemas";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
 import { clearDoubleRulesReadCache, clearMonthlyClosuresReadCaches, clearNotificationsListCache, clearShiftTemplatesReadCache, closuresCache, doubleRulesCache, notificationsListCache, shiftTemplatesCache } from "./workforce.cache";
 import { clearShiftAssignmentSummaryCache } from "../shifts/shiftAssignment.cache";
+import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
 
 // Etapa 9C: mismo patrón ya usado en novelties/documents/time-entries/employees
 // controllers — clave por usuario+rol+URL (ninguno de los dos endpoints tiene
@@ -82,12 +83,14 @@ export const workforceController = {
   updateShiftTemplate: (async (req,res)=>{
     const data=await workforceService.updateShiftTemplate(requireParam(req,"id"),req.body,await requestShiftActor(req),requestAuditContext(req));
     clearShiftTemplatesReadCache();
+    invalidateEmployeeScopeCaches(); // grupo de la plantilla o de sus asignaciones: alcance de Nivel 3 restringido
     clearNoveltyCoverageReadCaches();
     res.json({data});
   }) satisfies RequestHandler,
   removeShiftTemplate: (async (req,res)=>{
     const data=await workforceService.removeShiftTemplate(requireParam(req,"id"),await requestShiftActor(req),requestAuditContext(req));
     clearShiftTemplatesReadCache();
+    invalidateEmployeeScopeCaches(); // grupo de la plantilla o de sus asignaciones: alcance de Nivel 3 restringido
     clearNoveltyCoverageReadCaches();
     res.json({data});
   }) satisfies RequestHandler,
@@ -98,6 +101,7 @@ export const workforceController = {
   replaceShiftTemplateSchedule: (async (req,res)=>{
     const data=await workforceService.replaceShiftTemplateSchedule(requireParam(req,"id"),req.body,await requestShiftActor(req),requestAuditContext(req));
     clearShiftTemplatesReadCache();
+    invalidateEmployeeScopeCaches(); // grupo de la plantilla o de sus asignaciones: alcance de Nivel 3 restringido
     clearShiftAssignmentSummaryCache();
     clearNoveltyCoverageReadCaches();
     res.status(201).json({data});
@@ -106,7 +110,7 @@ export const workforceController = {
     const key=userScopedCacheKey(req);
     const cached=doubleRulesCache.get(key);
     if(cached) return res.json({data:cached});
-    const data=await workforceService.doubleRules();
+    const data=await workforceService.doubleRules(req.user!);
     doubleRulesCache.set(key,data);
     res.json({data});
   }) satisfies RequestHandler,

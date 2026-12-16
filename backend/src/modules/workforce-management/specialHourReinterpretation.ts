@@ -3,6 +3,7 @@ import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { calendarDateKey, periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { employeePeriodKey, findProtectedClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
 import { evaluateSpecialHourRulesForEmployees, SpecialHourScopeHistoryMissingError } from "../time-entries/timeEntries.repository";
+import { reconcileIncidentsWithRuleExclusions } from "../shifts/holidayIncidentReconciliation";
 import { buildActiveDatesByRule, ruleMatchesDate, specialHourApplicationRows, type DoubleHourRuleForMatching } from "./doubleHourRuleMatching";
 import { findClosuresForEmployeePeriods, rebuildClosureSnapshots, type ClosureSnapshotRecalculation, type RebuiltClosureSnapshot } from "./closureSnapshot";
 import { rebuildNoveltyCoverageSnapshots, recalculateNoveltyCoverage, type NoveltyCoverageRecalculation } from "../novelties/noveltyCoverageRecalculation";
@@ -36,6 +37,8 @@ type Db = PrismaTransactionClient;
 
 /** Forma de calendario de una regla, antes o después del cambio. */
 export type RuleCalendar = DoubleHourRuleForMatching & { dates: Array<{ date: Date; isActive: boolean }> };
+/** Estado de la regla: además del calendario, a quiénes libera del feriado si está activa. */
+type RuleState = RuleCalendar & { kind?: string; status?: string; excludedEmployeeIds?: string[] };
 
 export type SpecialHourReinterpretation = {
   timeEntries: number;
@@ -125,13 +128,15 @@ function emptyReinterpretation(): SpecialHourReinterpretation {
  * reinterpretar las horas: los snapshots que reconstruye la reinterpretación
  * ya la incluyen, y después sólo se reconstruyen los pares que faltan. Quien
  * llama toma antes el lock global de cobertura (lockNoveltyCoverageGlobally).
+ * Por último reconcilia los incidentes de inactividad de quienes entraron o
+ * salieron de la exclusión del feriado (HOLIDAY_DEFAULT_CONVOCATION.md §7).
  */
 export async function reinterpretSpecialHours(
   db: Db,
-  states: { before: (RuleCalendar & { kind?: string }) | null; after: (RuleCalendar & { kind?: string }) | null },
+  states: { before: RuleState | null; after: RuleState | null },
   recalculation: { doubleHourRuleId: string; doubleHourRuleName: string },
 ): Promise<SpecialHourReinterpretation> {
-  const rules = [states.before, states.after].filter((rule): rule is RuleCalendar & { kind?: string } => rule !== null);
+  const rules = [states.before, states.after].filter((rule): rule is RuleState => rule !== null);
   const window = affectedWindow(rules);
   if (!window) return emptyReinterpretation();
   const touched = touchedByRule(rules);
@@ -149,7 +154,23 @@ export async function reinterpretSpecialHours(
   );
   const result = await reinterpretWindow(db, window, touched, { reason: "SPECIAL_HOUR_RULE_CHANGED", ...recalculation });
   noveltyCoverage.rebuiltClosures = await rebuildNoveltyCoverageSnapshots(db, noveltyCoverage.changedPairs, coverageReason, result.rebuiltClosures);
+  await reconcileChangedExclusions(db, window, states);
   return { ...result, noveltyCoverage };
+}
+
+/** Incidentes de quienes empezaron o dejaron de estar excluidos en alguna fecha (exclusiones, fechas, estado o clasificación). */
+async function reconcileChangedExclusions(db: Db, window: { from: Date; to: Date | null }, states: { before: RuleState | null; after: RuleState | null }) {
+  const exclusions = [states.before, states.after].map((rule) => {
+    const employeeIds = new Set(rule?.kind === "FERIADO" && rule.status === "ACTIVO" ? rule.excludedEmployeeIds ?? [] : []);
+    const matches = touchedByRule(rule ? [rule] : []);
+    return { employeeIds, excludes: (employeeId: string, date: Date) => employeeIds.has(employeeId) && matches(date) };
+  });
+  await reconcileIncidentsWithRuleExclusions(db, {
+    employeeIds: [...new Set(exclusions.flatMap((state) => [...state.employeeIds]))],
+    from: window.from,
+    to: window.to,
+    changed: (employeeId, date) => exclusions[0]!.excludes(employeeId, date) !== exclusions[1]!.excludes(employeeId, date),
+  });
 }
 
 /**

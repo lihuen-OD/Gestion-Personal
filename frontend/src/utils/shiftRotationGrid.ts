@@ -50,6 +50,7 @@ export function blockDescription(block: ShiftRotationBlock, position: { index: n
 /** Resumen en texto de una celda (etiqueta accesible del botón de edición). */
 export function cellDescription(cell: GridCell) {
   if (cell.kind === "REST") return "Descanso";
+  if (cell.kind === "CONTINUATION") return "Continuación de jornada";
   if (cell.kind === "MISSING") return "Sin configurar";
   return cell.blocks.map((block, index) => blockDescription(block, { index, total: cell.blocks.length })).join("; ");
 }
@@ -57,6 +58,7 @@ export function cellDescription(cell: GridCell) {
 export type GridCell =
   | { kind: "SHIFT"; blocks: ShiftRotationBlock[]; issues: string[] }
   | { kind: "REST"; issues: string[] }
+  | { kind: "CONTINUATION"; issues: string[] }
   | { kind: "MISSING"; issues: string[] };
 
 export type GridWeekRow = { cycleWeekIndex: number; label: string; cells: Array<{ weekday: number; cell: GridCell }> };
@@ -113,7 +115,7 @@ export function buildGridModel(version: Pick<ShiftRotationVersion, "cycleLengthW
           const key = cellKey(section.crewId, week, weekday);
           const day = days.get(key);
           const issues = cellIssues.get(key) ?? [];
-          const cell: GridCell = !day ? { kind: "MISSING", issues } : day.kind === "REST" ? { kind: "REST", issues } : { kind: "SHIFT", blocks: [...day.blocks].sort((a, b) => a.blockIndex - b.blockIndex), issues };
+          const cell: GridCell = !day ? { kind: "MISSING", issues } : day.kind !== "SHIFT" ? { kind: day.kind, issues } : { kind: "SHIFT", blocks: [...day.blocks].sort((a, b) => a.blockIndex - b.blockIndex), issues };
           return { weekday, cell };
         }),
       });

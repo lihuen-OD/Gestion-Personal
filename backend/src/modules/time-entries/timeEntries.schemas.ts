@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { supportedPeriodSchema } from "../../shared/validation/period";
 import { sortQueryShape } from "../../shared/validation/listSort";
 
 export const approvalStatusSchema = z.enum(["BORRADOR", "PENDIENTE", "EN_REVISION", "APROBADO", "RECHAZADO", "DEVUELTO", "CERRADO"]);
@@ -47,7 +48,7 @@ export const resolveAttendanceObservationSchema = z.object({
 });
 
 export const timeEntriesPeriodEmployeesQuerySchema = z.object({
-  period: z.string().regex(/^\d{4}-\d{2}$/),
+  period: supportedPeriodSchema,
   search: z.string().trim().optional(),
   costCenterId: z.string().uuid().optional(),
   page: z.coerce.number().int().positive().max(10000).default(1),

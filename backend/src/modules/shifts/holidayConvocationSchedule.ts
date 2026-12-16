@@ -20,9 +20,10 @@ import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { activeRegimeKindOn, applicableFixedAssignments, type FixedAssignment } from "./expectedShiftResolver";
 import { loadRotationConfiguration, type RotationLoaderReader } from "./rotationPlan.loader";
+import { loadEmployeeWorkdayContext, resolveEmployeeExpectedShift, type WorkdayContextReader } from "./expectedWorkday";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason } from "./rotationPlan";
 
-export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
+export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "INDIVIDUAL_WORKDAY" | "NONE";
 
 export type ConvocationScheduleBlock = { templateId: string; code: string; name: string | null; startTime: string; endTime: string };
 
@@ -84,6 +85,7 @@ export async function resolveConvocationSchedules(db: ConvocationScheduleReader,
     if (!plan) continue;
     if (plan.kind === "SHIFTS") result.set(employeeId, { kind: "ROTATION_SHIFTS", blocks: plan.blocks.map((block) => toBlock(block.template)), planReason: null });
     else if (plan.kind === "REST") result.set(employeeId, { kind: "ROTATION_REST", blocks: [], planReason: null });
+    else if (plan.kind === "CONTINUATION") result.set(employeeId, { kind: "ROTATION_CONTINUATION", blocks: [], planReason: null });
     else result.set(employeeId, { kind: plan.kind === "MISSING" ? "ROTATION_MISSING" : "ROTATION_CONFLICT", blocks: [], planReason: plan.reason });
   }
 
@@ -109,4 +111,29 @@ export async function resolveConvocationSchedules(db: ConvocationScheduleReader,
     result.set(employeeId, unique.length ? { kind: "FIXED", blocks: unique.map(toBlock), planReason: null } : { kind: "NONE", blocks: [], planReason: null });
   }
   return result;
+}
+
+export type OrdinaryWorkday = {
+  /** ¿Trabajaría si la fecha fuera un día común? (turno fijo, rotación o franco quitado; nunca descanso, franco ni continuación). */
+  works: boolean;
+  /** Franco quitado individualmente: su horario reemplaza al de la rotación. */
+  individualSchedule: ConvocationSchedule | null;
+};
+
+/**
+ * Obligación de la fecha sin el feriado, con el MISMO resolver que la
+ * asistencia: es la que rige con convocatoria por defecto
+ * (HOLIDAY_DEFAULT_CONVOCATION.md). Consultas fijas por llamada.
+ */
+export async function resolveOrdinaryWorkdays(db: WorkdayContextReader, employeeIds: string[], dateKey: string): Promise<Map<string, OrdinaryWorkday>> {
+  const date = argentinaCalendarDate(dateKey);
+  const contexts = await loadEmployeeWorkdayContext(employeeIds, date, date, db);
+  return new Map([...contexts].map(([employeeId, context]) => {
+    const resolution = resolveEmployeeExpectedShift({ ...context, holidays: new Map() }, dateKey, "WORK_OBLIGATION");
+    const individual = resolution.source === "OVERRIDE";
+    return [employeeId, {
+      works: resolution.obligation === "SHIFT",
+      individualSchedule: individual ? { kind: "INDIVIDUAL_WORKDAY", blocks: resolution.blocks.map((block) => toBlock(block.template)), planReason: null } : null,
+    }];
+  }));
 }

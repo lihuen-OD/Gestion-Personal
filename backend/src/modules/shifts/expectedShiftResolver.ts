@@ -132,7 +132,7 @@ export type ExpectedShiftPolicy = "WORK_OBLIGATION" | "EXPECTED_WORKDAY";
 export type ExpectedShiftObligation = "SHIFT" | "NO_OBLIGATION" | "UNRESOLVED";
 
 /** Evidencia que decidió el resultado. ROTATION se agregó en R4.2; OVERRIDE llega en R7. */
-export type ExpectedShiftSource = "DAY_OFF" | "HOLIDAY_NOT_CONVOKED" | "HOLIDAY_SCOPE" | "HOLIDAY_CONVOCATION" | "REGIME" | "FIXED_ASSIGNMENT" | "ROTATION" | "NONE";
+export type ExpectedShiftSource = "DAY_OFF" | "HOLIDAY_NOT_CONVOKED" | "HOLIDAY_SCOPE" | "HOLIDAY_CONVOCATION" | "REGIME" | "FIXED_ASSIGNMENT" | "ROTATION" | "OVERRIDE" | "NONE";
 
 export type ExpectedShiftReason =
   | "DAY_OFF"
@@ -145,6 +145,10 @@ export type ExpectedShiftReason =
   | "PLAN_EXCLUDES_DAY"
   // R4.2 — camino de rotación:
   | "ROTATION_REST_DAY"
+  // Continuación de jornada: termina el nocturno del día anterior; no es franco.
+  | "ROTATION_CONTINUATION_DAY"
+  // Excepción individual WORKDAY sin horario: trabaja sin obligación programada.
+  | "INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE"
   | "ROTATION_DAY_MISSING"
   | "ROTATION_CONFIG_CONFLICT"
   | "HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE";
@@ -163,6 +167,12 @@ export type ExpectedShiftInput<T extends object, C> = {
   holiday: HolidayScopeStatus | null;
   /** Convocatoria ACTIVA a feriado de esa fecha (sin feriado no aporta nada). */
   convocation: C | null;
+  /**
+   * Feriado con convocatoria por defecto y sin excepción de la persona
+   * (HOLIDAY_DEFAULT_CONVOCATION.md): rige exactamente la obligación de un día
+   * común. Ausente = convocatoria expresa (comportamiento histórico).
+   */
+  convokedByDefault?: boolean;
   regimeKind: WorkRegimeKind | null;
   /**
    * R4.2: plan del día según la rotación del empleado (rotationPlan.ts).
@@ -180,6 +190,12 @@ export type ExpectedShiftInput<T extends object, C> = {
    * precede al régimen SIN_TURNO: es una obligación explícita con horario.
    */
   convocationTemplate?: RotationTemplateRef | null;
+  /**
+   * Excepción individual WORKDAY ACTIVA de la fecha (EMPLOYEE_DAY_OFF.md §20):
+   * quita el Descanso de la rotación. Con plantillas, sus bloques reemplazan al
+   * plan; sin plantillas trabaja sin horario programado. Sólo camino de rotación.
+   */
+  workday?: { templates: RotationTemplateRef[] } | null;
 };
 
 export type ExpectedShiftResolution<T, C> = {
@@ -241,12 +257,29 @@ export type ExpectedShiftResolution<T, C> = {
  * en WORK_OBLIGATION; sí el `reason`, que se conserva tal cual el código.
  */
 /** Bloque único de la convocatoria con plantilla utilizable (null sin convocatoria, sin plantilla o sin legajo). */
+/** Bloques de una excepción WORKDAY (0..N plantillas en orden); null si no hay excepción o no tiene horario. */
+function workdayBlocksOf(input: ExpectedShiftInput<object, unknown>, employeeId: string): ExpectedBlock[] | null {
+  const templates = input.workday?.templates.filter(isTemplateUsable) ?? [];
+  if (!templates.length) return null;
+  return templates.map((template, blockIndex) => buildExpectedBlock({ employeeId, dateKey: input.dateKey, blockIndex, template, source: "OVERRIDE", origin: null })!);
+}
+
 function convocationBlocksOf(input: ExpectedShiftInput<object, unknown>, convoked: boolean, employeeId: string | undefined): ExpectedBlock[] | null {
   if (!convoked || !employeeId || !input.convocationTemplate || !isTemplateUsable(input.convocationTemplate)) return null;
   return [buildExpectedBlock({ employeeId, dateKey: input.dateKey, blockIndex: 0, template: input.convocationTemplate, source: "HOLIDAY_CONVOCATION", origin: null })!];
 }
 
 export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftInput<T, C>, policy: ExpectedShiftPolicy): ExpectedShiftResolution<T, C> {
+  if (input.holiday && input.convokedByDefault && !input.convocation) {
+    // Mismas precedencias que un día común: un descanso, franco, continuación o
+    // régimen sin turno no pasa a obligar por ser feriado. `convoked` sale siempre
+    // de la obligación de asistir (WORK_OBLIGATION): una jornada que Novedades no
+    // puede resolver (UNRESOLVED) no convoca a nadie.
+    const ordinaryInput = { ...input, holiday: null, convokedByDefault: false, convocationTemplate: null };
+    const attendance = resolveExpectedShift(ordinaryInput, "WORK_OBLIGATION");
+    const ordinary = policy === "WORK_OBLIGATION" ? attendance : resolveExpectedShift(ordinaryInput, policy);
+    return { ...ordinary, isHoliday: true, convoked: attendance.obligation === "SHIFT" };
+  }
   if (input.rotationPlan) return resolveRotationShift(input, input.rotationPlan, policy);
   const date = argentinaCalendarDate(input.dateKey);
   const applicable = applicableFixedAssignments(input.assignments, date).map((assignment) => assignment.template);
@@ -299,10 +332,12 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
  *      SHIFTS y el régimen SIN_TURNO, §20)
  *   3. régimen SIN_TURNO → sin obligación
  *   4. franco → sin obligación (gana incluso sobre la convocatoria)
+ *   4b. excepción WORKDAY: con bloques → obligación con ellos; sin bloques y
+ *      plan sin turno (REST/CONTINUATION/MISSING) → sin obligación (§20)
  *   5. plan CONFLICT → sin obligación (ROTATION_CONFIG_CONFLICT)
  *   6. convocado sin plantilla y plan REST/MISSING → sin obligación
  *      (HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE)
- *   7. plan REST / MISSING → sin obligación
+ *   7. plan REST / CONTINUATION / MISSING → sin obligación (CONTINUATION nunca es franco)
  *   8. plan SHIFTS → obligación con sus bloques (HOLIDAY_CONVOCATION si convocado)
  * EXPECTED_WORKDAY:
  *   1. franco → DAY_OFF
@@ -310,8 +345,8 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
  *      plan SHIFTS; los minutos los proyecta expectedWorkday.ts)
  *   3. feriado IN_SCOPE → sin obligación; historia faltante → no resuelto
  *   4. régimen SIN_TURNO → no resuelto
- *   5. plan CONFLICT → no resuelto; SHIFTS → obligación; REST → sin
- *      obligación; MISSING → no resuelto
+ *   5. plan CONFLICT → no resuelto; SHIFTS → obligación; REST y
+ *      CONTINUATION → sin obligación; MISSING → no resuelto
  * En todos los casos `dayPlan` conserva el plan recibido (con CONFLICT, su
  * motivo y detalle quedan visibles aunque una convocatoria decida).
  */
@@ -320,6 +355,10 @@ function resolveRotationShift<T extends object, C>(input: ExpectedShiftInput<T, 
   const isHoliday = policy === "WORK_OBLIGATION" ? input.holiday !== null : input.holiday === "IN_SCOPE" || convoked;
   const convocationBlocks = convocationBlocksOf(input, convoked, plan.employeeId);
   const planBlocks = plan.kind === "SHIFTS" ? plan.blocks : [];
+  // Excepción WORKDAY: con bloques reemplaza al plan; sin bloques sólo quita el
+  // franco (o un día sin turno del plan): trabaja sin horario programado.
+  const workdayBlocks = workdayBlocksOf(input, plan.employeeId);
+  const workdayWithoutSchedule = Boolean(input.workday) && !workdayBlocks && plan.kind !== "SHIFTS" && plan.kind !== "CONFLICT";
   const resolution = (obligation: ExpectedShiftObligation, source: ExpectedShiftSource, reason: ExpectedShiftReason | null, blocks: ExpectedBlock[] = []): ExpectedShiftResolution<T, C> => ({
     dateKey: input.dateKey,
     policy,
@@ -335,6 +374,7 @@ function resolveRotationShift<T extends object, C>(input: ExpectedShiftInput<T, 
   });
   const planWithoutObligation = (): ExpectedShiftResolution<T, C> | null => {
     if (plan.kind === "REST") return resolution("NO_OBLIGATION", "ROTATION", "ROTATION_REST_DAY");
+    if (plan.kind === "CONTINUATION") return resolution("NO_OBLIGATION", "ROTATION", "ROTATION_CONTINUATION_DAY");
     if (plan.kind === "MISSING") return resolution(policy === "WORK_OBLIGATION" ? "NO_OBLIGATION" : "UNRESOLVED", "ROTATION", "ROTATION_DAY_MISSING");
     if (plan.kind === "CONFLICT") return resolution(policy === "WORK_OBLIGATION" ? "NO_OBLIGATION" : "UNRESOLVED", "ROTATION", "ROTATION_CONFIG_CONFLICT");
     return null;
@@ -345,16 +385,21 @@ function resolveRotationShift<T extends object, C>(input: ExpectedShiftInput<T, 
     if (convocationBlocks && !input.dayOff) return resolution("SHIFT", "HOLIDAY_CONVOCATION", null, convocationBlocks);
     if (input.regimeKind === "SIN_TURNO") return resolution("NO_OBLIGATION", "REGIME", "REGIME_SIN_TURNO");
     if (input.dayOff) return resolution("NO_OBLIGATION", "DAY_OFF", "DAY_OFF");
+    if (workdayBlocks) return resolution("SHIFT", "OVERRIDE", null, workdayBlocks);
+    if (workdayWithoutSchedule) return resolution("NO_OBLIGATION", "OVERRIDE", "INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE");
     if (plan.kind === "CONFLICT") return planWithoutObligation()!;
     if (convoked && plan.kind !== "SHIFTS") return resolution("NO_OBLIGATION", "HOLIDAY_CONVOCATION", "HOLIDAY_CONVOCATION_WITHOUT_SCHEDULE");
     return planWithoutObligation() ?? resolution("SHIFT", convoked ? "HOLIDAY_CONVOCATION" : "ROTATION", null, planBlocks);
   }
 
   if (input.dayOff) return resolution("NO_OBLIGATION", "DAY_OFF", "DAY_OFF");
-  if (convoked) return resolution("SHIFT", "HOLIDAY_CONVOCATION", null, convocationBlocks ?? planBlocks);
+  if (convoked) return resolution("SHIFT", "HOLIDAY_CONVOCATION", null, convocationBlocks ?? workdayBlocks ?? planBlocks);
   if (input.holiday === "IN_SCOPE") return resolution("NO_OBLIGATION", "HOLIDAY_NOT_CONVOKED", "HOLIDAY_NOT_CONVOKED");
   if (input.holiday === "SCOPE_HISTORY_MISSING") return resolution("UNRESOLVED", "HOLIDAY_SCOPE", "HOLIDAY_SCOPE_HISTORY_MISSING");
   if (input.regimeKind === "SIN_TURNO") return resolution("UNRESOLVED", "REGIME", "REGIME_SIN_TURNO");
+  if (workdayBlocks) return resolution("SHIFT", "OVERRIDE", null, workdayBlocks);
+  // Trabaja sin horario: Novedades no puede afirmar cuánta jornada tenía.
+  if (workdayWithoutSchedule) return resolution("UNRESOLVED", "OVERRIDE", "INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE");
   return planWithoutObligation() ?? resolution("SHIFT", "ROTATION", null, planBlocks);
 }
 

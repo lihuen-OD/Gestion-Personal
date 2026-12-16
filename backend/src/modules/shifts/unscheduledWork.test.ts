@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { notifyUsers, workforceService } from "../workforce-management/workforce.service";
@@ -20,6 +20,9 @@ vi.mock("../../shared/prisma/client", () => ({
     employeeHourConcept: { findFirst: vi.fn() },
     employeeDayOff: { findMany: vi.fn() },
     holidayWorkAssignment: { findMany: vi.fn() },
+    // Sin política: convocatoria expresa (modelo histórico).
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
+    doubleHourRule: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
   },
 }));
 
@@ -38,6 +41,8 @@ type MockedPrisma = {
   employeeHourConcept: { findFirst: Mock };
   employeeDayOff: { findMany: Mock };
   holidayWorkAssignment: { findMany: Mock };
+  holidayConvocationPolicy: { findMany: Mock };
+  doubleHourRule: { findMany: Mock };
 };
 const db = prisma as unknown as MockedPrisma;
 const holidayDates = workforceService.holidayDatesInRange as unknown as Mock;
@@ -132,7 +137,6 @@ describe("unscheduledWorkNote — texto visible sin ids", () => {
   it.each([
     ["DIA_NO_PROGRAMADO", SATURDAY, "Informativa: trabajo sin turno programado el sábado 07/11/2026 (día no incluido en su turno asignado). No requiere revisión."],
     ["FERIADO_NO_CONVOCADO", MONDAY, "Informativa: trabajo sin turno programado el lunes 09/11/2026 (feriado sin convocatoria). No requiere revisión."],
-    ["DESCANSO_ROTACION", SUNDAY, "Informativa: trabajo sin turno programado el domingo 08/11/2026 (día de descanso de su rotación). No requiere revisión."],
     ["FUERA_DEL_TURNO", MONDAY, "Informativa: trabajo sin turno programado el lunes 09/11/2026 (fuera de los turnos programados del día). No requiere revisión."],
   ] as const)("%s", (reason, dateKey, text) => {
     expect(unscheduledWorkNote(reason, dateKey)).toBe(text);
@@ -149,9 +153,38 @@ describe("loadEntryDayFacts — mismos criterios que la obligación", () => {
     givenDayOff(MONDAY);
     db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: "otra-persona" }]);
     expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: true, holiday: true, convoked: false });
-    expect(db.holidayWorkAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ employeeId: EMPLOYEE, status: "ACTIVA" }) }));
+    expect(db.holidayWorkAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ employeeId: EMPLOYEE, status: { in: ["ACTIVA", "EXCLUIDA"] } }) }));
     givenConvoked();
     expect((await loadEntryDayFacts(EMPLOYEE, MONDAY)).convoked).toBe(true);
+  });
+});
+
+describe("convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md)", () => {
+  beforeEach(() => void db.holidayConvocationPolicy.findMany.mockResolvedValue([{ effectiveFrom: new Date("2026-11-01T00:00:00.000Z"), convokedByDefault: true }]));
+  afterEach(() => void db.holidayConvocationPolicy.findMany.mockResolvedValue([]));
+
+  it("sin excepción: convocado; excluido: no convocado; expreso: como siempre", async () => {
+    givenHoliday(MONDAY);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true, convokedByDefault: true });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "EXCLUIDA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: false });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "ACTIVA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true });
+  });
+
+  it("no participa del feriado según la regla: no convocado, salvo convocatoria expresa", async () => {
+    givenHoliday(MONDAY);
+    db.doubleHourRule.findMany.mockResolvedValueOnce([{ id: "r", recurrenceType: "RANGO", fromDate: new Date(`${MONDAY}T00:00:00.000Z`), toDate: null, weekdays: [], dates: [], excludedEmployees: [{ employeeId: EMPLOYEE }] }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: false });
+    db.holidayWorkAssignment.findMany.mockResolvedValue([{ employeeId: EMPLOYEE, status: "ACTIVA" }]);
+    expect(await loadEntryDayFacts(EMPLOYEE, MONDAY)).toEqual({ dayOff: false, holiday: true, convoked: true });
+  });
+
+  it("la fichada sin turno que coincida se clasifica como un día común", () => {
+    const facts = { dayOff: false, holiday: true, convoked: true, convokedByDefault: true };
+    expect(classifyFixedEntry({ match: { case: "NO_MATCH" }, facts, hasVigentEnabledAssignment: true })).toEqual({ kind: "UNSCHEDULED", reason: "DIA_NO_PROGRAMADO" });
+    expect(classifyFixedEntry({ match: { case: "NO_MATCH" }, facts, hasVigentEnabledAssignment: false })).toEqual({ kind: "NO_ASSIGNMENTS" });
+    expect(classifyFixedEntry({ match: { case: "ENABLED" }, facts, hasVigentEnabledAssignment: true })).toEqual({ kind: "ASSIGNED" });
   });
 });
 
@@ -311,8 +344,28 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
   const block = { obligationKey: `${EMPLOYEE}|x`, operationalDate: MONDAY, templateCode: "PLANTA-17-03", scheduledStartAt: art(MONDAY, "17:00"), scheduledEndAt: art(MONDAY, "03:00") };
   const entry = (rotationEntry: Record<string, unknown>) => evaluateShiftEntry(EMPLOYEE, "shift-r", art(MONDAY, "11:30"), { rotationEntry: { version: 2, evaluatedAt: art(MONDAY, "11:30"), ...rotationEntry } as never });
 
+  it("UNSCHEDULED REST (franco de rotación) → una ACTIVIDAD_EN_FRANCO informativa con su aviso; las horas no se tocan", async () => {
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO", severity: "INFO" }) })]);
+    expect(upserts().some((call) => call.create.type === "TRABAJO_NO_PROGRAMADO")).toBe(false);
+    expect(notifyUsers).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(notifyUsers).mock.calls[0]![1]).toMatchObject({ message: expect.stringContaining("se contabilizan normalmente y no requieren aprobación") });
+  });
+
+  it("UNSCHEDULED REST con la alerta ya creada (reintento, o resuelta por una persona): no la toca ni vuelve a avisar", async () => {
+    db.shiftAlert.findUnique.mockResolvedValue({ id: "alert-1" });
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([]);
+    expect(notifyUsers).not.toHaveBeenCalled();
+  });
+
+  it("UNSCHEDULED REST con alertOnOutOfShift=false: el franco de rotación igual alerta (no es una alerta de turno)", async () => {
+    db.employeeWorkRegime.findFirst.mockResolvedValue({ workRegime: { kind: "TURNO_OBLIGATORIO", alertOnOutOfShift: false } });
+    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO" }) })]);
+  });
+
   it.each([
-    ["REST", "día de descanso de su rotación"],
     ["HOLIDAY_NOT_CONVOKED", "feriado sin convocatoria"],
     ["NO_BLOCKS", "fuera de los turnos programados del día"],
   ])("UNSCHEDULED %s → TRABAJO_NO_PROGRAMADO informativo, sin aviso", async (reason, text) => {
@@ -324,7 +377,7 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
   it("UNSCHEDULED de régimen SIN_TURNO, o con alertOnOutOfShift=false: ninguna fila", async () => {
     await entry({ kind: "UNSCHEDULED", reason: "REGIME_SIN_TURNO" });
     db.employeeWorkRegime.findFirst.mockResolvedValue({ workRegime: { kind: "TURNO_OBLIGATORIO", alertOnOutOfShift: false } });
-    await entry({ kind: "UNSCHEDULED", reason: "REST" });
+    await entry({ kind: "UNSCHEDULED", reason: "NO_BLOCKS" });
     expect(upserts()).toEqual([]);
   });
 

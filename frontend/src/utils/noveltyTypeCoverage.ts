@@ -41,7 +41,7 @@ export const coverageDayOffOptions: Option<NoveltyCoverageDayOffPolicy>[] = [
 export const coverageHolidayOptions: Option<NoveltyCoverageHolidayPolicy>[] = [
   { value: "NO_COVERAGE", label: "No cuenta", description: "Si el día es feriado, la novedad queda en 0 h." },
   { value: "COVER", label: "Cuenta igual", description: "Cubre la cantidad configurada aunque sea feriado." },
-  { value: "ONLY_IF_CONVOKED", label: "Cuenta sólo si la persona estaba convocada a trabajar", description: "Cubre el feriado únicamente si la persona tenía una convocatoria activa para ese día." },
+  { value: "ONLY_IF_CONVOKED", label: "Cuenta sólo si la persona estaba convocada a trabajar", description: "Cubre el feriado únicamente si la persona debía trabajar ese día." },
 ];
 
 export const realWorkCompatibilityOptions: Option<NoveltyRealWorkCompatibility>[] = [

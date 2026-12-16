@@ -24,7 +24,7 @@ export const MAX_BLOCKS_PER_DAY = 10;
 
 export type DraftTemplate = { code: string; name: string; startTime: string; endTime: string };
 export type DraftBlock = { shiftTemplateId: string; template: DraftTemplate };
-export type DraftCell = { kind: "SHIFT"; blocks: DraftBlock[] } | { kind: "REST" };
+export type DraftCell = { kind: "SHIFT"; blocks: DraftBlock[] } | { kind: "REST" } | { kind: "CONTINUATION" };
 
 export type VersionDraft = {
   effectiveFrom: string;
@@ -42,8 +42,8 @@ export function draftCellKey(crewId: string, cycleWeekIndex: number, weekday: nu
 export function draftFromVersion(version: Pick<ShiftRotationVersion, "days" | "cycleLengthWeeks" | "crewCycleWeeks" | "anchorWeekStart" | "effectiveFrom">, overrides: Partial<Omit<VersionDraft, "cells">> = {}): VersionDraft {
   const cells: Record<string, DraftCell> = {};
   for (const day of version.days) {
-    cells[draftCellKey(day.crewId, day.cycleWeekIndex, day.weekday)] = day.kind === "REST"
-      ? { kind: "REST" }
+    cells[draftCellKey(day.crewId, day.cycleWeekIndex, day.weekday)] = day.kind !== "SHIFT"
+      ? { kind: day.kind }
       : { kind: "SHIFT", blocks: [...day.blocks].sort((a, b) => a.blockIndex - b.blockIndex).map((block) => ({ shiftTemplateId: block.shiftTemplateId, template: block.template })) };
   }
   return { effectiveFrom: version.effectiveFrom, cycleLengthWeeks: version.cycleLengthWeeks, crewCycleWeeks: version.crewCycleWeeks, anchorWeekStart: version.anchorWeekStart, cells, ...overrides };

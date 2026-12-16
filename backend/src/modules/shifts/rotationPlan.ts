@@ -48,7 +48,8 @@ export type RotationDaySnapshot<T extends RotationTemplateRef = RotationTemplate
   cycleWeekIndex: number;
   /** 0 = domingo … 6 = sábado. */
   weekday: number;
-  kind: "REST" | "SHIFT";
+  /** CONTINUATION: termina el nocturno del día anterior (sin bloques, sin obligación, sin franco). */
+  kind: "REST" | "SHIFT" | "CONTINUATION";
   blocks: RotationBlockSnapshot<T>[];
 };
 
@@ -85,7 +86,7 @@ export type RotationConfiguration<T extends RotationTemplateRef = RotationTempla
 
 export type RotationOrigin = { rotationId: string; versionId: string; crewId: string; cycleWeekIndex: number; weekday: number; dayId: string | null };
 
-export type ExpectedBlockSource = "ROTATION" | "HOLIDAY_CONVOCATION";
+export type ExpectedBlockSource = "ROTATION" | "HOLIDAY_CONVOCATION" | "OVERRIDE";
 
 export type ExpectedBlock<T extends RotationTemplateRef = RotationTemplateRef> = {
   /** `${employeeId}|${scheduledStartAt ISO}`: estable y único por persona (los bloques de una persona no se superponen). */
@@ -125,6 +126,7 @@ type PlanBase = { dateKey: string; employeeId: string; source: "ROTATION" };
 
 export type ExpectedDayPlan<T extends RotationTemplateRef = RotationTemplateRef> =
   | (PlanBase & { kind: "REST"; origin: RotationOrigin })
+  | (PlanBase & { kind: "CONTINUATION"; origin: RotationOrigin })
   | (PlanBase & { kind: "MISSING"; reason: ExpectedDayPlanMissingReason; origin: Partial<RotationOrigin> & { rotationId: string; crewId: string } })
   | (PlanBase & { kind: "CONFLICT"; reason: ExpectedDayPlanConflictReason; detail: string[] })
   | (PlanBase & { kind: "SHIFTS"; origin: RotationOrigin; blocks: ExpectedBlock<T>[] });
@@ -259,9 +261,9 @@ export function resolveRotationDayPlan<T extends RotationTemplateRef>(employeeId
   const day = days[0]!;
   const origin: RotationOrigin = { rotationId: rotation.id, crewId: crew.id, ...cell, dayId: day.id };
 
-  if (day.kind === "REST") {
+  if (day.kind === "REST" || day.kind === "CONTINUATION") {
     if (day.blocks.length) return conflict("REST_DAY_WITH_BLOCKS", [`day:${day.id}`, ...day.blocks.map((block) => `block:${day.id}#${block.blockIndex}`)]);
-    return { ...base, kind: "REST", origin };
+    return day.kind === "REST" ? { ...base, kind: "REST", origin } : { ...base, kind: "CONTINUATION", origin };
   }
 
   // 5. Día SHIFT: 1..N bloques, en orden, sin duplicados ni superposición.

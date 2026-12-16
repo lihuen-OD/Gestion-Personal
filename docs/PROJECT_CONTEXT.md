@@ -51,7 +51,7 @@
 > vencida + sin fichada. Nuevo `shifts/workObligation.service.ts` resuelve una
 > única vez "¿existe obligación REAL de trabajar hoy?" (ShiftAssignment propia
 > HABILITADA/vigente/aplicable al día de semana, régimen distinto de
-> `SIN_TURNO`, feriado sólo con `HolidayWorkAssignment` ACTIVA) — reutilizado
+> `SIN_TURNO`, feriado según la política de la fecha: por defecto todos salvo `EXCLUIDA`, o sólo `HolidayWorkAssignment` ACTIVA antes del corte) — reutilizado
 > tanto por el chequeo intradía nuevo (`time-entries/missingEntry.service.ts`)
 > como por el chequeo diario ya existente (`detectAttendanceInactivity`, que
 > antes evaluaba "todo empleado activo" sin ninguna noción de turno/régimen,

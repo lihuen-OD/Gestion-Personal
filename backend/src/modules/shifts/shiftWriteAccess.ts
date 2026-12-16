@@ -22,7 +22,7 @@
 import type { Express, Request } from "express";
 import { AppError } from "../../shared/errors/AppError";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
-import { employeeAccessWhere } from "../employees/employeeAccess";
+import { employeeAccessWhere, employeeRotationAccessWhere } from "../employees/employeeAccess";
 import { canAccessShiftGroup, requestShiftGroupScope, type ShiftGroupScope } from "./shiftGroupAccess";
 import type { ReadinessIssue } from "./shiftRotationReadiness";
 import { rotationViewerFor, visibleIssues, type RotationViewer } from "./shiftRotationVisibility";
@@ -52,30 +52,44 @@ export function assertShiftGroupWritable(actor: ShiftActor, shiftGroupId: string
 type EmployeeDb = Pick<PrismaTransactionClient, "employee">;
 
 /** Cuántos de `employeeIds` quedan fuera del alcance de legajos (0 para Nivel 1). */
-export async function employeesOutsideScope(actor: ShiftActor, employeeIds: readonly string[], db: EmployeeDb = prisma): Promise<number> {
+export async function employeesOutsideScope(actor: ShiftActor, employeeIds: readonly string[], db: EmployeeDb = prisma, rotationShiftGroupId?: string): Promise<number> {
   if (isGlobalActor(actor)) return 0;
   const ids = [...new Set(employeeIds)];
   if (!ids.length) return 0;
-  const visible = await db.employee.count({ where: { AND: [{ id: { in: ids } }, employeeAccessWhere(actor.user)] } });
+  // Con el grupo de una rotación: alcance de administración de rotaciones (ver employeeRotationAccessWhere).
+  const access = rotationShiftGroupId ? employeeRotationAccessWhere(actor.user, rotationShiftGroupId) : employeeAccessWhere(actor.user);
+  const visible = await db.employee.count({ where: { AND: [{ id: { in: ids } }, access] } });
   return ids.length - visible;
 }
 
 /** R-4: todos los legajos afectados en el alcance, o `403` sin escribir nada. */
-export async function assertEmployeesWritable(actor: ShiftActor, employeeIds: readonly string[], db: EmployeeDb = prisma): Promise<void> {
-  const outside = await employeesOutsideScope(actor, employeeIds, db);
+export async function assertEmployeesWritable(actor: ShiftActor, employeeIds: readonly string[], db: EmployeeDb = prisma, rotationShiftGroupId?: string): Promise<void> {
+  const outside = await employeesOutsideScope(actor, employeeIds, db, rotationShiftGroupId);
   if (outside > 0) throw new AppError("Uno o más legajos están fuera de tu alcance", 403, "EMPLOYEE_SCOPE_FORBIDDEN");
 }
 
 /** Visor de lectura equivalente al actor (respuestas de escritura con personas y avisos). */
-export function rotationViewerForActor(actor: ShiftActor, employeeIds: readonly string[]): Promise<RotationViewer> {
-  return rotationViewerFor(actor.user, actor.scope, employeeIds);
+export function rotationViewerForActor(actor: ShiftActor, employeeIds: readonly string[], rotationShiftGroupId?: string): Promise<RotationViewer> {
+  return rotationViewerFor(actor.user, actor.scope, employeeIds, rotationShiftGroupId);
 }
 
 /** R8.7: todo lo que menciona el error está en el alcance del actor (si no hay registro, no se puede comprobar). */
 async function refsWithinScope(refs: ErrorScopeRefs | undefined, actor: ShiftActor): Promise<boolean> {
   if (!refs?.shiftGroupIds || !refs.employeeIds) return false;
   if (!refs.shiftGroupIds.every((groupId) => canManageShiftGroup(actor, groupId))) return false;
-  return (await employeesOutsideScope(actor, refs.employeeIds)) === 0;
+  // Personas: en el alcance de administración de cada planificación mencionada (Nivel 3 restringido: por grupo).
+  const groupIds = [...new Set(refs.shiftGroupIds.filter((groupId): groupId is string => groupId !== null))];
+  if (!groupIds.length) return (await employeesOutsideScope(actor, refs.employeeIds)) === 0;
+  for (const groupId of groupIds) if (await employeesOutsideScope(actor, refs.employeeIds, prisma, groupId)) return false;
+  return true;
+}
+
+/** Grupo de la rotación a la que pertenecen los equipos de los avisos (una consulta; `undefined` si no hay equipo). */
+async function rotationGroupOfIssues(issues: ReadinessIssue[]): Promise<string | undefined> {
+  const crewIds = [...new Set(issues.flatMap((issue) => (issue.crewId ? [issue.crewId] : [])))];
+  if (!crewIds.length) return undefined;
+  const crew = await prisma.shiftRotationCrew.findFirst({ where: { id: { in: crewIds } }, select: { rotation: { select: { shiftGroupId: true } } } });
+  return crew?.rotation.shiftGroupId;
 }
 
 const GENERIC_MESSAGES: Record<string, string> = {
@@ -118,7 +132,7 @@ export async function redactShiftWriteError(error: unknown, actor: ShiftActor): 
       const raw = refs?.issues;
       const issues = raw ?? issuesOf(error.details);
       if (!issues) return error;
-      const viewer = await rotationViewerForActor(actor, issues.flatMap((issue) => (issue.employeeId ? [issue.employeeId] : [])));
+      const viewer = await rotationViewerForActor(actor, issues.flatMap((issue) => (issue.employeeId ? [issue.employeeId] : [])), await rotationGroupOfIssues(issues));
       const visible = visibleIssues(issues, viewer).map((issue) =>
         !raw && issue.code === "FIXED_ASSIGNMENT_OVERLAP" && issue.employeeId
           ? { ...issue, message: "Esta persona tiene un turno fijo superpuesto con su membresía." }
@@ -129,7 +143,9 @@ export async function redactShiftWriteError(error: unknown, actor: ShiftActor): 
     case "ROTATION_ATTENDANCE_HISTORY_CONFLICT": {
       const details = error.details as { total?: number; conflicts?: Array<{ employeeId?: string; employee: string; operationalDate: string }> } | undefined;
       if (!details?.conflicts) return error;
-      const viewer = await rotationViewerForActor(actor, details.conflicts.flatMap((row) => (row.employeeId ? [row.employeeId] : [])));
+      // Grupo de la rotación registrado al lanzar el error: mismo criterio que el resto de las rotaciones.
+      const rotationGroupId = refs?.shiftGroupIds?.length === 1 ? refs.shiftGroupIds[0] ?? undefined : undefined;
+      const viewer = await rotationViewerForActor(actor, details.conflicts.flatMap((row) => (row.employeeId ? [row.employeeId] : [])), rotationGroupId);
       const conflicts = details.conflicts.map(({ employeeId, ...row }) =>
         employeeId && viewer.visibleEmployeeIds?.has(employeeId) ? row : { ...row, employee: "Persona fuera de tu alcance" },
       );

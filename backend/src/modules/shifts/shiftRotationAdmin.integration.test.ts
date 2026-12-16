@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLANTA_ANCHOR, PLANTA_CREWS, PLANTA_EMPLOYEES, PLANTA_EXPECTED_TWO_WEEKS, PLANTA_TEMPLATES, plantaDays } from "./plantaRotation.fixture";
+import { PLANTA_ANCHOR, PLANTA_CREWS, PLANTA_EMPLOYEES, PLANTA_EXPECTED_TWO_WEEKS, PLANTA_TEMPLATES, plantaDays, plantaDaysWithContinuations } from "./plantaRotation.fixture";
 
 const url = process.env.ROTATION_ADMIN_IT_DATABASE_URL;
 
@@ -61,8 +61,8 @@ describe.skipIf(!url)("R4.6 — administración de rotaciones contra PostgreSQL 
   const today = (dateKey: string, time = "09:00") => vi.setSystemTime(at(dateKey, time));
 
   /** Grilla de Planta en el formato de la API, con los ids reales de equipos y plantillas. */
-  function plantaGrid(crewIds: Record<string, string>) {
-    return plantaDays().map((fixture) => ({
+  function plantaGrid(crewIds: Record<string, string>, days = plantaDays()) {
+    return days.map((fixture) => ({
       crewId: crewIds[fixture.crewId]!,
       cycleWeekIndex: fixture.cycleWeekIndex,
       weekday: fixture.weekday,
@@ -170,6 +170,9 @@ describe.skipIf(!url)("R4.6 — administración de rotaciones contra PostgreSQL 
       throw new Error("ROTATION_ADMIN_IT_DATABASE_URL debe ser localhost/clock_it*.");
     }
     process.env.DATABASE_URL = url;
+    // El reloj controlado vuelve a las mismas fechas en cada caso: el limitador global en memoria
+    // acumularía cientos de llamadas de configuración en la misma ventana. Sólo en este proceso de prueba.
+    process.env.RATE_LIMIT_MAX = "100000";
     delete (globalThis as { prisma?: unknown }).prisma;
     const [{ createApp }, { env }, { prisma }, obligations, workObligation, errors] = await Promise.all([
       import("../../app"),
@@ -322,6 +325,30 @@ describe.skipIf(!url)("R4.6 — administración de rotaciones contra PostgreSQL 
     expect([added.status, added.error?.code]).toEqual([409, "ROTATION_CONFIGURATION_CONFLICT"]);
     expect(added.error?.details.issues.map((issue: { code: string }) => issue.code)).toContain("CREW_WITHOUT_GRID");
     expect(await holder.shiftRotationCrewMember.count({ where: { crewId: crew.data.id } })).toBe(0);
+  });
+
+  it("Continuación de jornada: se guarda por API, la vista previa la muestra sin franco y una continuación sin nocturno previo se rechaza", async () => {
+    const { rotationId, crewIds } = await setupPlanta(MON_A, { activate: false });
+    const saved = await call("POST", `/shifts/rotations/${rotationId}/versions`, { effectiveFrom: MON_A2, cycleLengthWeeks: 2, anchorWeekStart: PLANTA_ANCHOR, days: plantaGrid(crewIds, plantaDaysWithContinuations()) });
+    expect(saved.status, JSON.stringify(saved.error)).toBe(201);
+    expect(await holder.shiftRotationDay.count({ where: { versionId: saved.data.id, kind: "CONTINUATION" } })).toBe(4);
+    const preview = await call("GET", `/shifts/expected?rotationId=${rotationId}&from=2026-11-16&to=2026-11-29&page=1&take=25`);
+    expect(preview.status, JSON.stringify(preview.error)).toBe(200);
+    const kinds = (person: string) => preview.data.find((row: { employee: { id: string } }) => row.employee.id === employee[person]).days.map((cell: { planning: { kind: string } }) => cell.planning.kind);
+    expect(kinds(PLANTA_EMPLOYEES.CARLOS)[4]).toBe("CONTINUATION"); // viernes A 20/11
+    expect(kinds(PLANTA_EMPLOYEES.JOSE)[7]).toBe("CONTINUATION"); // lunes B 23/11 (cambio de semana)
+    expect(kinds(PLANTA_EMPLOYEES.JUANCHI)[0]).toBe("CONTINUATION"); // lunes A 16/11 (reinicio del ciclo)
+    expect(kinds(PLANTA_EMPLOYEES.CARLOS)[5]).toBe("REST");
+
+    const misplaced = plantaGrid(crewIds, plantaDaysWithContinuations()).map((row) =>
+      row.crewId === crewIds[PLANTA_CREWS.JOHANNA] && row.cycleWeekIndex === 0 && row.weekday === 6 ? { ...row, kind: "CONTINUATION" as const } : row);
+    const rejected = await call("POST", `/shifts/rotations/${rotationId}/versions`, { effectiveFrom: "2026-11-30", cycleLengthWeeks: 2, anchorWeekStart: PLANTA_ANCHOR, days: misplaced });
+    expect([rejected.status, rejected.error?.code]).toEqual([422, "ROTATION_GRID_INVALID"]);
+    expect(rejected.error?.details.issues.map((issue: { code: string }) => issue.code)).toEqual(["CONTINUATION_WITHOUT_PREVIOUS_NIGHT"]);
+    const withBlocks = plantaGrid(crewIds, plantaDaysWithContinuations()).map((row) =>
+      row.kind === "CONTINUATION" ? { ...row, blocks: [{ blockIndex: 0, shiftTemplateId: templateId[PLANTA_TEMPLATES.T0715.id]! }] } : row);
+    const invalid = await call("POST", `/shifts/rotations/${rotationId}/versions`, { effectiveFrom: "2026-11-30", cycleLengthWeeks: 2, anchorWeekStart: PLANTA_ANCHOR, days: withBlocks });
+    expect(invalid.status).toBe(400);
   });
 
   // ── Membresías: Opción C, SIN_TURNO, superposición y concurrencia ───────────

@@ -10,6 +10,8 @@ vi.mock("../../shared/prisma/client", () => ({
     // R4.3b: sin membresías de rotación (camino legacy).
     shiftRotationCrewMember: { findMany: vi.fn(async () => []) },
     holidayWorkAssignment: { findMany: vi.fn() },
+    // Sin política: convocatoria expresa (modelo histórico).
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
     shiftAssignment: { findMany: vi.fn() },
     employeeDayOff: { findMany: vi.fn() },
   },
@@ -25,6 +27,7 @@ vi.mock("../work-regimes/workRegimes.service", () => ({
 
 const mockedPrisma = prisma as unknown as {
   holidayWorkAssignment: { findMany: Mock };
+  holidayConvocationPolicy: { findMany: Mock };
   shiftAssignment: { findMany: Mock };
   employeeDayOff: { findMany: Mock };
 };
@@ -250,7 +253,7 @@ describe("resolveWorkObligationCandidates — franco (docs/decisions/EMPLOYEE_DA
 
     expect(result.candidates).toHaveLength(1);
     expect(mockedPrisma.employeeDayOff.findMany).toHaveBeenCalledWith({
-      where: { date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO", employeeId: { in: ["employee-1"] } },
+      where: { date: new Date(`${dateKey}T00:00:00.000Z`), status: "ACTIVO", kind: "DAY_OFF", employeeId: { in: ["employee-1"] } },
       select: { employeeId: true },
     });
   });

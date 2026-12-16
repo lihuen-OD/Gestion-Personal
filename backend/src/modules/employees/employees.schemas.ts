@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { supportedPeriodSchema } from "../../shared/validation/period";
 import { sortQueryShape } from "../../shared/validation/listSort";
 import { employeeStructureQueryShape, refineEmployeeStructureQuery } from "../../shared/validation/employeeStructureQuery";
 
@@ -224,7 +225,7 @@ export const positionValidationQuerySchema = z.object({
 });
 
 export const employeeTimeGridQuerySchema = z.object({
-  period: z.string().regex(/^\d{4}-\d{2}$/),
+  period: supportedPeriodSchema,
   // Etapa 14I.9: `z.coerce.boolean()` aplica `Boolean(valor)` de JS — como un
   // query param siempre llega como string, `Boolean("false")` da `true`
   // (cualquier string no vacío es truthy), así que `?includeDetails=false`

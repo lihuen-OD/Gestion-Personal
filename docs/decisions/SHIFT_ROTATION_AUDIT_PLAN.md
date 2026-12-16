@@ -1978,6 +1978,24 @@ Las 19 suites del job de integración pasan en local (309).
   - QA en Chromium: revocación con la pantalla abierta y recarga a 1366 y 390 px.
   - Ningún archivo de motores (fichadas, horas, novedades, francos, feriados, resolver, obligaciones) fue modificado.
 
+## 27. Continuación de jornada (E1, 2026-12-15, `feat/rotation-continuation-day-off`)
+
+**Problema (E0, caracterizado en `rotationClock.integration.test.ts`).** El día en que termina un nocturno sólo podía cargarse como Descanso (la grilla lo marcaba Franco aunque la persona trabajó hasta las 03/07) o partiendo la noche en dos bloques (17–00 + 00–03): eso creaba una obligación de ingreso a las 00 (falta de ingreso) y la salida antes del fin del segundo bloque pedía confirmación de olvido de salida.
+
+**Regla.** `ShiftRotationCellKind` suma `CONTINUATION` (migración `20261215180000_add_rotation_continuation_day`, rollback en `prisma/rollbacks/`). Un día de continuación:
+- no tiene bloques (la base ya lo impide: `ShiftRotationBlock_day_kind_check`);
+- en el plan es `kind: "CONTINUATION"`; el resolver da `NO_OBLIGATION` con motivo `ROTATION_CONTINUATION_DAY` en ambas políticas (sin falta de ingreso, sin inactividad, jornada esperada 0 para Novedades);
+- **nunca es franco**: `isRotationRestDay` sigue siendo sólo `ROTATION_REST_DAY` (sin marca en la grilla ni `ACTIVIDAD_EN_FRANCO`);
+- la cola nocturna sigue asignada al bloque del día anterior (ventana de R4.2) y se cierra sin confirmación; una fichada fuera de esa cola es trabajo no programado (`TRABAJO_NO_PROGRAMADO` informativa, ya resuelta);
+- precedencia sin cambios: feriado no convocado, convocatoria (con o sin plantilla), `SIN_TURNO` y franco manual la preceden;
+- convocatorias: `resolveConvocationSchedules` informa `ROTATION_CONTINUATION`.
+
+**Validación de la grilla.** `CONTINUATION_WITHOUT_PREVIOUS_NIGHT` (error): el día anterior del ciclo del equipo, también a través del cambio de semana y del reinicio del ciclo, debe tener un bloque que pase la medianoche. Una continuación con bloques es `REST_DAY_WITH_BLOCKS` (y `CONFLICT` en el plan).
+
+**UI.** Editor de día: opción "Continuación de jornada"; grilla (con su referencia en la leyenda) y vista previa muestran "Continuación" (no "Descanso").
+
+**Excepciones individuales (E2–E4).** Ver `EMPLOYEE_DAY_OFF.md` §20: un `WORKDAY` con turnos aporta bloques `OVERRIDE` (`ShiftTemplateSource.OVERRIDE`) que el resolver usa en lugar del Descanso de la persona; sin turnos, `NO_OBLIGATION` (`INDIVIDUAL_WORKDAY_WITHOUT_SCHEDULE`). Un franco individual (`DAY_OFF`) en un día de continuación no toca el nocturno anterior.
+
 ---
 
 ## Anexo — respuestas directas a las 22 preguntas

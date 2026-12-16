@@ -390,15 +390,16 @@ describe("resolveCalendarHolidayDates — feriado de la obligación por calendar
 });
 
 describe("loadEmployeeWorkdayContext — consultas fijas, sin N+1", () => {
-  function fakeDb(rows: { feriadoRules?: Array<Record<string, unknown>> } = {}) {
+  function fakeDb(rows: { feriadoRules?: Array<Record<string, unknown>>; holidayWork?: Array<Record<string, unknown>>; policies?: Array<{ effectiveFrom: Date; convokedByDefault: boolean }> } = {}) {
     const db = {
       shiftAssignment: {
         findMany: vi.fn().mockResolvedValue([
           { employeeId: "emp-1", status: "HABILITADO", effectiveFrom: day("2026-01-01"), effectiveTo: null, weekdays: MON_TO_FRI, shiftTemplate: template() },
         ]),
       },
-      employeeDayOff: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-2", date: day(MONDAY) }]) },
-      holidayWorkAssignment: { findMany: vi.fn().mockResolvedValue([]) },
+      employeeDayOff: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-2", date: day(MONDAY), kind: "DAY_OFF", blocks: [] }]) },
+      holidayWorkAssignment: { findMany: vi.fn().mockResolvedValue(rows.holidayWork ?? []) },
+      holidayConvocationPolicy: { findMany: vi.fn().mockResolvedValue(rows.policies ?? []) },
       employeeWorkRegime: { findMany: vi.fn().mockResolvedValue([{ employeeId: "emp-3", effectiveFrom: day("2026-01-01"), effectiveTo: null, workRegime: { kind: "SIN_TURNO" } }]) },
       doubleHourRule: { findMany: vi.fn().mockResolvedValue(rows.feriadoRules ?? []) },
       // R4.3b: sin membresías de rotación (camino legacy).
@@ -430,7 +431,7 @@ describe("loadEmployeeWorkdayContext — consultas fijas, sin N+1", () => {
 
     expect(db.shiftAssignment.findMany.mock.calls[0]![0].where).toMatchObject({ employeeId: { in: ["emp-1"] }, status: "HABILITADO" });
     expect(db.employeeDayOff.findMany.mock.calls[0]![0].where).toMatchObject({ status: "ACTIVO" });
-    expect(db.holidayWorkAssignment.findMany.mock.calls[0]![0].where).toMatchObject({ status: "ACTIVA" });
+    expect(db.holidayWorkAssignment.findMany.mock.calls[0]![0].where).toMatchObject({ status: { in: ["ACTIVA", "EXCLUIDA"] } });
     expect(db.doubleHourRule.findMany.mock.calls[0]![0].where).toMatchObject({ kind: "FERIADO", status: "ACTIVO" });
   });
 
@@ -440,7 +441,7 @@ describe("loadEmployeeWorkdayContext — consultas fijas, sin N+1", () => {
   it("§20 — un FERIADO con alcance es feriado para todos en la obligación y nunca carga historia laboral", async () => {
     const { laborHistoryService } = await import("../labor-history/laborHistory.service");
     const db = fakeDb({
-      feriadoRules: [{ id: "r", recurrenceType: "FECHA", fromDate: day("2026-01-01"), toDate: null, weekdays: [], dates: [{ date: day(MONDAY), isActive: true }] }],
+      feriadoRules: [{ id: "r", recurrenceType: "FECHA", fromDate: day("2026-01-01"), toDate: null, weekdays: [], excludedEmployees: [], dates: [{ date: day(MONDAY), isActive: true }] }],
     });
 
     const result = await resolveExpectedWorkdays(["emp-1", "emp-2"], day("2026-11-01"), day("2026-11-30"), db);
@@ -449,6 +450,37 @@ describe("loadEmployeeWorkdayContext — consultas fijas, sin N+1", () => {
     expect(db.doubleHourRule.findMany.mock.calls[0]![0].select).not.toHaveProperty("companyId");
     expect(result.get("emp-1")!.get(MONDAY)).toMatchObject({ obligation: "HOLIDAY_NOT_CONVOKED", isHoliday: true, expectedMinutes: 0 });
     expect(result.get("emp-2")!.get(MONDAY)).toMatchObject({ obligation: "DAY_OFF" });
+  });
+
+  it("convocatoria por defecto: jornada de un día común, salvo exclusión; franco, régimen y feriados anteriores al corte sin cambios", async () => {
+    const PREVIOUS = "2026-11-09";
+    const db = fakeDb({
+      feriadoRules: [{ id: "r", recurrenceType: "FECHA", fromDate: day("2026-01-01"), toDate: null, weekdays: [], excludedEmployees: [], dates: [{ date: day(MONDAY), isActive: true }, { date: day(PREVIOUS), isActive: true }] }],
+      policies: [{ effectiveFrom: day(MONDAY), convokedByDefault: true }],
+      holidayWork: [],
+    });
+    const at = async (employeeId: string, key: string, source = db) => (await resolveExpectedWorkdays([employeeId], day("2026-11-01"), day("2026-11-30"), source)).get(employeeId)!.get(key);
+    expect(await at("emp-1", MONDAY)).toMatchObject({ obligation: "WORKDAY", expectedMinutes: 480, isHoliday: true, convoked: true, source: "SHIFT_PLAN" });
+    expect(await at("emp-2", MONDAY)).toMatchObject({ obligation: "DAY_OFF", convoked: false });
+    expect(await at("emp-3", MONDAY)).toMatchObject({ unresolvedReason: "REGIME_WITHOUT_SCHEDULE" });
+    expect(await at("emp-1", PREVIOUS)).toMatchObject({ obligation: "HOLIDAY_NOT_CONVOKED", convoked: false });
+
+    const excluded = fakeDb({
+      feriadoRules: [{ id: "r", recurrenceType: "FECHA", fromDate: day("2026-01-01"), toDate: null, weekdays: [], excludedEmployees: [], dates: [{ date: day(MONDAY), isActive: true }] }],
+      policies: [{ effectiveFrom: day(MONDAY), convokedByDefault: true }],
+      holidayWork: [{ employeeId: "emp-1", date: day(MONDAY), status: "EXCLUIDA", shiftTemplate: null, expectedStartTime: null, expectedEndTime: null }],
+    });
+    expect(await at("emp-1", MONDAY, excluded)).toMatchObject({ obligation: "HOLIDAY_NOT_CONVOKED", convoked: false, expectedMinutes: 0 });
+  });
+
+  it("exclusión general de la regla: libera la fecha sin consultas de más; la convocatoria expresa restituye la obligación", async () => {
+    const feriadoRules = [{ id: "r", recurrenceType: "FECHA", fromDate: day("2026-01-01"), toDate: null, weekdays: [], excludedEmployees: [{ employeeId: "emp-1" }], dates: [{ date: day(MONDAY), isActive: true }] }];
+    const policies = [{ effectiveFrom: day(MONDAY), convokedByDefault: true }];
+    const db = fakeDb({ feriadoRules, policies });
+    expect((await resolveExpectedWorkdays(["emp-1"], day(MONDAY), day(MONDAY), db)).get("emp-1")!.get(MONDAY)).toMatchObject({ obligation: "HOLIDAY_NOT_CONVOKED", isHoliday: true, convoked: false, expectedMinutes: 0 });
+    expect(db.doubleHourRule.findMany).toHaveBeenCalledTimes(1);
+    const convoked = fakeDb({ feriadoRules, policies, holidayWork: [{ employeeId: "emp-1", date: day(MONDAY), status: "ACTIVA", shiftTemplate: null, expectedStartTime: null, expectedEndTime: null }] });
+    expect((await resolveExpectedWorkdays(["emp-1"], day(MONDAY), day(MONDAY), convoked)).get("emp-1")!.get(MONDAY)).toMatchObject({ obligation: "WORKDAY", convoked: true, expectedMinutes: 480 });
   });
 
   it("sin legajos no consulta nada", async () => {

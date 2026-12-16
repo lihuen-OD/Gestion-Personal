@@ -835,9 +835,26 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
 
   // ── 12 — franco y trabajo no programado ─────────────────────────────────────────────────────
 
-  it("franco: sin falta si no viene; si ficha → ACTIVIDAD_EN_FRANCO con un aviso. Descanso de rotación con trabajo → informativa sin aviso", async () => {
-    const saved = await call("PUT", "/employee-day-offs", { date: TUE_B, employees: [{ employeeId: id(PLANTA_EMPLOYEES.JOHANNA), status: "ACTIVO" }, { employeeId: id(PLANTA_EMPLOYEES.JOSE), status: "ACTIVO" }] });
-    expect(saved.status, JSON.stringify(saved.error)).toBe(200);
+  it("API de francos (EMPLOYEE_DAY_OFF.md §20): consulta por fecha, quitar el descanso con horario y traslado por HTTP, con validación", async () => {
+    const carlos = id(PLANTA_EMPLOYEES.CARLOS);
+    const byDate = async (date: string) => ((await call("GET", `/employee-day-offs/by-date?date=${date}&employeeId=${carlos}`)).data as { items: Array<Record<string, unknown>> }).items[0]!;
+    expect(await byDate(SAT_A)).toMatchObject({ dayOff: true, dayOffSource: "ROTATION", exception: null, rotation: { planKind: "REST", blocks: [] } });
+
+    const removed = await call("PUT", "/employee-day-offs", { date: SAT_A, employees: [{ employeeId: carlos, dayOff: false, blocks: [{ shiftTemplateId: templateId[PLANTA_TEMPLATES.T0717.id] }] }] });
+    expect(removed.status, JSON.stringify(removed.error)).toBe(200);
+    expect(await byDate(SAT_A)).toMatchObject({ dayOff: false, dayOffSource: null, exception: { kind: "WORKDAY", status: "ACTIVO", blocks: [expect.objectContaining({ blockIndex: 0 })] } });
+
+    expect((await call("POST", "/employee-day-offs/transfer", { employeeId: carlos, fromDate: "2026-11-08", toDate: "2026-11-08" })).status).toBe(400);
+    expect((await call("PUT", "/employee-day-offs", { date: SAT_A, employees: [{ employeeId: carlos, status: "ACTIVO" }] })).status).toBe(400);
+    const moved = await call("POST", "/employee-day-offs/transfer", { employeeId: carlos, fromDate: "2026-11-08", toDate: MON_B, blocks: [] });
+    expect(moved.status, JSON.stringify(moved.error)).toBe(200);
+    expect(await byDate(MON_B)).toMatchObject({ dayOff: true, dayOffSource: "INDIVIDUAL", rotation: { planKind: "SHIFTS" } });
+    expect(await byDate("2026-11-08")).toMatchObject({ dayOff: false, exception: { kind: "WORKDAY", blocks: [] } });
+  });
+
+  it("franco manual histórico: sin falta si no viene; si ficha → ACTIVIDAD_EN_FRANCO con un aviso. Descanso de rotación con trabajo → franco: horas que computan y una ACTIVIDAD_EN_FRANCO con su aviso", async () => {
+    // Los francos históricos (anteriores a EMPLOYEE_DAY_OFF.md §20) se insertan directo: conservan su contabilidad.
+    await holder.employeeDayOff.createMany({ data: [{ excludesAutomaticHours: true, employeeId: id(PLANTA_EMPLOYEES.JOHANNA), date: day(TUE_B) }, { excludesAutomaticHours: true, employeeId: id(PLANTA_EMPLOYEES.JOSE), date: day(TUE_B) }] });
     await ticks(at(TUE_B, "06:30"), at(TUE_B, "08:00"), 30);
     expect(await incidentsOf(PLANTA_EMPLOYEES.JOHANNA, TUE_B)).toEqual([]);
     expect(await incidentsOf(PLANTA_EMPLOYEES.JOSE, TUE_B)).toEqual([]);
@@ -853,9 +870,12 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
     await punch(PLANTA_EMPLOYEES.CARLOS, "OUT", at(FRI_A, "13:30"));
     const [rest] = await newShiftsOf(PLANTA_EMPLOYEES.CARLOS);
     expect(rest).toMatchObject({ shiftTemplateId: null, totalMinutes: 270 });
-    expect((await alertsOf(rest!.id)).map((alert) => [alert.type, alert.status])).toEqual([["TRABAJO_NO_PROGRAMADO", "RESUELTA"]]);
+    expect(await minutesOf(rest!.id)).toBe(270);
+    expect((await alertsOf(rest!.id)).map((alert) => [alert.type, alert.severity, alert.status])).toEqual([["ACTIVIDAD_EN_FRANCO", "INFO", "PENDIENTE"]]);
     const restAlertIds = (await alertsOf(rest!.id)).map((alert) => alert.id);
-    expect(await holder.systemNotification.count({ where: { entityId: { in: [rest!.id, ...restAlertIds] } } })).toBe(0);
+    const restNotices = await holder.systemNotification.findMany({ where: { entityId: { in: restAlertIds } }, select: { recipientUserId: true } });
+    expect(restNotices.length).toBeGreaterThan(0);
+    expect(new Set(restNotices.map((notice) => notice.recipientUserId)).size).toBe(restNotices.length);
   });
 
   // ── 13 — Juanjo fuera de la rotación ───────────────────────────────────────────────────────

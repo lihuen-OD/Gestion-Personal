@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { employeeAccessWhere } from "../employees/employeeAccess";
 import type { Mock } from "vitest";
 import { Prisma } from "@prisma/client";
 import { AppError } from "../../shared/errors/AppError";
@@ -99,7 +100,7 @@ vi.mock("./specialHourReinterpretation", () => ({
 function ruleRow(overrides: Record<string, unknown>) {
   return {
     recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01T00:00:00.000Z"), toDate: null, weekdays: [0], dates: [],
-    multiplier: 2, kind: "OTRO", status: "ACTIVO", employees: [],
+    multiplier: 2, kind: "OTRO", status: "ACTIVO", employees: [], excludedEmployees: [],
     ...overrides,
   };
 }
@@ -786,7 +787,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   });
 
   it("A8 §12.4 — updateDoubleRule CONSERVA sin cambio una FK ya apuntando a un archivado", async () => {
-    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-arch", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], dates: [] });
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-arch", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], excludedEmployees: [], dates: [] });
     mockedPrisma.doubleHourRule.update.mockResolvedValue(ruleRow({ id: "rule-arch", name: "Domingo", multiplier: 3 }));
 
     await workforceService.updateDoubleRule("rule-arch", { multiplier: 3 });
@@ -796,7 +797,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   });
 
   it("A8 §12.4 — updateDoubleRule RECHAZA asignar por primera vez una empresa archivada", async () => {
-    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-new", name: "Domingo", multiplier: 2, companyId: null, employees: [], dates: [] });
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-new", name: "Domingo", multiplier: 2, companyId: null, employees: [], excludedEmployees: [], dates: [] });
     mockedPrisma.company.findMany.mockResolvedValueOnce([{ name: "Odwyer Vieja" }]);
 
     await expect(workforceService.updateDoubleRule("rule-new", { companyId: "c-arch" })).rejects.toMatchObject({
@@ -820,8 +821,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   it("A8 §12.4 — updateDoubleRule compara contra las FKs leídas DENTRO de la transacción: una asignación que allí resulta nueva hacia un archivado se rechaza", async () => {
     // Fuera: la regla ya apuntaba a c-arch (se conservaría). Dentro: otra edición la había quitado.
     mockedPrisma.doubleHourRule.findUnique
-      .mockResolvedValueOnce({ id: "rule-1", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], dates: [] })
-      .mockResolvedValueOnce({ companyId: null, sectorId: null, positionId: null });
+      .mockResolvedValueOnce({ id: "rule-1", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], excludedEmployees: [], dates: [] })
+      .mockResolvedValueOnce({ companyId: null, sectorId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] });
     mockedPrisma.company.findMany.mockResolvedValueOnce([{ name: "Odwyer Vieja" }]);
 
     await expect(workforceService.updateDoubleRule("rule-1", { companyId: "c-arch" })).rejects.toMatchObject({ code: "DOUBLE_HOUR_RULE_DESTINATION_ARCHIVED" });
@@ -831,8 +832,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("A8 §12.4 — updateDoubleRule conserva sin cambio la FK preexistente leída en la transacción: no bloquea ni consulta archivo", async () => {
     mockedPrisma.doubleHourRule.findUnique
-      .mockResolvedValueOnce({ id: "rule-arch", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], dates: [] })
-      .mockResolvedValueOnce({ companyId: "c-arch", sectorId: null, positionId: null });
+      .mockResolvedValueOnce({ id: "rule-arch", name: "Domingo", multiplier: 2, companyId: "c-arch", employees: [], excludedEmployees: [], dates: [] })
+      .mockResolvedValueOnce({ companyId: "c-arch", sectorId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] });
     mockedPrisma.doubleHourRule.update.mockResolvedValue(ruleRow({ id: "rule-arch", name: "Domingo", multiplier: 3 }));
 
     await workforceService.updateDoubleRule("rule-arch", { companyId: "c-arch", multiplier: 3 });
@@ -843,7 +844,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   });
 
   it("Etapa 12B — updateDoubleRule reclasifica el kind de una regla existente sin tocar el resto", async () => {
-    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-domingo", name: "Domingo", kind: "OTRO", employees: [], dates: [] });
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue({ id: "rule-domingo", name: "Domingo", kind: "OTRO", employees: [], excludedEmployees: [], dates: [] });
     mockedPrisma.doubleHourRule.update.mockResolvedValue(ruleRow({ id: "rule-domingo", name: "Domingo", kind: "DOMINGO" }));
 
     await workforceService.updateDoubleRule("rule-domingo", { kind: "DOMINGO" });
@@ -871,8 +872,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 12B — calendarPreview con kind=FERIADO sólo devuelve reglas clasificadas como feriado: una regla 'Pedro' con kind FERIADO aparece, una 'Feriados' con kind OTRO no", async () => {
     const day = new Date("2026-08-16T00:00:00.000Z");
-    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: day, isActive: true }] };
-    const feriadosOtro = { id: "feriados-otro", name: "Feriados", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "OTRO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: day, isActive: true }] };
+    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: day, isActive: true }] };
+    const feriadosOtro = { id: "feriados-otro", name: "Feriados", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "OTRO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: day, isActive: true }] };
     // El mock simula lo que Postgres devolvería ya filtrado por `where.kind` —
     // el objetivo de este test es la construcción de la query + el pass-through
     // de `kind` en la respuesta, no la ejecución real del filtro SQL.
@@ -889,7 +890,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 12B — calendarPreview con kind=FERIADO no incluye reglas clasificadas como DOMINGO", async () => {
     const day = new Date("2026-08-16T00:00:00.000Z");
-    const domingo = { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL" as const, fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 0, multiplier: 2, kind: "DOMINGO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] };
+    const domingo = { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL" as const, fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 0, multiplier: 2, kind: "DOMINGO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] };
     mockedPrisma.doubleHourRule.findMany.mockImplementation((args: { where?: { kind?: string } }) =>
       Promise.resolve(args?.where?.kind ? [] : [domingo]),
     );
@@ -912,7 +913,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 12D — holidayDatesInRange devuelve una forma angosta: sólo date y rules[{id,name}], sin multiplier/priority/hasOverlap/hasConflict", async () => {
     const day = new Date("2026-08-16T00:00:00.000Z");
-    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 3, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: day, isActive: true }] };
+    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 3, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: day, isActive: true }] };
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([pedroFeriado]);
 
     const result = await workforceService.holidayDatesInRange(day, day);
@@ -922,8 +923,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 12D — una regla 'Pedro' clasificada FERIADO aparece en holidayDatesInRange; una 'Feriados' clasificada OTRO no", async () => {
     const day = new Date("2026-08-16T00:00:00.000Z");
-    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: day, isActive: true }] };
-    const feriadosOtro = { id: "feriados-otro", name: "Feriados", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "OTRO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: day, isActive: true }] };
+    const pedroFeriado = { id: "pedro", name: "Pedro", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "FERIADO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: day, isActive: true }] };
+    const feriadosOtro = { id: "feriados-otro", name: "Feriados", recurrenceType: "FECHA" as const, fromDate: day, toDate: day, weekdays: [], priority: 0, multiplier: 2, kind: "OTRO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: day, isActive: true }] };
     mockedPrisma.doubleHourRule.findMany.mockImplementation((args: { where?: { kind?: string } }) =>
       Promise.resolve([pedroFeriado, feriadosOtro].filter((r) => r.kind === args?.where?.kind)),
     );
@@ -935,7 +936,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 12D — una regla clasificada DOMINGO no aparece en holidayDatesInRange", async () => {
     const day = new Date("2026-08-16T00:00:00.000Z");
-    const domingo = { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL" as const, fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 0, multiplier: 2, kind: "DOMINGO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] };
+    const domingo = { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL" as const, fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 0, multiplier: 2, kind: "DOMINGO" as const, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] };
     mockedPrisma.doubleHourRule.findMany.mockImplementation((args: { where?: { kind?: string } }) =>
       Promise.resolve(args?.where?.kind === "DOMINGO" ? [] : args?.where?.kind ? [] : [domingo]),
     );
@@ -948,8 +949,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   it("Etapa 8B — calendarPreview marca hasOverlap cuando dos reglas con alcances no excluyentes matchean el mismo día", async () => {
     const sunday = new Date("2026-08-16T00:00:00.000Z");
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([
-      { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] },
-      { id: "feriado", name: "Feriado", recurrenceType: "FECHA", fromDate: new Date("2026-08-16"), toDate: null, weekdays: [], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: sunday, isActive: true }] },
+      { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] },
+      { id: "feriado", name: "Feriado", recurrenceType: "FECHA", fromDate: new Date("2026-08-16"), toDate: null, weekdays: [], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: sunday, isActive: true }] },
     ]);
 
     const days = await workforceService.calendarPreview(sunday, sunday);
@@ -960,8 +961,8 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
   it("Etapa 8B — calendarPreview NO marca overlap cuando los alcances configurados son mutuamente excluyentes (empresas distintas)", async () => {
     const sunday = new Date("2026-08-16T00:00:00.000Z");
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([
-      { id: "domingo-odwyer", name: "Domingo Odwyer", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: "odwyer", sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] },
-      { id: "domingo-tropa", name: "Domingo Tropa", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 1, companyId: "tropa", sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] },
+      { id: "domingo-odwyer", name: "Domingo Odwyer", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: "odwyer", sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] },
+      { id: "domingo-tropa", name: "Domingo Tropa", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 1, companyId: "tropa", sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] },
     ]);
 
     const days = await workforceService.calendarPreview(sunday, sunday);
@@ -971,7 +972,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 
   it("Etapa 8B — calendarPreview no incluye días sin ninguna regla matcheando (payload chico)", async () => {
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([
-      { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [] },
+      { id: "domingo", name: "Domingo", recurrenceType: "SEMANAL", fromDate: new Date("2026-01-01"), toDate: null, weekdays: [0], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [] },
     ]);
 
     const days = await workforceService.calendarPreview(new Date("2026-08-17"), new Date("2026-08-18")); // lunes y martes, ninguno domingo
@@ -984,7 +985,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
     const nueveDeJulio = new Date("2026-07-09");
     const navidad = new Date("2026-12-25");
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([
-      { id: "feriado", name: "Feriado", recurrenceType: "FECHA", fromDate: anioNuevo, toDate: navidad, weekdays: [], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], dates: [{ date: anioNuevo, isActive: true }, { date: nueveDeJulio, isActive: true }, { date: navidad, isActive: true }] },
+      { id: "feriado", name: "Feriado", recurrenceType: "FECHA", fromDate: anioNuevo, toDate: navidad, weekdays: [], priority: 1, multiplier: 2, companyId: null, sectorId: null, costCenterId: null, positionId: null, employees: [], excludedEmployees: [], dates: [{ date: anioNuevo, isActive: true }, { date: nueveDeJulio, isActive: true }, { date: navidad, isActive: true }] },
     ]);
 
     const days = await workforceService.calendarPreview(anioNuevo, navidad);
@@ -998,7 +999,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
       id: "rule-feriado",
       name: "Feriado",
       recurrenceType: "FECHA",
-      employees: [],
+      employees: [], excludedEmployees: [],
       dates: [{ id: "date-1", date: new Date("2026-12-25"), isActive: true }],
     });
     mockedPrisma.doubleHourRule.update.mockResolvedValue(ruleRow({ id: "rule-feriado", name: "Feriado" }));
@@ -1696,5 +1697,72 @@ describe("eliminación controlada de reglas (vista previa y confirmación)", () 
     const first = await workforceService.previewDoubleRuleDeletion("rule-x3");
     const second = await workforceService.previewDoubleRuleDeletion("rule-x3");
     expect(second.token).toBe(first.token);
+  });
+});
+
+// docs/decisions/HOLIDAY_DEFAULT_CONVOCATION.md §7: empleados que no participan del feriado.
+describe("workforceService — empleados que no participan del feriado", () => {
+  const excluded = (...ids: string[]) => ids.map((employeeId) => ({ ruleId: "feriados", employeeId }));
+  const holidayRule = (overrides: Record<string, unknown> = {}) => ruleRow({ id: "feriados", name: "Feriados", kind: "FERIADO", ...overrides });
+  const lastAudit = () => (auditService.register as Mock).mock.calls.at(-1)![0] as { description: string; before?: { excludedEmployees: unknown[] }; after: { excludedEmployees: unknown[] } };
+
+  it("crear: guarda cada persona una vez, la pasa al recálculo y lo audita sin identificadores", async () => {
+    mockedPrisma.doubleHourRule.create.mockResolvedValue(holidayRule({ excludedEmployees: excluded("e-1", "e-2") }));
+    await workforceService.createDoubleRule({ name: "Feriados", kind: "FERIADO", recurrenceType: "SEMANAL", weekdays: [0], employeeIds: [], excludedEmployeeIds: ["e-1", "e-2", "e-1"] }, user);
+    expect(mockedPrisma.doubleHourRule.create.mock.calls.at(-1)![0].data.excludedEmployees).toEqual({ create: [{ employeeId: "e-1" }, { employeeId: "e-2" }] });
+    expect(vi.mocked(reinterpretSpecialHours).mock.calls.at(-1)![1]).toMatchObject({ before: null, after: { kind: "FERIADO", status: "ACTIVO", excludedEmployeeIds: ["e-1", "e-2"] } });
+    expect(lastAudit().description).toContain("Dejan de participar del feriado 2 empleados.");
+    expect(lastAudit().description).not.toContain("e-1");
+    expect(lastAudit().after.excludedEmployees).toHaveLength(2);
+  });
+
+  it("editar: reemplaza la lista, compara contra la regla leída en la transacción y describe altas y bajas", async () => {
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue(holidayRule({ excludedEmployees: excluded("e-1") }));
+    mockedPrisma.doubleHourRule.update.mockResolvedValue(holidayRule({ excludedEmployees: excluded("e-2", "e-3") }));
+    await workforceService.updateDoubleRule("feriados", { excludedEmployeeIds: ["e-2", "e-3"] });
+    expect(mockedPrisma.doubleHourRule.update.mock.calls.at(-1)![0].data).toEqual({ excludedEmployees: { deleteMany: {}, create: [{ employeeId: "e-2" }, { employeeId: "e-3" }] } });
+    expect(vi.mocked(reinterpretSpecialHours).mock.calls.at(-1)![1]).toMatchObject({ before: { excludedEmployeeIds: ["e-1"] }, after: { excludedEmployeeIds: ["e-2", "e-3"] } });
+    expect(lastAudit().description).toContain("Dejan de participar del feriado 2 empleados. Vuelve a participar 1 empleado.");
+    expect(lastAudit().before!.excludedEmployees).toHaveLength(1);
+  });
+
+  it("editar sin mandar la lista la conserva y no la menciona", async () => {
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue(holidayRule({ excludedEmployees: excluded("e-1") }));
+    mockedPrisma.doubleHourRule.update.mockResolvedValue(holidayRule({ status: "INACTIVO", excludedEmployees: excluded("e-1") }));
+    await workforceService.updateDoubleRule("feriados", { status: "INACTIVO" });
+    expect(mockedPrisma.doubleHourRule.update.mock.calls.at(-1)![0].data).toEqual({ status: "INACTIVO" });
+    expect(lastAudit().description).not.toContain("participa");
+  });
+
+  it("sólo una regla FERIADO admite exclusiones: alta, edición y cambio de clasificación se rechazan sin escribir", async () => {
+    const rejection = { statusCode: 400, code: "DOUBLE_HOUR_RULE_EXCLUSION_REQUIRES_HOLIDAY" };
+    mockedPrisma.doubleHourRule.create.mockClear();
+    mockedPrisma.doubleHourRule.update.mockClear();
+    await expect(workforceService.createDoubleRule({ name: "Domingo", kind: "DOMINGO", recurrenceType: "SEMANAL", weekdays: [0], employeeIds: [], excludedEmployeeIds: ["e-1"] }, user)).rejects.toMatchObject(rejection);
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue(holidayRule({ kind: "DOMINGO" }));
+    await expect(workforceService.updateDoubleRule("feriados", { excludedEmployeeIds: ["e-1"] })).rejects.toMatchObject(rejection);
+    mockedPrisma.doubleHourRule.findUnique.mockResolvedValue(holidayRule({ excludedEmployees: excluded("e-1") }));
+    await expect(workforceService.updateDoubleRule("feriados", { kind: "OTRO" })).rejects.toMatchObject(rejection);
+    expect(mockedPrisma.doubleHourRule.create).not.toHaveBeenCalled();
+    expect(mockedPrisma.doubleHourRule.update).not.toHaveBeenCalled();
+    mockedPrisma.doubleHourRule.update.mockResolvedValue(holidayRule({ kind: "OTRO" }));
+    await expect(workforceService.updateDoubleRule("feriados", { kind: "OTRO", excludedEmployeeIds: [] })).resolves.toMatchObject({ kind: "OTRO" });
+  });
+
+  it("el listado devuelve los excluidos según el alcance de legajos de quien consulta", async () => {
+    mockedPrisma.doubleHourRule.findMany.mockResolvedValue([]);
+    const n2 = { ...user, role: "NIVEL_2_SUPERVISION" } as Express.AuthUser;
+    await workforceService.doubleRules(n2);
+    expect(mockedPrisma.doubleHourRule.findMany.mock.calls.at(-1)![0].include.excludedEmployees.where).toEqual({ employee: employeeAccessWhere(n2) });
+  });
+
+  it("el calendario no marca superposición entre una regla limitada a excluidos y el feriado que los excluye", async () => {
+    const all = holidayRule({ excludedEmployees: excluded("e-1"), priority: 1 });
+    const own = holidayRule({ id: "propia", name: "Propia", employees: [{ employeeId: "e-1" }], priority: 1 });
+    mockedPrisma.doubleHourRule.findMany.mockResolvedValue([all, own]);
+    const sunday = new Date("2026-08-16T00:00:00.000Z");
+    expect(await workforceService.calendarPreview(sunday, sunday)).toEqual([expect.objectContaining({ hasOverlap: false, hasConflict: false })]);
+    mockedPrisma.doubleHourRule.findMany.mockResolvedValue([all, { ...own, employees: [{ employeeId: "e-1" }, { employeeId: "e-2" }] }]);
+    expect(await workforceService.calendarPreview(sunday, sunday)).toEqual([expect.objectContaining({ hasOverlap: true, hasConflict: true })]);
   });
 });

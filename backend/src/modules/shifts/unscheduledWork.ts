@@ -12,14 +12,22 @@
  * régimen — A2/A4 de la caracterización) y el cargador mínimo de hechos del
  * día. La rotación se clasifica en `rotationEntry.ts` con el mismo criterio.
  */
+import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { argentinaCalendarDate, calendarDateKey, calendarWeekdayOfKey, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
 import { prisma } from "../../shared/prisma/client";
 import { workforceService } from "../workforce-management/workforce.service";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { isShiftAssignmentActiveOnDate } from "./expectedShiftResolver";
 import type { ShiftMatchResult } from "./workShiftEvaluation.service";
 
 /** Hechos de la fecha operativa que deciden si había un turno exigible. */
-export type EntryDayFacts = { dayOff: boolean; holiday: boolean; convoked: boolean };
+export type EntryDayFacts = {
+  dayOff: boolean;
+  holiday: boolean;
+  convoked: boolean;
+  /** Feriado con convocatoria por defecto y sin excepción de la persona: la fichada se clasifica como un día común. */
+  convokedByDefault?: boolean;
+};
 
 export type FixedEntryClassification =
   /** Hay turno exigible: matching, adopción y puntualidad exactamente como antes. */
@@ -33,7 +41,7 @@ export type FixedEntryClassification =
   /** Sin ninguna asignación HABILITADA vigente: configuración legacy (TURNO_NO_IDENTIFICADO, como siempre). */
   | { kind: "NO_ASSIGNMENTS" };
 
-export type UnscheduledWorkReason = "DIA_NO_PROGRAMADO" | "FERIADO_NO_CONVOCADO" | "DESCANSO_ROTACION" | "FUERA_DEL_TURNO";
+export type UnscheduledWorkReason = "DIA_NO_PROGRAMADO" | "FERIADO_NO_CONVOCADO" | "FUERA_DEL_TURNO";
 
 type AssignmentVigency = { status: string; shiftTemplateId: string; effectiveFrom?: Date; effectiveTo?: Date | null };
 
@@ -57,7 +65,7 @@ export function classifyFixedEntry(input: { match: Pick<ShiftMatchResult, "case"
   if (input.facts.dayOff) return { kind: "DAY_OFF" };
   if (input.facts.holiday && !input.facts.convoked) return { kind: "UNSCHEDULED", reason: "FERIADO_NO_CONVOCADO" };
   if (input.match.case === "ENABLED" || input.match.case === "DISABLED_FOR_EMPLOYEE") return { kind: "ASSIGNED" };
-  if (input.facts.holiday && input.facts.convoked) return { kind: "CONVOKED_WITHOUT_SCHEDULE" };
+  if (input.facts.holiday && input.facts.convoked && !input.facts.convokedByDefault) return { kind: "CONVOKED_WITHOUT_SCHEDULE" };
   if (input.hasVigentEnabledAssignment) return { kind: "UNSCHEDULED", reason: "DIA_NO_PROGRAMADO" };
   return { kind: "NO_ASSIGNMENTS" };
 }
@@ -70,24 +78,30 @@ export function hasNoEnforceableShift(facts: EntryDayFacts): boolean {
 /**
  * Hechos de (empleado, fecha) con los mismos criterios que la obligación
  * (`resolveWorkObligationCandidates` / `resolveRotationObligations`): feriado
- * por calendario sin alcance (P7, §20), convocatoria ACTIVA, franco ACTIVO.
- * Hasta 3 lecturas, sólo desde el post-proceso asíncrono (nunca en la fichada).
+ * por calendario sin alcance (P7, §20), convocatoria (expresa o por defecto,
+ * HOLIDAY_DEFAULT_CONVOCATION.md), exclusión general de la regla, franco ACTIVO. Hasta 5 lecturas, sólo desde el post-proceso asíncrono (nunca en la fichada).
  */
 export async function loadEntryDayFacts(employeeId: string, dateKey: string): Promise<EntryDayFacts> {
   const date = argentinaCalendarDate(dateKey);
   // Mismas formas de consulta que la obligación (findMany + filtro por persona).
   const [holidayDays, dayOffs] = await Promise.all([
     workforceService.holidayDatesInRange(date, date),
-    prisma.employeeDayOff.findMany({ where: { employeeId, date, status: "ACTIVO" }, select: { employeeId: true } }),
+    prisma.employeeDayOff.findMany({ where: { employeeId, date, ...ACTIVE_DAY_OFF }, select: { employeeId: true } }),
   ]);
   const holiday = holidayDays.some((day) => (typeof day.date === "string" ? day.date.slice(0, 10) : calendarDateKey(day.date as Date)) === dateKey);
-  const convocations = holiday
-    ? await prisma.holidayWorkAssignment.findMany({ where: { employeeId, date, status: "ACTIVA" }, select: { employeeId: true } })
-    : [];
+  const [assignments, defaultDates] = holiday
+    ? await Promise.all([
+        prisma.holidayWorkAssignment.findMany({ where: { employeeId, date, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES } }, select: { employeeId: true, status: true } }),
+        loadDefaultConvocationDates(prisma, [dateKey]),
+      ])
+    : [[], new Set<string>()];
+  const own = assignments.find((row) => row.employeeId === employeeId);
+  const convokedByDefault = !own && defaultDates.has(dateKey) && !(await loadHolidayRuleExclusions(prisma, [dateKey], [employeeId])).size;
   return {
     dayOff: dayOffs.some((row) => row.employeeId === employeeId),
     holiday,
-    convoked: convocations.some((row) => row.employeeId === employeeId),
+    convoked: convokedByDefault || Boolean(own && own.status !== "EXCLUIDA"),
+    ...(convokedByDefault ? { convokedByDefault } : {}),
   };
 }
 
@@ -115,7 +129,6 @@ const WEEKDAY_NAMES = ["domingo", "lunes", "martes", "miércoles", "jueves", "vi
 const REASON_TEXT: Record<UnscheduledWorkReason, string> = {
   DIA_NO_PROGRAMADO: "día no incluido en su turno asignado",
   FERIADO_NO_CONVOCADO: "feriado sin convocatoria",
-  DESCANSO_ROTACION: "día de descanso de su rotación",
   FUERA_DEL_TURNO: "fuera de los turnos programados del día",
 };
 
