@@ -14,6 +14,7 @@ import { Modal } from "../ui/Modal";
 import { Pagination } from "../ui/Pagination";
 import { SearchInput } from "../ui/SearchInput";
 import { TableShell } from "../ui/TableShell";
+import { hasFixedSchedule } from "../../utils/shiftSchedule";
 
 const PAGE_SIZE = 50;
 const MAX_BLOCKS = 10;
@@ -145,7 +146,7 @@ export function DayOffManagerDialog({
   useEffect(() => {
     workforceApiService
       .shiftTemplates()
-      .then((result) => setTemplates(result.filter((template) => template.status === "ACTIVO")))
+      .then((result) => setTemplates(result.filter((template) => template.status === "ACTIVO" && hasFixedSchedule(template))))
       .catch(() => setTemplates([]));
   }, []);
 

@@ -524,6 +524,45 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
     expect(auditService.register).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATE", entity: "ShiftTemplate" }));
   });
 
+  describe("turno sin horario fijo", () => {
+    const unscheduledRow = { ...shiftTemplateRow, scheduleType: "SIN_HORARIO_FIJO", controlsDailyAbsence: false, startTime: null, endTime: null, expectedMinutes: null, minimumMinutesForCompliance: null };
+
+    it("alta: nunca guarda horas, minutos, tolerancias ni mínimo", async () => {
+      mockedPrisma.shiftTemplate.create.mockResolvedValue({ id: "template-1", code: "L-1", name: "Libre" });
+      await workforceService.createShiftTemplate({ code: "L-1", name: "Libre", scheduleType: "SIN_HORARIO_FIJO", controlsDailyAbsence: true, entryToleranceAfterMinutes: 15, minimumMinutesForCompliance: 60 }, RRHH_ACTOR);
+      expect(mockedPrisma.shiftTemplate.create.mock.calls.at(-1)![0].data).toMatchObject({ startTime: null, endTime: null, expectedMinutes: null, crossesMidnight: false, entryToleranceAfterMinutes: 0, minimumMinutesForCompliance: null, controlsDailyAbsence: true });
+    });
+
+    it.each([
+      [unscheduledRow, { scheduleType: "PROGRAMADO", startTime: "08:00", endTime: "16:00" }, 409, "SHIFT_TEMPLATE_TYPE_IMMUTABLE"],
+      [{ ...shiftTemplateRow, scheduleType: "PROGRAMADO" }, { scheduleType: "SIN_HORARIO_FIJO" }, 409, "SHIFT_TEMPLATE_TYPE_IMMUTABLE"],
+      [unscheduledRow, { startTime: "08:00" }, 400, "SHIFT_TEMPLATE_SCHEDULE_NOT_ALLOWED"],
+    ])("edición inválida %#: se rechaza sin escribir", async (row, input, statusCode, code) => {
+      mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(row);
+      await expect(workforceService.updateShiftTemplate("template-1", input, RRHH_ACTOR)).rejects.toMatchObject({ statusCode, code });
+      expect(mockedPrisma.shiftTemplate.update).not.toHaveBeenCalled();
+    });
+
+    it("cambiar el código espera a las fichadas pendientes; el nombre no", async () => {
+      mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(unscheduledRow);
+      mockedPrisma.clockPunchPostProcessJob.count.mockResolvedValueOnce(1);
+      await expect(workforceService.updateShiftTemplate("template-1", { code: "A-0" }, RRHH_ACTOR)).rejects.toMatchObject({ statusCode: 409, code: "SHIFT_TEMPLATE_RULES_PENDING_PUNCHES" });
+      expect(mockedPrisma.shiftTemplate.update).not.toHaveBeenCalled();
+
+      mockedPrisma.clockPunchPostProcessJob.count.mockClear();
+      mockedPrisma.shiftTemplate.update.mockResolvedValue(unscheduledRow);
+      await workforceService.updateShiftTemplate("template-1", { code: "T-1", name: "Otro nombre" }, RRHH_ACTOR);
+      expect(mockedPrisma.clockPunchPostProcessJob.count).not.toHaveBeenCalled();
+    });
+
+    it("activa el control de ausencia diaria sin inventar un horario", async () => {
+      mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(unscheduledRow);
+      mockedPrisma.shiftTemplate.update.mockResolvedValue({ ...unscheduledRow, controlsDailyAbsence: true });
+      await workforceService.updateShiftTemplate("template-1", { controlsDailyAbsence: true }, RRHH_ACTOR);
+      expect(mockedPrisma.shiftTemplate.update.mock.calls.at(-1)![0].data).toMatchObject({ controlsDailyAbsence: true, startTime: null, endTime: null, expectedMinutes: null });
+    });
+  });
+
   it("no reescribe el horario de una plantilla que ya rigió", async () => {
     mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(shiftTemplateRow);
     mockedPrisma.workShift.findFirst.mockResolvedValueOnce({ id: "shift-1" });

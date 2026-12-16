@@ -42,15 +42,20 @@ export const listNotificationsQuerySchema = z.object({
   .refine((value) => !(value.after && value.through), { message: "No se puede pedir la página siguiente y refrescar la lista a la vez." })
   .refine((value) => value.page === 1 || (!value.after && !value.through), { message: "La paginación por número de página no se combina con la posición de la lista." });
 export type ListNotificationsQuery = z.infer<typeof listNotificationsQuerySchema>;
-export const shiftTemplateSchema = z.object({
+// Un turno sin horario fijo no tiene entrada, salida, tolerancias ni mínimo
+// (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md): el alta no necesita enviarlos.
+const TOLERANCE_FIELDS = ["entryToleranceBeforeMinutes", "entryToleranceAfterMinutes", "exitToleranceBeforeMinutes", "exitToleranceAfterMinutes"] as const;
+const shiftTemplateBase = z.object({
   code: z.string().trim().min(2).max(30),
   name: z.string().trim().min(2).max(100),
   description: z.string().trim().max(500).optional().nullable(),
   categoryName: z.string().trim().max(60).optional().nullable(),
   // R3.1: grupo de turnos (lugar). null = sin grupo (válido); en PATCH, null desasigna.
   shiftGroupId: z.string().uuid().optional().nullable(),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/),
+  scheduleType: z.enum(["PROGRAMADO", "SIN_HORARIO_FIJO"]).default("PROGRAMADO"),
+  controlsDailyAbsence: z.boolean().default(false),
+  startTime: z.string().regex(/^\d{2}:\d{2}$/).optional().nullable(),
+  endTime: z.string().regex(/^\d{2}:\d{2}$/).optional().nullable(),
   entryToleranceBeforeMinutes: z.coerce.number().int().min(0).max(180),
   entryToleranceAfterMinutes: z.coerce.number().int().min(0).max(180),
   exitToleranceBeforeMinutes: z.coerce.number().int().min(0).max(180),
@@ -61,7 +66,20 @@ export const shiftTemplateSchema = z.object({
   absoluteOpenShiftLimitMinutes: z.coerce.number().int().min(60).max(1440).default(1200),
   status: z.enum(["ACTIVO", "INACTIVO"]).default("ACTIVO"),
 });
-export const updateShiftTemplateSchema = shiftTemplateSchema.partial().refine((value) => Object.keys(value).length > 0, { message: "Indicá al menos un dato para actualizar" });
+export const shiftTemplateSchema = z
+  .preprocess(
+    (value) => (value && typeof value === "object" && "scheduleType" in value && value.scheduleType === "SIN_HORARIO_FIJO"
+      ? { ...Object.fromEntries(TOLERANCE_FIELDS.map((field) => [field, 0])), ...value }
+      : value),
+    shiftTemplateBase,
+  )
+  .superRefine((value, context) => {
+    for (const field of ["startTime", "endTime"] as const) {
+      if (value.scheduleType === "PROGRAMADO" && !value[field]) context.addIssue({ code: "custom", path: [field], message: "Indicá la entrada y la salida del turno" });
+      if (value.scheduleType === "SIN_HORARIO_FIJO" && value[field]) context.addIssue({ code: "custom", path: [field], message: "Un turno sin horario fijo no lleva entrada ni salida" });
+    }
+  });
+export const updateShiftTemplateSchema = shiftTemplateBase.partial().refine((value) => Object.keys(value).length > 0, { message: "Indicá al menos un dato para actualizar" });
 const replacementDateKey = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Usá una fecha con formato AAAA-MM-DD").refine((value) => {
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;

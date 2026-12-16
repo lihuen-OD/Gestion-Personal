@@ -85,9 +85,10 @@ export const employeeDayOffRepository = {
     return db.employeeDayOff.findMany({ where: { OR: pairs.map((pair) => ({ employeeId: pair.employeeId, date: pair.date })) }, select: dayOffSelect });
   },
 
+  /** Un día con horario exige turnos con entrada y salida: los turnos sin horario fijo no sirven. */
   findActiveTemplates(db: Pick<PrismaTransactionClient, "shiftTemplate">, ids: string[]) {
     if (!ids.length) return Promise.resolve([]);
-    return db.shiftTemplate.findMany({ where: { id: { in: ids }, status: "ACTIVO" }, select: { id: true } });
+    return db.shiftTemplate.findMany({ where: { id: { in: ids }, status: "ACTIVO", scheduleType: "PROGRAMADO" }, select: { id: true } });
   },
 
   /**

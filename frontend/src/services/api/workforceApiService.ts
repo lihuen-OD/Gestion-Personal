@@ -81,6 +81,8 @@ export const NOTIFICATIONS_REFRESH_WINDOW_MAX = 100;
 // esta etapa sólo la campana tenía este número, hardcodeado inline. Evita
 // dos constantes mágicas que puedan divergir con el tiempo.
 export const NOTIFICATIONS_POLL_INTERVAL_MS = 60_000;
+/** Turno con horario o sin horario fijo (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md). */
+export type ShiftScheduleType = "PROGRAMADO" | "SIN_HORARIO_FIJO";
 export type ShiftTemplate = {
   id: string;
   code: string;
@@ -90,8 +92,11 @@ export type ShiftTemplate = {
   // R3: grupo (lugar) de la plantilla. null/ausente = sin grupo, estado válido.
   shiftGroupId?: string | null;
   shiftGroup?: ShiftGroupSummary | null;
-  startTime: string;
-  endTime: string;
+  scheduleType: ShiftScheduleType;
+  /** Sólo sin horario fijo: un día laboral sin actividad genera un aviso. */
+  controlsDailyAbsence: boolean;
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
   expectedMinutes?: number | null;
   entryToleranceBeforeMinutes: number;
@@ -113,8 +118,10 @@ export type ShiftTemplateInput = {
   categoryName?: string | null;
   // R3: null desasigna; ausente no cambia el grupo.
   shiftGroupId?: string | null;
-  startTime: string;
-  endTime: string;
+  scheduleType: ShiftScheduleType;
+  controlsDailyAbsence: boolean;
+  startTime: string | null;
+  endTime: string | null;
   entryToleranceBeforeMinutes: number;
   entryToleranceAfterMinutes: number;
   exitToleranceBeforeMinutes: number;

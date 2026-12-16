@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { prisma } from "../../shared/prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { AppError } from "../../shared/errors/AppError";
 import type { AuditContext, RegisterAuditInput } from "../audit/audit.service";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
@@ -52,6 +52,26 @@ async function requireActorAssignment(id: string, actor: ShiftActor) {
     if (!canManageShiftGroup(actor, template?.shiftGroupId) || (await employeesOutsideScope(actor, [before.employeeId]))) throw notFound();
   }
   return before;
+}
+
+/**
+ * Una persona no puede tener dos turnos sin horario fijo con vigencias
+ * superpuestas, aunque sus días de semana no coincidan. Va dentro de la
+ * transacción y después de `lockEmployeeCoverage`: dos altas simultáneas se
+ * serializan por legajo. Un turno de otro grupo no se nombra.
+ */
+async function assertNoUnscheduledOverlap(tx: PrismaTransactionClient, actor: ShiftActor, input: { employeeIds: string[]; template: { id: string; startTime: string | null }; from: Date; to: Date | null }) {
+  if (input.template.startTime !== null || !input.employeeIds.length) return;
+  const overlaps = await shiftAssignmentRepository.findUnscheduledOverlaps(input.employeeIds, input.template.id, input.from, input.to, tx);
+  const first = overlaps[0];
+  if (!first) return;
+  const others = new Set(overlaps.map((row) => row.employee.id)).size - 1;
+  const shift = canManageShiftGroup(actor, first.shiftTemplate.shiftGroupId) ? `el turno sin horario fijo ${describeShift(first.shiftTemplate)}` : "otro turno sin horario fijo";
+  throw new AppError(
+    `${formatEmployeeReference(first.employee)} ya tiene ${shift} en esas fechas${others ? ` (y ${others} ${others === 1 ? "persona más está" : "personas más están"} en la misma situación)` : ""}. No puede haber dos a la vez: cerrá o deshabilitá el anterior, o elegí fechas que no se superpongan.`,
+    409,
+    "SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP",
+  );
 }
 
 export const shiftAssignmentService = {
@@ -122,6 +142,7 @@ export const shiftAssignmentService = {
         weekdays: input.weekdays,
         template,
       })));
+      await assertNoUnscheduledOverlap(tx, actor, { employeeIds: affectedIds, template, from: input.effectiveFrom, to: input.effectiveTo ?? null });
       for (const employeeId of employeeIds) {
         const existing = existingByEmployee.get(employeeId) ?? null;
 
@@ -225,6 +246,19 @@ export const shiftAssignmentService = {
           weekdays: input.weekdays ?? before.weekdays,
           template: before.shiftTemplate,
         }]);
+      }
+      if (affectsWorkday && before.shiftTemplate.startTime === null) {
+        // Releída con el lock: otra edición simultánea pudo cambiar estado o vigencia.
+        const current = await shiftAssignmentRepository.findById(id, tx);
+        if (!current) throw new AppError("No encontramos la asignación solicitada", 404, "SHIFT_ASSIGNMENT_NOT_FOUND");
+        if ((data.status ?? current.status) === "HABILITADO") {
+          await assertNoUnscheduledOverlap(tx, actor, {
+            employeeIds: [before.employeeId],
+            template: before.shiftTemplate,
+            from: input.effectiveFrom ?? current.effectiveFrom,
+            to: input.effectiveTo !== undefined ? input.effectiveTo : current.effectiveTo,
+          });
+        }
       }
       const updated = await shiftAssignmentRepository.update(id, data, tx);
       const window = affectsWorkday ? coverageWindowOf([{ from: before.effectiveFrom, to: before.effectiveTo }, { from: updated.effectiveFrom, to: updated.effectiveTo }]) : null;

@@ -24,8 +24,9 @@ const snapshotSchema = z.object({
   version: z.literal(TEMPLATE_RULES_SNAPSHOT_VERSION),
   templateId: z.string().min(1),
   code: z.string(),
-  startTime: z.string(),
-  endTime: z.string(),
+  // null = turno sin horario fijo.
+  startTime: z.string().nullable(),
+  endTime: z.string().nullable(),
   crossesMidnight: z.boolean(),
   entryToleranceBeforeMinutes: minutes,
   entryToleranceAfterMinutes: minutes,

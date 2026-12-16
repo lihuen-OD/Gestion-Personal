@@ -21,9 +21,10 @@ import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { activeRegimeKindOn, applicableFixedAssignments, type FixedAssignment } from "./expectedShiftResolver";
 import { loadRotationConfiguration, type RotationLoaderReader } from "./rotationPlan.loader";
 import { loadEmployeeWorkdayContext, resolveEmployeeExpectedShift, type WorkdayContextReader } from "./expectedWorkday";
+import { hasFixedSchedule } from "./shiftTemplateTime";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason } from "./rotationPlan";
 
-export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "INDIVIDUAL_WORKDAY" | "NONE";
+export type ConvocationScheduleKind = "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "INDIVIDUAL_WORKDAY" | "UNSCHEDULED" | "NONE";
 
 export type ConvocationScheduleBlock = { templateId: string; code: string; name: string | null; startTime: string; endTime: string };
 
@@ -107,7 +108,13 @@ export async function resolveConvocationSchedules(db: ConvocationScheduleReader,
       .filter((row) => row.employeeId === employeeId)
       .map((row) => ({ status: row.status, effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo, weekdays: row.weekdays, template: row.shiftTemplate }));
     const templates = regimeKind === "SIN_TURNO" ? [] : applicableFixedAssignments(fixed, date).map((assignment) => assignment.template);
-    const unique = [...new Map(templates.map((template) => [template.id, template])).values()].sort((left, right) => left.startTime.localeCompare(right.startTime));
+    const scheduled = templates.filter(hasFixedSchedule);
+    if (templates.length && !scheduled.length) {
+      // Turno sin horario fijo: trabaja ese día, sin un horario que mostrar.
+      result.set(employeeId, { kind: "UNSCHEDULED", blocks: [], planReason: null });
+      continue;
+    }
+    const unique = [...new Map(scheduled.map((template) => [template.id, template])).values()].sort((left, right) => left.startTime.localeCompare(right.startTime));
     result.set(employeeId, unique.length ? { kind: "FIXED", blocks: unique.map(toBlock), planReason: null } : { kind: "NONE", blocks: [], planReason: null });
   }
   return result;
@@ -132,7 +139,7 @@ export async function resolveOrdinaryWorkdays(db: WorkdayContextReader, employee
     const resolution = resolveEmployeeExpectedShift({ ...context, holidays: new Map() }, dateKey, "WORK_OBLIGATION");
     const individual = resolution.source === "OVERRIDE";
     return [employeeId, {
-      works: resolution.obligation === "SHIFT",
+      works: resolution.obligation === "SHIFT" || resolution.obligation === "DAY",
       individualSchedule: individual ? { kind: "INDIVIDUAL_WORKDAY", blocks: resolution.blocks.map((block) => toBlock(block.template)), planReason: null } : null,
     }];
   }));

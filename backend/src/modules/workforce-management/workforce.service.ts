@@ -151,15 +151,16 @@ async function rotationTemplateCoverageRanges(tx: PrismaTransactionClient, shift
 
 /**
  * R8.3 (§26): legajos cuyo horario u obligación REAL cambia si cambia esta
- * plantilla desde hoy: fijos HABILITADOS vigentes o futuros, convocatorias
+ * plantilla desde hoy: fijos vigentes o futuros, convocatorias
  * ACTIVAS futuras y miembros vigentes o futuros de rotaciones ACTIVAS cuyas
  * versiones la usan. Mismas fuentes que el recálculo de cobertura, sin la
- * historia ni lo inactivo.
+ * historia ni lo inactivo. Los fijos DESHABILITADOS cuentan: sin ninguno
+ * habilitado, la fichada adopta su plantilla con sus límites.
  */
 async function templateAffectedEmployeeIds(tx: PrismaTransactionClient, shiftTemplateId: string): Promise<string[]> {
   const today = new Date(`${todayArgentinaDateKey()}T00:00:00.000Z`);
   const [assignments, convocations, rotationRanges] = await Promise.all([
-    tx.shiftAssignment.findMany({ where: { shiftTemplateId, status: "HABILITADO", OR: [{ effectiveTo: null }, { effectiveTo: { gte: today } }] }, select: { employeeId: true } }),
+    tx.shiftAssignment.findMany({ where: { shiftTemplateId, OR: [{ effectiveTo: null }, { effectiveTo: { gte: today } }] }, select: { employeeId: true } }),
     tx.holidayWorkAssignment.findMany({ where: { shiftTemplateId, status: "ACTIVA", date: { gte: today } }, select: { employeeId: true } }),
     rotationTemplateCoverageRanges(tx, shiftTemplateId, { activeRotationsOnly: true }),
   ]);
@@ -414,6 +415,32 @@ export function closureBlockersMessage(blockers: ClosureBlocker[]) {
   return `No se puede cerrar: hay ${blockers.length} ${blockers.length === 1 ? "pendiente que puede" : "pendientes que pueden"} cambiar las horas del período. ${listed.join("; ")}${rest > 0 ? `; y ${rest} más` : ""}. Resolvelos desde Asistencia o Carga de horas y volvé a cerrar.`;
 }
 
+/**
+ * Campos de horario según el tipo del turno. Sin horario fijo nunca guarda
+ * horas, minutos esperados, tolerancias ni mínimo (UNSCHEDULED_SHIFT_TEMPLATES.md).
+ */
+function scheduleFieldsOf(scheduleType: "PROGRAMADO" | "SIN_HORARIO_FIJO", input: { startTime?: string | null; endTime?: string | null; controlsDailyAbsence?: boolean }) {
+  const { startTime, endTime } = input;
+  if (scheduleType === "SIN_HORARIO_FIJO") {
+    if (startTime || endTime) throw new AppError("Un turno sin horario fijo no lleva entrada ni salida.", 400, "SHIFT_TEMPLATE_SCHEDULE_NOT_ALLOWED");
+    return {
+      startTime: null,
+      endTime: null,
+      crossesMidnight: false,
+      expectedMinutes: null,
+      controlsDailyAbsence: input.controlsDailyAbsence ?? false,
+      entryToleranceBeforeMinutes: 0,
+      entryToleranceAfterMinutes: 0,
+      exitToleranceBeforeMinutes: 0,
+      exitToleranceAfterMinutes: 0,
+      minimumMinutesForCompliance: null,
+    };
+  }
+  if (!startTime || !endTime) throw new AppError("Indicá la entrada y la salida del turno.", 400, "SHIFT_TEMPLATE_SCHEDULE_REQUIRED");
+  const crossesMidnight = endTime <= startTime;
+  return { startTime, endTime, crossesMidnight, expectedMinutes: computeExpectedMinutes(startTime, endTime, crossesMidnight), controlsDailyAbsence: false };
+}
+
 export const workforceService = {
   async closures(period: string, user: Express.AuthUser) {
     const rows = await prisma.monthlyTimeClosure.findMany({ where: { period, employee: employeeAccessWhere(user) }, include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } }, closedBy: { select: { name: true } }, reopenedBy: { select: { name: true } } }, orderBy: { employee: { lastName: "asc" } } });
@@ -625,14 +652,12 @@ export const workforceService = {
   /** R8.3: el grupo de la plantilla tiene que ser administrable (sin grupo = sólo Nivel 1). */
   async createShiftTemplate(input: any, actor: ShiftActor, audit?: AuditContext) {
     assertShiftGroupWritable(actor, input.shiftGroupId ?? null);
-    const crossesMidnight = input.endTime <= input.startTime;
     // R3.1: un grupo nuevo para la plantilla debe existir y estar ACTIVO.
     const group = await assertShiftGroupAssignable(input.shiftGroupId, null);
     const item = await execute(() => prisma.shiftTemplate.create({
       data: {
         ...input,
-        crossesMidnight,
-        expectedMinutes: computeExpectedMinutes(input.startTime, input.endTime, crossesMidnight),
+        ...scheduleFieldsOf(input.scheduleType ?? "PROGRAMADO", input),
         createdByUserId: audit?.userId || null,
         updatedByUserId: audit?.userId || null,
       },
@@ -659,14 +684,23 @@ export const workforceService = {
       const groupChanged = input.shiftGroupId !== undefined && (input.shiftGroupId ?? null) !== (before.shiftGroupId ?? null);
       if (groupChanged) assertShiftGroupWritable(actor, input.shiftGroupId ?? null);
       // R8.3: horario, tolerancias, límites o estado cambian lo que rige para
-      // quienes la usan; nombre, código o categoría no.
+      // quienes la usan; nombre, categoría o código de un turno con horario, no.
       const changesEffect = Object.keys(input).some((field) => !SHIFT_TEMPLATE_DESCRIPTIVE_FIELDS.has(field) && input[field] !== (before as unknown as Record<string, unknown>)[field]);
-      if (changesEffect) await assertTemplateEffectWritable(tx, actor, id);
+      // Sin horario fijo, el código decide cuál rige entre varios turnos de una
+      // persona (matchShiftForEmployee): cambiarlo también tiene efecto.
+      const precedenceChanged = before.scheduleType === "SIN_HORARIO_FIJO" && input.code !== undefined && input.code !== before.code;
+      if (changesEffect || precedenceChanged) await assertTemplateEffectWritable(tx, actor, id);
       const nextGroup = groupChanged ? await assertShiftGroupAssignable(input.shiftGroupId, before.shiftGroupId ?? null, tx) : null;
-      const startTime = input.startTime ?? before.startTime;
-      const endTime = input.endTime ?? before.endTime;
-      const crossesMidnight = endTime <= startTime;
-      const expectedMinutes = computeExpectedMinutes(startTime, endTime, crossesMidnight);
+      // Cambiar el tipo reinterpretaría jornadas e incidentes ya registrados.
+      if (input.scheduleType !== undefined && input.scheduleType !== before.scheduleType) {
+        throw new AppError("El tipo de horario no se puede cambiar. Creá otro turno y asignalo a las personas desde la fecha que corresponda.", 409, "SHIFT_TEMPLATE_TYPE_IMMUTABLE");
+      }
+      const schedule = scheduleFieldsOf(before.scheduleType, {
+        startTime: input.startTime ?? before.startTime,
+        endTime: input.endTime ?? before.endTime,
+        controlsDailyAbsence: input.controlsDailyAbsence ?? before.controlsDailyAbsence,
+      });
+      const { startTime, endTime, crossesMidnight, expectedMinutes } = schedule;
       const scheduleChanged = startTime !== before.startTime || endTime !== before.endTime;
       const retiring = (input.status !== undefined && input.status !== before.status && input.status === "INACTIVO") || groupChanged;
       if (scheduleChanged || retiring) {
@@ -682,9 +716,9 @@ export const workforceService = {
         "entryToleranceBeforeMinutes", "entryToleranceAfterMinutes", "exitToleranceBeforeMinutes", "exitToleranceAfterMinutes",
         "minimumMinutesForCompliance", "maximumInformativeMinutes", "missingOutAlertAfterMinutes", "absoluteOpenShiftLimitMinutes",
       ].some((field) => input[field] !== undefined && input[field] !== (before as unknown as Record<string, unknown>)[field]);
-      if (rulesChanged) {
+      if (rulesChanged || precedenceChanged) {
         const pending = await pendingFixedEntryJobs(id, tx);
-        if (pending > 0) throw new AppError(`Hay ${pending} fichada(s) de entrada pendientes de procesar para este turno. Reprocesalas antes de cambiar tolerancias o límites.`, 409, "SHIFT_TEMPLATE_RULES_PENDING_PUNCHES", { pending });
+        if (pending > 0) throw new AppError(`Hay ${pending} fichada(s) de entrada pendientes de procesar para este turno. Reprocesalas antes de cambiar ${rulesChanged ? "tolerancias o límites" : "su código"}.`, 409, "SHIFT_TEMPLATE_RULES_PENDING_PUNCHES", { pending });
       }
       // Horario, minutos o estado cambian la jornada esperada de quienes usan
       // el turno: misma transacción que el recálculo de su cobertura (etapa 5).
@@ -693,8 +727,7 @@ export const workforceService = {
         where: { id },
         data: {
           ...input,
-          crossesMidnight,
-          expectedMinutes,
+          ...schedule,
           updatedByUserId: audit?.userId || null,
         },
         include: SHIFT_TEMPLATE_GROUP_INCLUDE,

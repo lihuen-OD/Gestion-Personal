@@ -337,6 +337,17 @@ describe("detectAttendanceInactivity — convocados al feriado sin turno", () =>
     expect(mockedPrisma.attendanceInactivityIncident.createMany).not.toHaveBeenCalled();
   });
 
+  it("turno sin horario fijo con control diario: una incidencia de día, sin inicio programado", async () => {
+    mockedObligation.mockResolvedValue({ isHoliday: false, candidates: [], unscheduledWithDailyControl: ["employee-1"] });
+    mockedPrisma.employee.findMany.mockResolvedValue([employeeRow()]);
+    mockedPrisma.attendanceInactivityIncident.findMany.mockResolvedValue([{ id: "incident-1", employeeId: "employee-1", employee: employeeRow() }]);
+
+    expect((await detectAttendanceInactivity(dateKey)).detected).toBe(1);
+    const data = mockedPrisma.attendanceInactivityIncident.createMany.mock.calls[0]![0].data;
+    expect(data).toEqual([expect.objectContaining({ employeeId: "employee-1", operationalDate })]);
+    expect(data[0]).not.toHaveProperty("scheduledStartAt");
+  });
+
   it("un mismo legajo como candidato y sin turno no se duplica", async () => {
     mockedObligation.mockResolvedValue({ isHoliday: true, candidates: [obligationCandidate("employee-1")], convokedWithoutSchedule: ["employee-1"] });
     mockedPrisma.employee.findMany.mockResolvedValue([employeeRow()]);

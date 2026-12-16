@@ -226,6 +226,8 @@ function isInternalMessage(message: string) {
 // específico que cualquier genérico (por eso no van en errorMessagesByCode).
 const fallbackMessagesByCode: Record<string, string> = {
   USER_SUPERVISION_INVALID_TARGET: "Revisá los responsables de carga seleccionados: sólo se pueden supervisar usuarios Nivel 3 - Administrativo de Carga Horaria.",
+  // El código del turno existente puede parecer un término técnico (p. ej. GR_LIBRE).
+  SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP: "Una o más personas ya tienen otro turno sin horario fijo en esas fechas. Cerrá o deshabilitá el anterior, o elegí fechas que no se superpongan.",
   SHIFT_GROUP_FORBIDDEN: "No administrás ese grupo de turnos. Elegí uno de tus grupos o pedile a RRHH que te lo asigne.",
   ROTATION_FIXED_ASSIGNMENT_OUT_OF_SCOPE: "Hay turnos fijos superpuestos de otro grupo: no podés cerrarlos desde esta rotación. Pedíselo a RRHH o a quien administre ese grupo.",
   USER_SHIFT_GROUP_INVALID: "Uno de los grupos de turnos seleccionados ya no existe. Recargá la pantalla e intentá nuevamente.",

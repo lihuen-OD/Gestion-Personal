@@ -199,7 +199,7 @@ async function applyChanges(tx: Tx, requests: Request[], user: Express.AuthUser,
 
   const templateIds = [...new Set(requests.flatMap((request) => request.templateIds))];
   if ((await employeeDayOffRepository.findActiveTemplates(tx, templateIds)).length !== templateIds.length) {
-    throw new AppError("Algún turno elegido no existe o está inactivo.", 422, "DAY_OFF_TEMPLATE_INVALID");
+    throw new AppError("Algún turno elegido no existe, está inactivo o no tiene horario fijo.", 422, "DAY_OFF_TEMPLATE_INVALID");
   }
   const existing = new Map((await employeeDayOffRepository.findOnDates(tx, pairs)).map((row) => [`${row.employeeId}|${row.date.toISOString().slice(0, 10)}`, row]));
   const rests = await effectiveRestKeys(tx, requests);

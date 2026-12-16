@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { EmployeeShiftsPanel } from "./EmployeeShiftsPanel";
 import { shiftAssignmentApiService, type ShiftAssignment } from "../../services/api/shiftAssignmentApiService";
 import { workforceApiService, type ShiftTemplate } from "../../services/api/workforceApiService";
+import { ApiError } from "../../services/api/apiClient";
 import type { Employee, User } from "../../types";
 
 vi.mock("../../services/api/shiftAssignmentApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../services/api/shiftAssignmentApiService")>();
-  return { ...actual, shiftAssignmentApiService: { ...actual.shiftAssignmentApiService, getAll: vi.fn() } };
+  return { ...actual, shiftAssignmentApiService: { ...actual.shiftAssignmentApiService, getAll: vi.fn(), assign: vi.fn() } };
 });
 vi.mock("../../services/api/workforceApiService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../services/api/workforceApiService")>();
@@ -20,7 +21,7 @@ function authAs(role: string, groupIds: string[] = []) {
   mockUseAuth.mockReturnValue({ user: { id: "u1", name: "Usuario", email: "u@test.com", password: "", role, status: "Activo", shiftGroupAccess: { all: false, groupIds } }, refreshShiftGroupAccess: vi.fn() });
 }
 
-const base = { startTime: "07:00", endTime: "17:00", crossesMidnight: false, entryToleranceBeforeMinutes: 10, entryToleranceAfterMinutes: 10, exitToleranceBeforeMinutes: 10, exitToleranceAfterMinutes: 10, absoluteOpenShiftLimitMinutes: 1200, status: "ACTIVO" };
+const base = { scheduleType: "PROGRAMADO" as const, controlsDailyAbsence: false, startTime: "07:00", endTime: "17:00", crossesMidnight: false, entryToleranceBeforeMinutes: 10, entryToleranceAfterMinutes: 10, exitToleranceBeforeMinutes: 10, exitToleranceAfterMinutes: 10, absoluteOpenShiftLimitMinutes: 1200, status: "ACTIVO" };
 const templates: ShiftTemplate[] = [
   { ...base, id: "t-pl", code: "Planta-01", name: "Planta 01", categoryName: "Planta", shiftGroupId: "g-pl", shiftGroup: { id: "g-pl", code: "PLANTA", name: "Planta", status: "ACTIVO", sortOrder: 20 } },
   { ...base, id: "t-se", code: "Sereno-01", name: "Sereno 01", categoryName: "Sereno", shiftGroupId: null, shiftGroup: null },
@@ -48,6 +49,20 @@ describe("Legajo → Turnos: grupo del turno (R3.2)", () => {
     expect(rows[0]!.children[1]!.textContent).toBe("Planta");
     expect(rows[1]!.children[1]!.textContent).toBe("Sin grupo");
     expect(rows[1]!.children[2]!.textContent).toBe("Sereno");
+  });
+});
+
+describe("Legajo → Turnos: dos turnos sin horario fijo", () => {
+  it("muestra el motivo del backend cuando las vigencias se superponen", async () => {
+    authAs("Nivel 1 - RRHH");
+    const message = "Pérez, Ana · Legajo 001 ya tiene el turno sin horario fijo GR-L - Libre en esas fechas.";
+    vi.mocked(shiftAssignmentApiService.getAll).mockResolvedValue([]);
+    vi.mocked(workforceApiService.shiftTemplates).mockResolvedValue(templates);
+    vi.mocked(shiftAssignmentApiService.assign).mockRejectedValue(new ApiError(message, "SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP", 409));
+    render(<EmployeeShiftsPanel employee={{ id: "e1" } as Employee} user={{} as User} />);
+    fireEvent.change(await screen.findByLabelText("Agregar turno"), { target: { value: "t-pl" } });
+    fireEvent.click(screen.getByRole("button", { name: /^(Agregar|Asignar)/ }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
   });
 });
 

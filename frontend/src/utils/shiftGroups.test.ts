@@ -23,7 +23,7 @@ function template(id: string, name: string, owner: ShiftGroup | null = null, cat
     categoryName,
     shiftGroupId: owner?.id ?? null,
     shiftGroup: owner ? summary(owner) : null,
-    startTime: "07:00",
+    scheduleType: "PROGRAMADO", controlsDailyAbsence: false, startTime: "07:00",
     endTime: "15:00",
     crossesMidnight: false,
     entryToleranceBeforeMinutes: 10,

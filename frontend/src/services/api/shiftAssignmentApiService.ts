@@ -24,7 +24,7 @@ export type ShiftAssignment = {
   createdAt: string;
   updatedAt: string;
   employee: { id: string; legajo: string; firstName: string; lastName: string; status: string };
-  shiftTemplate: { id: string; code: string; name: string; categoryName?: string | null; startTime: string; endTime: string; crossesMidnight: boolean; status: string };
+  shiftTemplate: { id: string; code: string; name: string; categoryName?: string | null; startTime: string | null; endTime: string | null; crossesMidnight: boolean; status: string };
 };
 
 export type ShiftAssignmentFilters = { employeeId?: string; shiftTemplateId?: string; status?: ShiftAssignmentStatus };
