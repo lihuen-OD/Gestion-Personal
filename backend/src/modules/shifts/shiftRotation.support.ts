@@ -72,7 +72,7 @@ export function notFound(what = "la rotación solicitada") {
 
 // ── Snapshots (filas → núcleo puro) ─────────────────────────────────────────
 
-export function templateRef(row: { id: string; code: string; name: string; startTime: string; endTime: string; crossesMidnight: boolean; status: "ACTIVO" | "INACTIVO"; shiftGroupId: string | null }): TemplateRefWithGroup {
+export function templateRef(row: { id: string; code: string; name: string; startTime: string | null; endTime: string | null; crossesMidnight: boolean; status: "ACTIVO" | "INACTIVO"; shiftGroupId: string | null }): TemplateRefWithGroup {
   return { id: row.id, code: row.code, name: row.name, startTime: row.startTime, endTime: row.endTime, crossesMidnight: row.crossesMidnight, status: row.status, shiftGroupId: row.shiftGroupId };
 }
 

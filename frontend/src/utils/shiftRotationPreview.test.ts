@@ -96,3 +96,36 @@ describe("excepciones individuales (Codex ronda 3)", () => {
     expect(view.tags).toContain("Sin franco (excepción)");
   });
 });
+
+describe("turno sin horario fijo", () => {
+  const facts = { dayOff: false, holidayScope: null, convoked: false, regimeKind: "TURNO_OBLIGATORIO" } as const;
+  const render = (effective: Partial<ReturnType<typeof previewCell>["effective"]>, overrides: Partial<ReturnType<typeof previewCell>["facts"]> = {}) => {
+    const cell = previewCell("2026-12-16", { kind: "UNSCHEDULED", week: null, effective: { obligation: "NO_OBLIGATION", source: "NONE", reason: null, blocks: [], ...effective }, facts: { ...facts, ...overrides } });
+    const view = previewCellView(cell);
+    return { view, text: previewCellLabel(previewRow("1", "Pérez", "Ana", "1", [cell]), cell, view) };
+  };
+
+  it("día laboral: trabaja sin horario, sin atenuar", () => {
+    const { view, text } = render({ obligation: "DAY", source: "FIXED_ASSIGNMENT", reason: "UNSCHEDULED_SHIFT" });
+    expect(view).toMatchObject({ kind: "WORKDAY_NO_SCHEDULE", suppressed: false, tags: [] });
+    expect(text).toContain("Trabaja sin horario programado");
+    expect(previewLabels.reason("UNSCHEDULED_SHIFT")).toBe("Tiene un turno sin horario fijo ese día.");
+  });
+
+  it.each([
+    ["franco", "DAY_OFF", { dayOff: true }, "Franco"],
+    ["feriado sin convocatoria", "HOLIDAY_NOT_CONVOKED", { holidayScope: "IN_SCOPE" }, "Feriado"],
+    ["régimen SIN_TURNO", "REGIME", { regimeKind: "SIN_TURNO" }, "Sin turno obligatorio"],
+    ["sin un hecho que lo explique", "NONE", {}, "Sin obligación"],
+  ] as const)("%s: no anuncia que trabaja", (_name, source, overrides, tag) => {
+    const { view, text } = render({ source }, overrides);
+    expect(view).toMatchObject({ kind: "UNSCHEDULED_OFF", suppressed: true, tags: [tag] });
+    expect(text).toContain(`Turno sin horario fijo, no trabaja ese día (${tag})`);
+    expect(text).not.toContain("Trabaja sin horario");
+  });
+
+  it("feriado convocado: trabaja", () => {
+    const { view } = render({ obligation: "DAY", source: "HOLIDAY_CONVOCATION" }, { holidayScope: "IN_SCOPE", convoked: true });
+    expect(view).toMatchObject({ kind: "WORKDAY_NO_SCHEDULE", suppressed: false, tags: ["Feriado convocado"] });
+  });
+});

@@ -46,14 +46,14 @@ export async function shiftTemplateHistory(templateId: string, today = todayArge
   };
 }
 
-/** Un fijo todavía sin adoptar su plantilla impide cambiar reglas en carrera. */
+/** Un fijo (habilitado o no: ambos se adoptan) todavía sin adoptar su plantilla impide cambiar reglas en carrera. */
 export function pendingFixedEntryJobs(templateId: string, db: Db = prisma) {
   return db.clockPunchPostProcessJob.count({
     where: {
       kind: "ENTRY",
       status: { in: ["PENDING", "PROCESSING", "FAILED"] },
       workShift: { shiftTemplateId: null },
-      employee: { shiftAssignments: { some: { shiftTemplateId: templateId, status: "HABILITADO" } } },
+      employee: { shiftAssignments: { some: { shiftTemplateId: templateId } } },
     },
   });
 }
@@ -68,6 +68,7 @@ async function replacementPlan(templateId: string, input: ReplaceShiftTemplateSc
   const template = await requireTemplate(templateId, db);
   // R8.3: plantilla de un grupo no administrable → 404, igual que inexistente.
   if (!canManageShiftGroup(actor, template.shiftGroupId)) throw new AppError("No encontramos el turno solicitado", 404, "SHIFT_TEMPLATE_NOT_FOUND");
+  if (template.startTime === null) throw new AppError("Un turno sin horario fijo no tiene un horario para reemplazar.", 422, "SHIFT_TEMPLATE_UNSCHEDULED");
   const tomorrow = nextCalendarDateKey(todayArgentinaDateKey());
   if (input.effectiveFrom < tomorrow) {
     throw new AppError(`El reemplazo debe empezar desde el ${tomorrow} o después.`, 422, "SHIFT_TEMPLATE_REPLACEMENT_DATE");

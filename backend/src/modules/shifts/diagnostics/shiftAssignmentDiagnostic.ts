@@ -86,8 +86,8 @@ export type CategoryValueReport = { value: string | null; count: number; templat
 export type AssignmentReport = {
   code: string;
   name: string;
-  startTime: string;
-  endTime: string;
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
   status: DiagnosticAssignment["status"];
   templateStatus: DiagnosticTemplate["status"];
@@ -101,7 +101,7 @@ export type PotentialOverlap = { codes: [string, string]; from: string; to: stri
 export type WorkObligationPick = {
   code: string | null;
   scheduledStart: string | null;
-  reason: "EARLIEST_START" | "HOLIDAY_NOT_CONVOKED" | "DAY_OFF" | "REGIME_SIN_TURNO" | "NO_APPLICABLE_ASSIGNMENT";
+  reason: "EARLIEST_START" | "HOLIDAY_NOT_CONVOKED" | "DAY_OFF" | "REGIME_SIN_TURNO" | "UNSCHEDULED_SHIFT" | "NO_APPLICABLE_ASSIGNMENT";
 };
 
 export type ConflictDayGroup = {
@@ -228,7 +228,7 @@ export function currentWorkObligationPick(input: {
     "WORK_OBLIGATION",
   );
   if (resolution.obligation !== "SHIFT") {
-    const reason = resolution.reason === "HOLIDAY_NOT_CONVOKED" || resolution.reason === "DAY_OFF" || resolution.reason === "REGIME_SIN_TURNO" ? resolution.reason : "NO_APPLICABLE_ASSIGNMENT";
+    const reason = resolution.reason === "HOLIDAY_NOT_CONVOKED" || resolution.reason === "DAY_OFF" || resolution.reason === "REGIME_SIN_TURNO" || resolution.reason === "UNSCHEDULED_SHIFT" ? resolution.reason : "NO_APPLICABLE_ASSIGNMENT";
     return { code: null, scheduledStart: null, reason };
   }
   const earliest = pickEarliestFixedCandidate(input.dateKey, resolution.fixedCandidates);
@@ -236,6 +236,8 @@ export function currentWorkObligationPick(input: {
 }
 
 // ── Ruteo de la entrada (función real, minuto a minuto) ─────────────────────
+
+const scheduleLabel = (item: { startTime: string | null; endTime: string | null }) => (item.startTime === null ? "sin horario fijo" : `${item.startTime}–${item.endTime}`);
 
 function hhmm(minutes: number) {
   return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
@@ -356,7 +358,7 @@ export function buildShiftAssignmentDiagnostic(input: DiagnosticInput): ShiftAss
       }
       groups.set(signature, {
         dates: [dateKey],
-        applicable: applicableTemplates.map((template) => `${template.code} ${template.startTime}–${template.endTime}`),
+        applicable: applicableTemplates.map((template) => `${template.code} ${scheduleLabel(template)}`),
         workObligation,
         entryCandidates,
         entryRouting: entryRoutingForDate(dateKey, rows, input.templates),
@@ -389,7 +391,7 @@ export function buildShiftAssignmentDiagnostic(input: DiagnosticInput): ShiftAss
             weekdays: [...row.weekdays].sort(),
           };
         })
-        .sort((a, b) => a.startTime.localeCompare(b.startTime) || a.code.localeCompare(b.code)),
+        .sort((a, b) => (a.startTime ?? "").localeCompare(b.startTime ?? "") || a.code.localeCompare(b.code)),
       potentialOverlaps: potentialOverlaps(enabled),
       conflictDays,
       groups: [...groups.values()],
@@ -507,7 +509,7 @@ export function formatShiftAssignmentDiagnostic(report: ShiftAssignmentDiagnosti
     lines.push("", `Employee ${conflict.legajo} - ${conflict.name} (${conflict.conflictDays} día(s) en conflicto)`, "  Assignments:");
     for (const item of conflict.assignments) {
       lines.push(
-        `  - ${item.code} ${item.startTime}–${item.endTime}${item.crossesMidnight ? " (cruza medianoche)" : ""} · ${item.status}` +
+        `  - ${item.code} ${scheduleLabel(item)}${item.crossesMidnight ? " (cruza medianoche)" : ""} · ${item.status}` +
           `${item.templateStatus === "ACTIVO" ? "" : ` · turno ${item.templateStatus}`} · vigencia ${item.effectiveFrom} → ${item.effectiveTo ?? "sin fin"} · días ${weekdaysLabel(item.weekdays)}`,
       );
     }

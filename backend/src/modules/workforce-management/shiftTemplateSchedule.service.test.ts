@@ -80,7 +80,7 @@ describe("protección histórica de plantillas", () => {
     });
   });
 
-  it("cuenta sólo entradas sin snapshot en estados reprocesables", async () => {
+  it("cuenta sólo entradas sin snapshot en estados reprocesables, con la asignación habilitada o no", async () => {
     db.clockPunchPostProcessJob.count.mockResolvedValue(3);
 
     await expect(pendingFixedEntryJobs(TEMPLATE_ID)).resolves.toBe(3);
@@ -89,7 +89,7 @@ describe("protección histórica de plantillas", () => {
         kind: "ENTRY",
         status: { in: ["PENDING", "PROCESSING", "FAILED"] },
         workShift: { shiftTemplateId: null },
-        employee: { shiftAssignments: { some: { shiftTemplateId: TEMPLATE_ID, status: "HABILITADO" } } },
+        employee: { shiftAssignments: { some: { shiftTemplateId: TEMPLATE_ID } } },
       },
     });
   });

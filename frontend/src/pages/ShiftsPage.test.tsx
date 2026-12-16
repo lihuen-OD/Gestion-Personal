@@ -39,7 +39,7 @@ function buildTemplate(overrides: Partial<ShiftTemplate> = {}): ShiftTemplate {
     id: "template-1",
     code: "T-1",
     name: "Turno mañana",
-    startTime: "06:00",
+    scheduleType: "PROGRAMADO", controlsDailyAbsence: false, startTime: "06:00",
     endTime: "14:00",
     crossesMidnight: false,
     entryToleranceBeforeMinutes: 10,

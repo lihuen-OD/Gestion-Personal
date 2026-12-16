@@ -35,6 +35,8 @@ export function expectedScheduleLabel(schedule: HolidayWorkExpectedSchedule | nu
       return `Conflicto en su rotación${schedule.planReason ? `: ${previewLabels.planIssue(schedule.planReason)?.replace(/\.$/, "")}` : ""}`;
     case "INDIVIDUAL_WORKDAY":
       return schedule.blocks.length ? `Franco quitado: ${blocksLabel(schedule)}` : "Franco quitado (sin horario cargado)";
+    case "UNSCHEDULED":
+      return `Turno sin horario fijo${convokedByDefault ? "" : " (se controla sólo la ausencia del día)"}`;
     case "NONE":
       return convokedByDefault ? "Sin turno ese día" : "Sin turno (se controla sólo la ausencia del día)";
   }

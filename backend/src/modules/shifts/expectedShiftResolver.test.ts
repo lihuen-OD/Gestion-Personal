@@ -4,6 +4,7 @@
  * paridad con los consumidores migrados (las expectativas de comportamiento
  * end-to-end viven en shiftBehavior.characterization.test.ts y no cambian).
  */
+import type { Scheduled } from "./shiftTemplateTime";
 import { describe, expect, it } from "vitest";
 import {
   activeRegimeKindOn,
@@ -24,7 +25,7 @@ const SATURDAY = "2026-11-21";
 const MONDAY_DATE = new Date(`${MONDAY}T00:00:00.000Z`);
 const art = (dateKey: string, hhmm: string) => new Date(`${dateKey}T${hhmm}:00.000-03:00`);
 
-type Template = WorkdayShiftTemplate & Pick<ShiftTemplateRef, "code">;
+type Template = Scheduled<WorkdayShiftTemplate & Pick<ShiftTemplateRef, "code">>;
 function template(id: string, startTime: string, endTime: string, overrides: Partial<Template> = {}): Template {
   return { id, code: id.toUpperCase(), startTime, endTime, crossesMidnight: endTime <= startTime, expectedMinutes: null, status: "ACTIVO", ...overrides };
 }

@@ -171,7 +171,7 @@ export type PreviewBlock = {
   durationMinutes: number;
 };
 
-export type PreviewPlanningKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED_ASSIGNMENT" | "NONE";
+export type PreviewPlanningKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED_ASSIGNMENT" | "UNSCHEDULED" | "NONE";
 
 export type PreviewWarning = { code: string; severity: "ERROR" | "WARNING"; message: string; relatedDate?: string };
 
@@ -187,7 +187,7 @@ export type PreviewCell = {
     cycleWeekLabel: string | null;
   };
   planning: { kind: PreviewPlanningKind; reason: string | null; detail: string[]; origin: unknown; blocks: PreviewBlock[] };
-  effective: { obligation: "SHIFT" | "NO_OBLIGATION" | "UNRESOLVED"; source: string; reason: string | null; blocks: PreviewBlock[] };
+  effective: { obligation: "SHIFT" | "DAY" | "NO_OBLIGATION" | "UNRESOLVED"; source: string; reason: string | null; blocks: PreviewBlock[] };
   expectedWorkday: {
     obligation: "WORKDAY" | "NO_WORK_OBLIGATION" | "HOLIDAY_NOT_CONVOKED" | "DAY_OFF" | "UNRESOLVED";
     unresolvedReason: string | null;

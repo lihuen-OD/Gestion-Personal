@@ -60,6 +60,22 @@ export const shiftAssignmentRepository = {
     return db.shiftAssignment.findMany({ where: { employeeId: { in: employeeIds }, shiftTemplateId } });
   },
 
+  /** Asignaciones HABILITADAS sin horario fijo, de otra plantilla, con vigencia que se cruza con [from, to]. */
+  findUnscheduledOverlaps(employeeIds: string[], shiftTemplateId: string, from: Date, to: Date | null, db: Db = prisma) {
+    return db.shiftAssignment.findMany({
+      where: {
+        employeeId: { in: employeeIds },
+        shiftTemplateId: { not: shiftTemplateId },
+        status: "HABILITADO",
+        shiftTemplate: { scheduleType: "SIN_HORARIO_FIJO" },
+        ...(to ? { effectiveFrom: { lte: to } } : {}),
+        OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }],
+      },
+      select: { employee: { select: employeeSelect }, shiftTemplate: { select: { code: true, name: true, shiftGroupId: true } } },
+      orderBy: [{ employee: { lastName: "asc" } }, { employeeId: "asc" }, { effectiveFrom: "asc" }],
+    });
+  },
+
   create(employeeId: string, shiftTemplateId: string, data: ShiftAssignmentVigencyData, userId: string | null, db: Db = prisma) {
     return db.shiftAssignment.create({
       data: {

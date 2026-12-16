@@ -194,7 +194,7 @@ export function fixedIntervalsOn<T extends RotationTemplateRef>(assignments: Fix
   const reference = argentinaCalendarDate(dateKey);
   return applicableFixedAssignments(assignments, reference).flatMap((assignment) => {
     const block = buildExpectedBlock({ employeeId, dateKey, blockIndex: 0, template: assignment.template, source: "ROTATION", origin: null });
-    return block ? [{ start: block.scheduledStartAt, end: block.scheduledEndAt, label: `turno fijo ${assignment.template.code} ${hhmm(assignment.template)} del ${formatDateKey(dateKey)}` }] : [];
+    return block ? [{ start: block.scheduledStartAt, end: block.scheduledEndAt, label: `turno fijo ${block.template.code} ${hhmm(block.template)} del ${formatDateKey(dateKey)}` }] : [];
   });
 }
 

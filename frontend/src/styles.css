@@ -3116,6 +3116,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-preview-cell.has-errors .rotation-cell-button{box-shadow:inset 0 0 0 2px var(--ds-red-500)}
 .rotation-preview-blocks{display:grid;gap:3px}
 .rotation-preview-blocks.is-suppressed .rotation-block{border-style:dashed;opacity:.6}
+.rotation-unscheduled.is-suppressed{border-style:dashed;opacity:.6}
 .rotation-block.is-fixed{border-color:var(--ds-slate-300);background:#fff}
 .rotation-conflict{display:flex;align-items:center;justify-content:center;gap:4px;min-height:38px;padding:4px 6px;border:1px solid var(--ds-red-200);border-radius:6px;background:var(--ds-red-50);color:var(--ds-red-700);font-size:12px;font-weight:600;white-space:nowrap}
 .rotation-preview-none{display:flex;align-items:center;justify-content:center;min-height:38px;color:var(--ds-slate-400);font-size:14px}

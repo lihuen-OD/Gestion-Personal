@@ -15,6 +15,7 @@
  * workShiftEvaluation.service y expectedWorkday. Mockeados: Prisma (sin base)
  * y los avisos/feriados de workforce.service.
  */
+import type { Scheduled } from "./shiftTemplateTime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
@@ -104,7 +105,7 @@ const art = (dateKey: string, hhmm: string) => new Date(`${dateKey}T${hhmm.lengt
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
-type TemplateRow = ShiftTemplateRef & { expectedMinutes: number | null; status: "ACTIVO" | "INACTIVO" };
+type TemplateRow = Scheduled<ShiftTemplateRef> & { expectedMinutes: number | null; status: "ACTIVO" | "INACTIVO" };
 
 function template(overrides: Partial<TemplateRow> & Pick<TemplateRow, "id" | "code" | "startTime" | "endTime">): TemplateRow {
   return {

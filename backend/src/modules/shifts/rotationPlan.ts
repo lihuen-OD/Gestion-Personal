@@ -25,7 +25,7 @@ import {
   mondayOfCalendarDateKey,
   scheduledInstantForShiftTime,
 } from "../../shared/datetime/argentinaTime";
-import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
+import { computeExpectedMinutes, hasFixedSchedule, parseShiftTime, type Scheduled } from "./shiftTemplateTime";
 
 // ── Snapshot de configuración ───────────────────────────────────────────────
 
@@ -34,8 +34,9 @@ export type RotationRecordStatus = "ACTIVO" | "INACTIVO";
 export type RotationTemplateRef = {
   id: string;
   code: string;
-  startTime: string;
-  endTime: string;
+  /** null = turno sin horario fijo: nunca es utilizable como bloque. */
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
   status: RotationRecordStatus;
 };
@@ -96,7 +97,7 @@ export type ExpectedBlock<T extends RotationTemplateRef = RotationTemplateRef> =
   operationalDate: string;
   blockIndex: number;
   source: ExpectedBlockSource;
-  template: T;
+  template: Scheduled<T>;
   scheduledStartAt: Date;
   scheduledEndAt: Date;
   durationMinutes: number;
@@ -174,6 +175,7 @@ export function rotationWeekLabel(cycleWeekIndex: number): string {
 
 /** Minuto de inicio y duración de una plantilla, o null si su horario no es utilizable. */
 export function templateSchedule(template: Pick<RotationTemplateRef, "startTime" | "endTime">): { startMinute: number; durationMinutes: number } | null {
+  if (!hasFixedSchedule(template)) return null;
   const startMinute = parseShiftTime(template.startTime);
   const endMinute = parseShiftTime(template.endTime);
   if (startMinute === null || endMinute === null) return null;
@@ -194,9 +196,10 @@ export function buildExpectedBlock<T extends RotationTemplateRef>(input: {
   source: ExpectedBlockSource;
   origin: RotationOrigin | null;
 }): ExpectedBlock<T> | null {
-  const schedule = templateSchedule(input.template);
-  if (!schedule) return null;
-  const scheduledStartAt = scheduledInstantForShiftTime(argentinaDayRange(input.dateKey).startAt, input.template.startTime);
+  const { template } = input;
+  const schedule = templateSchedule(template);
+  if (!schedule || !hasFixedSchedule(template)) return null;
+  const scheduledStartAt = scheduledInstantForShiftTime(argentinaDayRange(input.dateKey).startAt, template.startTime);
   const scheduledEndAt = new Date(scheduledStartAt.getTime() + schedule.durationMinutes * 60_000);
   return {
     obligationKey: `${input.employeeId}|${scheduledStartAt.toISOString()}`,
@@ -204,7 +207,7 @@ export function buildExpectedBlock<T extends RotationTemplateRef>(input: {
     operationalDate: input.dateKey,
     blockIndex: input.blockIndex,
     source: input.source,
-    template: input.template,
+    template,
     scheduledStartAt,
     scheduledEndAt,
     durationMinutes: schedule.durationMinutes,

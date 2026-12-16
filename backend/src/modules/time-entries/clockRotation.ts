@@ -7,6 +7,7 @@
  * `classifyRotationEntry`/`classifyRotationExit` (R4.4, sobre
  * `assignInstantToBlock` de R4.2).
  */
+import { hasFixedSchedule } from "../shifts/shiftTemplateTime";
 import type { WorkShift } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDateKey, argentinaDateParts, scheduledInstantForShiftTime } from "../../shared/datetime/argentinaTime";
 import { AppError } from "../../shared/errors/AppError";
@@ -58,7 +59,7 @@ export async function openBlockShiftOf(shift: Pick<WorkShift, "id" | "startAt" |
     where: { id: shift.shiftTemplateId },
     select: { code: true, startTime: true, endTime: true, crossesMidnight: true, exitToleranceAfterMinutes: true },
   });
-  if (!template) return null;
+  if (!template || !hasFixedSchedule(template)) return null;
   return {
     id: shift.id,
     startAt: shift.startAt,

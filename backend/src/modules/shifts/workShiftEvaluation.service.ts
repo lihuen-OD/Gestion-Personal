@@ -1,6 +1,6 @@
 import { ARGENTINA_OFFSET_MINUTES, argentinaCalendarDate, argentinaDateKey, scheduledInstantForShiftTime } from "../../shared/datetime/argentinaTime";
-import { entryReferenceCandidates, isShiftAssignmentActiveOnDate, isShiftAssignmentApplicableOnDate, isShiftAssignmentApplicableOnWeekday, type ShiftAssignmentStatusValue } from "./expectedShiftResolver";
-import { computeExpectedMinutes } from "./shiftTemplateTime";
+import { effectiveUnscheduledTemplate, entryReferenceCandidates, isShiftAssignmentActiveOnDate, isShiftAssignmentApplicableOnDate, isShiftAssignmentApplicableOnWeekday, type ShiftAssignmentStatusValue } from "./expectedShiftResolver";
+import { computeExpectedMinutes, hasFixedSchedule, type Scheduled } from "./shiftTemplateTime";
 
 // Etapa R2: la vigencia y el día de semana de una asignación los define el
 // resolver central (expectedShiftResolver.ts); se re-exportan para no
@@ -15,8 +15,9 @@ export type ShiftAssignmentStatusRef = ShiftAssignmentStatusValue;
 export interface ShiftTemplateRef {
   id: string;
   code: string;
-  startTime: string;
-  endTime: string;
+  /** null = turno sin horario fijo: no hay puntualidad ni salida esperada. */
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
   entryToleranceBeforeMinutes: number;
   entryToleranceAfterMinutes: number;
@@ -96,7 +97,7 @@ export function evaluateOutOfShiftWorkday(input: {
   /** R4.4: inicio programado CONGELADO del bloque de rotación (si no, la ocurrencia más cercana, como siempre). */
   scheduledStartAt?: Date | null;
 }): OutOfShiftWorkdayResult {
-  if (input.match.case !== "ENABLED" || !input.match.template) {
+  if (input.match.case !== "ENABLED" || !input.match.template || !hasFixedSchedule(input.match.template)) {
     return { evaluated: false, outsideShift: false, overlapMinutes: null, scheduledStartAt: null, scheduledEndAt: null };
   }
 
@@ -132,7 +133,7 @@ export function evaluateOutOfShiftWorkday(input: {
 // qué tan lejos esté la fichada de su horario. Con más de un turno propio
 // aplicable, gana el más cercano en el tiempo (mismo criterio ya usado desde
 // antes de esta etapa — ver "elige el turno más cercano..." en el test).
-function closestOwnMatch(actualAt: Date, templates: ShiftTemplateRef[]): { template: ShiftTemplateRef; differenceMinutes: number } | null {
+function closestOwnMatch(actualAt: Date, templates: Scheduled<ShiftTemplateRef>[]): { template: ShiftTemplateRef; differenceMinutes: number } | null {
   if (!templates.length) return null;
   const candidates = templates
     .map((template) => ({ template, ...closestOccurrence(actualAt, template.startTime) }))
@@ -169,7 +170,18 @@ export function matchShiftForEmployee(input: {
   const candidates = entryReferenceCandidates({ referenceDate, assignments: input.employeeAssignments, activeTemplates: input.activeTemplates });
   const enabledIds = new Set(candidates.filter((candidate) => candidate.enabled).map((candidate) => candidate.template.id));
 
-  const ownMatch = closestOwnMatch(input.actualAt, candidates.map((candidate) => candidate.template));
+  // Sin horario fijo no hay cercanía posible: cede ante un turno programado
+  // habilitado ese día y gana sobre uno programado que ya se deshabilitó.
+  // Entre varios (datos inconsistentes) elige el selector único del resolver.
+  const scheduled = candidates.flatMap(({ template, enabled }) => (hasFixedSchedule(template) ? [{ template, enabled }] : []));
+  const unscheduled = candidates.filter((candidate) => !hasFixedSchedule(candidate.template));
+  if (!scheduled.some((candidate) => candidate.enabled)) {
+    const enabled = effectiveUnscheduledTemplate(unscheduled.flatMap((candidate) => (candidate.enabled ? [candidate.template] : [])));
+    const own = enabled ?? (scheduled.length ? null : effectiveUnscheduledTemplate(unscheduled.map((candidate) => candidate.template)));
+    if (own) return { case: enabled ? "ENABLED" : "DISABLED_FOR_EMPLOYEE", template: own, differenceMinutes: null };
+  }
+
+  const ownMatch = closestOwnMatch(input.actualAt, scheduled.map((candidate) => candidate.template));
   if (ownMatch) {
     return { case: enabledIds.has(ownMatch.template.id) ? "ENABLED" : "DISABLED_FOR_EMPLOYEE", template: ownMatch.template, differenceMinutes: ownMatch.differenceMinutes };
   }
@@ -255,7 +267,7 @@ export function workShiftOperationalDateKey(startAt: Date, template: Pick<ShiftT
   // R4.4: el bloque de rotación congelado define la fecha operativa (la del
   // inicio programado), sin depender de la ocurrencia más cercana.
   if (scheduledStartAt) return argentinaDateKey(scheduledStartAt);
-  if (template) {
+  if (template && hasFixedSchedule(template)) {
     const { scheduledAt } = closestOccurrence(startAt, template.startTime);
     const scheduledEndAt = scheduledInstantForShiftTime(scheduledAt, template.endTime, template.crossesMidnight);
     const windowStart = scheduledAt.getTime() - EARLY_ARRIVAL_REVIEW_THRESHOLD_MINUTES * 60_000;
@@ -274,7 +286,7 @@ export interface ExitPunctualityResult {
 
 /** Solo se afirma puntualidad de salida cuando el turno coincidente está HABILITADO para el empleado (Caso A). */
 export function evaluateExitPunctuality(input: { match: ShiftMatchResult; startAt: Date; actualExitAt: Date; scheduledStartAt?: Date | null }): ExitPunctualityResult {
-  if (input.match.case !== "ENABLED" || !input.match.template) {
+  if (input.match.case !== "ENABLED" || !input.match.template || !hasFixedSchedule(input.match.template)) {
     return { evaluated: false, earlyLeave: false, lateLeave: false, differenceMinutes: null, scheduledExitAt: null };
   }
   const template = input.match.template;
@@ -358,12 +370,17 @@ export function evaluateOpenShiftRisk(input: { startAt: Date; now: Date; templat
   const minutesOpen = differenceInMinutes(input.now, input.startAt);
   const absoluteLimitMinutes = input.template?.absoluteOpenShiftLimitMinutes ?? DEFAULT_ABSOLUTE_OPEN_SHIFT_LIMIT_MINUTES;
 
-  const expectedExitAt = input.template ? scheduledInstantForShiftTime(input.scheduledStartAt ?? input.startAt, input.template.endTime, input.template.crossesMidnight) : null;
+  const scheduled = input.template && hasFixedSchedule(input.template) ? input.template : null;
+  const expectedExitAt = scheduled ? scheduledInstantForShiftTime(input.scheduledStartAt ?? input.startAt, scheduled.endTime, scheduled.crossesMidnight) : null;
 
   let missingOutThresholdMinutes: number | null = null;
-  if (input.template && input.template.missingOutAlertAfterMinutes !== null && expectedExitAt) {
+  if (input.template && !scheduled) {
+    // Sin horario fijo no hay salida esperada: se cuenta desde el ingreso, con
+    // el máximo informativo del turno (o el default) más el aviso adicional.
+    missingOutThresholdMinutes = (input.template.maximumInformativeMinutes ?? DEFAULT_MAXIMUM_INFORMATIVE_MINUTES) + (input.template.missingOutAlertAfterMinutes ?? 0);
+  } else if (scheduled && scheduled.missingOutAlertAfterMinutes !== null && expectedExitAt) {
     const expectedMinutesToExit = differenceInMinutes(expectedExitAt, input.startAt);
-    missingOutThresholdMinutes = expectedMinutesToExit + input.template.exitToleranceAfterMinutes + input.template.missingOutAlertAfterMinutes;
+    missingOutThresholdMinutes = expectedMinutesToExit + scheduled.exitToleranceAfterMinutes + scheduled.missingOutAlertAfterMinutes;
   } else {
     // R4.9C.2 (SHIFT_ROTATION_AUDIT_PLAN.md §25.18): con turno pero sin aviso
     // de olvido configurado, el default nunca vence antes de que termine una
@@ -373,8 +390,8 @@ export function evaluateOpenShiftRisk(input: { startAt: Date; now: Date; templat
     // salida programada. Se usa la duración de la plantilla, no la salida
     // esperada: ésta depende del ingreso y, en jornadas legacy nocturnas
     // ingresadas pasada la medianoche, cae un día después.
-    const compliantMaximum = input.template
-      ? computeExpectedMinutes(input.template.startTime, input.template.endTime, input.template.crossesMidnight) + input.template.entryToleranceBeforeMinutes + input.template.exitToleranceAfterMinutes
+    const compliantMaximum = scheduled
+      ? computeExpectedMinutes(scheduled.startTime, scheduled.endTime, scheduled.crossesMidnight) + scheduled.entryToleranceBeforeMinutes + scheduled.exitToleranceAfterMinutes
       : 0;
     missingOutThresholdMinutes = Math.max(DEFAULT_MAXIMUM_INFORMATIVE_MINUTES, compliantMaximum);
   }

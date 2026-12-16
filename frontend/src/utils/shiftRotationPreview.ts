@@ -64,12 +64,12 @@ export function cycleWeekByDate(dates: string[], rows: PreviewRow[]): Array<{ la
   return result;
 }
 
-export type PreviewCellKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED" | "WORKDAY_NO_SCHEDULE" | "NONE";
+export type PreviewCellKind = "SHIFTS" | "REST" | "CONTINUATION" | "MISSING" | "CONFLICT" | "FIXED" | "WORKDAY_NO_SCHEDULE" | "UNSCHEDULED_OFF" | "NONE";
 
 export type PreviewCellView = {
   kind: PreviewCellKind;
   blocks: PreviewBlock[];
-  /** Hay bloques programados, pero ese día no hay obligación (franco, feriado…): se muestran atenuados. */
+  /** Hay bloques programados o un turno sin horario fijo, pero ese día no hay obligación (franco, feriado…): se muestran atenuados. */
   suppressed: boolean;
   tags: string[];
   errors: number;
@@ -81,8 +81,8 @@ export function previewCellView(cell: PreviewCell): PreviewCellView {
   // Excepción individual (OVERRIDE): quitó el Descanso de la grilla; sin turnos elegidos no es Descanso.
   const individual = cell.effective.source === "OVERRIDE";
   const blocks = cell.planning.blocks.length ? cell.planning.blocks : cell.effective.blocks;
-  const kind: PreviewCellKind = individual && !blocks.length ? "WORKDAY_NO_SCHEDULE" : cell.planning.kind === "FIXED_ASSIGNMENT" ? "FIXED" : cell.planning.kind;
-  const suppressed = blocks.length > 0 && cell.effective.obligation === "NO_OBLIGATION";
+  const suppressed = (blocks.length > 0 || cell.planning.kind === "UNSCHEDULED") && cell.effective.obligation === "NO_OBLIGATION";
+  const kind: PreviewCellKind = individual && !blocks.length ? "WORKDAY_NO_SCHEDULE" : cell.planning.kind === "FIXED_ASSIGNMENT" ? "FIXED" : cell.planning.kind === "UNSCHEDULED" ? (suppressed ? "UNSCHEDULED_OFF" : "WORKDAY_NO_SCHEDULE") : cell.planning.kind;
   const tags: string[] = [];
   if (individual) tags.push("Sin franco (excepción)");
   if (cell.facts.dayOff) tags.push("Franco");
@@ -108,6 +108,7 @@ const KIND_TEXT: Record<PreviewCellKind, string> = {
   CONFLICT: "Configuración contradictoria",
   FIXED: "Turno fijo",
   WORKDAY_NO_SCHEDULE: "Trabaja sin horario programado",
+  UNSCHEDULED_OFF: "Turno sin horario fijo, no trabaja ese día",
   NONE: "Sin programación",
 };
 
@@ -148,7 +149,7 @@ export function previewCellLabel(row: PreviewRow, cell: PreviewCell, view: Previ
 
 const label = (map: Record<string, string>, value: string | null | undefined, fallback = "Otro motivo") => (value ? map[value] ?? fallback : null);
 
-const OBLIGATION: Record<string, string> = { SHIFT: "Debe trabajar", NO_OBLIGATION: "Sin obligación de trabajar", UNRESOLVED: "No se puede determinar" };
+const OBLIGATION: Record<string, string> = { SHIFT: "Debe trabajar", DAY: "Debe trabajar, sin horario fijo", NO_OBLIGATION: "Sin obligación de trabajar", UNRESOLVED: "No se puede determinar" };
 const SOURCE: Record<string, string> = {
   DAY_OFF: "Franco",
   HOLIDAY_NOT_CONVOKED: "Feriado sin convocatoria",
@@ -168,6 +169,7 @@ const REASON: Record<string, string> = {
   FLEXIBLE_REGIME_NO_ASSIGNMENT: "Régimen flexible sin turno asignado.",
   NO_APPLICABLE_ASSIGNMENT: "No tiene un turno aplicable ese día.",
   SCHEDULE_MISSING: "Falta el horario del turno.",
+  UNSCHEDULED_SHIFT: "Tiene un turno sin horario fijo ese día.",
   PLAN_EXCLUDES_DAY: "Su turno no incluye ese día de la semana.",
   ROTATION_REST_DAY: "Descanso según la grilla.",
   ROTATION_CONTINUATION_DAY: "Continuación de jornada: termina el turno nocturno del día anterior (no es franco).",

@@ -10,6 +10,7 @@ describe("turno real del feriado (§20)", () => {
     [{ kind: "ROTATION_REST", blocks: [], planReason: null }, "Descanso de su rotación (sin plantilla, se controla sólo la ausencia del día)", false],
     [{ kind: "ROTATION_MISSING", blocks: [], planReason: "NO_DAY_ROW" }, "Rotación sin turno ese día (El día no está configurado en la grilla); sin plantilla, se controla sólo la ausencia del día", false],
     [{ kind: "ROTATION_CONFLICT", blocks: [], planReason: "MULTIPLE_VERSIONS" }, "Conflicto en su rotación: Más de una versión de la grilla rige ese día", true],
+    [{ kind: "UNSCHEDULED", blocks: [], planReason: null }, "Turno sin horario fijo (se controla sólo la ausencia del día)", false],
     [{ kind: "NONE", blocks: [], planReason: null }, "Sin turno (se controla sólo la ausencia del día)", false],
   ] as const)("%o → %s", (schedule, label, requires) => {
     expect(expectedScheduleLabel(schedule as never)).toBe(label);
@@ -22,6 +23,7 @@ describe("turno real del feriado (§20)", () => {
     [{ kind: "ROTATION_REST", blocks: [], planReason: null }, "Descanso de su rotación", false],
     [{ kind: "ROTATION_CONTINUATION", blocks: [], planReason: null }, "Continuación de jornada de su rotación", true],
     [{ kind: "ROTATION_MISSING", blocks: [], planReason: "NO_DAY_ROW" }, "Rotación sin turno ese día (El día no está configurado en la grilla)", false],
+    [{ kind: "UNSCHEDULED", blocks: [], planReason: null }, "Turno sin horario fijo", false],
     [{ kind: "NONE", blocks: [], planReason: null }, "Sin turno ese día", false],
   ] as const)("convocatoria por defecto: %o → %s", (schedule, label, requires) => {
     expect(expectedScheduleLabel(schedule as never, true)).toBe(label);

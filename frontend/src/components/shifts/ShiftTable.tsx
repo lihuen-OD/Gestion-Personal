@@ -7,6 +7,7 @@ import { Badge } from "../ui/Badge";
 import { EmptyState } from "../ui/EmptyState";
 import type { ShiftTemplate } from "../../services/api/workforceApiService";
 import { useSort, type SortAccessors } from "../../utils/sort";
+import { shiftScheduleLabel } from "../../utils/shiftSchedule";
 
 export type ShiftAssignmentCounts = { enabled: number; disabled: number };
 type ShiftSortKey = "code" | "name" | "category" | "startTime" | "enabled" | "disabled" | "status";
@@ -74,8 +75,8 @@ export function ShiftTable({
                 <td className="cell-nowrap"><b>{item.code}</b></td>
                 <td>{item.name}</td>
                 <td className="shift-category-cell">{item.categoryName || <em>Sin categoría</em>}</td>
-                <td className="cell-nowrap">{item.startTime}–{item.endTime}</td>
-                <td>{item.crossesMidnight ? "Sí" : "No"}</td>
+                <td className="cell-nowrap">{shiftScheduleLabel(item)}</td>
+                <td>{item.scheduleType === "SIN_HORARIO_FIJO" ? "—" : item.crossesMidnight ? "Sí" : "No"}</td>
                 <td>{count.enabled}</td>
                 <td>{count.disabled}</td>
                 <td><Badge tone={item.status === "ACTIVO" ? "success" : "neutral"}>{item.status === "ACTIVO" ? "Activo" : "Inactivo"}</Badge></td>

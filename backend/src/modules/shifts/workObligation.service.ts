@@ -4,8 +4,9 @@ import { prisma } from "../../shared/prisma/client";
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
 import { workforceService } from "../workforce-management/workforce.service";
 import { resolveActiveWorkRegimesForDate } from "../work-regimes/workRegimes.service";
-import { applicableFixedAssignments, pickEarliestFixedCandidate, resolveExpectedShift, type FixedAssignment } from "./expectedShiftResolver";
+import { applicableFixedAssignments, controlsDailyAbsence, pickEarliestFixedCandidate, resolveExpectedShift, type FixedAssignment } from "./expectedShiftResolver";
 import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
+import type { Scheduled } from "./shiftTemplateTime";
 import { toTemplateRef } from "./workShiftEvaluationRunner";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveRotationObligations } from "./rotationObligation.service";
@@ -14,7 +15,7 @@ import type { ExpectedBlock } from "./rotationPlan";
 
 export interface WorkObligationCandidate {
   employeeId: string;
-  template: ShiftTemplateRef;
+  template: Scheduled<ShiftTemplateRef>;
   scheduledStartAt: Date;
   /**
    * R4.3b: sólo en obligaciones de ROTACIÓN — el bloque efectivo (identidad
@@ -37,6 +38,11 @@ export interface WorkObligationResolution {
    * no registran actividad ni novedad). Vacío fuera de un feriado.
    */
   convokedWithoutSchedule?: string[];
+  /**
+   * Turno sin horario fijo con control de ausencia diaria: obligación de DÍA,
+   * sólo para el chequeo diario de inactividad (UNSCHEDULED_SHIFT_TEMPLATES.md).
+   */
+  unscheduledWithDailyControl?: string[];
   /** Feriado con convocatoria por defecto (HOLIDAY_DEFAULT_CONVOCATION.md). */
   defaultConvocation?: true;
 }
@@ -78,6 +84,8 @@ export interface WorkObligationResolution {
  * gana el franco) — falta de ingreso e inactividad lo heredan sin filtros
  * propios.
  */
+type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
+
 export async function resolveWorkObligationCandidates(dateKey: string): Promise<WorkObligationResolution> {
   const referenceDate = argentinaCalendarDate(dateKey);
 
@@ -141,14 +149,14 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   // (expectedShiftResolver.ts). Sólo se agrupan las asignaciones aplicables,
   // en orden de lectura: el orden de los candidatos resultantes es el mismo
   // que antes (un empleado entra al mapa con su primera asignación aplicable).
-  const applicableByEmployee = new Map<string, FixedAssignment<ShiftTemplateRef>[]>();
+  const applicableByEmployee = new Map<string, FixedAssignment<ObligationTemplate>[]>();
   for (const assignment of assignments) {
-    const fixed: FixedAssignment<ShiftTemplateRef> = {
+    const fixed: FixedAssignment<ObligationTemplate> = {
       status: assignment.status,
       effectiveFrom: assignment.effectiveFrom,
       effectiveTo: assignment.effectiveTo,
       weekdays: assignment.weekdays,
-      template: toTemplateRef(assignment.shiftTemplate),
+      template: { ...toTemplateRef(assignment.shiftTemplate), controlsDailyAbsence: assignment.shiftTemplate.controlsDailyAbsence },
     };
     if (!applicableFixedAssignments([fixed], referenceDate).length) continue;
     const list = applicableByEmployee.get(assignment.employeeId) ?? [];
@@ -172,6 +180,7 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   ]);
   const withDayOff = new Set(dayOffs.map((item) => item.employeeId));
   const candidates: WorkObligationCandidate[] = [];
+  const unscheduledWithDailyControl: string[] = [];
   for (const [employeeId, employeeAssignments] of applicableByEmployee) {
     const convocationTemplate = convocationTemplates.get(employeeId) ?? null;
     const resolution = resolveExpectedShift(
@@ -189,11 +198,12 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
       },
       "WORK_OBLIGATION",
     );
+    if (resolution.obligation === "DAY" && resolution.unscheduledTemplate && controlsDailyAbsence(resolution.unscheduledTemplate)) unscheduledWithDailyControl.push(employeeId);
     if (resolution.obligation !== "SHIFT") continue;
     // Convocatoria con plantilla: su bloque (mismo inicio programado que el fichador y la evidencia).
     const block = resolution.blocks[0];
     if (block && convocationTemplate) {
-      candidates.push({ employeeId, template: toTemplateRef(convocationTemplate), scheduledStartAt: block.scheduledStartAt, ...defaultConvocation });
+      candidates.push({ employeeId, template: { ...toTemplateRef(convocationTemplate), startTime: block.template.startTime, endTime: block.template.endTime }, scheduledStartAt: block.scheduledStartAt, ...defaultConvocation });
       continue;
     }
     // Selección LEGACY entre varias aplicables: inicio más temprano (P1).
@@ -202,7 +212,7 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   }
 
   const all = [...candidates, ...rotationCandidates];
-  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, all), ...defaultConvocation };
+  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, all), ...(unscheduledWithDailyControl.length ? { unscheduledWithDailyControl } : {}), ...defaultConvocation };
 }
 
 /** Convocados sin ningún candidato con horario y sin franco ACTIVO ese día (una consulta, sólo en feriados con convocados). */

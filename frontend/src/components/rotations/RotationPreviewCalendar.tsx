@@ -28,8 +28,8 @@ function CellContent({ view }: { view: PreviewCellView }) {
     );
   } else if (view.kind === "REST") {
     main = <span className="rotation-rest"><Coffee size={13} aria-hidden="true" />Descanso</span>;
-  } else if (view.kind === "WORKDAY_NO_SCHEDULE") {
-    main = <span className="rotation-unscheduled">Sin horario</span>;
+  } else if (view.kind === "WORKDAY_NO_SCHEDULE" || view.kind === "UNSCHEDULED_OFF") {
+    main = <span className={`rotation-unscheduled${view.suppressed ? " is-suppressed" : ""}`}>Sin horario</span>;
   } else if (view.kind === "CONTINUATION") {
     main = <ContinuationMark />;
   } else if (view.kind === "MISSING") {

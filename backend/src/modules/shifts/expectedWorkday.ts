@@ -28,7 +28,7 @@
 import { argentinaCalendarDate, calendarDateKey, calendarDaysInclusive, nextCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { buildActiveDatesByRule, ruleMatchesDate, type RecurrenceType } from "../workforce-management/doubleHourRuleMatching";
-import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
+import { computeExpectedMinutes, hasFixedSchedule, parseShiftTime } from "./shiftTemplateTime";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftPolicy, type ExpectedShiftResolution, type HolidayScopeStatus, type RegimePeriod } from "./expectedShiftResolver";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason, type RotationConfiguration } from "./rotationPlan";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, holidayExclusionKey, holidayRuleExclusions, loadDefaultConvocationDates } from "./holidayConvocationPolicy";
@@ -102,9 +102,11 @@ export type WorkdayShiftTemplate = {
   id: string;
   /** R4.3b: lo carga `loadEmployeeWorkdayContext` (bloque de una convocatoria en rotación). */
   code?: string;
-  startTime: string;
-  endTime: string;
+  /** null = turno sin horario fijo. */
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
+  controlsDailyAbsence?: boolean;
   expectedMinutes: number | null;
   status: "ACTIVO" | "INACTIVO";
 };
@@ -162,13 +164,14 @@ export type EmployeeWorkdayContext = {
 /** Minutos canónicos de un turno: el valor guardado o, si falta, la misma fórmula del alta. */
 export function shiftTemplateExpectedMinutes(template: WorkdayShiftTemplate): number | null {
   if (template.expectedMinutes != null) return template.expectedMinutes > 0 ? template.expectedMinutes : null;
-  if (parseShiftTime(template.startTime) === null || parseShiftTime(template.endTime) === null) return null;
+  if (!hasFixedSchedule(template) || parseShiftTime(template.startTime) === null || parseShiftTime(template.endTime) === null) return null;
   const minutes = computeExpectedMinutes(template.startTime, template.endTime, template.crossesMidnight);
   return minutes > 0 ? minutes : null;
 }
 
 /** Intervalo semicerrado [inicio, fin) en minutos desde la medianoche de la fecha operativa. */
 function shiftTemplateInterval(template: WorkdayShiftTemplate): { start: number; end: number } | null {
+  if (!hasFixedSchedule(template)) return null;
   const start = parseShiftTime(template.startTime);
   if (start === null || parseShiftTime(template.endTime) === null) return null;
   const span = computeExpectedMinutes(template.startTime, template.endTime, template.crossesMidnight);
@@ -374,6 +377,8 @@ export function projectExpectedWorkday(resolution: WorkdayResolution): ExpectedW
 
     case "FIXED_ASSIGNMENT": {
       if (resolution.obligation === "NO_OBLIGATION") return confirmedZero("NO_WORK_OBLIGATION", "SHIFT_PLAN");
+      // Turno sin horario fijo: jornada laboral sin minutos conocidos.
+      if (resolution.obligation === "UNRESOLVED") return unresolved("EXPECTED_MINUTES_UNKNOWN", "SHIFT_PLAN", resolution.unscheduledTemplate ? [resolution.unscheduledTemplate.id] : []);
       // LEGACY (P3): turnos disjuntos suman; superpuestos, UNRESOLVED.
       const minutes = expectedMinutesForTemplates(templates);
       if ("minutes" in minutes) {
@@ -413,7 +418,7 @@ export type WorkdayContextReader = Pick<
   "shiftAssignment" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "doubleHourRule" | "shiftRotationCrewMember" | "shiftRotation" | "holidayConvocationPolicy"
 >;
 
-const templateSelect = { id: true, code: true, startTime: true, endTime: true, crossesMidnight: true, expectedMinutes: true, status: true } as const;
+const templateSelect = { id: true, code: true, startTime: true, endTime: true, crossesMidnight: true, controlsDailyAbsence: true, expectedMinutes: true, status: true } as const;
 
 export function workdayDateKeys(from: Date, to: Date): string[] {
   const days = calendarDaysInclusive(from, to);
