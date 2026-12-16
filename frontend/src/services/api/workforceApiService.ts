@@ -156,6 +156,9 @@ export type DoubleHourRule = {
   reason: string;
   status: string;
   employees: Array<{ employee: { id: string; legajo: string; firstName: string; lastName: string } }>;
+  // Sólo FERIADO: no reciben el multiplicador ni quedan obligados a asistir.
+  // Para Nivel 2/3 el backend devuelve únicamente los de su alcance.
+  excludedEmployees?: Array<{ employee: { id: string; legajo: string; firstName: string; lastName: string } }>;
 };
 export type DoubleHourRuleInput = {
   name: string;
@@ -172,6 +175,7 @@ export type DoubleHourRuleInput = {
   positionId?: string | null;
   dates?: Array<{ date: string; isActive: boolean }>;
   employeeIds: string[];
+  excludedEmployeeIds?: string[];
   reason: string;
   status?: "ACTIVO" | "INACTIVO";
 };

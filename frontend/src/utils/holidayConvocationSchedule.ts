@@ -7,15 +7,18 @@ import { previewLabels } from "./shiftRotationPreview";
  * convocatoria, rige este turno. Sólo una rotación con conflicto exige
  * plantilla; sin turno ese día (sin turno, SIN_TURNO, descanso o día sin
  * configurar de la rotación) se convoca sin plantilla y sólo se controla la
- * ausencia del día completo.
+ * ausencia del día completo. Con convocatoria por defecto
+ * (HOLIDAY_DEFAULT_CONVOCATION.md), convocar a quien termina una jornada
+ * nocturna también exige plantilla: la continuación no es un ingreso nuevo.
  */
-export function scheduleRequiresTemplate(schedule: HolidayWorkExpectedSchedule | null | undefined): boolean {
-  return !schedule || schedule.kind === "ROTATION_CONFLICT";
+export function scheduleRequiresTemplate(schedule: HolidayWorkExpectedSchedule | null | undefined, convokedByDefault = false): boolean {
+  return !schedule || schedule.kind === "ROTATION_CONFLICT" || (convokedByDefault && schedule.kind === "ROTATION_CONTINUATION");
 }
 
 const blocksLabel = (schedule: HolidayWorkExpectedSchedule) => schedule.blocks.map((block) => `${block.code} ${block.startTime}–${block.endTime}`).join(" + ");
 
-export function expectedScheduleLabel(schedule: HolidayWorkExpectedSchedule | null | undefined): string {
+// Con convocatoria por defecto estas filas no están convocadas: la aclaración de qué se controla sólo vale en el modelo expreso.
+export function expectedScheduleLabel(schedule: HolidayWorkExpectedSchedule | null | undefined, convokedByDefault = false): string {
   if (!schedule) return "Sin datos";
   switch (schedule.kind) {
     case "FIXED":
@@ -23,14 +26,16 @@ export function expectedScheduleLabel(schedule: HolidayWorkExpectedSchedule | nu
     case "ROTATION_SHIFTS":
       return `Rotación: ${blocksLabel(schedule)}`;
     case "ROTATION_REST":
-      return "Descanso de su rotación (sin plantilla, se controla sólo la ausencia del día)";
+      return `Descanso de su rotación${convokedByDefault ? "" : " (sin plantilla, se controla sólo la ausencia del día)"}`;
     case "ROTATION_CONTINUATION":
-      return "Continuación de jornada de su rotación (sin plantilla, se controla sólo la ausencia del día)";
+      return `Continuación de jornada de su rotación${convokedByDefault ? "" : " (sin plantilla, se controla sólo la ausencia del día)"}`;
     case "ROTATION_MISSING":
-      return `Rotación sin turno ese día${schedule.planReason ? ` (${previewLabels.planIssue(schedule.planReason)?.replace(/\.$/, "")})` : ""}; sin plantilla, se controla sólo la ausencia del día`;
+      return `Rotación sin turno ese día${schedule.planReason ? ` (${previewLabels.planIssue(schedule.planReason)?.replace(/\.$/, "")})` : ""}${convokedByDefault ? "" : "; sin plantilla, se controla sólo la ausencia del día"}`;
     case "ROTATION_CONFLICT":
       return `Conflicto en su rotación${schedule.planReason ? `: ${previewLabels.planIssue(schedule.planReason)?.replace(/\.$/, "")}` : ""}`;
+    case "INDIVIDUAL_WORKDAY":
+      return schedule.blocks.length ? `Franco quitado: ${blocksLabel(schedule)}` : "Franco quitado (sin horario cargado)";
     case "NONE":
-      return "Sin turno (se controla sólo la ausencia del día)";
+      return convokedByDefault ? "Sin turno ese día" : "Sin turno (se controla sólo la ausencia del día)";
   }
 }

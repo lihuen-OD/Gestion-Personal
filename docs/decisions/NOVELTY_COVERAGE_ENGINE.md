@@ -179,6 +179,8 @@ El motor no recibe trabajo real: una fila de Trámite bancario representa 240 au
 - Usa modo `SKIP`. Procesa en lotes de 25 y aísla las novedades que fallan, por ejemplo por historia faltante.
 - Informa novedades, días antes y después, días a revisar, resoluciones descartadas y períodos protegidos.
 
+Para la transición a la convocatoria por defecto hay un procedimiento propio: `HOLIDAY_DEFAULT_CONVOCATION.md` §6.
+
 ### 6.6 Errores explícitos
 
 - `409 SPECIAL_HOUR_SCOPE_HISTORY_MISSING`: historia laboral faltante para una regla con alcance, sea de feriado (`expectedWorkday` o política de calendario) o de multiplicador. Mismo código que el motor de Horas Especiales, con legajo y fecha en el mensaje.

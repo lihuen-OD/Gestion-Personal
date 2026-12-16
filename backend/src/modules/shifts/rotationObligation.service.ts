@@ -13,14 +13,16 @@
  * Sólo cubre a los miembros vigentes de una rotación ACTIVA (plan no nulo);
  * los demás empleados siguen el camino legacy de turnos fijos.
  * Consultas por lote: cargador (1–2) y, si hay miembros, feriados,
- * francos, convocatorias y regímenes (una cada una) — nunca por empleado ni
- * por día.
+ * francos, convocatorias y regímenes (una cada una), más la política de
+ * convocatoria si hay algún feriado y las exclusiones de la regla si rige por
+ * defecto — nunca por empleado ni por día.
  */
 import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, calendarDateKeysBetween, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { ACTIVE_EXCEPTION } from "../employee-day-offs/dayOffFilters";
 import { workforceService } from "../workforce-management/workforce.service";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftResolution, type RegimePeriod } from "./expectedShiftResolver";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { loadRotationConfiguration, type LoadedRotationTemplate } from "./rotationPlan.loader";
 import { isRotationRestDay } from "./rotationEntry";
 import { resolveRotationDayPlan, type ExpectedBlock, type ExpectedDayPlan } from "./rotationPlan";
@@ -38,11 +40,13 @@ export type RotationObligation = {
    * clasificar una fichada el franco gana a todo (§25.7).
    */
   dayOff: boolean;
+  /** Feriado con convocatoria por defecto: crear un incidente exige revalidar (holidayObligation.ts). */
+  defaultConvocation?: true;
 };
 
 export type RotationObligationReader = Pick<
   PrismaTransactionClient,
-  "shiftRotationCrewMember" | "shiftRotation" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime"
+  "shiftRotationCrewMember" | "shiftRotation" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "holidayConvocationPolicy" | "doubleHourRule"
 >;
 
 const convocationTemplateSelect = {
@@ -88,8 +92,8 @@ export async function resolveRotationObligations(
       select: { employeeId: true, date: true, kind: true, blocks: { orderBy: { blockIndex: "asc" }, select: { shiftTemplate: { select: convocationTemplateSelect } } } },
     }),
     db.holidayWorkAssignment.findMany({
-      where: { employeeId: { in: memberIds }, status: "ACTIVA", date: { gte: from, lte: to } },
-      select: { employeeId: true, date: true, shiftTemplate: { select: convocationTemplateSelect } },
+      where: { employeeId: { in: memberIds }, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES }, date: { gte: from, lte: to } },
+      select: { employeeId: true, date: true, status: true, shiftTemplate: { select: convocationTemplateSelect } },
     }),
     db.employeeWorkRegime.findMany({
       where: { employeeId: { in: memberIds }, effectiveFrom: { lte: to }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }] },
@@ -98,9 +102,13 @@ export async function resolveRotationObligations(
   ]);
   // Feriado por calendario, sin alcance (deuda P7, igual que la obligación legacy).
   const holidays = new Set(holidayDays.map((day) => (typeof day.date === "string" ? day.date : calendarDateKey(day.date as Date))));
+  const defaultConvocationDates = await loadDefaultConvocationDates(db, holidays);
   const dayOffKeys = new Set(dayOffs.filter((row) => row.kind === "DAY_OFF").map((row) => `${row.employeeId}|${calendarDateKey(row.date)}`));
   const workdayByKey = new Map(dayOffs.filter((row) => row.kind === "WORKDAY").map((row) => [`${row.employeeId}|${calendarDateKey(row.date)}`, { templates: row.blocks.map((block) => block.shiftTemplate) }]));
-  const convocationByKey = new Map(convocations.map((row) => [`${row.employeeId}|${calendarDateKey(row.date)}`, row]));
+  // De la fecha (encargado) y generales de la regla de feriado (RRHH), misma clave.
+  const excludedKeys = await loadHolidayRuleExclusions(db, defaultConvocationDates, memberIds);
+  for (const row of convocations) if (row.status === "EXCLUIDA") excludedKeys.add(`${row.employeeId}|${calendarDateKey(row.date)}`);
+  const convocationByKey = new Map(convocations.filter((row) => row.status !== "EXCLUIDA").map((row) => [`${row.employeeId}|${calendarDateKey(row.date)}`, row]));
   const regimesByEmployee = new Map<string, RegimePeriod[]>();
   for (const row of regimeRows) {
     const list = regimesByEmployee.get(row.employeeId) ?? [];
@@ -121,6 +129,7 @@ export async function resolveRotationObligations(
           dayOff: dayOffKeys.has(key),
           holiday: holidays.has(dateKey) ? "IN_SCOPE" : null,
           convocation: convocation ? { employeeId } : null,
+          convokedByDefault: defaultConvocationDates.has(dateKey) && !excludedKeys.has(key),
           regimeKind: activeRegimeKindOn(regimesByEmployee.get(employeeId) ?? [], argentinaCalendarDate(dateKey)),
           rotationPlan: plan,
           convocationTemplate: convocation?.shiftTemplate ?? null,
@@ -132,7 +141,7 @@ export async function resolveRotationObligations(
       // convocatoria (misma selección): ambos son LoadedRotationTemplate.
       const blocks = (resolution.obligation === "SHIFT" ? resolution.blocks : []) as ExpectedBlock<LoadedRotationTemplate>[];
       const byDate = result.get(employeeId) ?? new Map<string, RotationObligation>();
-      byDate.set(dateKey, { employeeId, dateKey, plan, resolution, blocks, dayOff: dayOffKeys.has(key) });
+      byDate.set(dateKey, { employeeId, dateKey, plan, resolution, blocks, dayOff: dayOffKeys.has(key), ...(defaultConvocationDates.has(dateKey) ? { defaultConvocation: true as const } : {}) });
       result.set(employeeId, byDate);
     }
   }

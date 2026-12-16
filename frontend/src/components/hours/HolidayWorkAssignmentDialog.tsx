@@ -57,6 +57,11 @@ function sameAssignmentFields(left: EmployeeDetails, right: EmployeeDetails) {
   return a.shiftTemplateId === b.shiftTemplateId && a.expectedStartTime === b.expectedStartTime && a.expectedEndTime === b.expectedEndTime && a.notes === b.notes;
 }
 
+// Decisión sobre una persona. DEFAULT: sin excepción, trabaja si el día la obliga
+// (nunca en las fechas con convocatoria expresa). WORKS: convocada expresamente.
+// EXCLUDED: no trabaja aunque el día la obligue.
+type Choice = "DEFAULT" | "WORKS" | "EXCLUDED";
+type SavedException = { choice: "WORKS" | "EXCLUDED"; details: EmployeeDetails };
 
 const personLabel = (candidate: HolidayWorkAssignmentCandidate) => `${candidate.lastName}, ${candidate.firstName}`;
 const DAY_OFF_BLOCKED = "Tiene un franco manual asignado ese día (carga anterior): no se puede convocar.";
@@ -67,8 +72,11 @@ const PERIOD_BLOCKED = "El período está cerrado: reabrilo desde Cierres mensua
  * feriado → personas del alcance → quiénes deben trabajarlo. La convocatoria
  * sólo define la obligación de asistir (docs/decisions/
  * WORKED_TIME_ACCOUNTING_MODEL.md §20); cuánto vale la hora del feriado lo
- * define la regla de RRHH. Nivel 1, 2 y 3 convocan legajos de su alcance: el
- * backend filtra los candidatos y valida el guardado todo o nada.
+ * define la regla de RRHH. Desde el corte (docs/decisions/
+ * HOLIDAY_DEFAULT_CONVOCATION.md) trabajan todos los que tienen turno y se
+ * desmarca a quien no; las fechas anteriores conservan la convocatoria expresa.
+ * Nivel 1, 2 y 3 gestionan legajos de su alcance: el backend filtra los
+ * candidatos y valida el guardado todo o nada.
  */
 export function HolidayWorkAssignmentDialog({
   initialMonth,
@@ -99,12 +107,15 @@ export function HolidayWorkAssignmentDialog({
   const [candidates, setCandidates] = useState<HolidayWorkAssignmentCandidate[] | null>(null);
   const [candidatesStatus, setCandidatesStatus] = useState<"loading" | "success" | "error">("loading");
   const [candidatesRetryToken, setCandidatesRetryToken] = useState(0);
-  const [panelError, setPanelError] = useState("");
 
-  const [originalAssignedIds, setOriginalAssignedIds] = useState<Set<string>>(new Set());
-  // Detalle guardado de cada convocado (base para detectar ediciones).
-  const [originalDetails, setOriginalDetails] = useState<Map<string, EmployeeDetails>>(new Map());
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  // Excepciones guardadas de la fecha; null = todavía sin cargar.
+  const [saved, setSaved] = useState<Map<string, SavedException> | null>(null);
+  const [convokedByDefault, setConvokedByDefault] = useState(false);
+  const [savedStatus, setSavedStatus] = useState<"loading" | "success" | "error">("loading");
+  const [savedRetryToken, setSavedRetryToken] = useState(0);
+  // Decisiones sin guardar y personas ya vistas de la fecha: sobreviven a un cambio de filtro.
+  const [choices, setChoices] = useState<Map<string, Choice>>(new Map());
+  const [known, setKnown] = useState<Map<string, HolidayWorkAssignmentCandidate>>(new Map());
   const [details, setDetails] = useState<Map<string, EmployeeDetails>>(new Map());
   // Plantillas de las convocatorias ya guardadas de la fecha (para mostrarlas aunque no estén entre las visibles).
   const [savedTemplates, setSavedTemplates] = useState<Map<string, string>>(new Map());
@@ -161,29 +172,31 @@ export function HolidayWorkAssignmentDialog({
       .getAssignmentsByDate(selectedDate)
       .then((result) => {
         if (!alive) return;
-        const activeIds = new Set(result.assignments.map((item) => item.employeeId));
-        setOriginalAssignedIds(activeIds);
-        setCheckedIds(new Set(activeIds));
-        const detailsMap = new Map<string, EmployeeDetails>();
+        const savedMap = new Map<string, SavedException>();
         for (const item of result.assignments) {
-          detailsMap.set(item.employeeId, {
-            shiftTemplateId: item.shiftTemplateId || "",
-            expectedStartTime: item.expectedStartTime || "",
-            expectedEndTime: item.expectedEndTime || "",
-            notes: item.notes || "",
+          savedMap.set(item.employeeId, {
+            choice: item.status === "EXCLUIDA" ? "EXCLUDED" : "WORKS",
+            details: {
+              shiftTemplateId: item.shiftTemplateId || "",
+              expectedStartTime: item.expectedStartTime || "",
+              expectedEndTime: item.expectedEndTime || "",
+              notes: item.notes || "",
+            },
           });
         }
-        setDetails(detailsMap);
-        setOriginalDetails(new Map(detailsMap));
+        setSaved(savedMap);
+        setDetails(new Map([...savedMap].map(([employeeId, item]) => [employeeId, item.details])));
+        setConvokedByDefault(Boolean(result.convokedByDefault));
+        setSavedStatus("success");
         setSavedTemplates(new Map(result.assignments.flatMap((item) => (item.shiftTemplate ? [[item.shiftTemplate.id, `${item.shiftTemplate.code} · ${item.shiftTemplate.name}`] as const] : []))));
       })
       .catch(() => {
-        if (alive) setPanelError("No pudimos cargar la convocatoria ya guardada para esta fecha. Los cambios que hagas podrían no reflejar lo ya guardado.");
+        if (alive) setSavedStatus("error");
       });
     return () => {
       alive = false;
     };
-  }, [selectedDate]);
+  }, [selectedDate, savedRetryToken]);
 
   // Candidatos — se recarga por fecha y por cada filtro. No blanquea la tabla
   // mientras llega la respuesta de un filtro nuevo; sólo muestra el loading
@@ -197,6 +210,7 @@ export function HolidayWorkAssignmentDialog({
       .then((result) => {
         if (!alive) return;
         setCandidates(result.items);
+        setKnown((current) => new Map([...current, ...result.items.map((item) => [item.id, item] as const)]));
         setCandidatesStatus("success");
       })
       .catch(() => {
@@ -209,60 +223,66 @@ export function HolidayWorkAssignmentDialog({
   }, [selectedDate, zoneFilter, shiftFilter, withoutShift, debouncedSearch, candidatesRetryToken]);
 
   const openDate = (dateKey: string) => {
+    if (dateKey === selectedDate) return;
     setSelectedDate(dateKey);
     setCandidates(null);
     setCandidatesStatus("loading");
-    setPanelError("");
+    setSaved(null);
+    setSavedStatus("loading");
+    setChoices(new Map());
+    setDetails(new Map());
+    setKnown(new Map());
     setFormError("");
     setNotice("");
   };
 
+  // Las acciones masivas dependen de la política y de la lista de ESTA fecha:
+  // sin ambas cargadas decidirían con las del feriado anterior o sobre gente que no se ve.
+  const bulkReady = savedStatus === "success" && candidatesStatus === "success";
+  const savedChoice = (employeeId: string): Choice => saved?.get(employeeId)?.choice ?? "DEFAULT";
+  const choiceOf = (employeeId: string): Choice => choices.get(employeeId) ?? savedChoice(employeeId);
+  const worksByDefault = (employeeId: string) => Boolean(known.get(employeeId)?.worksByDefault);
+  const works = (employeeId: string) => choiceOf(employeeId) === "WORKS" || (choiceOf(employeeId) === "DEFAULT" && worksByDefault(employeeId));
+
   // Franco ACTIVO ese día: no se puede convocar (el backend lo rechaza); si ya
   // estaba convocado se puede cancelar igual.
-  const blockedByDayOff = (candidate: HolidayWorkAssignmentCandidate) => Boolean(candidate.dayOff) && !checkedIds.has(candidate.id);
+  const blockedByDayOff = (candidate: HolidayWorkAssignmentCandidate) => Boolean(candidate.dayOff) && !works(candidate.id);
   // Período enviado/aprobado: Nivel 2/3 no lo cambian (el backend lo rechaza).
   // Un período CERRADO no se modifica hasta reabrirlo (ningún rol).
   const blockedByPeriod = (candidate: HolidayWorkAssignmentCandidate) => Boolean(candidate.periodLocked);
   const blockReason = (candidate: HolidayWorkAssignmentCandidate) => (blockedByPeriod(candidate) ? PERIOD_BLOCKED : blockedByDayOff(candidate) ? DAY_OFF_BLOCKED : undefined);
 
   // Nunca se propone un turno: sin plantilla rige el turno real del día
-  // (§20); si no hay ninguno, el selector lo pide antes de guardar.
-  const seedDetailsIfMissing = (candidate: HolidayWorkAssignmentCandidate) => {
-    if (details.has(candidate.id)) return;
-    setDetails((current) => new Map(current).set(candidate.id, { ...emptyDetails }));
+  // (§20); si no hay ninguno, el selector lo pide antes de guardar. La
+  // observación de una exclusión no pasa a la convocatoria ni al revés.
+  const applyChoices = (next: Array<[string, Choice]>) => {
+    const crossing = next.filter(([employeeId, choice]) => (choice === "EXCLUDED") !== (choiceOf(employeeId) === "EXCLUDED"));
+    setChoices((current) => new Map([...current, ...next]));
+    if (crossing.length) setDetails((current) => new Map([...current, ...crossing.map(([employeeId, choice]) => [employeeId, (choice === savedChoice(employeeId) && saved?.get(employeeId)?.details) || emptyDetails] as const)]));
   };
+  // Marcar a quien trabaja por defecto sólo quita la exclusión; a quien descansa, lo convoca expresamente.
+  const checkedChoice = (employeeId: string): Choice => (worksByDefault(employeeId) && savedChoice(employeeId) !== "WORKS" ? "DEFAULT" : "WORKS");
+  const uncheckedChoice = (employeeId: string): Choice => (worksByDefault(employeeId) || savedChoice(employeeId) === "EXCLUDED" ? "EXCLUDED" : "DEFAULT");
+  const isLocked = (employeeId: string) => Boolean(known.get(employeeId)?.periodLocked);
 
   const toggleEmployee = (candidate: HolidayWorkAssignmentCandidate) => {
-    const isChecked = checkedIds.has(candidate.id);
-    if (blockedByPeriod(candidate) || (!isChecked && blockedByDayOff(candidate))) return;
-    setCheckedIds((current) => {
-      const next = new Set(current);
-      if (isChecked) next.delete(candidate.id);
-      else next.add(candidate.id);
-      return next;
-    });
-    if (!isChecked) seedDetailsIfMissing(candidate);
+    if (blockReason(candidate)) return;
+    applyChoices([[candidate.id, works(candidate.id) ? uncheckedChoice(candidate.id) : checkedChoice(candidate.id)]]);
   };
 
-  const selectAllVisible = () => {
-    const visible = (candidates || []).filter((candidate) => !blockReason(candidate));
-    setCheckedIds((current) => {
-      const next = new Set(current);
-      visible.forEach((candidate) => next.add(candidate.id));
-      return next;
-    });
-    visible.forEach(seedDetailsIfMissing);
-  };
-  const deselectAllVisible = () => {
-    const visible = (candidates || []).filter((candidate) => !blockedByPeriod(candidate));
-    setCheckedIds((current) => {
-      const next = new Set(current);
-      visible.forEach((candidate) => next.delete(candidate.id));
-      return next;
-    });
-  };
+  const selectAllVisible = () => applyChoices((candidates || []).filter((candidate) => !blockReason(candidate) && !works(candidate.id)).map((candidate) => [candidate.id, checkedChoice(candidate.id)]));
+  const deselectAllVisible = () => applyChoices((candidates || []).filter((candidate) => !blockedByPeriod(candidate) && works(candidate.id)).map((candidate) => [candidate.id, uncheckedChoice(candidate.id)]));
+  const touchedIds = new Set([...(saved?.keys() ?? []), ...choices.keys(), ...details.keys()]);
+  const convokedIds = [...touchedIds].filter((employeeId) => choiceOf(employeeId) === "WORKS");
+  const excludedIds = [...touchedIds].filter((employeeId) => choiceOf(employeeId) === "EXCLUDED");
   // Los de un período cerrado que no se puede corregir quedan como estaban.
-  const deselectAll = () => setCheckedIds((current) => new Set([...current].filter((id) => (candidates || []).some((candidate) => candidate.id === id && blockedByPeriod(candidate)))));
+  const deselectAll = () => applyChoices(convokedIds.filter((employeeId) => !isLocked(employeeId)).map((employeeId) => [employeeId, "DEFAULT"]));
+  // Quitar exclusiones nunca convoca a quien descansa: cada uno vuelve a lo que le toca ese día.
+  const removeExclusions = (employeeIds: string[]) => applyChoices(employeeIds.filter((employeeId) => !isLocked(employeeId)).map((employeeId) => [employeeId, "DEFAULT"]));
+  const visibleExcludedIds = (candidates || []).map((candidate) => candidate.id).filter((employeeId) => choiceOf(employeeId) === "EXCLUDED");
+  const visibleWorking = (candidates || []).filter((candidate) => works(candidate.id)).length;
+  // Fuera del feriado por la regla de RRHH (y sin convocatoria ni exclusión propia de la fecha).
+  const visibleOutOfHoliday = (candidates || []).filter((candidate) => candidate.excludedByRule && choiceOf(candidate.id) === "DEFAULT").length;
 
   // Turnos que se pueden elegir para la convocatoria. La convocatoria se
   // autoriza por legajo (nunca por grupo, §20): además de las plantillas
@@ -283,46 +303,54 @@ export function HolidayWorkAssignmentDialog({
     setDetails((current) => new Map(current).set(employeeId, { ...emptyDetails, ...current.get(employeeId), ...patch }));
   };
 
-  // Legajos cuya convocatoria cambia al guardar: alta, baja o algún campo
-  // editable (turno, horario, observación) de alguien ya convocado.
-  const changedEmployeeIds = () => {
-    const changed = new Set<string>();
-    for (const id of checkedIds) {
-      if (!originalAssignedIds.has(id) || !sameAssignmentFields(details.get(id) || emptyDetails, originalDetails.get(id) || emptyDetails)) changed.add(id);
+  // Lo que hay que guardar de una persona; null si no cambió nada.
+  const pendingInput = (employeeId: string): HolidayWorkAssignmentInput | null => {
+    const previous = saved?.get(employeeId);
+    const choice = choiceOf(employeeId);
+    const current = details.get(employeeId) || emptyDetails;
+    if (choice === "EXCLUDED") {
+      const notes = assignmentFields(current).notes;
+      return previous?.choice === "EXCLUDED" && assignmentFields(previous.details).notes === notes ? null : { employeeId, status: "EXCLUIDA", notes };
     }
-    for (const id of originalAssignedIds) if (!checkedIds.has(id)) changed.add(id);
-    return changed;
+    if (works(employeeId)) {
+      if (previous?.choice === "WORKS" && sameAssignmentFields(current, previous.details)) return null;
+      // Un turno u observación propios se guardan como convocatoria expresa; sin ellos, alcanza con no tener excepción.
+      if (!worksByDefault(employeeId) || !sameAssignmentFields(current, emptyDetails)) return { employeeId, status: "ACTIVA", ...assignmentFields(current) };
+    }
+    return previous ? { employeeId, status: "CANCELADA" } : null;
   };
-  const hasChanges = () => changedEmployeeIds().size > 0;
-  const changed = changedEmployeeIds();
 
   const handleSave = async () => {
     setFormError("");
     setNotice("");
-    if (!hasChanges()) {
+    const payload = [...touchedIds].flatMap((employeeId) => pendingInput(employeeId) ?? []);
+    if (!payload.length) {
       setNotice("No hay cambios para guardar.");
       return;
     }
     // Misma regla que el backend (§20): ninguna convocatoria sin horario resoluble.
-    const withoutSchedule = (candidates || []).filter((candidate) => checkedIds.has(candidate.id) && changed.has(candidate.id) && !details.get(candidate.id)?.shiftTemplateId && scheduleRequiresTemplate(candidate.expectedSchedule));
+    const withoutSchedule = payload.flatMap((item) => {
+      const candidate = known.get(item.employeeId);
+      return candidate && item.status === "ACTIVA" && !item.shiftTemplateId && scheduleRequiresTemplate(candidate.expectedSchedule, convokedByDefault) ? [candidate] : [];
+    });
     if (withoutSchedule.length) {
       setFormError(`${withoutSchedule.map(personLabel).join("; ")} no ${withoutSchedule.length === 1 ? "tiene" : "tienen"} turno ese día: elegí el turno de la convocatoria.`);
       return;
     }
     setSaving(true);
     try {
-      const payload: HolidayWorkAssignmentInput[] = [];
-      for (const employeeId of checkedIds) {
-        payload.push({ employeeId, status: "ACTIVA", ...assignmentFields(details.get(employeeId) || emptyDetails) });
+      const rows = await holidayWorkAssignmentApiService.saveAssignments(selectedDate, payload);
+      const warnings = rows.flatMap((row) => (row.scheduleWarning ? [`${row.employee.lastName}, ${row.employee.firstName}: ${row.scheduleWarning}`] : []));
+      const nextSaved = new Map(saved);
+      for (const item of payload) {
+        if (item.status === "CANCELADA") nextSaved.delete(item.employeeId);
+        else nextSaved.set(item.employeeId, { choice: item.status === "EXCLUIDA" ? "EXCLUDED" : "WORKS", details: details.get(item.employeeId) || emptyDetails });
       }
-      for (const employeeId of originalAssignedIds) {
-        if (!checkedIds.has(employeeId)) payload.push({ employeeId, status: "CANCELADA" });
-      }
-      const saved = await holidayWorkAssignmentApiService.saveAssignments(selectedDate, payload);
-      const warnings = saved.flatMap((row) => (row.scheduleWarning ? [`${row.employee.lastName}, ${row.employee.firstName}: ${row.scheduleWarning}`] : []));
-      setOriginalAssignedIds(new Set(checkedIds));
-      setOriginalDetails(new Map([...checkedIds].map((employeeId) => [employeeId, details.get(employeeId) || emptyDetails])));
-      setNotice(["Convocatoria guardada correctamente.", ...warnings].join(" "));
+      setSaved(nextSaved);
+      // Lo que se haya tocado mientras guardaba sigue pendiente.
+      setDetails((current) => new Map([...[...nextSaved].map(([employeeId, item]) => [employeeId, item.details] as const), ...[...current].filter(([employeeId, item]) => item !== details.get(employeeId))]));
+      setChoices((current) => new Map([...current].filter(([employeeId, choice]) => choice !== choices.get(employeeId))));
+      setNotice([convokedByDefault ? "Cambios del feriado guardados correctamente." : "Convocatoria guardada correctamente.", ...warnings].join(" "));
       onSaved();
     } catch (reason) {
       setFormError(getUserErrorMessage(reason, "No pudimos guardar los cambios. Intentá nuevamente."));
@@ -339,7 +367,7 @@ export function HolidayWorkAssignmentDialog({
     <Modal
       size="wide"
       title="Gestionar feriados"
-      subtitle="La convocatoria define quién debe trabajar el feriado: sólo los convocados tienen obligación de asistir y alertas por ausencia. Cuánto vale la hora del feriado lo define la regla de RRHH, no la convocatoria."
+      subtitle={`La convocatoria define quién debe trabajar el feriado: ${savedStatus === "success" && !convokedByDefault ? "sólo los convocados tienen obligación de asistir y alertas por ausencia" : "trabajan todos los que tienen turno ese día, salvo quienes desmarques"}. Cuánto vale la hora del feriado lo define la regla de RRHH, no la convocatoria.`}
       close={close}
       closeDisabled={saving}
     >
@@ -364,6 +392,7 @@ export function HolidayWorkAssignmentDialog({
                   type="button"
                   className={`holiday-work-date-chip${selectedDate === holiday.date ? " is-selected" : ""}`}
                   onClick={() => openDate(holiday.date)}
+                  disabled={saving}
                   title={holiday.rules.map((rule) => rule.name).join(", ")}
                   aria-pressed={selectedDate === holiday.date}
                 >
@@ -378,8 +407,8 @@ export function HolidayWorkAssignmentDialog({
         {selectedDate ? (
           <section className="holiday-work-block" aria-label={`Convocatoria — ${formatFullDateLabel(selectedDate)}`}>
             <h4 className="holiday-work-block-title">Convocatoria — {formatFullDateLabel(selectedDate)}</h4>
-            {panelError ? (
-              <div className="rule-form-alert-error" role="alert"><AlertTriangle size={16} /><span>{panelError}</span></div>
+            {savedStatus === "success" && !convokedByDefault ? (
+              <div className="info-note">Este feriado conserva la modalidad anterior: sólo trabaja quien esté marcado.</div>
             ) : null}
 
             <div className="holiday-work-filters">
@@ -409,13 +438,26 @@ export function HolidayWorkAssignmentDialog({
             </div>
 
             <div className="holiday-work-quick-actions">
-              <Button type="button" variant="subtle" onClick={selectAllVisible} disabled={!candidates?.length}>Seleccionar todos los visibles</Button>
-              <Button type="button" variant="subtle" onClick={deselectAllVisible} disabled={!candidates?.length}>Deseleccionar visibles</Button>
-              <Button type="button" variant="subtle" onClick={deselectAll} disabled={!checkedIds.size}>Deseleccionar todos</Button>
-              <span className="holiday-work-selected-count">{checkedIds.size} seleccionado{checkedIds.size === 1 ? "" : "s"}</span>
+              {convokedByDefault ? (
+                <>
+                  <Button type="button" variant="subtle" onClick={() => removeExclusions(visibleExcludedIds)} disabled={!bulkReady || !visibleExcludedIds.length} title="Quita la exclusión a los visibles. No convoca a quienes descansan.">Convocar visibles</Button>
+                  <Button type="button" variant="subtle" onClick={deselectAllVisible} disabled={!bulkReady || !visibleWorking}>Excluir visibles</Button>
+                  <Button type="button" variant="subtle" onClick={() => removeExclusions(excludedIds)} disabled={!bulkReady || !excludedIds.length}>Quitar todas las exclusiones{excludedIds.length ? ` (${excludedIds.length})` : ""}</Button>
+                  <span className="holiday-work-selected-count">Visibles · Trabajan: {visibleWorking} · Excluidos: {visibleExcludedIds.length} {visibleOutOfHoliday ? ` · No participan: ${visibleOutOfHoliday}` : ""} · Descansan: {(candidates?.length ?? 0) - visibleWorking - visibleExcludedIds.length - visibleOutOfHoliday}</span>
+                </>
+              ) : (
+                <>
+                  <Button type="button" variant="subtle" onClick={selectAllVisible} disabled={!bulkReady || !candidates?.length}>Seleccionar todos los visibles</Button>
+                  <Button type="button" variant="subtle" onClick={deselectAllVisible} disabled={!bulkReady || !candidates?.length}>Deseleccionar visibles</Button>
+                  <Button type="button" variant="subtle" onClick={deselectAll} disabled={!bulkReady || !convokedIds.length}>Deseleccionar todos</Button>
+                  <span className="holiday-work-selected-count">{convokedIds.length} seleccionado{convokedIds.length === 1 ? "" : "s"}</span>
+                </>
+              )}
             </div>
 
-            {candidatesStatus === "loading" ? (
+            {savedStatus === "error" ? (
+              <ErrorState message="No pudimos cargar lo ya guardado para este feriado." onRetry={() => { setSavedStatus("loading"); setSavedRetryToken((value) => value + 1); }} size="compact" />
+            ) : savedStatus === "loading" || candidatesStatus === "loading" ? (
               <LoadingState variant="table" text="Cargando empleados..." />
             ) : candidatesStatus === "error" ? (
               <ErrorState message="No pudimos cargar los empleados candidatos." onRetry={() => setCandidatesRetryToken((value) => value + 1)} size="compact" />
@@ -436,12 +478,15 @@ export function HolidayWorkAssignmentDialog({
                   </thead>
                   <tbody>
                     {candidates.map((candidate) => {
-                      const checked = checkedIds.has(candidate.id);
+                      const checked = works(candidate.id);
+                      const excluded = choiceOf(candidate.id) === "EXCLUDED";
+                      const requiresTemplate = scheduleRequiresTemplate(candidate.expectedSchedule, convokedByDefault);
                       const reason = blockReason(candidate);
                       const editable = checked && !blockedByPeriod(candidate);
+                      const notesEditable = (checked || excluded) && !blockedByPeriod(candidate);
                       const employeeDetails = details.get(candidate.id) || emptyDetails;
                       return (
-                        <tr key={candidate.id} className={checked ? "is-selected" : ""}>
+                        <tr key={candidate.id} className={(convokedByDefault ? excluded : checked) ? "is-selected" : ""}>
                           <td>
                             <input
                               type="checkbox"
@@ -457,19 +502,22 @@ export function HolidayWorkAssignmentDialog({
                             <span className="holiday-work-person">
                               {personLabel(candidate)}
                               {candidate.dayOff ? <Badge tone="info">Franco</Badge> : null}
+                              {excluded ? <Badge tone="warning">No trabaja</Badge> : null}
+                              {convokedByDefault && checked && !candidate.worksByDefault ? <Badge tone="info">Convocado</Badge> : null}
+                              {candidate.excludedByRule ? <Badge tone="neutral">No participa del feriado</Badge> : null}
                               {candidate.periodLocked ? <Badge tone="neutral">Período cerrado</Badge> : null}
                             </span>
                           </td>
-                          <td>{expectedScheduleLabel(candidate.expectedSchedule)}</td>
+                          <td>{expectedScheduleLabel(candidate.expectedSchedule, convokedByDefault)}</td>
                           <td>
                             {editable ? (
                               <select
                                 value={employeeDetails.shiftTemplateId}
                                 onChange={(event) => updateDetail(candidate.id, { shiftTemplateId: event.target.value })}
                                 aria-label={`Turno de la convocatoria — ${personLabel(candidate)}`}
-                                aria-invalid={!employeeDetails.shiftTemplateId && scheduleRequiresTemplate(candidate.expectedSchedule)}
+                                aria-invalid={!employeeDetails.shiftTemplateId && requiresTemplate}
                               >
-                                <option value="">{scheduleRequiresTemplate(candidate.expectedSchedule) ? "Elegí un turno" : candidate.expectedSchedule?.blocks.length ? "El turno del día" : "Sin turno"}</option>
+                                <option value="">{requiresTemplate ? "Elegí un turno" : candidate.expectedSchedule?.blocks.length ? "El turno del día" : "Sin turno"}</option>
                                 {templateChoices.map((choice) => (
                                   <option key={choice.id} value={choice.id}>{choice.label}</option>
                                 ))}
@@ -484,15 +532,15 @@ export function HolidayWorkAssignmentDialog({
                             {checked && (employeeDetails.expectedStartTime || employeeDetails.expectedEndTime) ? (
                               <small className="holiday-work-muted holiday-work-legacy-hours">Horario anterior (informativo): {employeeDetails.expectedStartTime || "?"}–{employeeDetails.expectedEndTime || "?"}</small>
                             ) : null}
-                            {editable ? (
+                            {notesEditable ? (
                               <input
                                 value={employeeDetails.notes}
                                 onChange={(event) => updateDetail(candidate.id, { notes: event.target.value })}
-                                placeholder="Ej: Convocado por feriado"
+                                placeholder={excluded ? "Ej: No trabaja por acuerdo" : "Ej: Convocado por feriado"}
                                 maxLength={500}
                                 aria-label={`Observación — ${personLabel(candidate)}`}
                               />
-                            ) : checked ? (
+                            ) : checked || excluded ? (
                               employeeDetails.notes || <span className="holiday-work-muted">Sin observación</span>
                             ) : (
                               <span className="holiday-work-muted">-</span>
@@ -512,8 +560,8 @@ export function HolidayWorkAssignmentDialog({
             {notice ? <div className="info-note" role="status">{notice}</div> : null}
 
             <div className="holiday-work-save-bar">
-              <small className="rule-scope-help">Sólo los convocados deben trabajar ese día, con el turno del día o el de la convocatoria. Quien trabaje sin estar convocado cobra igual el valor del feriado si la regla lo alcanza.</small>
-              <Button variant="primary" onClick={() => void handleSave()} disabled={saving}>{saving ? "Guardando..." : "Guardar cambios"}</Button>
+              <small className="rule-scope-help">{convokedByDefault ? "Los marcados deben trabajar ese día con su turno o el que elijas acá. Para que trabaje alguien que descansa, marcalo." : "Sólo los convocados deben trabajar ese día, con el turno del día o el de la convocatoria."} Quien trabaje sin estar convocado cobra igual el valor del feriado si la regla lo alcanza.{(candidates || []).some((candidate) => candidate.excludedByRule) ? " Quien no participa del feriado, según la regla de RRHH, no cobra ese valor aunque lo convoques." : ""}</small>
+              <Button variant="primary" onClick={() => void handleSave()} disabled={saving || savedStatus !== "success"}>{saving ? "Guardando..." : "Guardar cambios"}</Button>
             </div>
           </section>
         ) : (

@@ -367,14 +367,14 @@ type DoubleHourRuleWithSector = DoubleHourRuleForEngine & { sector: null | { isL
 // construcción de alcance que el motor; se re-exporta el error.
 export { SpecialHourRuleSectorIntegrityError } from "./specialHourRuleScope";
 
-// Filtro SQL de candidatas por empleado: sólo la lista explícita de legajos de
-// la regla (configuración de la regla, no dato del legajo). Las dimensiones
+// Filtro SQL de candidatas por empleado: sólo las listas explícitas de legajos
+// de la regla, alcanzados y "no participan del feriado" (configuración de la regla, no dato del legajo). Las dimensiones
 // empresa/sector/centro de costo/puesto se evalúan en memoria contra la
 // HISTORIA del legajo para cada fecha (laborHistory.scope.ts): no se pueden
 // descartar en SQL con los valores vigentes, porque una fecha anterior puede
 // haber tenido otros.
 function ruleEmployeeListWhere(employeeId: string): Prisma.DoubleHourRuleWhereInput {
-  return { OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }] };
+  return { OR: [{ employees: { none: {} } }, { employees: { some: { employeeId } } }], excludedEmployees: { none: { employeeId } } };
 }
 
 
@@ -483,17 +483,17 @@ export async function evaluateSpecialHourRulesForEmployees(datesByEmployee: Map<
   const { from, to, vigencyWhere } = specialHourDateRange(employees.flatMap(([, dates]) => dates));
   const [histories, listedRules] = await Promise.all([
     laborHistoryService.loadEngineScopeHistoryByEmployee(db, employeeIds, { fromKey: calendarDateKey(from), toKey: calendarDateKey(to) }),
-    // Mismo filtro que ruleEmployeeListWhere, para todos los legajos: la lista
-    // explícita de la regla se resuelve por legajo en memoria.
+    // Mismo filtro que ruleEmployeeListWhere, para todos los legajos: las listas
+    // explícitas de la regla se resuelven por legajo en memoria.
     db.doubleHourRule.findMany({
       where: { ...vigencyWhere, AND: [{ OR: [{ employees: { none: {} } }, { employees: { some: { employeeId: { in: employeeIds } } } }] }] },
-      include: { ...specialHourRuleInclude, employees: { select: { employeeId: true } } },
+      include: { ...specialHourRuleInclude, employees: { select: { employeeId: true } }, excludedEmployees: { where: { employeeId: { in: employeeIds } }, select: { employeeId: true } } },
     }),
   ]);
   for (const [employeeId, dates] of employees) {
     const rulesForEmployee = listedRules
-      .filter((rule) => !rule.employees.length || rule.employees.some((item) => item.employeeId === employeeId))
-      .map(({ employees: _employees, ...rule }) => rule);
+      .filter((rule) => (!rule.employees.length || rule.employees.some((item) => item.employeeId === employeeId)) && !rule.excludedEmployees.some((item) => item.employeeId === employeeId))
+      .map(({ employees: _employees, excludedEmployees: _excludedEmployees, ...rule }) => rule);
     result.set(employeeId, evaluateSpecialHourDates(employeeId, dates, { history: histories.get(employeeId)!, rulesForEmployee }));
   }
   return result;

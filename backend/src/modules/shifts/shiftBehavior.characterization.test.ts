@@ -44,6 +44,8 @@ vi.mock("../../shared/prisma/client", () => ({
     shiftAssignment: { findMany: vi.fn(), findUnique: vi.fn() },
     shiftTemplate: { findMany: vi.fn(), findUnique: vi.fn() },
     holidayWorkAssignment: { findMany: vi.fn() },
+    // Sin política: convocatoria expresa (modelo histórico).
+    holidayConvocationPolicy: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
     employeeDayOff: { findMany: vi.fn() },
     employeeWorkRegime: { findMany: vi.fn(), findFirst: vi.fn() },
     workShift: { update: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },

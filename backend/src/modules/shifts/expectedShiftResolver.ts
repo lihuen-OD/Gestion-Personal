@@ -167,6 +167,12 @@ export type ExpectedShiftInput<T extends object, C> = {
   holiday: HolidayScopeStatus | null;
   /** Convocatoria ACTIVA a feriado de esa fecha (sin feriado no aporta nada). */
   convocation: C | null;
+  /**
+   * Feriado con convocatoria por defecto y sin excepción de la persona
+   * (HOLIDAY_DEFAULT_CONVOCATION.md): rige exactamente la obligación de un día
+   * común. Ausente = convocatoria expresa (comportamiento histórico).
+   */
+  convokedByDefault?: boolean;
   regimeKind: WorkRegimeKind | null;
   /**
    * R4.2: plan del día según la rotación del empleado (rotationPlan.ts).
@@ -264,6 +270,16 @@ function convocationBlocksOf(input: ExpectedShiftInput<object, unknown>, convoke
 }
 
 export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftInput<T, C>, policy: ExpectedShiftPolicy): ExpectedShiftResolution<T, C> {
+  if (input.holiday && input.convokedByDefault && !input.convocation) {
+    // Mismas precedencias que un día común: un descanso, franco, continuación o
+    // régimen sin turno no pasa a obligar por ser feriado. `convoked` sale siempre
+    // de la obligación de asistir (WORK_OBLIGATION): una jornada que Novedades no
+    // puede resolver (UNRESOLVED) no convoca a nadie.
+    const ordinaryInput = { ...input, holiday: null, convokedByDefault: false, convocationTemplate: null };
+    const attendance = resolveExpectedShift(ordinaryInput, "WORK_OBLIGATION");
+    const ordinary = policy === "WORK_OBLIGATION" ? attendance : resolveExpectedShift(ordinaryInput, policy);
+    return { ...ordinary, isHoliday: true, convoked: attendance.obligation === "SHIFT" };
+  }
   if (input.rotationPlan) return resolveRotationShift(input, input.rotationPlan, policy);
   const date = argentinaCalendarDate(input.dateKey);
   const applicable = applicableFixedAssignments(input.assignments, date).map((assignment) => assignment.template);

@@ -31,6 +31,7 @@ import { buildActiveDatesByRule, ruleMatchesDate, type RecurrenceType } from "..
 import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftPolicy, type ExpectedShiftResolution, type HolidayScopeStatus, type RegimePeriod } from "./expectedShiftResolver";
 import { resolveRotationDayPlan, type ExpectedDayPlanConflictReason, type ExpectedDayPlanMissingReason, type RotationConfiguration } from "./rotationPlan";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, holidayExclusionKey, holidayRuleExclusions, loadDefaultConvocationDates } from "./holidayConvocationPolicy";
 import { ACTIVE_EXCEPTION } from "../employee-day-offs/dayOffFilters";
 import { loadRotationConfiguration, type LoadedRotationTemplate } from "./rotationPlan.loader";
 
@@ -144,6 +145,8 @@ export type EmployeeWorkdayContext = {
   /** Excepciones WORKDAY ACTIVAS por fecha, con sus plantillas en orden (EMPLOYEE_DAY_OFF.md §20). */
   workdays?: ReadonlyMap<string, WorkdayShiftTemplate[]>;
   convocations: ReadonlyMap<string, WorkdayConvocation>;
+  /** Feriados con convocatoria por defecto en los que la persona no está excluida (HOLIDAY_DEFAULT_CONVOCATION.md). */
+  defaultConvokedDates?: ReadonlySet<string>;
   regimes: WorkdayRegimePeriod[];
   holidays: ReadonlyMap<string, HolidayScopeStatus>;
   /**
@@ -271,6 +274,7 @@ export function resolveEmployeeExpectedShift(
       dayOff: context.dayOffDates.has(dateKey),
       holiday: context.holidays.get(dateKey) ?? null,
       convocation: context.convocations.get(dateKey) ?? null,
+      convokedByDefault: context.defaultConvokedDates?.has(dateKey) ?? false,
       regimeKind: activeRegimeKindOn(context.regimes, date),
       convocationTemplate: convocationTemplateOf(context, dateKey),
       workday: workdayOf(context, dateKey),
@@ -406,7 +410,7 @@ export const MAX_WORKDAY_RANGE_DAYS = 400;
 
 export type WorkdayContextReader = Pick<
   PrismaTransactionClient,
-  "shiftAssignment" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "doubleHourRule" | "shiftRotationCrewMember" | "shiftRotation"
+  "shiftAssignment" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "doubleHourRule" | "shiftRotationCrewMember" | "shiftRotation" | "holidayConvocationPolicy"
 >;
 
 const templateSelect = { id: true, code: true, startTime: true, endTime: true, crossesMidnight: true, expectedMinutes: true, status: true } as const;
@@ -446,8 +450,8 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
       select: { employeeId: true, date: true, kind: true, blocks: { orderBy: { blockIndex: "asc" }, select: { shiftTemplate: { select: templateSelect } } } },
     }),
     db.holidayWorkAssignment.findMany({
-      where: { employeeId: { in: ids }, status: "ACTIVA", date: { gte: from, lte: to } },
-      select: { employeeId: true, date: true, expectedStartTime: true, expectedEndTime: true, shiftTemplate: { select: templateSelect } },
+      where: { employeeId: { in: ids }, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES }, date: { gte: from, lte: to } },
+      select: { employeeId: true, date: true, status: true, expectedStartTime: true, expectedEndTime: true, shiftTemplate: { select: templateSelect } },
     }),
     db.employeeWorkRegime.findMany({
       where: { employeeId: { in: ids }, effectiveFrom: { lte: to }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }] },
@@ -455,7 +459,7 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
     }),
     db.doubleHourRule.findMany({
       where: { kind: "FERIADO", status: "ACTIVO", fromDate: { lte: to }, OR: [{ toDate: null }, { toDate: { gte: from } }] },
-      select: { id: true, recurrenceType: true, fromDate: true, toDate: true, weekdays: true, dates: { select: { date: true, isActive: true } } },
+      select: { id: true, recurrenceType: true, fromDate: true, toDate: true, weekdays: true, dates: { select: { date: true, isActive: true } }, excludedEmployees: { where: { employeeId: { in: ids } }, select: { employeeId: true } } },
     }),
     // R4.3b: sin membresías es una sola consulta vacía.
     loadRotationConfiguration(db, { fromKey: dateKeys[0]!, toKey: dateKeys[dateKeys.length - 1]!, employeeIds: ids }),
@@ -463,8 +467,11 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
   const rotationMembers = new Set(rotation.memberships.map((membership) => membership.employeeId));
   // Iguales para todos los legajos (P7, §20): se resuelven una sola vez.
   const holidays = resolveCalendarHolidayDates(dateKeys, feriadoRules);
+  const defaultConvocationDates = await loadDefaultConvocationDates(db, holidays.keys());
+  const ruleExclusions = holidayRuleExclusions(feriadoRules, defaultConvocationDates);
 
   for (const employeeId of ids) {
+    const excludedDates = new Set(convocations.filter((row) => row.employeeId === employeeId && row.status === "EXCLUIDA").map((row) => calendarDateKey(row.date)));
     result.set(employeeId, {
       employeeId,
       assignments: assignments
@@ -474,9 +481,10 @@ export async function loadEmployeeWorkdayContext(employeeIds: string[], from: Da
       workdays: new Map(dayOffs.filter((row) => row.employeeId === employeeId && row.kind === "WORKDAY").map((row) => [calendarDateKey(row.date), row.blocks.map((block) => block.shiftTemplate)])),
       convocations: new Map(
         convocations
-          .filter((row) => row.employeeId === employeeId)
+          .filter((row) => row.employeeId === employeeId && row.status !== "EXCLUIDA")
           .map((row) => [calendarDateKey(row.date), { template: row.shiftTemplate, expectedStartTime: row.expectedStartTime, expectedEndTime: row.expectedEndTime }]),
       ),
+      ...(defaultConvocationDates.size ? { defaultConvokedDates: new Set([...defaultConvocationDates].filter((dateKey) => !excludedDates.has(dateKey) && !ruleExclusions.has(holidayExclusionKey(employeeId, dateKey)))) } : {}),
       regimes: regimes
         .filter((row) => row.employeeId === employeeId)
         .map((row) => ({ effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo, kind: row.workRegime.kind })),

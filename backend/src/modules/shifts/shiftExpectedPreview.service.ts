@@ -182,7 +182,7 @@ function buildCell(input: {
     facts: {
       dayOff: input.context.dayOffDates.has(input.dateKey),
       holidayScope: input.context.holidays.get(input.dateKey) ?? null,
-      convoked: input.context.convocations.has(input.dateKey) && input.context.holidays.has(input.dateKey),
+      convoked: expectedWorkday.convoked,
       regimeKind: activeRegimeKindOn(input.context.regimes, argentinaCalendarDate(input.dateKey)),
     },
     transitionFromPrevious: null as null | { previousOperationalDate: string; restMinutes: number | null; overlap: boolean },

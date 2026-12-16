@@ -2,6 +2,7 @@ import type { EmployeeDayOffKind, EmployeeDayOffStatus, Prisma } from "@prisma/c
 import { employeeReferenceSelect } from "../../shared/audit/employeeReference";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import type { EmployeeDayOffsByDateQuery, ListEmployeeDayOffsQuery } from "./employeeDayOff.schemas";
+import { SCHEDULE_CHANGED_NOTE } from "../shifts/holidayObligation";
 
 const employeeSelect = { id: true, ...employeeReferenceSelect } as const;
 export const dayOffTemplateSelect = { id: true, code: true, name: true, startTime: true, endTime: true, crossesMidnight: true } as const;
@@ -144,11 +145,11 @@ export const employeeDayOffRepository = {
 
   // "Franco → no considerar ausencia": los incidentes de falta de ingreso /
   // sin actividad de esa fecha que sigan pendientes se resuelven (nunca se borran).
-  resolvePendingInactivity(db: Pick<PrismaTransactionClient, "attendanceInactivityIncident">, date: Date, employeeIds: string[]) {
+  resolvePendingInactivity(db: Pick<PrismaTransactionClient, "attendanceInactivityIncident">, date: Date, employeeIds: string[], reviewNote = "Resuelto automáticamente: se asignó franco para esa fecha.") {
     if (!employeeIds.length) return Promise.resolve({ count: 0 });
     return db.attendanceInactivityIncident.updateMany({
       where: { employeeId: { in: employeeIds }, operationalDate: date, status: "PENDIENTE" },
-      data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: "Resuelto automáticamente: se asignó franco para esa fecha." },
+      data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote },
     });
   },
 
@@ -164,7 +165,7 @@ export const employeeDayOffRepository = {
     if (!stale.length) return { count: 0 };
     return db.attendanceInactivityIncident.updateMany({
       where: { id: { in: stale } },
-      data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: "Resuelto automáticamente: el horario programado de esa fecha cambió." },
+      data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: SCHEDULE_CHANGED_NOTE },
     });
   },
 };

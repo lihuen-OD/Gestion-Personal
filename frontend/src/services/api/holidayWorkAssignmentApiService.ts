@@ -14,12 +14,14 @@ function invalidateNoveltyCoverageDerivedCaches(reason: string) {
 // de liquidación, no de esta pantalla.
 export type HolidayDate = { date: string; rules: Array<{ id: string; name: string }> };
 
-export type HolidayWorkAssignmentStatus = "ACTIVA" | "CANCELADA";
+// ACTIVA: convocatoria expresa. EXCLUIDA: no trabaja ese feriado (sólo fechas con
+// convocatoria por defecto, docs/decisions/HOLIDAY_DEFAULT_CONVOCATION.md).
+export type HolidayWorkAssignmentStatus = "ACTIVA" | "EXCLUIDA" | "CANCELADA";
 
 // Turno REAL del feriado sin la convocatoria (§20): fijo vigente ese día,
-// bloques de la rotación, descanso, día sin configurar, conflicto o ninguno.
+// bloques de la rotación, franco quitado, descanso, día sin configurar, conflicto o ninguno.
 export type HolidayWorkExpectedSchedule = {
-  kind: "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "NONE";
+  kind: "FIXED" | "ROTATION_SHIFTS" | "ROTATION_REST" | "ROTATION_CONTINUATION" | "ROTATION_MISSING" | "ROTATION_CONFLICT" | "INDIVIDUAL_WORKDAY" | "NONE";
   blocks: Array<{ templateId: string; code: string; name: string | null; startTime: string; endTime: string }>;
   planReason: string | null;
 };
@@ -34,6 +36,10 @@ export type HolidayWorkAssignmentCandidate = {
   expectedSchedule?: HolidayWorkExpectedSchedule | null;
   // Franco ACTIVO en el feriado pedido (`date`): no se puede convocar.
   dayOff?: boolean;
+  // Trabaja el feriado sin cargar nada (siempre false en las fechas con convocatoria expresa).
+  worksByDefault?: boolean;
+  // RRHH configuró en la regla que no participa del feriado: sólo trabaja si se lo convoca, sin el valor del feriado.
+  excludedByRule?: boolean;
   // Período de `date` enviado/aprobado: sólo RRHH lo corrige, con motivo.
   periodLocked?: boolean;
 };
@@ -54,6 +60,9 @@ export type HolidayWorkAssignment = {
   // §20: rotación con conflicto resuelta con la plantilla de la convocatoria.
   scheduleWarning?: string;
 };
+
+// `convokedByDefault`: la fecha convoca a todos salvo excluidos; si no, sólo a los convocados expresamente.
+export type HolidayWorkAssignmentsByDate = { date: string; convokedByDefault?: boolean; assignments: HolidayWorkAssignment[] };
 
 export type HolidayWorkAssignmentInput = {
   employeeId: string;
@@ -106,7 +115,7 @@ export const holidayWorkAssignmentApiService = {
     return { items, meta };
   },
   getAssignmentsByDate(date: string) {
-    return apiRequest<{ data: { date: string; assignments: HolidayWorkAssignment[] } }>(`/shifts/holiday-work/assignments?date=${encodeURIComponent(date)}`, { apiCache: false }).then((response) => response.data);
+    return apiRequest<{ data: HolidayWorkAssignmentsByDate }>(`/shifts/holiday-work/assignments?date=${encodeURIComponent(date)}`, { apiCache: false }).then((response) => response.data);
   },
   // La convocatoria sólo define la obligación de asistir (docs/decisions/
   // WORKED_TIME_ACCOUNTING_MODEL.md §20): no reinterpreta horas, pero cambia la

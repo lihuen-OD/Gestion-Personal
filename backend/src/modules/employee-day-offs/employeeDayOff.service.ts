@@ -12,6 +12,7 @@ import { employeeAccessWhere } from "../employees/employeeAccess";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, recalculateNoveltyCoverage, type NoveltyCoverageRecalculation } from "../novelties/noveltyCoverageRecalculation";
 import { effectiveBlocksAround, resolveRotationObligations, type RotationObligation } from "../shifts/rotationObligation.service";
+import { loadHolidayObligations } from "../shifts/holidayObligation";
 import { templateSchedule } from "../shifts/rotationPlan";
 import { auditClosureRecalculations } from "../workforce-management/closureRecalculationAudit";
 import { findClosuresForEmployeePeriods, rebuildClosureSnapshots, type RebuiltClosureSnapshot } from "../workforce-management/closureSnapshot";
@@ -295,7 +296,9 @@ async function applyChanges(tx: Tx, requests: Request[], user: Express.AuthUser,
     const rescheduled = ofDate.filter((change) => !change.isFranco).map((change) => change.request.employeeId);
     if (rescheduled.length) {
       const obligations = await resolveRotationObligations({ dateKeys: [dateKey], employeeIds: rescheduled }, tx);
-      const starts = new Map(rescheduled.map((employeeId) => [employeeId, (obligations.get(employeeId)?.get(dateKey)?.blocks ?? []).map((block) => block.scheduledStartAt)]));
+      // Turnos fijos: en un feriado por defecto su falta también guarda el inicio programado.
+      const fixedStarts = await loadHolidayObligations(tx, rescheduled.filter((employeeId) => !obligations.has(employeeId)), dateKey);
+      const starts = new Map(rescheduled.map((employeeId) => [employeeId, obligations.get(employeeId)?.get(dateKey)?.blocks.map((block) => block.scheduledStartAt) ?? fixedStarts.get(employeeId) ?? []]));
       resolvedIncidents += (await employeeDayOffRepository.resolveStaleScheduledInactivity(tx, date, starts)).count;
     }
 

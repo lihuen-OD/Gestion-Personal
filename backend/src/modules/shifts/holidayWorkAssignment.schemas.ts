@@ -26,7 +26,11 @@ export const holidayWorkCandidatesQuerySchema = z.object({
   take: z.coerce.number().int().positive().max(500).default(100),
 }).superRefine(refineEmployeeStructureQuery);
 
-export const holidayWorkAssignmentStatusSchema = z.enum(["ACTIVA", "CANCELADA"]);
+export const holidayWorkAssignmentStatusSchema = z.enum(["ACTIVA", "CANCELADA", "EXCLUIDA"]);
+
+// Con convocatoria por defecto un guardado puede excluir a todo el alcance en
+// una sola transacción (todo o nada): el tope cubre la dotación completa.
+const MAX_ASSIGNMENTS_PER_SAVE = 2000;
 
 const timeSchema = z.string().regex(/^\d{2}:\d{2}$/);
 
@@ -47,8 +51,7 @@ const holidayWorkAssignmentItemSchema = z.object({
 
 export const saveHolidayWorkAssignmentsSchema = z.object({
   date: z.coerce.date(),
-  assignments: z.array(holidayWorkAssignmentItemSchema).min(1).max(500),
-  // Período enviado/aprobado: sólo RRHH y con motivo (mismo criterio que francos).
+  assignments: z.array(holidayWorkAssignmentItemSchema).min(1).max(MAX_ASSIGNMENTS_PER_SAVE),
 });
 
 export type HolidayDatesQuery = z.infer<typeof holidayDatesQuerySchema>;

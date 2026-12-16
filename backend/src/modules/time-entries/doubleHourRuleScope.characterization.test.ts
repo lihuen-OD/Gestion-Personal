@@ -119,11 +119,11 @@ describe("motor de horas especiales en lote (varios legajos)", () => {
   type EmployeeRow<T> = T & { employeeId: string };
   type MultiWorld = {
     employer: Array<EmployeeRow<Row & { companies: Array<{ companyId: string }> }>>;
-    rules: Array<Record<string, unknown> & { kind: string; employees: Array<{ employeeId: string }> }>;
+    rules: Array<Record<string, unknown> & { kind: string; employees: Array<{ employeeId: string }>; excludedEmployees: Array<{ employeeId: string }> }>;
     convocations: Array<{ date: Date; employeeId: string }>;
   };
   const forEmployee = (filter: string | { in: string[] }) => (row: { employeeId: string }) => (typeof filter === "string" ? row.employeeId === filter : filter.in.includes(row.employeeId));
-  type RuleWhere = { kind?: string; AND?: Array<{ OR: [unknown, { employees: { some: { employeeId: string | { in: string[] } } } }] }> };
+  type RuleWhere = { kind?: string; AND?: Array<{ OR: [unknown, { employees: { some: { employeeId: string | { in: string[] } } } }]; excludedEmployees?: { none: { employeeId: string } } }> };
 
   function multiDb(world: MultiWorld) {
     const calls = { count: 0 };
@@ -137,7 +137,7 @@ describe("motor de horas especiales en lote (varios legajos)", () => {
       doubleHourRule: {
         findMany: reader(({ where }: { where: RuleWhere }) => {
           const listed = where.AND?.[0]?.OR[1].employees.some.employeeId;
-          return world.rules.filter((rule) => (!where.kind || rule.kind === where.kind) && (listed === undefined || !rule.employees.length || rule.employees.some(forEmployee(listed))));
+          return world.rules.filter((rule) => (!where.kind || rule.kind === where.kind) && (listed === undefined || !rule.employees.length || rule.employees.some(forEmployee(listed))) && !rule.excludedEmployees.some((item) => item.employeeId === where.AND?.[0]?.excludedEmployees?.none.employeeId));
         }),
       },
       holidayWorkAssignment: { findMany: reader(() => world.convocations) },
@@ -145,9 +145,9 @@ describe("motor de horas especiales en lote (varios legajos)", () => {
     return { client: client as never, calls };
   }
 
-  const guardia = rule({ id: "guardia", name: "Guardia", weekdays: [6], multiplier: 1.5, employees: [{ employeeId: "emp-3" }] });
+  const guardia = rule({ id: "guardia", name: "Guardia", weekdays: [6], multiplier: 1.5, employees: [{ employeeId: "emp-3" }], excludedEmployees: [] });
   const world: MultiWorld = {
-    rules: [{ ...domingos, employees: [] }, { ...feriados, employees: [] }, guardia] as MultiWorld["rules"],
+    rules: [{ ...domingos, employees: [], excludedEmployees: [] }, { ...feriados, employees: [], excludedEmployees: [] }, guardia] as MultiWorld["rules"],
     employer: [
       { ...period("2026-01-01"), employeeId: "emp-1", companies: [{ companyId: "losod" }] },
       { ...period("2026-10-01"), employeeId: "emp-2", companies: [{ companyId: "tropa" }] },
@@ -176,6 +176,17 @@ describe("motor de horas especiales en lote (varios legajos)", () => {
       const single = await evaluateSpecialHourRulesByDate(employeeId, dates, multiDb(world).client);
       expect(summarize(single)).toEqual(expected[employeeId as keyof typeof expected]);
     }
+  });
+
+  it("no participa del feriado: pierde sólo ese multiplicador, prevalece sobre la lista de alcanzados y no exige historia laboral para esa regla", async () => {
+    const weekday = rule({ id: "lunes", name: "Lunes", weekdays: [1], multiplier: 1.25, employees: [], excludedEmployees: [] });
+    const scoped = { ...feriados, companyId: "losod", employees: [{ employeeId: "emp-1" }, { employeeId: "emp-3" }], excludedEmployees: [{ employeeId: "emp-3" }] };
+    const excludedWorld: MultiWorld = { ...world, rules: [scoped, weekday] as MultiWorld["rules"] };
+    const dates = new Map([["emp-1", [HOLIDAY]], ["emp-3", [HOLIDAY]]]);
+    const batch = await evaluateSpecialHourRulesForEmployees(dates, multiDb(excludedWorld).client);
+    expect(summarize(batch.get("emp-1")!)).toEqual({ "2026-10-12": 2 });
+    expect(summarize(batch.get("emp-3")!)).toEqual({ "2026-10-12": 1.25 });
+    for (const employeeId of dates.keys()) expect(summarize(await evaluateSpecialHourRulesByDate(employeeId, [HOLIDAY], multiDb(excludedWorld).client))).toEqual(summarize(batch.get(employeeId)!));
   });
 
   it("consultas fijas: la misma cantidad para 1 legajo que para 3 (antes, 7 por legajo)", async () => {

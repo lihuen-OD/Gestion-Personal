@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HolidayWorkAssignmentDialog } from "./HolidayWorkAssignmentDialog";
 import {
@@ -595,5 +595,226 @@ describe("Gestionar feriados (HolidayWorkAssignmentDialog) — Etapa 12D + §20"
       await save(user);
       await waitFor(() => expect(holidayWorkAssignmentApiService.saveAssignments).toHaveBeenCalledTimes(2));
     });
+  });
+
+  // docs/decisions/HOLIDAY_DEFAULT_CONVOCATION.md
+  describe("fechas con convocatoria por defecto", () => {
+    const person = { legajo: "", firstName: "", lastName: "", status: "ACTIVO" };
+    const row = (employeeId: string, status: "ACTIVA" | "EXCLUIDA", extra: Record<string, unknown> = {}) => ({ id: `hwa-${employeeId}`, date: "2026-08-27", employeeId, status, shiftTemplateId: null, expectedStartTime: null, expectedEndTime: null, notes: null, createdAt: "", updatedAt: "", employee: { id: employeeId, ...person }, ...extra });
+    const juan = candidate({ worksByDefault: true });
+    const ana = candidate({ id: "employee-2", legajo: "200", firstName: "Ana", lastName: "Gómez", worksByDefault: true });
+    const eva = candidate({ id: "e-rest", legajo: "202", firstName: "Eva", lastName: "Descanso", worksByDefault: false, expectedSchedule: { kind: "ROTATION_REST", blocks: [], planReason: null } });
+    const box = (name: string) => screen.getByLabelText(`Trabaja este feriado — ${name}`) as HTMLInputElement;
+    const save = (user: ReturnType<typeof userEvent.setup>) => user.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    const sent = () => vi.mocked(holidayWorkAssignmentApiService.saveAssignments).mock.calls.at(-1)![1];
+    const open = async (items = [juan, ana, eva], assignments: unknown[] = []) => {
+      vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockResolvedValue({ items, meta: { total: items.length, page: 1, pageSize: 300, hasMore: false } });
+      vi.mocked(holidayWorkAssignmentApiService.getAssignmentsByDate).mockResolvedValue({ date: "2026-08-27", convokedByDefault: true, assignments: assignments as never });
+      const user = userEvent.setup();
+      await openFirstDate(user);
+      await screen.findAllByRole("checkbox", { name: /Trabaja este feriado/ });
+      return user;
+    };
+
+    it("todos los que tienen turno arrancan marcados; quien descansa, no; sin cambios no se guarda nada", async () => {
+      const user = await open();
+      expect([box("Pérez, Juan").checked, box("Gómez, Ana").checked, box("Descanso, Eva").checked]).toEqual([true, true, false]);
+      expect(screen.getByText("Visibles · Trabajan: 2 · Excluidos: 0 · Descansan: 1")).toBeInTheDocument();
+      expect(screen.getByText(/trabajan todos los que tienen turno ese día, salvo quienes desmarques/)).toBeInTheDocument();
+      expect(screen.queryByText(/modalidad anterior/)).not.toBeInTheDocument();
+      await save(user);
+      expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+      expect(holidayWorkAssignmentApiService.saveAssignments).not.toHaveBeenCalled();
+    });
+
+    it("desmarcar excluye (con observación) y sólo viaja lo que cambió; tras guardar queda sin pendientes", async () => {
+      const user = await open();
+      await user.click(box("Pérez, Juan"));
+      expect(screen.getByText("No trabaja")).toBeInTheDocument();
+      await user.type(screen.getByLabelText("Observación — Pérez, Juan"), "Acuerdo");
+      await save(user);
+      expect(await screen.findByText("Cambios del feriado guardados correctamente.")).toBeInTheDocument();
+      expect(sent()).toEqual([{ employeeId: "employee-1", status: "EXCLUIDA", notes: "Acuerdo" }]);
+      await save(user);
+      expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+    });
+
+    it("volver a marcar a un excluido cancela la exclusión y no arrastra su observación", async () => {
+      const user = await open([juan], [row("employee-1", "EXCLUIDA", { notes: "Acuerdo" })]);
+      expect(box("Pérez, Juan").checked).toBe(false);
+      await user.click(box("Pérez, Juan"));
+      expect(screen.getByLabelText("Observación — Pérez, Juan")).toHaveValue("");
+      await save(user);
+      await waitFor(() => expect(sent()).toEqual([{ employeeId: "employee-1", status: "CANCELADA" }]));
+    });
+
+    it("marcar a quien descansa lo convoca; desmarcarlo cancela; un turno propio se guarda como convocatoria", async () => {
+      const user = await open();
+      await user.click(box("Descanso, Eva"));
+      expect(screen.getByText("Convocado")).toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText("Turno de la convocatoria — Gómez, Ana"), "template-manana");
+      await save(user);
+      await waitFor(() => expect(sent()).toHaveLength(2));
+      expect(sent()).toEqual(expect.arrayContaining([expect.objectContaining({ employeeId: "e-rest", status: "ACTIVA", shiftTemplateId: null }), expect.objectContaining({ employeeId: "employee-2", status: "ACTIVA", shiftTemplateId: "template-manana" })]));
+      await screen.findByText("Cambios del feriado guardados correctamente.");
+      await user.click(box("Descanso, Eva"));
+      await user.selectOptions(screen.getByLabelText("Turno de la convocatoria — Gómez, Ana"), "");
+      await save(user);
+      await waitFor(() => expect(holidayWorkAssignmentApiService.saveAssignments).toHaveBeenCalledTimes(2));
+      expect(sent()).toEqual(expect.arrayContaining([{ employeeId: "e-rest", status: "CANCELADA" }, { employeeId: "employee-2", status: "CANCELADA" }]));
+    });
+
+    it("acciones masivas: excluir visibles no toca a quien descansa ni a un período cerrado; convocar visibles sólo quita exclusiones", async () => {
+      const locked = candidate({ id: "e-lock", legajo: "300", firstName: "Leo", lastName: "Cerrado", worksByDefault: true, periodLocked: true });
+      const user = await open([juan, ana, eva, locked]);
+      await user.click(screen.getByRole("button", { name: "Excluir visibles" }));
+      expect(screen.getByText("Visibles · Trabajan: 1 · Excluidos: 2 · Descansan: 1")).toBeInTheDocument();
+      expect(box("Cerrado, Leo").checked).toBe(true);
+      await user.click(screen.getByRole("button", { name: "Convocar visibles" }));
+      expect(screen.getByText("Visibles · Trabajan: 3 · Excluidos: 0 · Descansan: 1")).toBeInTheDocument();
+      expect(box("Descanso, Eva").checked).toBe(false);
+      await save(user);
+      expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+    });
+
+    it("quien no participa del feriado por la regla: desmarcado, identificado y contado aparte; las acciones masivas no lo convocan y marcarlo lo convoca", async () => {
+      const out = candidate({ id: "e-out", legajo: "400", firstName: "Nora", lastName: "Afuera", worksByDefault: false, excludedByRule: true });
+      const user = await open([juan, eva, out]);
+      expect(box("Afuera, Nora").checked).toBe(false);
+      expect(screen.getByText("No participa del feriado")).toBeInTheDocument();
+      expect(screen.getByText("Visibles · Trabajan: 1 · Excluidos: 0 · No participan: 1 · Descansan: 1")).toBeInTheDocument();
+      expect(screen.getByText(/no cobra ese valor aunque lo convoques/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Excluir visibles" }));
+      await user.click(screen.getByRole("button", { name: "Convocar visibles" }));
+      expect(box("Afuera, Nora").checked).toBe(false);
+      await save(user);
+      expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+      await user.click(box("Afuera, Nora"));
+      expect(screen.getByText("Visibles · Trabajan: 2 · Excluidos: 0 · Descansan: 1")).toBeInTheDocument();
+      await save(user);
+      await waitFor(() => expect(sent()).toEqual([expect.objectContaining({ employeeId: "e-out", status: "ACTIVA", shiftTemplateId: null })]));
+      await screen.findByText("Cambios del feriado guardados correctamente.");
+      await user.click(box("Afuera, Nora"));
+      await save(user);
+      await waitFor(() => expect(sent()).toEqual([{ employeeId: "e-out", status: "CANCELADA" }]));
+    });
+
+    it("las decisiones sobreviven a un filtro y 'Quitar todas las exclusiones' alcanza a los no visibles", async () => {
+      const user = await open([juan, ana], [row("employee-2", "EXCLUIDA")]);
+      await user.click(box("Pérez, Juan"));
+      vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockResolvedValue({ items: [juan], meta: { total: 1, page: 1, pageSize: 300, hasMore: false } });
+      await user.selectOptions(screen.getByLabelText("Turno"), "template-manana");
+      await waitFor(() => expect(screen.queryByText("Gómez, Ana")).not.toBeInTheDocument());
+      expect(box("Pérez, Juan").checked).toBe(false);
+      await user.click(screen.getByRole("button", { name: "Quitar todas las exclusiones (2)" }));
+      await save(user);
+      await waitFor(() => expect(sent()).toEqual([{ employeeId: "employee-2", status: "CANCELADA" }]));
+    });
+
+    describe("acciones masivas mientras carga la fecha", () => {
+      const page = (items: HolidayWorkAssignmentCandidate[]) => ({ items, meta: { total: items.length, page: 1, pageSize: 300, hasMore: false } });
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        let reject!: (reason: unknown) => void;
+        const promise = new Promise<T>((onResolve, onReject) => { resolve = onResolve; reject = onReject; });
+        return { promise, resolve, reject };
+      };
+      type Assignments = Awaited<ReturnType<typeof holidayWorkAssignmentApiService.getAssignmentsByDate>>;
+      type Candidates = Awaited<ReturnType<typeof holidayWorkAssignmentApiService.getCandidates>>;
+      const bulk = () => within(document.querySelector<HTMLElement>(".holiday-work-quick-actions")!).getAllByRole("button");
+      // 27/08 ya cargado con convocatoria por defecto y una exclusión; 28/08 queda en manos del test.
+      const switchDate = async () => {
+        vi.mocked(holidayWorkAssignmentApiService.getHolidayDates).mockResolvedValue(["2026-08-27", "2026-08-28"].map((date) => ({ date, rules: [{ id: "rule-1", name: "Feriados" }] })));
+        const assignments = deferred<Assignments>();
+        const candidates = deferred<Candidates>();
+        vi.mocked(holidayWorkAssignmentApiService.getAssignmentsByDate).mockImplementation((date) => (date === "2026-08-28" ? assignments.promise : Promise.resolve({ date, convokedByDefault: true, assignments: [row("employee-2", "EXCLUIDA")] as never })));
+        vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockImplementation((query) => (query?.date === "2026-08-28" ? candidates.promise : Promise.resolve(page([juan, ana]))));
+        const user = userEvent.setup();
+        renderPage();
+        await user.click(await screen.findByRole("button", { name: /jue.*27 ago/i }));
+        await screen.findByText("Pérez, Juan");
+        expect(screen.getByRole("button", { name: "Excluir visibles" })).toBeEnabled();
+        await user.click(screen.getByRole("button", { name: /vie.*28 ago/i }));
+        return { user, assignments, candidates };
+      };
+
+      it("candidatos antes que la política: deshabilitadas hasta tener ambas; no queda ninguna decisión del modelo anterior", async () => {
+        const { user, assignments, candidates } = await switchDate();
+        await act(async () => candidates.resolve(page([juan, ana])));
+        for (const button of bulk()) expect(button).toBeDisabled();
+        await user.click(screen.getByRole("button", { name: "Excluir visibles" }));
+        await act(async () => assignments.resolve({ date: "2026-08-28", convokedByDefault: false, assignments: [] }));
+        expect(screen.getByRole("button", { name: "Seleccionar todos los visibles" })).toBeEnabled();
+        await save(user);
+        expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+      });
+
+      it("política antes que los candidatos: deshabilitadas; si los candidatos fallan, también, hasta reintentar", async () => {
+        const { user, assignments, candidates } = await switchDate();
+        await act(async () => assignments.resolve({ date: "2026-08-28", convokedByDefault: true, assignments: [row("employee-2", "EXCLUIDA")] as never }));
+        for (const button of bulk()) expect(button).toBeDisabled();
+        await act(async () => candidates.reject(new Error("network")));
+        for (const button of bulk()) expect(button).toBeDisabled();
+        vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockResolvedValue(page([juan, ana]));
+        await user.click(screen.getByRole("button", { name: "Reintentar" }));
+        await screen.findByText("Pérez, Juan");
+        expect(screen.getByRole("button", { name: "Quitar todas las exclusiones (1)" })).toBeEnabled();
+      });
+
+      it("si falla un filtro, no actúan sobre la lista que ya no se ve", async () => {
+        const user = await open([juan, ana]);
+        vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockRejectedValue(new Error("network"));
+        await user.selectOptions(screen.getByLabelText("Turno"), "template-manana");
+        await screen.findByText("No pudimos cargar los empleados candidatos.");
+        for (const button of bulk()) expect(button).toBeDisabled();
+      });
+
+      it("las respuestas tardías de otra fecha se descartan y no habilitan nada", async () => {
+        const { user, assignments, candidates } = await switchDate();
+        const late = { assignments: deferred<Assignments>(), candidates: deferred<Candidates>() };
+        vi.mocked(holidayWorkAssignmentApiService.getAssignmentsByDate).mockReturnValue(late.assignments.promise);
+        vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockReturnValue(late.candidates.promise);
+        await user.click(screen.getByRole("button", { name: /jue.*27 ago/i }));
+        await act(async () => {
+          assignments.resolve({ date: "2026-08-28", convokedByDefault: false, assignments: [] });
+          candidates.resolve(page([eva]));
+        });
+        for (const button of bulk()) expect(button).toBeDisabled();
+        await act(async () => {
+          late.assignments.resolve({ date: "2026-08-27", convokedByDefault: true, assignments: [] });
+          late.candidates.resolve(page([juan]));
+        });
+        expect(box("Pérez, Juan").checked).toBe(true);
+        expect(screen.queryByText("Descanso, Eva")).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Excluir visibles" })).toBeEnabled();
+      });
+    });
+
+    it("continuación nocturna: convocarla pide un turno antes de guardar", async () => {
+      const user = await open([candidate({ worksByDefault: false, expectedSchedule: { kind: "ROTATION_CONTINUATION", blocks: [], planReason: null } })]);
+      await user.click(box("Pérez, Juan"));
+      await save(user);
+      expect(await screen.findByRole("alert")).toHaveTextContent("elegí el turno de la convocatoria");
+      expect(holidayWorkAssignmentApiService.saveAssignments).not.toHaveBeenCalled();
+    });
+
+    it("una convocatoria expresa guardada sin cambios no se reescribe", async () => {
+      const user = await open([juan, eva], [row("employee-1", "ACTIVA"), row("e-rest", "ACTIVA")]);
+      expect(box("Descanso, Eva").checked).toBe(true);
+      await save(user);
+      expect(await screen.findByText("No hay cambios para guardar.")).toBeInTheDocument();
+    });
+  });
+
+  it("sin lo ya guardado no se puede editar ni guardar; se reintenta", async () => {
+    vi.mocked(holidayWorkAssignmentApiService.getCandidates).mockResolvedValue({ items: [candidate()], meta: { total: 1, page: 1, pageSize: 300, hasMore: false } });
+    vi.mocked(holidayWorkAssignmentApiService.getAssignmentsByDate).mockRejectedValueOnce(new Error("network"));
+    const user = userEvent.setup();
+    await openFirstDate(user);
+    expect(await screen.findByText("No pudimos cargar lo ya guardado para este feriado.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Guardar cambios" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Reintentar" }));
+    expect(await screen.findByText("Pérez, Juan")).toBeInTheDocument();
+    expect(screen.getByText(/conserva la modalidad anterior/)).toBeInTheDocument();
   });
 });

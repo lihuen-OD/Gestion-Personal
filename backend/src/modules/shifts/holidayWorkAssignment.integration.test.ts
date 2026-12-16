@@ -262,8 +262,9 @@ describe.skipIf(!url)("Guardado en lote de convocatorias a feriado contra Postgr
     await save(employees.slice(1, 7).map((id) => active(id)));
     const noChange = queries;
     // Sin cambios: conteo de empleados, feriado del calendario (§20), locks,
-    // francos, lectura y respuesta. Sin cambios no se valida el horario.
-    expect(noChange).toBeLessThanOrEqual(9);
+    // francos, política de convocatoria de la fecha (HOLIDAY_DEFAULT_CONVOCATION.md),
+    // lectura y respuesta. Sin cambios no se valida el horario.
+    expect(noChange).toBeLessThanOrEqual(10);
     console.info(`[presupuesto] alta con 2 sin cambios=${small} consultas; alta con 6 sin cambios=${large}; guardado sin cambios (6 legajos)=${noChange}`);
     await expectEngineFixedPoint();
   });

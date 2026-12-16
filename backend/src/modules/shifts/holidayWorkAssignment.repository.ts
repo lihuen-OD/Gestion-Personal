@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import type { HolidayWorkAssignmentStatus, Prisma } from "@prisma/client";
 import { employeeStructureWhere } from "../../shared/prisma/employeeStructureWhere";
 import { periodFromCalendarDate } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
@@ -80,9 +80,9 @@ export const holidayWorkAssignmentRepository = {
     ]);
   },
 
-  findByDate(date: Date, accessWhere: Prisma.EmployeeWhereInput) {
+  findByDate(date: Date, statuses: HolidayWorkAssignmentStatus[], accessWhere: Prisma.EmployeeWhereInput) {
     return prisma.holidayWorkAssignment.findMany({
-      where: { date, status: "ACTIVA", employee: accessWhere },
+      where: { date, status: { in: statuses }, employee: accessWhere },
       include: { employee: { select: employeeSelect }, shiftTemplate: { select: shiftTemplateSelect } },
       orderBy: [{ employee: { lastName: "asc" } }],
     });

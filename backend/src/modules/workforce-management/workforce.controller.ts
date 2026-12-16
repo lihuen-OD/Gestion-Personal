@@ -110,7 +110,7 @@ export const workforceController = {
     const key=userScopedCacheKey(req);
     const cached=doubleRulesCache.get(key);
     if(cached) return res.json({data:cached});
-    const data=await workforceService.doubleRules();
+    const data=await workforceService.doubleRules(req.user!);
     doubleRulesCache.set(key,data);
     res.json({data});
   }) satisfies RequestHandler,

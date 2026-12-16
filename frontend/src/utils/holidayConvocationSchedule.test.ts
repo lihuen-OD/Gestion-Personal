@@ -16,6 +16,18 @@ describe("turno real del feriado (§20)", () => {
     expect(scheduleRequiresTemplate(schedule as never)).toBe(requires);
   });
 
+  it.each([
+    [{ kind: "INDIVIDUAL_WORKDAY", blocks: [block], planReason: null }, "Franco quitado: PLANTA-07-17 07:00–17:00", false],
+    [{ kind: "INDIVIDUAL_WORKDAY", blocks: [], planReason: null }, "Franco quitado (sin horario cargado)", false],
+    [{ kind: "ROTATION_REST", blocks: [], planReason: null }, "Descanso de su rotación", false],
+    [{ kind: "ROTATION_CONTINUATION", blocks: [], planReason: null }, "Continuación de jornada de su rotación", true],
+    [{ kind: "ROTATION_MISSING", blocks: [], planReason: "NO_DAY_ROW" }, "Rotación sin turno ese día (El día no está configurado en la grilla)", false],
+    [{ kind: "NONE", blocks: [], planReason: null }, "Sin turno ese día", false],
+  ] as const)("convocatoria por defecto: %o → %s", (schedule, label, requires) => {
+    expect(expectedScheduleLabel(schedule as never, true)).toBe(label);
+    expect(scheduleRequiresTemplate(schedule as never, true)).toBe(requires);
+  });
+
   it("sin datos: exige plantilla (nunca supone un turno)", () => {
     expect(expectedScheduleLabel(null)).toBe("Sin datos");
     expect(scheduleRequiresTemplate(undefined)).toBe(true);
