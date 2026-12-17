@@ -673,14 +673,15 @@ describe("ShiftAlertsPage — filtro Desde/Hasta", () => {
     setDate("Desde", "2026-12-11");
 
     expect(await screen.findByRole("alert")).toHaveTextContent("La fecha «Desde» no puede ser posterior a «Hasta».");
-    expect(screen.queryByText("Legajo 100")).not.toBeInTheDocument();
+    // Los resultados del filtro anterior se retiran cuando el rango se asienta (debounce).
+    await waitFor(() => expect(screen.queryByText("Legajo 100")).not.toBeInTheDocument());
     expect(screen.queryByText("No hay alertas para los filtros seleccionados.")).not.toBeInTheDocument();
     expect(getAll().mock.calls.length).toBe(callsBefore);
 
     setDate("Desde", "2026-12-10");
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", dateTo: "2026-12-10" })));
     await screen.findByText("Legajo 100");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", dateTo: "2026-12-10" }));
   });
 
   it("sin resultados en el rango muestra el estado vacío de filtros", async () => {
@@ -841,5 +842,25 @@ describe("ShiftAlertsPage — 'Cargar más' pendiente al cambiar filtros (respue
     await userEvent.click(screen.getByRole("button", { name: "Cargar 20 más" }));
     await screen.findByText("Legajo 301");
     expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", before: "2026-12-10T10:00:00.000Z" }));
+  });
+});
+
+// Mejora rápida de rendimiento: tipear una fecha pasa por valores válidos
+// intermedios (año 0002, 0020, 0202...); sólo se consulta el valor asentado.
+describe("ShiftAlertsPage — debounce del filtro Desde/Hasta", () => {
+  const getAll = () => vi.mocked(shiftAlertApiService.getAll);
+  const setDate = (label: "Desde" | "Hasta", value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  it("los valores intermedios al tipear el año no generan consultas; sólo el valor final", async () => {
+    getAll().mockResolvedValue({ data: [buildAlert()], meta: { total: 1, pageSize: 20, hasMore: false, nextBefore: null } });
+    renderPage();
+    await screen.findByText("Legajo 100");
+    const callsBefore = getAll().mock.calls.length;
+
+    for (const year of ["0002", "0020", "0202", "2026"]) setDate("Desde", `${year}-12-01`);
+
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-01" })));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(getAll().mock.calls.length).toBe(callsBefore + 1);
   });
 });

@@ -280,3 +280,23 @@ describe("EmployeesPage — orden server-side", () => {
     }
   });
 });
+
+// Mejora rápida de rendimiento: con una búsqueda activa no se precarga la
+// página siguiente (cada término nuevo la invalidaría).
+describe("EmployeesPage — precarga sólo sin búsqueda", () => {
+  it("con búsqueda activa no pide la página 2 aunque hasMore sea true", async () => {
+    vi.mocked(employeeApiService.list).mockResolvedValue({
+      items: [buildEmployee()],
+      meta: { total: 60, page: 1, pageSize: 25, hasMore: true },
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Prueba");
+    await user.type(screen.getByPlaceholderText(/Buscar/i), "gomez");
+    await waitFor(() => expect(vi.mocked(employeeApiService.list)).toHaveBeenCalledWith(expect.objectContaining({ page: 1, search: "gomez" })));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const searchPrefetch = vi.mocked(employeeApiService.list).mock.calls.find(([filters]) => filters?.search === "gomez" && filters?.page === 2);
+    expect(searchPrefetch).toBeUndefined();
+  });
+});

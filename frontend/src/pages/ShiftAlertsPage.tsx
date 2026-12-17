@@ -14,7 +14,7 @@ import { shiftAlertApiService, type ShiftAlert, type ShiftAlertSeverity, type Sh
 import { useDebouncedValue } from "../utils/useDebouncedValue";
 import { formatDateTime } from "../utils/date";
 import { argentinaDateKey } from "../utils/argentinaDateKey";
-import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange } from "../utils/dateRangeFilter";
+import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange, useDebouncedDateRange } from "../utils/dateRangeFilter";
 
 // Etapa 15G.2 (docs/decisions/ALERT_TO_NOVELTY_FLOW_15G2.md, ajuste final):
 // esta página ya NO ofrece "Crear novedad" -- el flujo principal para
@@ -213,7 +213,10 @@ export function ShiftAlertsPage() {
   // Desde/Hasta (días Argentina, inclusive) sobre la fecha del hecho; vacías no filtran.
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  // El aviso de rango usa lo tipeado; la consulta, el rango ya asentado.
   const invalidRange = isInvalidDateRange(dateFrom, dateTo);
+  const queryRange = useDebouncedDateRange(dateFrom, dateTo);
+  const queryInvalidRange = isInvalidDateRange(queryRange.dateFrom, queryRange.dateTo);
   const [alerts, setAlerts] = useState<ShiftAlert[]>([]);
   const [meta, setMeta] = useState({ total: 0, hasMore: false, nextBefore: null as string | null });
   const [loadStatus, setLoadStatus] = useState<"loading" | "success" | "error">("loading");
@@ -252,7 +255,7 @@ export function ShiftAlertsPage() {
     setLoadingMore(false);
     // Rango imposible: no se consulta (el backend lo rechazaría) y se avisa en
     // el panel de filtros, sin mostrar resultados de un filtro anterior.
-    if (invalidRange) {
+    if (queryInvalidRange) {
       setAlerts([]);
       setMeta({ total: 0, hasMore: false, nextBefore: null });
       setLoadStatus("success");
@@ -269,7 +272,7 @@ export function ShiftAlertsPage() {
     // mientras llega la respuesta nueva.
     if (!alerts.length) setLoadStatus("loading");
     shiftAlertApiService
-      .getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined, take: 20 })
+      .getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: queryRange.dateFrom || undefined, dateTo: queryRange.dateTo || undefined, take: 20 })
       .then((response) => {
         if (!alive) return;
         setAlerts(response.data);
@@ -282,14 +285,14 @@ export function ShiftAlertsPage() {
     return () => {
       alive = false;
     };
-  }, [debouncedSearch, type, severity, status, dateFrom, dateTo, refresh]);
+  }, [debouncedSearch, type, severity, status, queryRange.dateFrom, queryRange.dateTo, refresh]);
 
   const loadMore = async () => {
     if (!meta.nextBefore || loadingMore) return;
     const generation = generationRef.current;
     setLoadingMore(true);
     try {
-      const response = await shiftAlertApiService.getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined, before: meta.nextBefore, take: 20 });
+      const response = await shiftAlertApiService.getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: queryRange.dateFrom || undefined, dateTo: queryRange.dateTo || undefined, before: meta.nextBefore, take: 20 });
       if (generation !== generationRef.current) return;
       setAlerts((current) => [...current, ...response.data]);
       setMeta({ total: response.meta.total, hasMore: response.meta.hasMore, nextBefore: response.meta.nextBefore });
