@@ -257,8 +257,14 @@ export const hourConceptsRepository = {
     });
   },
 
-  disableForEmployee(hourConceptId: string, employeeId: string) {
-    return prisma.employeeHourConcept.delete({ where: { employeeId_hourConceptId: { employeeId, hourConceptId } } });
+  // `onDisabled` corre en la misma transacción, con la habilitación ya borrada
+  // (limpieza de responsables, HOUR_CONCEPT_RESPONSIBLES.md §3).
+  disableForEmployee(hourConceptId: string, employeeId: string, onDisabled: (tx: PrismaTransactionClient) => Promise<void>) {
+    return prisma.$transaction(async (tx) => {
+      const removed = await tx.employeeHourConcept.delete({ where: { employeeId_hourConceptId: { employeeId, hourConceptId } } });
+      await onDisabled(tx);
+      return removed;
+    });
   },
 
   // Uso real antes de eliminar: las 7 relaciones de HourConcept en
@@ -284,8 +290,10 @@ export const hourConceptsRepository = {
             workShifts: true,
             rules: true,
             breakdowns: true,
+            responsibles: true,
           },
         },
+        responsibles: { select: { coversAllEmployees: true, user: { select: { id: true, name: true, email: true } }, employees: { select: { employeeId: true } } } },
       },
     });
   },
@@ -300,7 +308,7 @@ export const hourConceptsRepository = {
   //     Horas base no se tocan.
   //  3. Novedades que lo tenían como destino: se desvinculan (la novedad es
   //     un hecho del legajo, no del concepto).
-  //  4. Configuración: reglas y habilitaciones por legajo.
+  //  4. Configuración: reglas, habilitaciones por legajo y responsables de carga.
   //  5. El concepto: el código queda libre.
   //  6. Snapshots de cierre que lo incluían: se recalculan.
   // Un TimeEntry con este concepto (modelo previo a 6L) nunca se borra acá:
@@ -316,7 +324,11 @@ export const hourConceptsRepository = {
    * período enviado o aprobado también cambia historia protegida.
    */
   async findDeletionImpactWithin(tx: PrismaTransactionClient, id: string) {
-    const [breakdowns, segments, workShifts, novelties, rules, assignments, legacyTimeEntries] = await Promise.all([
+    // Primero el concepto: espera las cargas manuales en curso (lo retienen FOR
+    // SHARE) y frena las nuevas, así el impacto las incluye y nunca se cruza con
+    // ellas por los desgloses. NO KEY: las claves foráneas (Motor B) no esperan.
+    await tx.$queryRaw`SELECT id FROM "HourConcept" WHERE id = ${id} FOR NO KEY UPDATE`;
+    const [breakdowns, segments, workShifts, novelties, rules, assignments, legacyTimeEntries, responsibles] = await Promise.all([
       tx.hourConceptBreakdown.findMany({ where: { hourConceptId: id }, select: { id: true, employeeId: true, period: true } }),
       tx.timeSegment.findMany({ where: { hourConceptId: id }, select: { id: true, employeeId: true, date: true } }),
       tx.workShift.findMany({ where: { hourConceptId: id }, select: { id: true, employeeId: true, startAt: true } }),
@@ -324,6 +336,7 @@ export const hourConceptsRepository = {
       tx.hourConceptRule.findMany({ where: { hourConceptId: id }, select: { id: true, startTime: true, endTime: true } }),
       tx.employeeHourConcept.findMany({ where: { hourConceptId: id }, select: { employeeId: true, employee: { select: employeeReferenceSelect } } }),
       tx.timeEntry.count({ where: { hourConceptId: id } }),
+      tx.hourConceptResponsible.findMany({ where: { hourConceptId: id }, select: { id: true, userId: true, coversAllEmployees: true, user: { select: { name: true, email: true } } }, orderBy: { id: "asc" } }),
     ]);
     const pairs = [
       ...breakdowns.map((row) => ({ employeeId: row.employeeId, period: row.period })),
@@ -331,17 +344,17 @@ export const hourConceptsRepository = {
       ...workShifts.map((row) => ({ employeeId: row.employeeId, period: argentinaDateKey(row.startAt).slice(0, 7) })),
     ];
     const protectedPeriods = await findProtectedClosurePeriods(tx, pairs);
-    return { breakdowns, segments, workShifts, novelties, rules, assignments, legacyTimeEntries, pairs, protectedPeriods };
+    return { breakdowns, segments, workShifts, novelties, rules, assignments, legacyTimeEntries, responsibles, pairs, protectedPeriods };
   },
 
   async deletePermanentlyWithin(tx: PrismaTransactionClient, id: string, recalculation: ClosureSnapshotRecalculation) {
+      // Todo lo que se borra o se reclasifica (desgloses, tramos y jornadas) se
+      // verifica contra los cierres protegidos, no sólo los desgloses.
+      const { pairs: touchedPairs } = await hourConceptsRepository.findDeletionImpactWithin(tx, id);
       const [fallback, pairs] = await Promise.all([
         tx.hourConcept.findFirstOrThrow({ where: { systemRole: "NORMAL_BASE" }, select: { id: true, name: true } }),
         countedBreakdownPairs(tx, id),
       ]);
-      // Todo lo que se borra o se reclasifica (desgloses, tramos y jornadas) se
-      // verifica contra los cierres protegidos, no sólo los desgloses.
-      const { pairs: touchedPairs } = await hourConceptsRepository.findDeletionImpactWithin(tx, id);
       await assertConceptHistoryWritable(tx, touchedPairs);
       const closures = await findClosuresForHourConcept(tx, id, pairs);
       const breakdowns = await tx.hourConceptBreakdown.deleteMany({ where: { hourConceptId: id } });
@@ -352,7 +365,12 @@ export const hourConceptsRepository = {
       const workShifts = await tx.workShift.updateMany({ where: { hourConceptId: id }, data: { hourConceptId: fallback.id, hourConceptName: fallback.name } });
       const novelties = await tx.novelty.updateMany({ where: { targetHourConceptId: id }, data: { targetHourConceptId: null } });
       const rules = await tx.hourConceptRule.deleteMany({ where: { hourConceptId: id } });
+      // Mismo orden que hourConceptResponsibles.repository.ts (concepto antes que
+      // habilitaciones): sin deadlock, y no entra un responsable nuevo hasta el
+      // final. Los empleados específicos caen en cascada con su responsable.
+      await tx.$queryRaw`SELECT id FROM "HourConcept" WHERE id = ${id} FOR UPDATE`;
       const assignments = await tx.employeeHourConcept.deleteMany({ where: { hourConceptId: id } });
+      const responsibles = await tx.hourConceptResponsible.deleteMany({ where: { hourConceptId: id } });
       const concept = await tx.hourConcept.delete({ where: { id }, select: { id: true, code: true, name: true } });
       const rebuiltClosures = await rebuildClosureSnapshots(tx, closures, recalculation);
       return {
@@ -360,6 +378,7 @@ export const hourConceptsRepository = {
         deletedBreakdowns: breakdowns.count,
         deletedRules: rules.count,
         deletedEmployeeAssignments: assignments.count,
+        deletedResponsibles: responsibles.count,
         reclassifiedSegments: segments.count,
         reclassifiedWorkShifts: workShifts.count,
         unlinkedNovelties: novelties.count,

@@ -3,7 +3,7 @@ import { collectAllPages } from "./listQuery";
 import { orgStructureApiService } from "./orgStructureApiService";
 import type { Role, User, UserShiftGroup, UserSupervisionPerson } from "../../types";
 
-type ApiRole = "NIVEL_1_RRHH" | "NIVEL_2_SUPERVISION" | "NIVEL_3_CARGA_HORARIA";
+export type ApiRole = "NIVEL_1_RRHH" | "NIVEL_2_SUPERVISION" | "NIVEL_3_CARGA_HORARIA";
 type ApiStatus = "ACTIVO" | "INACTIVO";
 
 type ApiSupervisionPerson = { id: string; name: string; email: string; role: ApiRole; status: ApiStatus };
@@ -29,7 +29,7 @@ type ApiUser = {
 type ApiListResponse = { data: ApiUser[] };
 type ApiItemResponse = { data: ApiUser };
 
-const roleFromApi: Record<ApiRole, Role> = {
+export const roleFromApi: Record<ApiRole, Role> = {
   NIVEL_1_RRHH: "Nivel 1 - RRHH",
   NIVEL_2_SUPERVISION: "Nivel 2 - Supervisión / Gestión",
   NIVEL_3_CARGA_HORARIA: "Nivel 3 - Administrativo de Carga Horaria",
