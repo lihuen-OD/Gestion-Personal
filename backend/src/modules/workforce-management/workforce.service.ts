@@ -1,4 +1,4 @@
-import { Prisma, type DoubleHourRuleKind } from "@prisma/client";
+import { Prisma, type DoubleHourRuleKind, type SystemNotification } from "@prisma/client";
 import { shiftTemplateWhereForScope, type ShiftGroupScope } from "../shifts/shiftGroupAccess";
 import { assertEmployeesWritable, assertShiftGroupWritable, canManageShiftGroup, isGlobalActor, type ShiftActor } from "../shifts/shiftWriteAccess";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
@@ -10,6 +10,7 @@ import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { argentinaDateKey, argentinaDayRange, calendarDateKey, humanizePeriodEs, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./employeeNotificationRecipients";
+import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
 import type { ListNotificationsQuery } from "./workforce.schemas";
@@ -22,7 +23,7 @@ import { reinterpretSpecialHours, type RuleCalendar, type SpecialHourReinterpret
 import { lockNoveltyCoverageGlobally } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, describeNoveltyCoverageRecalculation, recalculateNoveltyCoverage } from "../novelties/noveltyCoverageRecalculation";
 import { describeReinterpretation, reinterpretationMetadata } from "./specialHourReinterpretationSummary";
-import { afterNotificationCursor, formatNotificationCursor, NOTIFICATION_ORDER_BY, notificationEventDateWhere, throughNotificationCursor } from "./notificationListing";
+import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
 import { assertClockPunchPostProcessSettled } from "../clock/clockPunchPostProcess.guard";
 import { computeExpectedMinutes } from "../shifts/shiftTemplateTime";
 import { assertShiftGroupAssignable, describeShiftGroup } from "../shifts/shiftGroup.service";
@@ -441,6 +442,58 @@ function scheduleFieldsOf(scheduleType: "PROGRAMADO" | "SIN_HORARIO_FIJO", input
   return { startTime, endTime, crossesMidnight, expectedMinutes: computeExpectedMinutes(startTime, endTime, crossesMidnight), controlsDailyAbsence: false };
 }
 
+type NotificationPage = { notifications: SystemNotification[]; total: number; hasMore: boolean; boundary: NotificationCursor | undefined };
+
+/** Página del listado por el camino Prisma (todo usuario salvo el Nivel 3 restringido). */
+async function notificationPage(query: ListNotificationsQuery, recipientUserId: string): Promise<NotificationPage> {
+  const where: Prisma.SystemNotificationWhereInput = {
+    recipientUserId,
+    ...(query.status ? { status: query.status } : {}),
+    ...notificationEventDateWhere(query.dateFrom, query.dateTo),
+  };
+  const position = query.after ? afterNotificationCursor(query.after) : query.through ? throughNotificationCursor(query.through) : undefined;
+  const skip = position ? 0 : (query.page - 1) * query.take;
+  const [notifications, total] = await Promise.all([
+    prisma.systemNotification.findMany({ where: position ? { AND: [where, position] } : where, orderBy: NOTIFICATION_ORDER_BY, skip, take: query.take }),
+    prisma.systemNotification.count({ where }),
+  ]);
+  const boundary = notifications.at(-1) ?? query.through ?? query.after;
+  const hasMore = boundary
+    ? Boolean(await prisma.systemNotification.findFirst({ where: { AND: [where, afterNotificationCursor(boundary)] }, select: { id: true } }))
+    : false;
+  return { notifications, total, hasMore, boundary };
+}
+
+/**
+ * La misma página para el Nivel 3 restringido: mismos filtros, orden, cursor y
+ * paginación (notificationListing.ts), con el predicado de visibilidad dentro
+ * de cada sentencia, junto con el alcance VIGENTE (`notificationScopeCte`).
+ * Devuelve las filas completas desde la misma sentencia que las autoriza.
+ * 3 consultas, como el camino Prisma.
+ */
+async function restrictedNotificationPage(query: ListNotificationsQuery, recipientUserId: string, scope: RestrictedNotificationScope): Promise<NotificationPage> {
+  const scopeCte = notificationScopeCte(scope);
+  const visible = Prisma.sql`${notificationFilterSql({ recipientUserId, status: query.status, dateFrom: query.dateFrom, dateTo: query.dateTo })} AND ${notificationVisibleSql()}`;
+  const position = query.after ? afterNotificationCursorSql(query.after) : query.through ? throughNotificationCursorSql(query.through) : undefined;
+  const skip = position ? 0 : (query.page - 1) * query.take;
+  const [notifications, [counted]] = await Promise.all([
+    prisma.$queryRaw<SystemNotification[]>`
+      ${scopeCte}
+      SELECT n.id, n."recipientUserId", n.type, n.priority, n.title, n.message, n."entityType", n."entityId", n.link,
+             n.status::text AS status, n."readAt", n."eventAt", n."createdAt"
+      FROM "SystemNotification" n
+      WHERE ${visible}${position ? Prisma.sql` AND ${position}` : Prisma.empty}
+      ${NOTIFICATION_ORDER_BY_SQL}
+      OFFSET ${skip} LIMIT ${query.take}`,
+    prisma.$queryRaw<Array<{ total: number }>>`${scopeCte} SELECT count(*)::int AS total FROM "SystemNotification" n WHERE ${visible}`,
+  ]);
+  const boundary = notifications.at(-1) ?? query.through ?? query.after;
+  const hasMore = boundary
+    ? Boolean((await prisma.$queryRaw<Array<{ found: boolean }>>`${scopeCte} SELECT EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${afterNotificationCursorSql(boundary)}) AS found`)[0]?.found)
+    : false;
+  return { notifications, total: counted?.total ?? 0, hasMore, boundary };
+}
+
 export const workforceService = {
   async closures(period: string, user: Express.AuthUser) {
     const rows = await prisma.monthlyTimeClosure.findMany({ where: { period, employee: employeeAccessWhere(user) }, include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } }, closedBy: { select: { name: true } }, reopenedBy: { select: { name: true } } }, orderBy: { employee: { lastName: "asc" } } });
@@ -577,23 +630,17 @@ export const workforceService = {
   // que sigue a una fila; `through` devuelve la ventana visible completa
   // (hasta esa fila inclusive, acotada por `take`). `meta.nextCursor` es la
   // última fila cubierta y `hasMore` dice si existe algo después de ella.
-  async notifications(query: ListNotificationsQuery, user: Express.AuthUser) {
-    const where: Prisma.SystemNotificationWhereInput = {
-      recipientUserId: user.id,
-      ...(query.status ? { status: query.status } : {}),
-      ...notificationEventDateWhere(query.dateFrom, query.dateTo),
-    };
-    const position = query.after ? afterNotificationCursor(query.after) : query.through ? throughNotificationCursor(query.through) : undefined;
-    const skip = position ? 0 : (query.page - 1) * query.take;
-    const [notifications, total] = await Promise.all([
-      prisma.systemNotification.findMany({ where: position ? { AND: [where, position] } : where, orderBy: NOTIFICATION_ORDER_BY, skip, take: query.take }),
-      prisma.systemNotification.count({ where }),
-    ]);
-    const lastRow = notifications.at(-1);
-    const boundary = lastRow ?? query.through ?? query.after;
-    const hasMore = boundary
-      ? Boolean(await prisma.systemNotification.findFirst({ where: { AND: [where, afterNotificationCursor(boundary)] }, select: { id: true } }))
-      : false;
+  //
+  // Visibilidad (notificationVisibility.ts, único criterio): el Nivel 3
+  // restringido por grupos lee por `restrictedNotificationPage`, que evalúa el
+  // predicado en la misma sentencia que devuelve, cuenta o pagina. El resto de
+  // los usuarios sigue exactamente por el camino Prisma de siempre. `scope`
+  // lo pasa el controller cuando ya lo resolvió (huella de la caché).
+  async notifications(query: ListNotificationsQuery, user: Express.AuthUser, scope?: NotificationScope) {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    const { notifications, total, hasMore, boundary } = resolvedScope.restricted
+      ? await restrictedNotificationPage(query, user.id, resolvedScope)
+      : await notificationPage(query, user.id);
     const shiftAlertIds = notifications.filter((item) => item.entityType === "ShiftAlert" && item.entityId).map((item) => item.entityId!);
     const workShiftIds = notifications.filter((item) => item.entityType === "WorkShift" && item.entityId).map((item) => item.entityId!);
     const employeeIds = notifications.filter((item) => item.entityType === "Employee" && item.entityId).map((item) => item.entityId!);
@@ -627,8 +674,32 @@ export const workforceService = {
     });
     return { items, meta: { total, page: query.page, pageSize: query.take, hasMore, nextCursor: boundary ? formatNotificationCursor(boundary) : null } };
   },
-  unreadNotificationCount(user: Express.AuthUser) { return prisma.systemNotification.count({ where: { recipientUserId: user.id, status: "NO_LEIDA" } }); },
-  markNotificationRead(id: string, user: Express.AuthUser) { return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt: new Date() } }); },
+  // Campana: un COUNT de las no leídas del usuario (índice recipientUserId +
+  // status); para el Nivel 3 restringido, con el predicado de visibilidad en
+  // la misma sentencia.
+  async unreadNotificationCount(user: Express.AuthUser, scope?: NotificationScope) {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    if (!resolvedScope.restricted) return prisma.systemNotification.count({ where: { recipientUserId: user.id, status: "NO_LEIDA" } });
+    const [row] = await prisma.$queryRaw<Array<{ count: number }>>`
+      ${notificationScopeCte(resolvedScope)}
+      SELECT count(*)::int AS count FROM "SystemNotification" n
+      WHERE ${notificationFilterSql({ recipientUserId: user.id, status: "NO_LEIDA" })} AND ${notificationVisibleSql()}`;
+    return row?.count ?? 0;
+  },
+  // Único camino que marca como leída (no hay "marcar todas"). El Nivel 3
+  // restringido sólo puede marcar un aviso que hoy le es visible: alcance
+  // vigente y predicado van en el propio UPDATE, así una revocación rige
+  // aunque conserve el id o el alcance se haya resuelto antes.
+  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope): Promise<{ count: number }> {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    const readAt = new Date();
+    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt } });
+    const count = await prisma.$executeRaw`
+      ${notificationScopeCte(resolvedScope)}
+      UPDATE "SystemNotification" n SET status = 'LEIDA'::"NotificationStatus", "readAt" = ${readAt.toISOString()}::timestamptz
+      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id} AND ${notificationVisibleSql()}`;
+    return { count };
+  },
   /**
    * R8: sólo plantillas de grupos administrables (`shiftGroupAccess.ts`); una
    * plantilla sin grupo es sólo de Nivel 1.

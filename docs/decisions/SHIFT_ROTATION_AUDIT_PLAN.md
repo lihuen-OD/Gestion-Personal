@@ -1818,6 +1818,8 @@ La revisión humana de un incidente diario toma `lockEmployeeDays` y luego `lock
 
 ## 26. R8 — Permisos de turnos por responsable (plan aprobado, 2026-11-26)
 
+> Corrección posterior (2026-12-17): las notificaciones operativas también respetan la restricción por grupos del Nivel 3 (generación y lectura). Ver `NOTIFICATION_SHIFT_GROUP_SCOPE.md`.
+
 **Objetivo.** Nivel 2 y Nivel 3 consultan y administran, sin aprobación de RRHH, los grupos de turnos que les corresponden (plantillas, asignaciones fijas, rotaciones, equipos, versiones y membresías). No acceden a grupos ajenos aunque conozcan el ID. Nivel 1 conserva el acceso total. Sin sistema de aprobación de cambios.
 
 **Decisiones (usuario, 2026-11-26).**

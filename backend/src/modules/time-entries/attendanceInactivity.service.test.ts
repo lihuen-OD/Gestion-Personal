@@ -268,7 +268,7 @@ describe("detectAttendanceInactivity — Etapa 15M.19B (universo de candidatos p
     ]);
     mockedPrisma.user.findMany.mockResolvedValue([{ id: "user-rrhh" }]);
     mockedPrisma.employeeAssignment.findMany.mockResolvedValueOnce([{ employeeId: "employee-1", userId: "eugenia" }]);
-    mockedPrisma.userSupervisionAssignment.findMany.mockResolvedValueOnce([{ supervisorUserId: "eugenia", supervisedUserId: "joaquin" }]);
+    mockedPrisma.userSupervisionAssignment.findMany.mockResolvedValueOnce([{ supervisorUserId: "eugenia", supervisedUserId: "joaquin", supervised: { shiftGroupScopeRestricted: false } }]);
     const recipientsByIncident: Record<string, string[]> = {};
     const tx = {
       systemNotification: { createMany: vi.fn((args: { data: Array<{ recipientUserId: string; entityId: string; type: string }> }) => {
