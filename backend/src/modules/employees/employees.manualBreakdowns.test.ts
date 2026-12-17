@@ -127,8 +127,12 @@ describe("manual HourConceptBreakdown persistence", () => {
     });
     // Una corrección sucesiva agrega jornadas, nunca saca las ya contempladas.
     expect(cutoff.manualHoursCorrectionShift.deleteMany).not.toHaveBeenCalled();
-    // Abiertas: sin salida y empezadas el día anterior o ese día, hasta ahora.
-    expect(cutoff.workShift.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: expect.objectContaining({ endAt: null }) }));
+    // Una sola consulta: con tramos en la fecha O abiertas (sin salida y
+    // empezadas el día anterior o ese día, hasta ahora).
+    expect(cutoff.workShift.findMany).toHaveBeenCalledTimes(1);
+    expect(cutoff.workShift.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      OR: [expect.objectContaining({ timeSegments: expect.anything() }), expect.objectContaining({ endAt: null })],
+    }) }));
   });
 
   it("revocar borra sólo las filas MANUAL de la clave (las AUTOMATIC quedan como evidencia) y es idempotente", async () => {

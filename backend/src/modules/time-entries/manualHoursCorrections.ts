@@ -48,18 +48,19 @@ export async function contemplatedShiftIds(
   input: { employeeId: string; dateKey: string; now: Date },
 ): Promise<string[]> {
   const date = argentinaCalendarDate(input.dateKey);
-  const [withSegments, open] = await Promise.all([
-    db.workShift.findMany({ where: { employeeId: input.employeeId, timeSegments: { some: { date } } }, select: { id: true } }),
-    db.workShift.findMany({
-      where: {
-        employeeId: input.employeeId,
-        endAt: null,
-        startAt: { gte: argentinaDayRange(previousCalendarDateKey(input.dateKey)).startAt, lt: argentinaDayRange(input.dateKey).endAt, lte: input.now },
-      },
-      select: { id: true },
-    }),
-  ]);
-  return [...new Set([...withSegments, ...open].map((shift) => shift.id))].sort();
+  // Una sola consulta (corre dentro de transacciones: cada consulta es un
+  // viaje secuencial a la base): jornadas con tramos ese día u abiertas.
+  const shifts = await db.workShift.findMany({
+    where: {
+      employeeId: input.employeeId,
+      OR: [
+        { timeSegments: { some: { date } } },
+        { endAt: null, startAt: { gte: argentinaDayRange(previousCalendarDateKey(input.dateKey)).startAt, lt: argentinaDayRange(input.dateKey).endAt, lte: input.now } },
+      ],
+    },
+    select: { id: true },
+  });
+  return shifts.map((shift) => shift.id).sort();
 }
 
 export async function contemplatedShiftIdsByDate(

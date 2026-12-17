@@ -300,6 +300,8 @@ async function findManualBreakdownContext(
   hourConceptId: string,
   employeeWhere: Prisma.EmployeeWhereInput,
   db?: PrismaTransactionClient,
+  /** Habilitación ya leída con lock dentro de la transacción (`lockManualBreakdownConcept`). */
+  lockedEnabled?: boolean,
 ) {
   const employee = await employeesRepository.findEmployeeForManualBreakdown(employeeId, employeeWhere, db);
   if (!employee) throw new AppError("Employee not found", 404, "EMPLOYEE_NOT_FOUND");
@@ -310,7 +312,7 @@ async function findManualBreakdownContext(
   if (concept.status !== "ACTIVO") throw new AppError("Hour concept is inactive", 409, "HOUR_CONCEPT_INACTIVE");
   if (!concept.loadMode) throw new AppError("Hour concept has no load mode", 409, "HOUR_CONCEPT_LOAD_MODE_REQUIRED");
   if (concept.loadMode === "AUTOMATIC") throw new AppError("Automatic concepts are read-only", 409, "MANUAL_BREAKDOWN_NOT_ALLOWED");
-  if (!await employeesRepository.isHourConceptEnabled(employeeId, hourConceptId, db)) {
+  if (!(lockedEnabled ?? await employeesRepository.isHourConceptEnabled(employeeId, hourConceptId, db))) {
     throw new AppError("Hour concept is not enabled for this employee", 409, "HOUR_CONCEPT_NOT_ENABLED");
   }
   return { employee, concept };
@@ -334,8 +336,8 @@ async function validateManualBreakdownContext(
     current: await findManualBreakdownContext(employeeId, hourConceptId, employeeWhere),
     prepare: async (tx: PrismaTransactionClient) => {
       await authorization?.lockWithin(tx);
-      await employeesRepository.lockManualBreakdownConcept(tx, employeeId, hourConceptId);
-      context.current = await findManualBreakdownContext(employeeId, hourConceptId, employeeWhere, tx);
+      const { enabled } = await employeesRepository.lockManualBreakdownConcept(tx, employeeId, hourConceptId);
+      context.current = await findManualBreakdownContext(employeeId, hourConceptId, employeeWhere, tx, enabled);
       return { requiresAutomaticBreakdowns: context.current.concept.loadMode === "BOTH" };
     },
   };
@@ -418,19 +420,29 @@ function isManualBreakdownConcurrencyError(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2034"].includes(error.code);
 }
 
+// La transacción venció (o no consiguió conexión a tiempo) y Prisma la
+// revirtió completa: nada guardado ni auditado. No se reintenta sola (otra
+// espera igual de larga); el usuario decide. Sin detalle técnico.
+function manualBreakdownTimeout(error: unknown) {
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2028") {
+    return new AppError("El guardado no se completó porque la operación tardó demasiado. No se guardó ningún cambio: podés intentarlo de nuevo.", 503, "TRANSACTION_TIMEOUT");
+  }
+  return error;
+}
+
 // Un reintento ante conflicto de serialización o de unicidad; después, 409.
 async function withManualBreakdownRetry<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
-    if (!isManualBreakdownConcurrencyError(error)) throw error;
+    if (!isManualBreakdownConcurrencyError(error)) throw manualBreakdownTimeout(error);
     try {
       return await operation();
     } catch (retryError) {
       if (isManualBreakdownConcurrencyError(retryError)) {
         throw new AppError("Concurrent manual breakdown update; retry the operation", 409, "MANUAL_BREAKDOWN_CONCURRENT_CONFLICT");
       }
-      throw retryError;
+      throw manualBreakdownTimeout(retryError);
     }
   }
 }

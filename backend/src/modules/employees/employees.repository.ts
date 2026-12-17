@@ -1396,9 +1396,12 @@ export const employeesRepository = {
   // Retiene la configuración con la que se valida una carga manual hasta el
   // commit: un cambio de tratamiento, modo, estado o habilitación espera, o ya
   // se ve al releer. Siempre concepto antes que habilitación.
+  // Devuelve la habilitación que retuvo: la fila bloqueada ya es la lectura
+  // vigente hasta el commit, no hace falta volver a consultarla.
   async lockManualBreakdownConcept(tx: PrismaTransactionClient, employeeId: string, hourConceptId: string) {
     await tx.$queryRaw`SELECT id FROM "HourConcept" WHERE id = ${hourConceptId} FOR SHARE`;
-    await tx.$queryRaw`SELECT "employeeId" FROM "EmployeeHourConcept" WHERE "hourConceptId" = ${hourConceptId} AND "employeeId" = ${employeeId} FOR SHARE`;
+    const enabled = await tx.$queryRaw<Array<{ employeeId: string }>>`SELECT "employeeId" FROM "EmployeeHourConcept" WHERE "hourConceptId" = ${hourConceptId} AND "employeeId" = ${employeeId} FOR SHARE`;
+    return { enabled: enabled.length > 0 };
   },
 
   async isHourConceptEnabled(employeeId: string, hourConceptId: string, db: Pick<PrismaTransactionClient, "employeeHourConcept"> = prisma) {
@@ -1489,7 +1492,7 @@ export const employeesRepository = {
       });
       const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey, baselineMinutes: null, now: approvedAt, shiftIds });
       return { item, before: null, operation: "CREATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    }, MANUAL_BREAKDOWN_TRANSACTION_OPTIONS);
   },
 
   // Restaurar el cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md): borra la
@@ -1510,7 +1513,7 @@ export const employeesRepository = {
         await tx.hourConceptBreakdown.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
       }
       return { removed };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    }, MANUAL_BREAKDOWN_TRANSACTION_OPTIONS);
   },
 
   findLaborAuditSnapshot(id: string) {
@@ -1905,6 +1908,22 @@ export const employeesRepository = {
 };
 
 type ManualBreakdownDay = { employeeId: string; period: string; date: Date };
+
+/**
+ * Guardado y restauración de una carga manual de concepto. La transacción
+ * encadena 15-20 sentencias secuenciales (locks, relectura del permiso y del
+ * concepto, validaciones contables y escrituras) y cada una es un viaje a la
+ * base, o dos si la conexión todavía no la tiene preparada. Con ~350 ms por
+ * viaje (Neon lejos) dura 7-12 s: los 5 s por defecto de Prisma la cerraban y
+ * la sentencia siguiente fallaba con P2028. Mismo límite que las demás
+ * transacciones largas de este archivo; acota cuánto se retienen los locks
+ * persona+día (manualBreakdownLatency.integration.test.ts).
+ */
+export const MANUAL_BREAKDOWN_TRANSACTION_OPTIONS = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+  timeout: 30_000,
+  maxWait: 10_000,
+} as const;
 
 type PrepareManualBreakdown = (tx: PrismaTransactionClient) => Promise<{ requiresAutomaticBreakdowns: boolean }>;
 
