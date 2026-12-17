@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Clock, User } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader } from "../components/ui/PageHeader";
 import { FilterPanel } from "../components/ui/FilterPanel";
@@ -14,6 +14,7 @@ import { shiftAlertApiService, type ShiftAlert, type ShiftAlertSeverity, type Sh
 import { useDebouncedValue } from "../utils/useDebouncedValue";
 import { formatDateTime } from "../utils/date";
 import { argentinaDateKey } from "../utils/argentinaDateKey";
+import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange } from "../utils/dateRangeFilter";
 
 // Etapa 15G.2 (docs/decisions/ALERT_TO_NOVELTY_FLOW_15G2.md, ajuste final):
 // esta página ya NO ofrece "Crear novedad" -- el flujo principal para
@@ -209,11 +210,19 @@ export function ShiftAlertsPage() {
   const [type, setType] = useState<ShiftAlertType | "">("");
   const [severity, setSeverity] = useState<ShiftAlertSeverity | "">("");
   const [status, setStatus] = useState<ShiftAlertStatus | "ALL">("PENDIENTE");
+  // Desde/Hasta (días Argentina, inclusive) sobre la fecha del hecho; vacías no filtran.
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const invalidRange = isInvalidDateRange(dateFrom, dateTo);
   const [alerts, setAlerts] = useState<ShiftAlert[]>([]);
   const [meta, setMeta] = useState({ total: 0, hasMore: false, nextBefore: null as string | null });
   const [loadStatus, setLoadStatus] = useState<"loading" | "success" | "error">("loading");
   const [loadingMore, setLoadingMore] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  // Mismo control que NotificationsPage: cada cambio de filtros (o recarga)
+  // abre una generación nueva; una página de "Cargar más" pedida con la
+  // generación anterior se descarta al llegar y no toca lista, total ni cursor.
+  const generationRef = useRef(0);
   const [resolveTarget, setResolveTarget] = useState<ShiftAlert | undefined>(undefined);
   const [resolution, setResolution] = useState<"RESUELTA" | "DESCARTADA">("RESUELTA");
   const [reason, setReason] = useState("");
@@ -236,6 +245,21 @@ export function ShiftAlertsPage() {
 
   useEffect(() => {
     let alive = true;
+    generationRef.current += 1;
+    // El cursor y "Cargar más" pertenecen al filtro anterior: se anulan hasta
+    // que llegue la primera página del filtro nuevo (el total queda visible).
+    setMeta((current) => ({ ...current, hasMore: false, nextBefore: null }));
+    setLoadingMore(false);
+    // Rango imposible: no se consulta (el backend lo rechazaría) y se avisa en
+    // el panel de filtros, sin mostrar resultados de un filtro anterior.
+    if (invalidRange) {
+      setAlerts([]);
+      setMeta({ total: 0, hasMore: false, nextBefore: null });
+      setLoadStatus("success");
+      return () => {
+        alive = false;
+      };
+    }
     // Etapa 14G.5: antes se hacía `setLoadStatus("loading")` incondicional en
     // cada cambio de búsqueda/tipo/severidad/estado, blanqueando la tabla con
     // el skeleton completo aunque ya hubiera alertas visibles -- mismo
@@ -245,7 +269,7 @@ export function ShiftAlertsPage() {
     // mientras llega la respuesta nueva.
     if (!alerts.length) setLoadStatus("loading");
     shiftAlertApiService
-      .getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, take: 20 })
+      .getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined, take: 20 })
       .then((response) => {
         if (!alive) return;
         setAlerts(response.data);
@@ -258,19 +282,21 @@ export function ShiftAlertsPage() {
     return () => {
       alive = false;
     };
-  }, [debouncedSearch, type, severity, status, refresh]);
+  }, [debouncedSearch, type, severity, status, dateFrom, dateTo, refresh]);
 
   const loadMore = async () => {
     if (!meta.nextBefore || loadingMore) return;
+    const generation = generationRef.current;
     setLoadingMore(true);
     try {
-      const response = await shiftAlertApiService.getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, before: meta.nextBefore, take: 20 });
+      const response = await shiftAlertApiService.getAll({ search: debouncedSearch, type: type || undefined, severity: severity || undefined, status, dateFrom: dateFrom || undefined, dateTo: dateTo || undefined, before: meta.nextBefore, take: 20 });
+      if (generation !== generationRef.current) return;
       setAlerts((current) => [...current, ...response.data]);
       setMeta({ total: response.meta.total, hasMore: response.meta.hasMore, nextBefore: response.meta.nextBefore });
     } catch {
-      setActionError("No pudimos cargar más alertas.");
+      if (generation === generationRef.current) setActionError("No pudimos cargar más alertas.");
     } finally {
-      setLoadingMore(false);
+      if (generation === generationRef.current) setLoadingMore(false);
     }
   };
 
@@ -309,20 +335,23 @@ export function ShiftAlertsPage() {
         <FilterPanel
           title="Filtros"
           search={{ value: search, onChange: setSearch, placeholder: "Nombre, legajo o DNI" }}
-          onClear={() => { setSearch(""); setType(""); setSeverity(""); setStatus("PENDIENTE"); }}
+          onClear={() => { setSearch(""); setType(""); setSeverity(""); setStatus("PENDIENTE"); setDateFrom(""); setDateTo(""); }}
         >
           <label>Tipo<select value={type} onChange={(e) => setType(e.target.value as ShiftAlertType | "")}><option value="">Todos</option>{Object.entries(TYPE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
           <label>Severidad<select value={severity} onChange={(e) => setSeverity(e.target.value as ShiftAlertSeverity | "")}><option value="">Todas</option>{Object.entries(SEVERITY_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
           <label>Estado<select value={status} onChange={(e) => setStatus(e.target.value as ShiftAlertStatus | "ALL")}><option value="PENDIENTE">Pendientes</option><option value="RESUELTA">Resueltas</option><option value="DESCARTADA">Descartadas</option><option value="ALL">Todas</option></select></label>
+          <label>Desde<input type="date" value={dateFrom} max={dateTo || undefined} onChange={(e) => setDateFrom(e.target.value)} /></label>
+          <label>Hasta<input type="date" value={dateTo} min={dateFrom || undefined} onChange={(e) => setDateTo(e.target.value)} /></label>
         </FilterPanel>
 
+        {invalidRange ? <div className="form-error" role="alert">{DATE_RANGE_ORDER_MESSAGE}</div> : null}
         {actionError ? <div className="form-error">{actionError}</div> : null}
 
         {loadStatus === "loading" ? (
           <LoadingState variant="table" rows={5} columns={8} />
         ) : loadStatus === "error" ? (
           <ErrorState message="No pudimos cargar las alertas." onRetry={() => setRefresh((value) => value + 1)} />
-        ) : !alerts.length ? (
+        ) : invalidRange ? null : !alerts.length ? (
           <EmptyState text="No hay alertas para los filtros seleccionados." icon={AlertTriangle} />
         ) : (
           <>

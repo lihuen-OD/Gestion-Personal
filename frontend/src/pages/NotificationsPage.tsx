@@ -13,6 +13,7 @@ import { NoveltyFromContextModal } from "../components/novelties/NoveltyFromCont
 import { buildNoveltyPrefillFromNotification, type NoveltyPrefillContext } from "../utils/noveltyFromAlert";
 import { TOAST_SUCCESS_MS } from "../utils/toast";
 import { formatDateTime, formatInstantDate } from "../utils/date";
+import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange } from "../utils/dateRangeFilter";
 import { groupNotifications, isGroupPossiblyIncomplete, notificationDayLabel, type NotificationGroup } from "../utils/notificationGroups";
 
 const PAGE_SIZE = 20;
@@ -21,7 +22,6 @@ type Filters = { status: StatusFilter; dateFrom: string; dateTo: string };
 
 const emptyFilters: Filters = { status: "", dateFrom: "", dateTo: "" };
 const emptyMeta: SystemNotificationListMeta = { total: 0, page: 1, pageSize: PAGE_SIZE, hasMore: false, nextCursor: null };
-const INVALID_RANGE_MESSAGE = "La fecha «Desde» no puede ser posterior a «Hasta».";
 
 function filterParams(filters: Filters): SystemNotificationListParams {
   return { status: filters.status || undefined, dateFrom: filters.dateFrom || undefined, dateTo: filters.dateTo || undefined };
@@ -115,7 +115,7 @@ export function NotificationsPage() {
     });
   };
 
-  const invalidRange = Boolean(filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo);
+  const invalidRange = isInvalidDateRange(filters.dateFrom, filters.dateTo);
 
   function commitMeta(next: SystemNotificationListMeta) {
     cursorRef.current = next.nextCursor;
@@ -273,7 +273,7 @@ export function NotificationsPage() {
           <option value="LEIDA">Leídas</option>
         </select></label>
       </FilterPanel>
-      {invalidRange ? <div className="form-error" role="alert">{INVALID_RANGE_MESSAGE}</div> : null}
+      {invalidRange ? <div className="form-error" role="alert">{DATE_RANGE_ORDER_MESSAGE}</div> : null}
       {error && status !== "error" ? <div className="form-error">{error}</div> : null}
       <div className="notification-list">
         {status === "loading" ? <LoadingState text="Cargando notificaciones..." /> : null}

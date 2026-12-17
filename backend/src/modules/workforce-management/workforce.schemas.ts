@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { calendarDateKeyQuerySchema, DATE_RANGE_ORDER_MESSAGE, isOrderedDateRange } from "../../shared/validation/dateRange";
 import { parseNotificationCursor } from "./notificationListing";
 
 export const periodQuerySchema = z.object({ period: z.string().regex(/^\d{4}-\d{2}$/) });
@@ -17,10 +18,6 @@ export const reopenClosureSchema = z.object({ reason: z.string().trim().min(5).m
 // (sólo sin cursor). `take` máximo = NOTIFICATIONS_MAX_TAKE, que también
 // acota el refresco de ventana.
 export const NOTIFICATIONS_MAX_TAKE = 100;
-const notificationDateKeySchema = (label: string) => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, `La fecha «${label}» debe tener el formato AAAA-MM-DD.`).refine((value) => {
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-}, `La fecha «${label}» no es una fecha válida.`);
 const notificationCursorSchema = z.string().transform((value, ctx) => {
   const cursor = parseNotificationCursor(value);
   if (!cursor) {
@@ -31,14 +28,14 @@ const notificationCursorSchema = z.string().transform((value, ctx) => {
 });
 export const listNotificationsQuerySchema = z.object({
   status: z.enum(["NO_LEIDA", "LEIDA"]).optional(),
-  dateFrom: notificationDateKeySchema("Desde").optional(),
-  dateTo: notificationDateKeySchema("Hasta").optional(),
+  dateFrom: calendarDateKeyQuerySchema("Desde").optional(),
+  dateTo: calendarDateKeyQuerySchema("Hasta").optional(),
   after: notificationCursorSchema.optional(),
   through: notificationCursorSchema.optional(),
   page: z.coerce.number().int().positive().max(10000).default(1),
   take: z.coerce.number().int().positive().max(NOTIFICATIONS_MAX_TAKE).default(20),
 })
-  .refine((value) => !value.dateFrom || !value.dateTo || value.dateFrom <= value.dateTo, { message: "La fecha «Desde» no puede ser posterior a «Hasta»." })
+  .refine(isOrderedDateRange, { message: DATE_RANGE_ORDER_MESSAGE })
   .refine((value) => !(value.after && value.through), { message: "No se puede pedir la página siguiente y refrescar la lista a la vez." })
   .refine((value) => value.page === 1 || (!value.after && !value.through), { message: "La paginación por número de página no se combina con la posición de la lista." });
 export type ListNotificationsQuery = z.infer<typeof listNotificationsQuerySchema>;

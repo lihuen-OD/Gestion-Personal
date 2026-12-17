@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { argentinaDayRange } from "../../shared/datetime/argentinaTime";
+import { argentinaDateRangeBounds, argentinaDayRange } from "../../shared/datetime/argentinaTime";
 
 /**
  * Orden, cursor y filtro de fecha del listado de Notificaciones
@@ -52,13 +52,8 @@ export function throughNotificationCursor(cursor: NotificationCursor): Prisma.Sy
  * `dateFrom` hasta antes de las 00:00 del día siguiente a `dateTo`.
  */
 export function notificationEventDateWhere(dateFrom?: string, dateTo?: string): Prisma.SystemNotificationWhereInput {
-  if (!dateFrom && !dateTo) return {};
-  return {
-    eventAt: {
-      ...(dateFrom ? { gte: argentinaDayRange(dateFrom).startAt } : {}),
-      ...(dateTo ? { lt: argentinaDayRange(dateTo).endAt } : {}),
-    },
-  };
+  const eventAt = argentinaDateRangeBounds(dateFrom, dateTo);
+  return eventAt ? { eventAt } : {};
 }
 
 /**
