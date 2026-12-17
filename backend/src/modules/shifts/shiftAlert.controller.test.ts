@@ -89,6 +89,18 @@ describe("shiftAlertController.list — cache backend (Etapa 14G.5)", () => {
     expect(mockedList).toHaveBeenCalledTimes(2);
   });
 
+  it("key incluye dateFrom/dateTo: otro rango (o quitarlo) es un cache miss nuevo; el mismo rango es hit", async () => {
+    mockedList.mockResolvedValue(sampleResult);
+    const ranged = "/api/shifts/alerts?status=PENDIENTE&dateFrom=2026-12-01&dateTo=2026-12-15&take=20";
+
+    await shiftAlertController.list(fakeReq(), fakeRes());
+    await shiftAlertController.list(fakeReq({ originalUrl: ranged }), fakeRes());
+    await shiftAlertController.list(fakeReq({ originalUrl: "/api/shifts/alerts?status=PENDIENTE&dateFrom=2026-12-10&dateTo=2026-12-10&take=20" }), fakeRes());
+    await shiftAlertController.list(fakeReq({ originalUrl: ranged }), fakeRes());
+
+    expect(mockedList).toHaveBeenCalledTimes(3);
+  });
+
   it("key scopeada por usuario+rol: dos usuarios con los mismos filtros nunca comparten el resultado cacheado del otro", async () => {
     mockedList
       .mockResolvedValueOnce(sampleResult)

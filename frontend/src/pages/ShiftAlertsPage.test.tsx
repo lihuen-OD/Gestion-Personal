@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { ShiftAlertsPage } from "./ShiftAlertsPage";
@@ -591,5 +591,255 @@ describe("ShiftAlertsPage — R4.5 trabajo no programado", () => {
     expect(await screen.findAllByText("Ingreso fuera del horario del turno")).not.toHaveLength(0);
     expect(screen.getByRole("option", { name: "Ingreso fuera del horario del turno" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Trabajo no programado" })).toBeInTheDocument();
+  });
+});
+
+describe("ShiftAlertsPage — filtro Desde/Hasta", () => {
+  const page = (alerts: ShiftAlert[], total = alerts.length, nextBefore: string | null = null) => ({
+    data: alerts,
+    meta: { total, pageSize: 20, hasMore: Boolean(nextBefore), nextBefore },
+  });
+  const setDate = (label: "Desde" | "Hasta", value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  const getAll = () => vi.mocked(shiftAlertApiService.getAll);
+
+  it("renderiza Desde y Hasta en el panel de filtros, vacíos y con límites cruzados", async () => {
+    getAll().mockResolvedValue(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    const from = screen.getByLabelText("Desde") as HTMLInputElement;
+    const to = screen.getByLabelText("Hasta") as HTMLInputElement;
+    expect(from.type).toBe("date");
+    expect(to.type).toBe("date");
+    expect(from.value).toBe("");
+    expect(to.value).toBe("");
+
+    setDate("Desde", "2026-12-01");
+    setDate("Hasta", "2026-12-15");
+    expect(to.min).toBe("2026-12-01");
+    expect(from.max).toBe("2026-12-15");
+  });
+
+  it("sin fechas consulta igual que antes (sin rango)", async () => {
+    getAll().mockResolvedValue(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    expect(getAll()).toHaveBeenCalledTimes(1);
+    expect(getAll()).toHaveBeenCalledWith(expect.objectContaining({ status: "PENDIENTE", dateFrom: undefined, dateTo: undefined, take: 20 }));
+  });
+
+  it("un día específico envía Desde = Hasta y actualiza resultados y totales", async () => {
+    getAll().mockResolvedValueOnce(page([buildAlert()], 5));
+    renderPage();
+    await screen.findByText(/5 alertas/);
+
+    getAll().mockResolvedValue(page([buildAlert({ id: "alert-9", workShiftId: "shift-9", employee: { id: "employee-9", legajo: "900", dni: "9", firstName: "Eva", lastName: "Paz", status: "ACTIVO" } })], 1));
+    setDate("Desde", "2026-12-10");
+    setDate("Hasta", "2026-12-10");
+
+    await screen.findByText("Legajo 900");
+    expect(screen.queryByText("Legajo 100")).not.toBeInTheDocument();
+    expect(screen.getByText("1 jornada con alertas · 1 alerta")).toBeInTheDocument();
+    expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", dateTo: "2026-12-10" }));
+  });
+
+  it("se combina con búsqueda, tipo, severidad y estado en un único pedido al backend", async () => {
+    getAll().mockResolvedValue(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    await userEvent.selectOptions(screen.getByLabelText("Tipo"), "Llegada tarde");
+    await userEvent.selectOptions(screen.getByLabelText("Severidad"), "Crítica");
+    await userEvent.selectOptions(screen.getByLabelText("Estado"), "Todas");
+    await userEvent.type(screen.getByPlaceholderText("Nombre, legajo o DNI"), "ana");
+    setDate("Desde", "2026-12-01");
+    setDate("Hasta", "2026-12-15");
+
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith({
+      search: "ana", type: "INGRESO_TARDE", severity: "CRITICA", status: "ALL", dateFrom: "2026-12-01", dateTo: "2026-12-15", take: 20,
+    }));
+  });
+
+  it("Desde posterior a Hasta: avisa en contexto, no consulta y no deja resultados de un filtro anterior", async () => {
+    getAll().mockResolvedValue(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    setDate("Hasta", "2026-12-10");
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateTo: "2026-12-10" })));
+    const callsBefore = getAll().mock.calls.length;
+
+    setDate("Desde", "2026-12-11");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("La fecha «Desde» no puede ser posterior a «Hasta».");
+    expect(screen.queryByText("Legajo 100")).not.toBeInTheDocument();
+    expect(screen.queryByText("No hay alertas para los filtros seleccionados.")).not.toBeInTheDocument();
+    expect(getAll().mock.calls.length).toBe(callsBefore);
+
+    setDate("Desde", "2026-12-10");
+    await screen.findByText("Legajo 100");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", dateTo: "2026-12-10" }));
+  });
+
+  it("sin resultados en el rango muestra el estado vacío de filtros", async () => {
+    getAll().mockResolvedValueOnce(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    getAll().mockResolvedValue(page([]));
+    setDate("Desde", "2026-01-01");
+
+    expect(await screen.findByText("No hay alertas para los filtros seleccionados.")).toBeInTheDocument();
+    expect(screen.getByText("0 jornadas con alertas · 0 alertas")).toBeInTheDocument();
+  });
+
+  it("'Cargar más' mantiene el rango y pagina con el cursor del backend", async () => {
+    getAll().mockResolvedValue(page([buildAlert()], 2, "2026-12-10T10:00:00.000Z"));
+    renderPage();
+    await screen.findByText("Legajo 100");
+    setDate("Desde", "2026-12-01");
+    setDate("Hasta", "2026-12-15");
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-01", dateTo: "2026-12-15" })));
+
+    getAll().mockResolvedValue(page([buildAlert({ id: "alert-2", workShiftId: "shift-2", employee: { id: "employee-2", legajo: "200", dni: "2", firstName: "Beto", lastName: "Diaz", status: "ACTIVO" } })], 2));
+    await userEvent.click(await screen.findByRole("button", { name: "Cargar 20 más" }));
+
+    await screen.findByText("Legajo 200");
+    expect(screen.getByText("Legajo 100")).toBeInTheDocument();
+    expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-01", dateTo: "2026-12-15", before: "2026-12-10T10:00:00.000Z" }));
+  });
+
+  it("'Limpiar' vacía Desde y Hasta y vuelve a consultar sin rango", async () => {
+    getAll().mockResolvedValue(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+    setDate("Desde", "2026-12-01");
+    setDate("Hasta", "2026-12-15");
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-01", dateTo: "2026-12-15" })));
+
+    await userEvent.click(screen.getByRole("button", { name: "Limpiar" }));
+
+    expect((screen.getByLabelText("Desde") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("Hasta") as HTMLInputElement).value).toBe("");
+    await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: undefined, dateTo: undefined, status: "PENDIENTE" })));
+  });
+
+  it("cambiar el rango con datos visibles no blanquea la lista mientras llega la respuesta", async () => {
+    getAll().mockResolvedValueOnce(page([buildAlert()]));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    getAll().mockReturnValue(new Promise(() => undefined));
+    setDate("Desde", "2026-12-01");
+
+    expect(screen.getByText("Legajo 100")).toBeInTheDocument();
+    expect(document.querySelector(".loading-table")).toBeNull();
+  });
+});
+
+describe("ShiftAlertsPage — 'Cargar más' pendiente al cambiar filtros (respuestas en orden inverso)", () => {
+  type ListResponse = { data: ShiftAlert[]; meta: { total: number; pageSize: number; hasMore: boolean; nextBefore: string | null } };
+  const deferred = () => {
+    let resolve!: (value: ListResponse) => void;
+    const promise = new Promise<ListResponse>((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+  const alertOf = (legajo: string) => buildAlert({ id: `alert-${legajo}`, workShiftId: `shift-${legajo}`, employee: { id: `employee-${legajo}`, legajo, dni: legajo, firstName: "Nombre", lastName: `Apellido${legajo}`, status: "ACTIVO" } });
+  const response = (legajos: string[], total: number, nextBefore: string | null = null): ListResponse => ({
+    data: legajos.map(alertOf),
+    meta: { total, pageSize: 20, hasMore: Boolean(nextBefore), nextBefore },
+  });
+  const getAll = () => vi.mocked(shiftAlertApiService.getAll);
+
+  async function startLoadMoreThenChangeFilter(changeFilter: () => Promise<void> | void) {
+    getAll().mockResolvedValueOnce(response(["100"], 40, "2026-12-01T10:00:00.000Z"));
+    renderPage();
+    await screen.findByText("Legajo 100");
+
+    const stalePage = deferred();
+    const freshFirstPage = deferred();
+    getAll().mockReturnValueOnce(stalePage.promise).mockReturnValueOnce(freshFirstPage.promise);
+
+    await userEvent.click(screen.getByRole("button", { name: "Cargar 20 más" }));
+    await changeFilter();
+    await waitFor(() => expect(getAll()).toHaveBeenCalledTimes(3));
+    return { stalePage, freshFirstPage };
+  }
+
+  it("cambiar el rango con una página pendiente: la página vieja que llega después no se agrega ni pisa total ni cursor", async () => {
+    const { stalePage, freshFirstPage } = await startLoadMoreThenChangeFilter(() => {
+      fireEvent.change(screen.getByLabelText("Desde"), { target: { value: "2026-12-10" } });
+    });
+    expect(getAll().mock.calls[1]![0]).toMatchObject({ before: "2026-12-01T10:00:00.000Z" });
+    expect(getAll().mock.calls[2]![0]).toMatchObject({ dateFrom: "2026-12-10" });
+    expect(getAll().mock.calls[2]![0]!.before).toBeUndefined();
+
+    // Primero llega el filtro nuevo, después la página del filtro anterior.
+    freshFirstPage.resolve(response(["300"], 1));
+    await screen.findByText("Legajo 300");
+    stalePage.resolve(response(["200"], 40, "2026-11-30T10:00:00.000Z"));
+    await new Promise((done) => setTimeout(done, 0));
+
+    expect(screen.queryByText("Legajo 200")).not.toBeInTheDocument();
+    expect(screen.queryByText("Legajo 100")).not.toBeInTheDocument();
+    expect(screen.getByText("1 jornada con alertas · 1 alerta")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cargar 20 más" })).not.toBeInTheDocument();
+    expect(getAll()).toHaveBeenCalledTimes(3);
+  });
+
+  it("'Limpiar' con una página pendiente: tampoco se mezcla la página del filtro anterior", async () => {
+    getAll().mockResolvedValueOnce(response(["100"], 40, "2026-12-01T10:00:00.000Z"));
+    renderPage();
+    await screen.findByText("Legajo 100");
+    getAll().mockResolvedValueOnce(response(["110"], 30, "2026-12-10T10:00:00.000Z"));
+    fireEvent.change(screen.getByLabelText("Desde"), { target: { value: "2026-12-10" } });
+    await screen.findByText("Legajo 110");
+
+    const stalePage = deferred();
+    const freshFirstPage = deferred();
+    getAll().mockReturnValueOnce(stalePage.promise).mockReturnValueOnce(freshFirstPage.promise);
+    await userEvent.click(screen.getByRole("button", { name: "Cargar 20 más" }));
+    await userEvent.click(screen.getByRole("button", { name: "Limpiar" }));
+    await waitFor(() => expect(getAll()).toHaveBeenCalledTimes(4));
+    expect(getAll().mock.calls[2]![0]).toMatchObject({ dateFrom: "2026-12-10", before: "2026-12-10T10:00:00.000Z" });
+    expect(getAll().mock.calls[3]![0]).toMatchObject({ status: "PENDIENTE" });
+    expect(getAll().mock.calls[3]![0]).not.toHaveProperty("before");
+    expect(getAll().mock.calls[3]![0]!.dateFrom).toBeUndefined();
+    expect(getAll().mock.calls[3]![0]!.dateTo).toBeUndefined();
+
+    freshFirstPage.resolve(response(["400", "401"], 2));
+    await screen.findByText("Legajo 401");
+    stalePage.resolve(response(["200"], 30, "2026-11-30T10:00:00.000Z"));
+    await new Promise((done) => setTimeout(done, 0));
+
+    expect(screen.queryByText("Legajo 200")).not.toBeInTheDocument();
+    expect(screen.queryByText("Legajo 110")).not.toBeInTheDocument();
+    expect(screen.getByText("2 jornadas con alertas · 2 alertas")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cargar 20 más" })).not.toBeInTheDocument();
+  });
+
+  it("mientras carga la primera página del filtro nuevo no se ofrece 'Cargar más' con el cursor anterior", async () => {
+    getAll().mockResolvedValueOnce(response(["100"], 40, "2026-12-01T10:00:00.000Z"));
+    renderPage();
+    await screen.findByText("Legajo 100");
+    expect(screen.getByRole("button", { name: "Cargar 20 más" })).toBeInTheDocument();
+
+    const freshFirstPage = deferred();
+    getAll().mockReturnValueOnce(freshFirstPage.promise);
+    fireEvent.change(screen.getByLabelText("Desde"), { target: { value: "2026-12-10" } });
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cargar 20 más" })).not.toBeInTheDocument());
+    // La lista anterior sigue visible (no se blanquea) y el total no se pierde.
+    expect(screen.getByText("Legajo 100")).toBeInTheDocument();
+    expect(screen.getByText(/40 alertas/)).toBeInTheDocument();
+
+    freshFirstPage.resolve(response(["300"], 25, "2026-12-10T10:00:00.000Z"));
+    await screen.findByText("Legajo 300");
+    getAll().mockResolvedValueOnce(response(["301"], 25));
+    await userEvent.click(screen.getByRole("button", { name: "Cargar 20 más" }));
+    await screen.findByText("Legajo 301");
+    expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-10", before: "2026-12-10T10:00:00.000Z" }));
   });
 });

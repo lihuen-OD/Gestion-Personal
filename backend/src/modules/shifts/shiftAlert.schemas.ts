@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { calendarDateKeyQuerySchema, DATE_RANGE_ORDER_MESSAGE, isOrderedDateRange } from "../../shared/validation/dateRange";
 
 export const shiftAlertTypeSchema = z.enum([
   "INGRESO_TARDE",
@@ -39,9 +40,15 @@ export const listShiftAlertsQuerySchema = z.object({
   severity: shiftAlertSeveritySchema.optional(),
   status: z.enum(["PENDIENTE", "RESUELTA", "DESCARTADA", "ALL"]).default("PENDIENTE"),
   search: z.string().trim().max(100).optional(),
+  // Desde/Hasta: días calendario Argentina, inclusive, sobre `actualAt` (el
+  // instante del hecho que originó la alerta y el que muestra la pantalla;
+  // también es el `eventAt` de su notificación). Nunca sobre `createdAt`, que
+  // sólo ordena y pagina.
+  dateFrom: calendarDateKeyQuerySchema("Desde").optional(),
+  dateTo: calendarDateKeyQuerySchema("Hasta").optional(),
   before: z.coerce.date().optional(),
   take: z.coerce.number().int().min(1).max(50).default(20),
-});
+}).refine(isOrderedDateRange, { message: DATE_RANGE_ORDER_MESSAGE });
 
 export const resolveShiftAlertSchema = z.object({
   resolution: z.enum(["RESUELTA", "DESCARTADA"]),

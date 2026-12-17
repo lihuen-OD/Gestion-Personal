@@ -2061,6 +2061,13 @@ Todas las rutas requieren `requireAuth`.
 | PATCH | `/groups/:id` | RRHH | Editar código, nombre, orden o estado |
 | DELETE | `/groups/:id` | RRHH | Eliminar un grupo sin plantillas ni rotaciones |
 
+#### Filtros del listado de alertas (`GET /alerts`)
+
+Query: `employeeId`, `workShiftId`, `type`, `severity`, `status` (`PENDIENTE` por defecto, `ALL` = todos), `search` (nombre, apellido, legajo o DNI), `dateFrom`, `dateTo`, `before` (cursor) y `take` (1–50, 20 por defecto). Todo se resuelve en el `where` antes de paginar, combinado siempre con `employeeAccessWhere(user)` (niveles y grupos de turnos); `meta.total` cuenta el mismo `where` sin el cursor.
+
+- `dateFrom` / `dateTo` (opcionales, `AAAA-MM-DD`): días calendario Argentina, inclusive en ambos extremos, sobre `ShiftAlert.actualAt` (la fecha del hecho, la misma del `eventAt` de su notificación), nunca sobre `createdAt`. Un solo día: `dateFrom = dateTo`. `dateFrom` posterior a `dateTo` → `400` "La fecha «Desde» no puede ser posterior a «Hasta»". Sin fechas el listado no cambia.
+- Orden y cursor siguen siendo `createdAt DESC, id DESC` / `before`. La caché backend de 15 s (`shiftAlertListCache`) usa la URL completa como clave, así que cada rango es una entrada distinta.
+
 #### Trabajo no programado en alertas (`/alerts`) — R4.5
 
 Fuente: `docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md` §25.7. Dos valores nuevos de `type` (aditivos; el filtro `?type=` los acepta):
