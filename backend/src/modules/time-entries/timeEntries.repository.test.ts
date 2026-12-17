@@ -308,7 +308,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
   // base fija el total hasta ese momento y registra qué jornadas contempla.
   it("create registra la corrección con su punto de corte: valor cargado y jornadas del día (también la abierta)", async () => {
     mockedPrisma.__tx.timeEntry.create.mockResolvedValue({ id: "entry-1", totalMinutes: 480, hourConcept: baseConcept });
-    mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-closed" }]).mockResolvedValueOnce([{ id: "shift-open" }]);
+    mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-closed" }, { id: "shift-open" }]);
 
     await timeEntriesRepository.create(input, "user-nivel3");
 
@@ -327,7 +327,7 @@ describe("create/update TimeEntry — aplicación directa por rol (Etapa 6L.3)",
 
   it("corregir las horas registra una corrección sucesiva: nuevo valor y cobertura acumulada (no se borra la anterior)", async () => {
     mockedPrisma.__tx.timeEntry.update.mockResolvedValue({ id: "entry-1", totalMinutes: 540, hourConcept: baseConcept });
-    mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-later" }]).mockResolvedValueOnce([]);
+    mockedPrisma.__tx.workShift.findMany.mockResolvedValueOnce([{ id: "shift-later" }]);
 
     await timeEntriesRepository.update("entry-1", { employeeId: "employee-1", hourConceptId: "concept-normal", date }, { hours: 9 } as never);
 

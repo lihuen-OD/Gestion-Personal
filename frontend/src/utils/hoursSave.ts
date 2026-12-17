@@ -48,7 +48,8 @@ export function manualBreakdownSaveErrorMessage(error: unknown) {
     }
     // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: el backend ya redacta
     // estos dos rechazos de negocio en lenguaje de usuario (concepto y fecha).
-    if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS" || error.code === "MANUAL_BREAKDOWN_STALE" || error.code === "MANUAL_BREAKDOWN_AUTOMATIC_PENDING") {
+    // TRANSACTION_TIMEOUT: el mensaje por código (apiClient) aclara que no se guardó nada.
+    if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS" || error.code === "MANUAL_BREAKDOWN_STALE" || error.code === "MANUAL_BREAKDOWN_AUTOMATIC_PENDING" || error.code === "TRANSACTION_TIMEOUT") {
       return error.message;
     }
     // Carga de conceptos asignados: el backend también los redacta, sin dar la causa.
