@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Prisma, type DoubleHourRuleKind, type SystemNotification } from "@prisma/client";
 import { shiftTemplateWhereForScope, type ShiftGroupScope } from "../shifts/shiftGroupAccess";
 import { assertEmployeesWritable, assertShiftGroupWritable, canManageShiftGroup, isGlobalActor, type ShiftActor } from "../shifts/shiftWriteAccess";
@@ -13,11 +14,13 @@ import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./
 import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
-import type { ListNotificationsQuery } from "./workforce.schemas";
-import { buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf } from "./closureSnapshot";
+import type { ClosureHoursExportInput, ListNotificationsQuery } from "./workforce.schemas";
+import { buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf, settlementCompositionOf } from "./closureSnapshot";
+import { buildClosureHoursExportTable, closedEmployeesFingerprint, compareLegajo } from "./closureHoursExport";
+import { writeClosureHoursExportWorkbook } from "./closureHoursExport.workbook";
 import { findOperationalClosureBlockers, groupClosureBlockers, noveltyReviewBlockers, type ClosureBlocker } from "./closureBlockers";
 import { employeeReferenceSelect, formatEmployeeReference, loadEmployeeReferences } from "../../shared/audit/employeeReference";
-import { formatArgentinaDate } from "../../shared/datetime/argentinaTime";
+import { formatArgentinaDate, formatArgentinaTime } from "../../shared/datetime/argentinaTime";
 import { auditClosureRecalculations } from "./closureRecalculationAudit";
 import { reinterpretSpecialHours, type RuleCalendar, type SpecialHourReinterpretation } from "./specialHourReinterpretation";
 import { lockNoveltyCoverageGlobally } from "../novelties/noveltyCoverage.service";
@@ -601,6 +604,157 @@ export const workforceService = {
     }, CLOSURE_TRANSACTION_OPTIONS));
     await auditService.register({ ...audit, action: "RETURN", entity: "MonthlyTimeClosure", entityId: id, description: `Se reabrió ${humanizePeriodEs(item.period)} de ${formatEmployeeReference(before.employee)} — motivo: ${input.reason}.`, before: before as Prisma.InputJsonValue, after: { item, exportedHistoryPreserved: exportedBatches } as unknown as Prisma.InputJsonValue });
     return item;
+  },
+  /**
+   * Exportación mensual de horas para liquidación (docs/decisions/
+   * MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md). Sólo lee los snapshots congelados
+   * de cierres CERRADO: no recalcula horas ni toca cierres, fichadas o
+   * conceptos. Todo o nada: si un legajo incluido no está cerrado o su cierre
+   * no guarda la composición para liquidación, no se exporta ninguno.
+   *
+   * Concurrencia: lock COMPARTIDO de cierre por legajo + período dentro de la
+   * transacción. Una reapertura (lock EXCLUSIVO) espera a que termine la
+   * exportación, o ya terminó y acá se lee ABIERTO: el archivo nunca mezcla
+   * un estado intermedio. En "todos los cerrados", después del lock una sola
+   * consulta vuelve a leer el universo completo de cerrados del período (punto
+   * de consistencia) y se compara como CONJUNTO con los candidatos: un cierre
+   * nuevo, una reapertura o un cambio de alcance entre la primera lectura y el
+   * lock rechaza la exportación aunque la cantidad coincida. Ese conjunto
+   * también se compara con la huella del listado que vio la pantalla
+   * (`closedEmployeesFingerprint`): cubre los cambios previos al pedido. Los cierres
+   * posteriores a ese punto quedan ordenados después de la exportación. No se
+   * toman locks adicionales (mismo orden y modo que antes: sin riesgo nuevo de
+   * deadlock). El AuditLog se escribe en la misma transacción (si no se puede
+   * registrar, no se entrega el archivo).
+   */
+  async closureHoursExport(input: ClosureHoursExportInput, user: Express.AuthUser, audit?: AuditContext) {
+    const { period } = input;
+    const periodLabel = humanizePeriodEs(period);
+    // "Todos los cerrados" siempre llega con la cantidad que mostró la pantalla
+    // (≥ 1): cualquier otra cantidad, incluido 0 porque se reabrió el último
+    // cierre, es un cambio de alcance y la pantalla recarga el listado.
+    const scopeChanged = (employeeCount: number) => new AppError(
+      employeeCount
+        ? `Los legajos cerrados de ${periodLabel} cambiaron mientras preparabas la exportación (ahora son ${employeeCount}). Revisá el listado y volvé a exportar.`
+        : `Ya no quedan legajos con ${periodLabel} cerrado: el mes se reabrió mientras preparabas la exportación. Revisá el listado.`,
+      409,
+      "CLOSURE_EXPORT_SCOPE_CHANGED",
+      { employeeCount },
+    );
+    return execute(() => prisma.$transaction(async (tx) => {
+      const candidateIds = input.scope === "SELECTED"
+        ? [...new Set(input.employeeIds)]
+        : (await tx.monthlyTimeClosure.findMany({ where: { period, status: "CERRADO", employee: employeeAccessWhere(user) }, select: { employeeId: true } })).map((row) => row.employeeId);
+      if (!candidateIds.length) throw input.scope === "ALL_CLOSED" ? scopeChanged(0) : new AppError(`No hay legajos cerrados para exportar en ${periodLabel}.`, 409, "CLOSURE_EXPORT_EMPTY");
+
+      await lockClosurePeriods(tx, candidateIds.map((employeeId) => ({ employeeId, period })), "SHARED");
+      // Leídos DESPUÉS del lock: el estado y el snapshot de los candidatos ya no pueden cambiar hasta el commit.
+      // "Todos los cerrados" relee el universo completo (no sólo los candidatos) en una única sentencia.
+      const closureSelect = { id: true, employeeId: true, status: true, snapshot: true, closedAt: true } as const;
+      const [employees, closures] = await Promise.all([
+        tx.employee.findMany({ where: { AND: [{ id: { in: candidateIds } }, employeeAccessWhere(user)] }, select: { id: true, legajo: true, firstName: true, lastName: true } }),
+        input.scope === "SELECTED"
+          ? tx.monthlyTimeClosure.findMany({ where: { period, employeeId: { in: candidateIds } }, select: closureSelect })
+          : tx.monthlyTimeClosure.findMany({ where: { period, status: "CERRADO", employee: employeeAccessWhere(user) }, select: closureSelect }),
+      ]);
+      if (input.scope === "ALL_CLOSED") {
+        const current = new Set(closures.map((closure) => closure.employeeId));
+        const sameSet = current.size === candidateIds.length && candidateIds.every((employeeId) => current.has(employeeId));
+        // Además, el conjunto tiene que ser el que mostró la pantalla (huella del listado), aunque la cantidad coincida.
+        if (!sameSet || closedEmployeesFingerprint(current) !== input.closedEmployeesFingerprint) throw scopeChanged(current.size);
+      }
+      if (employees.length !== candidateIds.length) throw new AppError("Uno o más legajos están fuera de tu alcance", 403, "EMPLOYEE_SCOPE_FORBIDDEN");
+      const employeeById = new Map(employees.map((employee) => [employee.id, employee]));
+      const closureByEmployee = new Map(closures.map((closure) => [closure.employeeId, closure]));
+      const identity = (employeeId: string) => {
+        const employee = employeeById.get(employeeId)!;
+        return { legajo: employee.legajo, name: `${employee.lastName}, ${employee.firstName}` };
+      };
+      const byLegajo = (left: { legajo: string }, right: { legajo: string }) => compareLegajo(left.legajo, right.legajo);
+      // El detalle estructurado no llega en production (errorHandler): el mensaje nombra los legajos.
+      const listed = (items: Array<{ legajo: string; name: string }>) =>
+        `${items.slice(0, 10).map((item) => `${item.legajo} ${item.name}`).join("; ")}${items.length > 10 ? ` y ${items.length - 10} más` : ""}`;
+
+      const closed = candidateIds
+        .filter((employeeId) => closureByEmployee.get(employeeId)?.status === "CERRADO")
+        .sort((left, right) => compareLegajo(employeeById.get(left)!.legajo, employeeById.get(right)!.legajo));
+      if (input.scope === "SELECTED") {
+        const open = candidateIds.filter((employeeId) => !closed.includes(employeeId)).map(identity).sort(byLegajo);
+        if (open.length) {
+          throw new AppError(
+            `${open.length === 1 ? "Un legajo seleccionado no tiene" : `${open.length} legajos seleccionados no tienen`} ${periodLabel} cerrado (${listed(open)}). ${open.length === 1 ? "Cerralo o quitalo" : "Cerralos o quitalos"} de la selección para exportar.`,
+            409,
+            "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES",
+            { employees: open },
+          );
+        }
+      } else if (closed.length !== input.expectedEmployeeCount) {
+        throw scopeChanged(closed.length);
+      }
+      // Defensa: con las validaciones anteriores no debería alcanzarse.
+      if (!closed.length) throw new AppError(`No hay legajos cerrados para exportar en ${periodLabel}.`, 409, "CLOSURE_EXPORT_EMPTY");
+
+      const compositions = new Map(closed.map((employeeId) => [employeeId, settlementCompositionOf(closureByEmployee.get(employeeId)!.snapshot)]));
+      const unsupported = closed.filter((employeeId) => !compositions.get(employeeId)).map(identity).sort(byLegajo);
+      if (unsupported.length) {
+        throw new AppError(
+          `${unsupported.length === 1 ? "Un legajo tiene" : `${unsupported.length} legajos tienen`} el cierre de ${periodLabel} hecho con una versión anterior del sistema que no guarda el detalle de horas para liquidación (${listed(unsupported)}). Reabrí y volvé a cerrar el mes de ${unsupported.length === 1 ? "ese legajo" : "esos legajos"} para exportarlo.`,
+          409,
+          "CLOSURE_EXPORT_UNSUPPORTED_CLOSURE",
+          { employees: unsupported },
+        );
+      }
+
+      const snapshotConceptIds = [...new Set([...compositions.values()].flatMap((composition) => composition!.concepts.map((concept) => concept.hourConceptId)))];
+      const catalog = await tx.hourConcept.findMany({
+        where: { systemRole: null, OR: [{ status: "ACTIVO" }, { id: { in: snapshotConceptIds } }] },
+        select: { id: true, code: true, name: true, status: true, workTreatment: true },
+      });
+      const table = buildClosureHoursExportTable(
+        catalog.map((concept) => ({ id: concept.id, code: concept.code, name: concept.name, treatment: concept.workTreatment, active: concept.status === "ACTIVO" })),
+        closed.map((employeeId) => ({ ...employeeById.get(employeeId)!, composition: compositions.get(employeeId)! })),
+      );
+      const now = new Date();
+      const scopeLabel = input.scope === "SELECTED" ? "Legajos seleccionados" : "Todos los legajos cerrados";
+      const file = await writeClosureHoursExportWorkbook(table, {
+        periodLabel: periodLabel.charAt(0).toUpperCase() + periodLabel.slice(1),
+        scopeLabel,
+        employeeCount: table.rows.length,
+        generatedAtLabel: `${formatArgentinaDate(argentinaDateKey(now))} ${formatArgentinaTime(now)} (hora Argentina)`,
+        generatedBy: user.name,
+      }, now);
+      const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+      // Registro de qué se exportó y desde qué cierre; el archivo no se guarda.
+      await auditService.registerWithin(tx, {
+        ...audit,
+        action: "EXPORT",
+        entity: "MonthlyClosureHoursExport",
+        entityId: null,
+        description: `Se exportaron las horas para liquidación de ${periodLabel}: ${table.rows.length} ${table.rows.length === 1 ? "legajo" : "legajos"} (${scopeLabel.toLowerCase()}). El archivo no queda guardado en el sistema.`,
+        after: {
+          period,
+          scope: input.scope,
+          employeeCount: table.rows.length,
+          fileSha256: sha256(file),
+          columns: ["Horas totales", "Horas normales", ...table.columns.map((column) => column.label)],
+          totals: table.totals,
+          closures: closed.map((employeeId) => {
+            const closure = closureByEmployee.get(employeeId)!;
+            const recalculation = (closure.snapshot as { recalculation?: { at?: string } } | null)?.recalculation;
+            return {
+              employeeId,
+              legajo: employeeById.get(employeeId)!.legajo,
+              closureId: closure.id,
+              closedAt: closure.closedAt,
+              snapshotRecalculatedAt: recalculation?.at ?? null,
+              snapshotSha256: sha256(JSON.stringify(closure.snapshot)),
+            };
+          }),
+        } as unknown as Prisma.InputJsonValue,
+      });
+      return { file, employeeCount: table.rows.length };
+    }, CLOSURE_TRANSACTION_OPTIONS));
   },
   // Etapa 9I: antes hacía fetch-all con take:200 fijo, sin paginación real.
   // Ahora pagina por page/take real y filtra por status server-side.

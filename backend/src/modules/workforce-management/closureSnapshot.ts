@@ -117,6 +117,54 @@ export function pendingNoveltyReviewOf(snapshot: Prisma.JsonValue | Prisma.Input
   const novelty = (snapshot as { accounting?: { novelty?: { reviewDays?: number; reviewDates?: string[] } } } | null)?.accounting?.novelty;
   return { reviewDays: novelty?.reviewDays ?? 0, reviewDates: novelty?.reviewDates ?? [] };
 }
+/** Modelos de snapshot que guardan la composición para liquidación por concepto (V1 desde 2026-10-02). */
+const SETTLEMENT_SNAPSHOT_MODELS: ReadonlySet<string> = new Set(["WORKED_TIME_ACCOUNTING_V1", CLOSURE_ACCOUNTING_MODEL]);
+
+export type SnapshotSettlementConcept = {
+  hourConceptId: string;
+  treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL";
+  settlementMinutes: number;
+  code: string | null;
+  name: string | null;
+};
+
+export type SnapshotSettlementComposition = { normalMinutes: number; concepts: SnapshotSettlementConcept[] };
+
+const isMinutes = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+/**
+ * Composición para liquidación congelada en un snapshot de cierre: Horas
+ * normales y cada concepto, en minutos para liquidación (multiplicadores de
+ * Hora Especial ya aplicados por `accountDay`). Sólo lee: nunca recalcula.
+ * Devuelve null si el snapshot no la tiene (cierre anterior al modelo único)
+ * o si no es coherente: cada concepto con id, tratamiento y minutos enteros,
+ * y la suma por tratamiento igual al total que el mismo snapshot guardó.
+ */
+export function settlementCompositionOf(snapshot: Prisma.JsonValue | null | undefined): SnapshotSettlementComposition | null {
+  const accounting = (snapshot as { accounting?: Record<string, unknown> } | null)?.accounting;
+  if (!accounting || typeof accounting.model !== "string" || !SETTLEMENT_SNAPSHOT_MODELS.has(accounting.model)) return null;
+  const settlement = accounting.settlement as Record<string, unknown> | undefined;
+  if (!settlement || !isMinutes(settlement.normalMinutes) || !isMinutes(settlement.withinBaseMinutes) || !isMinutes(settlement.additiveMinutes)) return null;
+  if (!Array.isArray(accounting.concepts)) return null;
+  const concepts: SnapshotSettlementConcept[] = [];
+  for (const raw of accounting.concepts as Array<Record<string, unknown> | null>) {
+    if (!raw || typeof raw.hourConceptId !== "string" || !raw.hourConceptId) return null;
+    if (raw.treatment !== "WITHIN_BASE" && raw.treatment !== "ADDITIVE_TO_WORKED_TOTAL") return null;
+    if (!isMinutes(raw.settlementMinutes)) return null;
+    concepts.push({
+      hourConceptId: raw.hourConceptId,
+      treatment: raw.treatment,
+      settlementMinutes: raw.settlementMinutes,
+      code: typeof raw.code === "string" ? raw.code : null,
+      name: typeof raw.name === "string" ? raw.name : null,
+    });
+  }
+  if (new Set(concepts.map((concept) => concept.hourConceptId)).size !== concepts.length) return null;
+  const sumOf = (treatment: SnapshotSettlementConcept["treatment"]) => concepts.filter((concept) => concept.treatment === treatment).reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+  if (sumOf("WITHIN_BASE") !== settlement.withinBaseMinutes || sumOf("ADDITIVE_TO_WORKED_TOTAL") !== settlement.additiveMinutes) return null;
+  return { normalMinutes: settlement.normalMinutes, concepts };
+}
+
 export async function buildClosureSnapshots(db: Db, employeeIds: string[], period: string): Promise<Map<string, Prisma.InputJsonObject>> {
   const range = periodRange(period);
   const [rows, baseEntries, breakdowns, dayOffs, coverage] = await Promise.all([

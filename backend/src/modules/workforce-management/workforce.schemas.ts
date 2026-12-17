@@ -7,6 +7,18 @@ export const periodQuerySchema = z.object({ period: z.string().regex(/^\d{4}-\d{
 // (antes: fetch de las últimas 500 de todos los períodos + filtro en el
 // cliente, que perdía en silencio correcciones del período fuera de esas 500).
 export const closureSubmitSchema = z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), employeeIds: z.array(z.string().uuid()).min(1).max(500) });
+// Exportación para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md): legajos
+// elegidos (mismo tope que el cierre) o todos los cerrados del período. En
+// "todos" la pantalla informa cuántos legajos va a exportar; si al exportar el
+// backend encuentra otra cantidad (alguien cerró o reabrió entretanto) rechaza
+// en vez de entregar un archivo distinto del confirmado.
+/** Tope de legajos de una exportación por selección (el frontend lo valida con el mismo valor); "todos los cerrados" no lo tiene. */
+export const CLOSURE_HOURS_EXPORT_MAX_SELECTED = 500;
+export const closureHoursExportSchema = z.discriminatedUnion("scope", [
+  z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), scope: z.literal("SELECTED"), employeeIds: z.array(z.string().uuid()).min(1).max(CLOSURE_HOURS_EXPORT_MAX_SELECTED) }),
+  z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), scope: z.literal("ALL_CLOSED"), expectedEmployeeCount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), closedEmployeesFingerprint: z.string().regex(/^[0-9a-f]{64}$/) }),
+]);
+export type ClosureHoursExportInput = z.infer<typeof closureHoursExportSchema>;
 export const reopenClosureSchema = z.object({ reason: z.string().trim().min(5).max(600), acknowledgeExportedHistory: z.boolean().default(false) });
 // Etapa 9I: page/take real (antes take:200 fijo, sin paginación) — mismo
 // tope máximo de take que shiftAlerts/otras listas chicas de la app (no hace

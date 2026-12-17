@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { AlertTriangle, CheckCircle2, Eye, ListChecks, LockKeyhole, RotateCcw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eye, FileSpreadsheet, ListChecks, LockKeyhole, RotateCcw } from "lucide-react";
 import { employeeApiService } from "../services/api/employeeApiService";
 import { workforceApiService, type ClosureBlockerGroup, type ClosureBlockersPreview, type MonthlyClosure } from "../services/api/workforceApiService";
 import { ApiError, getUserErrorMessage } from "../services/api/apiClient";
@@ -20,6 +20,10 @@ import { Modal } from "../components/ui/Modal";
 import { MonthlyClosureReviewPanel } from "../components/hours/MonthlyClosureReviewPanel";
 import { ClosureBlockerList, closureBlockerTypeLabel, employeeLabel } from "../components/hours/ClosureBlockerList";
 import { confirmAction, requestText } from "../services/appDialog";
+import { MonthlyClosureHoursExportDialog } from "../components/hours/MonthlyClosureHoursExportDialog";
+import { useAuth } from "../context/AuthContext";
+import { roleLevel } from "../utils/roles";
+import { TOAST_SUCCESS_MS } from "../utils/toast";
 
 // Códigos con los que el cierre definitivo rechaza por pendientes: la pantalla
 // nunca interpreta el texto, vuelve a consultar la vista previa estructurada.
@@ -31,6 +35,9 @@ type BlockerDialog =
   | { kind: "close"; groups: ClosureBlockerGroup[]; closableEmployeeIds: string[] };
 
 export function MonthlyClosuresPage() {
+  const { user } = useAuth();
+  // Exportación para liquidación: exclusiva de RRHH (el backend lo exige igual).
+  const canExport = Boolean(user && roleLevel(user.role) === 1);
   const [searchParams, setSearchParams] = useSearchParams();
   const period = searchParams.get("period") || currentMonthPeriod();
   const setPeriod = (value: string) => setSearchParams((current) => {
@@ -40,15 +47,26 @@ export function MonthlyClosuresPage() {
   }, { replace: true });
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [closures, setClosures] = useState<MonthlyClosure[]>([]);
+  const [closedFingerprint, setClosedFingerprint] = useState("");
+  // Período al que corresponden `employees`/`closures`: hasta que coincida con
+  // el elegido no se muestra la tabla ni se puede cerrar o exportar.
+  const [closuresPeriod, setClosuresPeriod] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [reviewing, setReviewing] = useState<MonthlyClosure | null>(null);
   const [blockers, setBlockers] = useState<BlockersState>({ status: "loading", data: null });
   const [dialog, setDialog] = useState<BlockerDialog | null>(null);
-  const loaded = useRef(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [notice, setNotice] = useState("");
   const blockersRequest = useRef(0);
+  const closuresRequest = useRef(0);
+  // Período vigente: una recarga pedida desde un período anterior (p. ej. al
+  // terminar un cierre o una reapertura iniciados antes de cambiar de mes) se descarta.
+  const currentPeriod = useRef(period);
+  currentPeriod.current = period;
 
   const loadBlockers = useCallback(async () => {
     const request = ++blockersRequest.current;
@@ -65,20 +83,32 @@ export function MonthlyClosuresPage() {
   }, [period]);
 
   const load = useCallback(async () => {
-    if (!loaded.current) setLoading(true);
-    setError("");
+    // Sólo la última consulta aplica: una respuesta de otro período (o una anterior) se descarta.
+    if (period !== currentPeriod.current) return;
+    const request = ++closuresRequest.current;
+    setLoading(true); setLoadFailed(false); setError("");
     void loadBlockers();
     try {
       const [employeeResult, closureResult] = await Promise.all([employeeApiService.getAllOptions(), workforceApiService.closures(period)]);
+      if (request !== closuresRequest.current) return;
       setEmployees(employeeResult);
-      setClosures(closureResult);
+      setClosures(closureResult.items);
+      setClosedFingerprint(closureResult.closedEmployeesFingerprint);
+      setClosuresPeriod(period);
       setSelected([]);
-      loaded.current = true;
-    } catch { setError("No se pudieron cargar los cierres mensuales."); }
-    finally { setLoading(false); }
+    } catch { if (request === closuresRequest.current) setLoadFailed(true); }
+    finally { if (request === closuresRequest.current) setLoading(false); }
   }, [period, loadBlockers]);
 
   useEffect(() => { void load(); }, [load]);
+  // La selección y la exportación pertenecen al período en que se hicieron.
+  useEffect(() => { setSelected([]); setExportOpen(false); }, [period]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = setTimeout(() => setNotice(""), TOAST_SUCCESS_MS);
+    return () => clearTimeout(timeout);
+  }, [notice]);
 
   // Al volver de Asistencia o Carga de horas (otra pestaña o la misma), los
   // pendientes se recalculan sin recargar la página.
@@ -89,6 +119,7 @@ export function MonthlyClosuresPage() {
     return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); };
   }, [loadBlockers]);
 
+  const periodReady = closuresPeriod === period;
   const byEmployee = useMemo(() => new Map(closures.map((item) => [item.employeeId, item])), [closures]);
   const blockersByEmployee = useMemo(() => new Map((blockers.data?.employees ?? []).map((group) => [group.employee.id, group])), [blockers.data]);
   const rows = employees.map((employee) => byEmployee.get(employee.id) || ({
@@ -96,6 +127,11 @@ export function MonthlyClosuresPage() {
     employee: { id: employee.id, legajo: employee.legajo, firstName: employee.firstName, lastName: employee.lastName },
   } as MonthlyClosure));
   const openRows = rows.filter((row) => row.status === "ABIERTO");
+  const selectedRows = rows.filter((row) => selected.includes(row.id));
+  // RRHH también selecciona cerrados (para exportar); cerrar actúa sólo sobre los abiertos.
+  const selectedOpenIds = selectedRows.filter((row) => row.status === "ABIERTO").map((row) => row.employeeId);
+  // Desde los cierres, no desde la tabla: incluye legajos dados de baja con el mes cerrado.
+  const closedCount = closures.filter((item) => item.status === "CERRADO").length;
   const visibleGroups = (blockers.data?.employees ?? []).filter((group) => byEmployee.get(group.employee.id)?.status !== "CERRADO");
   const visibleBlockerCount = visibleGroups.reduce((sum, group) => sum + group.blockers.length, 0);
 
@@ -117,7 +153,7 @@ export function MonthlyClosuresPage() {
   };
 
   const closeSelected = async () => {
-    const employeeIds = rows.filter((row) => selected.includes(row.id)).map((row) => row.employeeId);
+    const employeeIds = selectedOpenIds;
     if (!employeeIds.length) return;
     const groups = employeeIds.flatMap((id) => blockersByEmployee.get(id) ?? []);
     if (groups.length) {
@@ -153,6 +189,7 @@ export function MonthlyClosuresPage() {
   return <>
     <PageHeader eyebrow="GESTIÓN HORARIA" title="Cierres mensuales" description="Cualquier responsable autorizado puede cerrar o reabrir sus legajos. El cierre bloquea cambios normales hasta la reapertura." />
     {error ? <div className="form-error" role="alert">{error}</div> : null}
+    {loadFailed && periodReady ? <div className="form-error" role="alert">No se pudieron actualizar los cierres de {formatPeriodLabel(period)}. Se muestran los últimos datos cargados.</div> : null}
 
     <Section
       title="Pendientes para cerrar"
@@ -180,14 +217,19 @@ export function MonthlyClosuresPage() {
     </Section>
 
     <Section title="Estado del período" subtitle="Cerrá los legajos listos. Los que tienen pendientes se informan antes de confirmar." action={<label className="field compact-field"><span>Período</span><input type="month" value={period} onChange={(event) => setPeriod(event.target.value)} /></label>}>
-      {loading ? <LoadingState text="Cargando cierres..." /> : <>
+      {!periodReady ? (loading
+        ? <LoadingState text="Cargando cierres..." />
+        : <ErrorState title="No se pudieron cargar los cierres" message={`Reintentá para ver ${formatPeriodLabel(period)}. Hasta entonces no se puede cerrar ni exportar.`} onRetry={() => void load()} />) : <>
         <div className="bulk-toolbar">
           <label><input type="checkbox" checked={openRows.length > 0 && openRows.every((row) => selected.includes(row.id))} onChange={(event) => setSelected(event.target.checked ? openRows.map((row) => row.id) : [])} /> Seleccionar abiertos</label>
-          <Button variant="primary" icon={LockKeyhole} disabled={!selected.length || working} onClick={() => void closeSelected()}>Cerrar seleccionados</Button>
+          <div className="bulk-toolbar-actions">
+            {canExport ? <Button variant="subtle" icon={FileSpreadsheet} disabled={working || loading} onClick={() => setExportOpen(true)}>Exportar Excel</Button> : null}
+            <Button variant="primary" icon={LockKeyhole} disabled={!selectedOpenIds.length || working} onClick={() => void closeSelected()}>Cerrar seleccionados</Button>
+          </div>
         </div>
-        <TableShell minWidth={1100}><table><thead><tr><th></th><th>Legajo</th><th>Empleado</th><th>Estado</th><th>Pendientes</th><th>Responsable</th><th>Exportaciones</th><th>Acciones</th></tr></thead><tbody>
+        <TableShell minWidth={1100}><table><thead><tr><th></th><th>Legajo</th><th>Empleado</th><th>Estado</th><th>Pendientes</th><th>Responsable</th><th>Exportaciones Finnegans</th><th>Acciones</th></tr></thead><tbody>
           {rows.map((row) => <tr key={row.id}>
-            <td><input aria-label={`Seleccionar ${row.employee.legajo}`} type="checkbox" disabled={row.status !== "ABIERTO"} checked={selected.includes(row.id)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, row.id] : current.filter((id) => id !== row.id))} /></td>
+            <td><input aria-label={`Seleccionar ${row.employee.legajo}`} type="checkbox" disabled={row.status !== "ABIERTO" && !canExport} checked={selected.includes(row.id)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, row.id] : current.filter((id) => id !== row.id))} /></td>
             <td><b>{row.employee.legajo}</b></td><td>{row.employee.lastName}, {row.employee.firstName}</td>
             <td><Badge tone={statusTone(row.status)}>{statusText[row.status]}</Badge></td>
             <td>{pendingCell(row)}</td>
@@ -214,6 +256,18 @@ export function MonthlyClosuresPage() {
         </div>
       </Modal>
     ) : null}
+    {exportOpen && periodReady ? (
+      <MonthlyClosureHoursExportDialog
+        period={period}
+        closedCount={closedCount}
+        closedEmployeesFingerprint={closedFingerprint}
+        selectedRows={selectedRows}
+        close={() => setExportOpen(false)}
+        onExported={(count) => { setExportOpen(false); setNotice(`Se descargó el Excel de ${formatPeriodLabel(period)} con ${count} ${count === 1 ? "legajo" : "legajos"}.`); }}
+        onScopeChanged={() => void load()}
+      />
+    ) : null}
+    {notice ? <div className="toast" role="status">{notice}</div> : null}
     {reviewing ? <MonthlyClosureReviewPanel closure={reviewing} period={period} close={() => setReviewing(null)} /> : null}
   </>;
 }

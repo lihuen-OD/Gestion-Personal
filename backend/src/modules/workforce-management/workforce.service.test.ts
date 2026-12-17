@@ -6,6 +6,7 @@ import { AppError } from "../../shared/errors/AppError";
 import { prisma } from "../../shared/prisma/client";
 import { auditService } from "../audit/audit.service";
 import { closureBlockersMessage, workforceService } from "./workforce.service";
+import { closedEmployeesFingerprint } from "./closureHoursExport";
 import { reinterpretSpecialHours } from "./specialHourReinterpretation";
 import { roles } from "../../shared/security/roles";
 import { NOTIFICATION_ORDER_BY, parseNotificationCursor } from "./notificationListing";
@@ -46,6 +47,8 @@ vi.mock("../../shared/prisma/client", () => ({
     employee: { count: vi.fn(), findMany: vi.fn() },
     timeEntry: { groupBy: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
     hourConceptBreakdown: { findMany: vi.fn().mockResolvedValue([]) },
+    // Catálogo de conceptos de la exportación para liquidación.
+    hourConcept: { findMany: vi.fn().mockResolvedValue([]) },
     // Francos (EMPLOYEE_DAY_OFF.md §7): el snapshot del cierre los aplica; sin francos por default.
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
     noveltyDayCoverage: { findMany: vi.fn().mockResolvedValue([]) },
@@ -109,6 +112,7 @@ const mockedPrisma = prisma as unknown as {
   employee: { count: Mock; findMany: Mock };
   timeEntry: { groupBy: Mock; findFirst: Mock; findMany: Mock; update: Mock };
   hourConceptBreakdown: { findMany: Mock };
+  hourConcept: { findMany: Mock };
   monthlyTimeClosure: { findMany: Mock; findFirst: Mock; findUnique: Mock; update: Mock; updateMany: Mock; upsert: Mock };
   attendancePunch: { findMany: Mock };
   noveltyDayCoverage: { findMany: Mock };
@@ -1803,5 +1807,195 @@ describe("workforceService — empleados que no participan del feriado", () => {
     expect(await workforceService.calendarPreview(sunday, sunday)).toEqual([expect.objectContaining({ hasOverlap: false, hasConflict: false })]);
     mockedPrisma.doubleHourRule.findMany.mockResolvedValue([all, { ...own, employees: [{ employeeId: "e-1" }, { employeeId: "e-2" }] }]);
     expect(await workforceService.calendarPreview(sunday, sunday)).toEqual([expect.objectContaining({ hasOverlap: true, hasConflict: true })]);
+  });
+});
+
+// Exportación mensual de horas para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md).
+describe("workforceService.closureHoursExport", () => {
+  const EMP_A = "11111111-1111-4111-8111-111111111111";
+  const EMP_B = "22222222-2222-4222-8222-222222222222";
+  const rrhh = { id: "user-1", name: "Laura RRHH", role: roles.rrhh } as unknown as Express.AuthUser;
+  const settlementSnapshot = (normalMinutes: number, concepts: Array<{ hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; settlementMinutes: number; name: string; code: string }>) => ({
+    accounting: {
+      model: "WORKED_TIME_ACCOUNTING_V2",
+      concepts: concepts.map((concept) => ({ ...concept, realMinutes: concept.settlementMinutes })),
+      settlement: {
+        normalMinutes,
+        withinBaseMinutes: concepts.filter((concept) => concept.treatment === "WITHIN_BASE").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
+        additiveMinutes: concepts.filter((concept) => concept.treatment === "ADDITIVE_TO_WORKED_TOTAL").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
+        noveltyMinutes: 0,
+        totalMinutes: 0,
+      },
+    },
+  });
+  const employees = [
+    { id: EMP_A, legajo: "0010", firstName: "Ana", lastName: "Pérez" },
+    { id: EMP_B, legajo: "0002", firstName: "Luis", lastName: "Gómez" },
+  ];
+  const fp = (...employeeIds: string[]) => closedEmployeesFingerprint(employeeIds);
+  const closedRow = (employeeId: string, snapshot: unknown) => ({ id: `closure-${employeeId.slice(0, 4)}`, employeeId, status: "CERRADO", snapshot, closedAt: new Date("2026-12-01T12:00:00Z") });
+
+  beforeEach(() => {
+    mockedPrisma.employee.findMany.mockResolvedValue(employees);
+    mockedPrisma.hourConcept.findMany.mockResolvedValue([{ id: "c-col", code: "HOR-003", name: "Colectivo", status: "ACTIVO", workTreatment: "ADDITIVE_TO_WORKED_TOTAL" }]);
+  });
+
+  it("exporta los seleccionados desde el snapshot: lock compartido antes de leer, sin recalcular y con AuditLog en la misma transacción", async () => {
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([
+      closedRow(EMP_A, settlementSnapshot(600, [{ hourConceptId: "c-col", treatment: "ADDITIVE_TO_WORKED_TOTAL", settlementMinutes: 120, name: "Colectivo", code: "HOR-003" }])),
+      closedRow(EMP_B, settlementSnapshot(480, [])),
+    ]);
+
+    const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh, { userId: "user-1" });
+
+    expect(result.employeeCount).toBe(2);
+    expect(result.file.subarray(0, 2).toString()).toBe("PK");
+    // Lock compartido de cierre ANTES de leer estado y snapshot.
+    expect(mockedPrisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(mockedPrisma.monthlyTimeClosure.findMany.mock.invocationCallOrder[0]!);
+    expect(String(mockedPrisma.$executeRaw.mock.calls[0]![0])).toContain("pg_advisory_xact_lock_shared");
+    // Nunca recalcula: ni horas, ni desgloses, ni snapshots; ni escribe cierres.
+    expect(mockedPrisma.timeEntry.findMany).not.toHaveBeenCalled();
+    expect(mockedPrisma.hourConceptBreakdown.findMany).not.toHaveBeenCalled();
+    expect(mockedPrisma.monthlyTimeClosure.update).not.toHaveBeenCalled();
+    expect(mockedPrisma.monthlyTimeClosure.upsert).not.toHaveBeenCalled();
+    expect(auditService.register).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).toHaveBeenCalledWith(mockedPrisma, expect.objectContaining({
+      action: "EXPORT",
+      entity: "MonthlyClosureHoursExport",
+      description: "Se exportaron las horas para liquidación de noviembre de 2026: 2 legajos (legajos seleccionados). El archivo no queda guardado en el sistema.",
+      after: expect.objectContaining({
+        period: "2026-11",
+        scope: "SELECTED",
+        employeeCount: 2,
+        fileSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+        columns: ["Horas totales", "Horas normales", "Colectivo"],
+        totals: { totalMinutes: 1200, normalMinutes: 1080, conceptMinutes: [120] },
+        closures: expect.arrayContaining([expect.objectContaining({ employeeId: EMP_A, legajo: "0010", closureId: expect.any(String), snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) })]),
+      }),
+    }));
+    const [, auditInput] = (auditService.registerWithin as Mock).mock.calls[0]!;
+    expect(auditInput.description).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+  });
+
+  it("no exporta parcialmente una selección con un legajo abierto o sin cierre: 409 que nombra los legajos", async () => {
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([{ ...closedRow(EMP_A, settlementSnapshot(60, [])), status: "ABIERTO" }]);
+
+    const attempt = workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh);
+    await expect(attempt).rejects.toMatchObject({ statusCode: 409, code: "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES", details: { employees: [{ legajo: "0002", name: "Gómez, Luis" }, { legajo: "0010", name: "Pérez, Ana" }] } });
+    await expect(attempt).rejects.toThrow("2 legajos seleccionados no tienen noviembre de 2026 cerrado (0002 Gómez, Luis; 0010 Pérez, Ana)");
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  it("rechaza un cierre sin detalle para liquidación (versión anterior) sin reconstruirlo", async () => {
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([
+      closedRow(EMP_A, { entries: [{ status: "APROBADO", hours: 8, records: 1 }] }),
+      closedRow(EMP_B, settlementSnapshot(480, [])),
+    ]);
+
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 2, closedEmployeesFingerprint: fp(EMP_A, EMP_B) }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "CLOSURE_EXPORT_UNSUPPORTED_CLOSURE", details: { employees: [{ legajo: "0010", name: "Pérez, Ana" }] } });
+    expect(mockedPrisma.monthlyTimeClosure.update).not.toHaveBeenCalled();
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  it("todos los cerrados: toma los cerrados del período en el alcance del usuario (incluye bajas) y rechaza si la cantidad cambió", async () => {
+    // 1.ª lectura (candidatos) y 2.ª lectura (universo después del lock): B se reabrió entretanto.
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_A }, { employeeId: EMP_B }])
+      .mockResolvedValueOnce([closedRow(EMP_A, settlementSnapshot(60, []))]);
+
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 2, closedEmployeesFingerprint: fp(EMP_A, EMP_B) }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "CLOSURE_EXPORT_SCOPE_CHANGED", details: { employeeCount: 1 } });
+    expect(mockedPrisma.monthlyTimeClosure.findMany.mock.calls[0]![0]).toEqual({ where: { period: "2026-11", status: "CERRADO", employee: employeeAccessWhere(rrhh) }, select: { employeeId: true } });
+    expect(employeeAccessWhere(rrhh)).toEqual({}); // RRHH: sin filtro de estado del legajo, entran los dados de baja.
+  });
+
+  // Regresión (revisión Codex): pasar de 1+ cerrados a 0 es un cambio de alcance, no "vacío":
+  // la pantalla sólo recarga listado, contador y cache ante CLOSURE_EXPORT_SCOPE_CHANGED.
+  it("todos los cerrados: si ya no queda ninguno cerrado (antes de leer) → CLOSURE_EXPORT_SCOPE_CHANGED con 0", async () => {
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, rrhh)).rejects.toMatchObject({
+      statusCode: 409,
+      code: "CLOSURE_EXPORT_SCOPE_CHANGED",
+      details: { employeeCount: 0 },
+      message: "Ya no quedan legajos con noviembre de 2026 cerrado: el mes se reabrió mientras preparabas la exportación. Revisá el listado.",
+    });
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  it("todos los cerrados: si el único cierre se reabre mientras se espera el lock → CLOSURE_EXPORT_SCOPE_CHANGED con 0", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_A }])
+      .mockResolvedValueOnce([]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "CLOSURE_EXPORT_SCOPE_CHANGED", details: { employeeCount: 0 } });
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  // Regresión (2.ª revisión Codex, P1): después del lock se relee el universo COMPLETO y se compara como conjunto.
+  it("todos los cerrados: después del lock relee el universo completo del período en el alcance y exporta si no cambió", async () => {
+    const rows = [closedRow(EMP_A, settlementSnapshot(600, [])), closedRow(EMP_B, settlementSnapshot(480, []))];
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValueOnce([{ employeeId: EMP_A }, { employeeId: EMP_B }]).mockResolvedValueOnce(rows);
+
+    const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 2, closedEmployeesFingerprint: fp(EMP_A, EMP_B) }, rrhh);
+
+    expect(result.employeeCount).toBe(2);
+    expect(mockedPrisma.monthlyTimeClosure.findMany.mock.calls[1]![0]).toEqual({
+      where: { period: "2026-11", status: "CERRADO", employee: employeeAccessWhere(rrhh) },
+      select: { id: true, employeeId: true, status: true, snapshot: true, closedAt: true },
+    });
+    // La relectura es posterior al lock compartido; no se toman locks extra.
+    expect(mockedPrisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(mockedPrisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(mockedPrisma.monthlyTimeClosure.findMany.mock.invocationCallOrder[1]!);
+  });
+
+  it("todos los cerrados: un legajo adicional cerrado entre la primera lectura y el lock → CLOSURE_EXPORT_SCOPE_CHANGED (no un Excel incompleto)", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_A }])
+      .mockResolvedValueOnce([closedRow(EMP_A, settlementSnapshot(60, [])), closedRow(EMP_B, settlementSnapshot(60, []))]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, rrhh)).rejects.toMatchObject({
+      statusCode: 409,
+      code: "CLOSURE_EXPORT_SCOPE_CHANGED",
+      details: { employeeCount: 2 },
+      message: "Los legajos cerrados de noviembre de 2026 cambiaron mientras preparabas la exportación (ahora son 2). Revisá el listado y volvé a exportar.",
+    });
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  it("todos los cerrados: otros legajos cerrados con la misma cantidad (uno se reabrió y otro se cerró) → CLOSURE_EXPORT_SCOPE_CHANGED", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_A }])
+      .mockResolvedValueOnce([closedRow(EMP_B, settlementSnapshot(60, []))]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, rrhh)).rejects.toMatchObject({ statusCode: 409, code: "CLOSURE_EXPORT_SCOPE_CHANGED", details: { employeeCount: 1 } });
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  // Riesgo residual de la 2.ª revisión: el cambio ocurrió ANTES del pedido (la pantalla mostraba A; ahora el cerrado es B).
+  it("todos los cerrados: misma cantidad pero otros legajos que los que mostró la pantalla (huella distinta) → CLOSURE_EXPORT_SCOPE_CHANGED", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[1]]);
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_B }])
+      .mockResolvedValueOnce([closedRow(EMP_B, settlementSnapshot(60, []))]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, rrhh)).rejects.toMatchObject({
+      statusCode: 409,
+      code: "CLOSURE_EXPORT_SCOPE_CHANGED",
+      details: { employeeCount: 1 },
+    });
+    expect(auditService.registerWithin).not.toHaveBeenCalled();
+  });
+
+  it("todos los cerrados: con la huella del conjunto mostrado exporta ese mismo conjunto", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[1]]);
+    mockedPrisma.monthlyTimeClosure.findMany
+      .mockResolvedValueOnce([{ employeeId: EMP_B }])
+      .mockResolvedValueOnce([closedRow(EMP_B, settlementSnapshot(60, []))]);
+    const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_B) }, rrhh);
+    expect(result.employeeCount).toBe(1);
+  });
+
+  it("un legajo seleccionado fuera del alcance → 403", async () => {
+    mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+    mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([]);
+    await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh)).rejects.toMatchObject({ statusCode: 403, code: "EMPLOYEE_SCOPE_FORBIDDEN" });
   });
 });
