@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { argentinaDayRange } from "../../shared/datetime/argentinaTime";
 
 /**
@@ -69,3 +69,36 @@ export function notificationEventDateWhere(dateFrom?: string, dateTo?: string): 
 export function calendarDayEventAt(dateKey: string): Date {
   return argentinaDayRange(dateKey).startAt;
 }
+
+/*
+ * Los mismos filtros, orden y cursor que arriba, como SQL sobre la fila `n` de
+ * "SystemNotification". Los usa el camino que necesita evaluar el predicado de
+ * visibilidad en la misma sentencia (notificationVisibility.ts); la prueba de
+ * integración verifica que ambos caminos devuelvan lo mismo.
+ * Los instantes viajan como ISO con zona: nunca dependen del TimeZone de la sesión.
+ */
+const timestamptz = (value: Date) => Prisma.sql`${value.toISOString()}::timestamptz`;
+const orderKey = Prisma.sql`(n."eventAt", n."createdAt", n.id)`;
+const cursorKey = (cursor: NotificationCursor) => Prisma.sql`(${timestamptz(cursor.eventAt)}, ${timestamptz(cursor.createdAt)}, ${cursor.id})`;
+
+export const NOTIFICATION_ORDER_BY_SQL = Prisma.sql`ORDER BY n."eventAt" DESC, n."createdAt" DESC, n.id DESC`;
+
+/** `(eventAt, createdAt, id) < cursor` en orden de fila: equivale a `afterNotificationCursor`. */
+export function afterNotificationCursorSql(cursor: NotificationCursor): Prisma.Sql {
+  return Prisma.sql`${orderKey} < ${cursorKey(cursor)}`;
+}
+
+/** Complemento de `afterNotificationCursorSql`: equivale a `throughNotificationCursor`. */
+export function throughNotificationCursorSql(cursor: NotificationCursor): Prisma.Sql {
+  return Prisma.sql`${orderKey} >= ${cursorKey(cursor)}`;
+}
+
+/** Destinatario + estado + rango de días: equivale al `where` base del listado. */
+export function notificationFilterSql(input: { recipientUserId: string; status?: "NO_LEIDA" | "LEIDA"; dateFrom?: string; dateTo?: string }): Prisma.Sql {
+  const conditions = [Prisma.sql`n."recipientUserId" = ${input.recipientUserId}`];
+  if (input.status) conditions.push(Prisma.sql`n.status = ${input.status}::"NotificationStatus"`);
+  if (input.dateFrom) conditions.push(Prisma.sql`n."eventAt" >= ${timestamptz(argentinaDayRange(input.dateFrom).startAt)}`);
+  if (input.dateTo) conditions.push(Prisma.sql`n."eventAt" < ${timestamptz(argentinaDayRange(input.dateTo).endAt)}`);
+  return Prisma.join(conditions, " AND ");
+}
+

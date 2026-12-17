@@ -12,6 +12,7 @@ import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageRead
 import { clearDoubleRulesReadCache, clearMonthlyClosuresReadCaches, clearNotificationsListCache, clearShiftTemplatesReadCache, closuresCache, doubleRulesCache, notificationsListCache, shiftTemplatesCache } from "./workforce.cache";
 import { clearShiftAssignmentSummaryCache } from "../shifts/shiftAssignment.cache";
 import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
+import { resolveNotificationScope } from "./notificationVisibility";
 
 // Etapa 9C: mismo patrón ya usado en novelties/documents/time-entries/employees
 // controllers — clave por usuario+rol+URL (ninguno de los dos endpoints tiene
@@ -48,10 +49,23 @@ export const workforceController = {
   // Etapa 14G.6: cache de lectura TTL corto (10s, ver workforce.cache.ts) --
   // mismo patrón exacto que shiftTemplates/doubleRules más abajo.
   notifications: (async (req,res)=>{
+    const query=req.query as unknown as ListNotificationsQuery;
+    // Nivel 3 restringido por grupos: SIN caché de backend (ni lectura ni
+    // escritura). Su autorización se evalúa dentro de cada sentencia SQL
+    // (notificationVisibility.ts) y ninguna clave de caché puede atar una
+    // respuesta al alcance vigente: un permiso otorgado y revocado mientras se
+    // atiende el request dejaría datos ajenos bajo la clave del alcance
+    // anterior. El resto de los usuarios conserva la caché de siempre.
+    const scope=resolveNotificationScope(req.user!);
+    if(scope.restricted){
+      const result=await workforceService.notifications(query,req.user!,scope);
+      res.json({data:result.items,meta:result.meta});
+      return;
+    }
     const key=userScopedCacheKey(req);
     const cached=notificationsListCache.get(key);
     if(cached){ res.json({data:cached.items,meta:cached.meta}); return; }
-    const result=await workforceService.notifications(req.query as unknown as ListNotificationsQuery,req.user!);
+    const result=await workforceService.notifications(query,req.user!,scope);
     notificationsListCache.set(key,result);
     res.json({data:result.items,meta:result.meta});
   }) satisfies RequestHandler,
