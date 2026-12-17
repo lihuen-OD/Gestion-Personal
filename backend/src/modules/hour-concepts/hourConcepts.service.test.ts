@@ -372,7 +372,7 @@ describe("disableEmployee — quitar desde el concepto (Etapa 8N)", () => {
 
     const result = await hourConceptsService.disableEmployee("concept-1", "employee-1", { userId: "user-1" });
 
-    expect(repo.disableForEmployee).toHaveBeenCalledWith("concept-1", "employee-1");
+    expect(repo.disableForEmployee).toHaveBeenCalledWith("concept-1", "employee-1", expect.any(Function));
     expect(result).toEqual({ hourConceptId: "concept-1", employeeId: "employee-1" });
     expect(mockedAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "DELETE", entity: "EmployeeHourConcept", entityId: "concept-1" }));
   });
@@ -544,7 +544,7 @@ describe("eliminación controlada de un concepto (vista previa y confirmación)"
   const impact = (overrides: Record<string, unknown> = {}) => ({
     breakdowns: [{ id: "b-1", employeeId: "emp-1", period: "2026-10" }], segments: [{ id: "s-1", employeeId: "emp-1", date: new Date("2026-10-05T00:00:00Z") }], workShifts: [],
     novelties: [], rules: [{ id: "r-1", startTime: "22:00", endTime: "06:00" }], assignments: [{ employeeId: "emp-1", employee: { legajo: "31", firstName: "Juan", lastName: "Pérez" } }],
-    legacyTimeEntries: 0, pairs: [{ employeeId: "emp-1", period: "2026-10" }], protectedPeriods: new Map(), ...overrides,
+    legacyTimeEntries: 0, responsibles: [], pairs: [{ employeeId: "emp-1", period: "2026-10" }], protectedPeriods: new Map(), ...overrides,
   });
   const extendedRepo = hourConceptsRepository as unknown as Record<"transaction" | "findDeletionImpactWithin" | "deletePermanentlyWithin" | "employeeReferencesWithin", Mock>;
 
@@ -559,6 +559,11 @@ describe("eliminación controlada de un concepto (vista previa y confirmación)"
     const preview = await hourConceptsService.previewDeletion("hc-1");
     expect(preview.groups.map((group) => [group.key, group.count])).toEqual([["hourConcept.delete", 1], ["hourConcept.periods", 1], ["hourConcept.rows", 2], ["hourConcept.employees", 1], ["hourConcept.rules", 1]]);
     expect(preview.blockers).toEqual([]);
+
+    extendedRepo.findDeletionImpactWithin.mockResolvedValue(impact({ responsibles: [{ id: "resp-1", userId: "u-2", coversAllEmployees: true, user: { name: "Ana", email: "ana@example.com" } }] }));
+    const withResponsible = await hourConceptsService.previewDeletion("hc-1");
+    expect(withResponsible.groups.at(-1)).toMatchObject({ key: "hourConcept.responsibles", count: 1, items: [{ name: "Ana (ana@example.com)" }] });
+    expect(withResponsible.token).not.toBe(preview.token);
 
     extendedRepo.findDeletionImpactWithin.mockResolvedValue(impact({ legacyTimeEntries: 2, protectedPeriods: new Map([["emp-1:2026-09", "APROBADO"]]) }));
     const blocked = await hourConceptsService.previewDeletion("hc-1");

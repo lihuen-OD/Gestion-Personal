@@ -751,12 +751,16 @@ describe("employeesRepository.replaceAssignments / replaceHourConcepts — Etapa
     (prisma.$transaction as Mock).mockImplementation(async (cb: (tx: unknown) => Promise<unknown>) => cb(tx));
     (prisma.employee.findUniqueOrThrow as Mock).mockResolvedValue({ id: "emp-1" });
 
-    const result = await employeesRepository.replaceHourConcepts("emp-1", ["colectivo"]);
+    const onRemoved = vi.fn();
+    const result = await employeesRepository.replaceHourConcepts("emp-1", ["colectivo"], onRemoved);
 
-    expect(tx.employeeHourConcept.deleteMany).toHaveBeenCalledWith({ where: { employeeId: "emp-1" } });
+    // Sólo se borra lo que se quita: una habilitación que sigue no se recrea.
+    expect(tx.employeeHourConcept.deleteMany).toHaveBeenCalledWith({ where: { employeeId: "emp-1", hourConceptId: { notIn: ["colectivo"] } } });
     expect(tx.employeeHourConcept.createMany).toHaveBeenCalledWith({
       data: [{ employeeId: "emp-1", hourConceptId: "colectivo" }],
+      skipDuplicates: true,
     });
+    expect(onRemoved).toHaveBeenCalledWith(tx, ["colectivo"]);
     expect(prisma.employee.findUniqueOrThrow).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "emp-1" } }),
     );

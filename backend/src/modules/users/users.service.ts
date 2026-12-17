@@ -3,6 +3,8 @@ import { Prisma, type RoleName } from "@prisma/client";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { invalidateCurrentUserCache } from "../auth/auth.service";
+import { RESPONSIBLE_ROLES } from "../hour-concepts/hourConceptResponsibility";
+import { hourConceptResponsiblesService } from "../hour-concepts/hourConceptResponsibles.service";
 import { AppError } from "../../shared/errors/AppError";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
@@ -379,6 +381,12 @@ export const usersService = {
           : finalRole === roles.cargaHoraria ? "El usuario Nivel 3 dejó de estar restringido por grupos de turnos."
           : "El usuario dejó de ser Nivel 3 - Administrativo de Carga Horaria.";
         groupsChanged = await applyShiftGroupScopeChange(db, updated, current.shiftGroups, nextGroups, audit, reason);
+      }
+
+      // Responsables de conceptos horarios (HOUR_CONCEPT_RESPONSIBLES.md §3):
+      // pasar a Nivel 1 los revoca; entre Nivel 2 y 3, o al inactivar, se conservan.
+      if (current.role !== finalRole && !RESPONSIBLE_ROLES.includes(finalRole)) {
+        await hourConceptResponsiblesService.removeUserWithin(db, id, audit);
       }
 
       const after = supervisionChanged || groupsChanged ? (await usersRepository.findById(id, db))! : updated;

@@ -33,6 +33,7 @@ vi.mock("./employees.repository", () => ({
     findWithinBaseDayContext: vi.fn(),
     findConceptEditState: vi.fn(),
     isHourConceptEnabled: vi.fn(),
+    lockManualBreakdownConcept: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
     revokeManualHourConceptBreakdown: vi.fn(),
@@ -64,6 +65,7 @@ const repo = employeesRepository as unknown as {
   findWithinBaseDayContext: Mock;
   findConceptEditState: Mock;
   isHourConceptEnabled: Mock;
+  lockManualBreakdownConcept: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
   revokeManualHourConceptBreakdown: Mock;
@@ -407,6 +409,18 @@ describe("employeesService manual hour concept breakdowns", () => {
     expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 
+  it("valida con el concepto releído dentro de la transacción, no con el leído antes", async () => {
+    repo.findHourConceptForManualBreakdown.mockResolvedValueOnce(concept).mockResolvedValue({ ...concept, loadMode: "BOTH", workTreatment: "WITHIN_BASE" });
+    repo.findWithinBaseDayContext.mockResolvedValue({ baseMinutes: 0, withinBaseBreakdowns: [] });
+    repo.saveManualHourConceptBreakdown.mockImplementation(async (saveInput: { prepare: (tx: unknown) => Promise<unknown>; validate: (tx: unknown) => Promise<void> }) => {
+      expect(await saveInput.prepare(txStub)).toEqual({ requiresAutomaticBreakdowns: true });
+      await saveInput.validate(txStub);
+    });
+    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "WITHIN_BASE_REQUIRES_BASE_HOURS" });
+    expect(repo.lockManualBreakdownConcept).toHaveBeenCalledWith(txStub, "emp-1", input.hourConceptId);
+    expect(repo.findHourConceptForManualBreakdown).toHaveBeenLastCalledWith(input.hourConceptId, txStub);
+  });
+
   it("rechaza conceptos no habilitados", async () => {
     repo.isHourConceptEnabled.mockResolvedValue(false);
     await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "HOUR_CONCEPT_NOT_ENABLED" });
@@ -415,7 +429,7 @@ describe("employeesService manual hour concept breakdowns", () => {
   it("respeta scope operativo y no revela empleados fuera de alcance", async () => {
     repo.findEmployeeForManualBreakdown.mockResolvedValue(null);
     await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "EMPLOYEE_NOT_FOUND" });
-    expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledWith("emp-1", expect.any(Object));
+    expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledWith("emp-1", expect.any(Object), undefined);
   });
 
   it("un período CERRADO bloquea también a RRHH, aun con motivo, hasta reabrirlo", async () => {
@@ -566,7 +580,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
 
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: ["additional-1", "additional-1"] });
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", ["additional-1"]);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", ["additional-1"], expect.any(Function));
   });
 
   it.each([
@@ -578,7 +592,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.findHourConceptsAuditSnapshot.mockResolvedValue({ hourConcepts: [] });
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: [conceptId] });
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [conceptId]);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [conceptId], expect.any(Function));
   });
 
   it("permite quitar todos los conceptos adicionales", async () => {
@@ -586,7 +600,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: [] });
     expect(repo.findAssignableHourConceptIds).not.toHaveBeenCalled();
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", []);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [], expect.any(Function));
   });
 });
 

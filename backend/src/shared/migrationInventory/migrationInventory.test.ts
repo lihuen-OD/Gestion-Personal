@@ -7,6 +7,7 @@ import {
   quoteIdent,
   R49_PENDING_MIGRATIONS_CONFIG,
   R8_PENDING_MIGRATIONS_CONFIG,
+  HOUR_CONCEPT_RESPONSIBLES_CONFIG,
   INVENTORY_CONFIGS,
   tableInventorySql,
   type InventoryConfig,
@@ -76,7 +77,7 @@ describe("configuración de R8", () => {
     expect(R8_PENDING_MIGRATIONS_CONFIG).toMatchObject({ newColumns: {}, droppedTables: [], createdTables: ["UserShiftGroupScope"] });
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).toEqual(expect.arrayContaining([...R49_PENDING_MIGRATIONS_CONFIG.preservedTables, "ShiftRotationDay", "ShiftRotationBlock", "UserSupervisionAssignment"]));
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).not.toContain("UserShiftGroupScope");
-    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG });
+    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG, hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG });
   });
 });
 

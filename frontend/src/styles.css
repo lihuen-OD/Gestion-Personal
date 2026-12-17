@@ -3293,3 +3293,9 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
   .modal-body .time-entry-modal-stack>*{grid-column:1/-1;min-width:0}
 }
 @media(max-width:720px){.form-actions .form-actions-start{margin-right:0;flex-basis:100%}}
+/* Responsables de conceptos horarios: formulario en una columna y nombre recortado sin invadir el primer día. */
+.modal-body .form-stack.responsible-form{grid-template-columns:minmax(0,1fr)}
+.modal-body .form-stack.responsible-form>*{grid-column:1/-1;min-width:0}
+.monthly-concept-table .assigned-person-name{display:block}
+.responsible-user-field{display:grid;gap:7px}
+.responsible-user-field>span{font-size:12px;font-weight:500;color:var(--ds-slate-600)}

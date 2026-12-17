@@ -1,5 +1,6 @@
 import { Pencil, Plus, Power, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { HourConceptResponsiblesPanel } from "../components/hour-concepts/HourConceptResponsiblesPanel";
 import { HourConceptRulesPanel } from "../components/hour-concepts/HourConceptRulesPanel";
 import { AssociatedEmployeesPanel } from "../components/shared/AssociatedEmployeesPanel";
 import { DeletionPreviewModal } from "../components/shared/DeletionPreviewModal";
@@ -117,6 +118,8 @@ export function HourConceptsPage() {
   const [isLoadingApi, setIsLoadingApi] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [isPreparingCreate, setIsPreparingCreate] = useState(false);
+  // Quitar un empleado habilitado también lo quita de sus responsables específicos.
+  const [responsiblesRefresh, setResponsiblesRefresh] = useState(0);
   const editorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -153,7 +156,8 @@ export function HourConceptsPage() {
     ["Activas", all.filter((item) => item.status === "ACTIVO").length],
     ["Total configurados", all.length],
   ] as const, [all]);
-  const isExistingConcept = Boolean(editing && apiItems?.some((item) => item.id === editing.id));
+  const storedConcept = editing ? apiItems?.find((item) => item.id === editing.id) : undefined;
+  const isExistingConcept = Boolean(storedConcept);
 
   const startCreate = async () => {
     setIsPreparingCreate(true);
@@ -335,9 +339,10 @@ export function HourConceptsPage() {
                 fetcher={(filters: AssociatedEmployeeFilters) => hourConceptApiService.getHourConceptEmployees(editing.id, filters)}
                 canEdit={editable}
                 onAddEmployees={(employeeIds) => hourConceptApiService.enableEmployees(editing.id, employeeIds)}
-                onRemoveEmployee={(item) => hourConceptApiService.disableEmployee(editing.id, item.employeeId)}
+                onRemoveEmployee={(item) => hourConceptApiService.disableEmployee(editing.id, item.employeeId).then(() => setResponsiblesRefresh((value) => value + 1))}
                 removeConfirmText={(item) => `¿Querés quitar el concepto horario "${editing.name}" para ${item.employee.lastName}, ${item.employee.firstName}?`}
               />
+              {editable && storedConcept ? <HourConceptResponsiblesPanel key={`responsibles-${storedConcept.id}`} concept={storedConcept} refreshKey={responsiblesRefresh} /> : null}
             </>
           ) : (
             <div className="info-note compact">

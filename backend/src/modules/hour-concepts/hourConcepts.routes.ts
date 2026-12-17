@@ -7,6 +7,8 @@ import { deletionConfirmationSchema } from "../../shared/deletion/deletionPlan";
 import { validateBody } from "../../shared/validation/validateRequest";
 import { validateQuery } from "../../shared/validation/validateQuery";
 import { hourConceptsController } from "./hourConcepts.controller";
+import { hourConceptResponsiblesController } from "./hourConceptResponsibles.controller";
+import { listHourConceptResponsiblesQuerySchema, listResponsibleCandidatesQuerySchema, saveHourConceptResponsibleSchema } from "./hourConceptResponsibles.schemas";
 import {
   createHourConceptSchema,
   enableHourConceptEmployeesSchema,
@@ -53,3 +55,15 @@ hourConceptsRouter.delete(
   requireAnyRole(adminRoles),
   asyncHandler(hourConceptsController.disableEmployee),
 );
+// Responsables de carga del concepto (docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md):
+// lectura y escritura sólo de RRHH.
+hourConceptsRouter.get("/:id/responsibles", requireAnyRole(adminRoles), validateQuery(listHourConceptResponsiblesQuerySchema), asyncHandler(hourConceptResponsiblesController.list));
+hourConceptsRouter.get("/:id/responsible-candidates", requireAnyRole(adminRoles), validateQuery(listResponsibleCandidatesQuerySchema), asyncHandler(hourConceptResponsiblesController.candidates));
+hourConceptsRouter.get("/:id/responsibles/:userId", requireAnyRole(adminRoles), asyncHandler(hourConceptResponsiblesController.detail));
+hourConceptsRouter.put(
+  "/:id/responsibles/:userId",
+  requireAnyRole(adminRoles),
+  validateBody(saveHourConceptResponsibleSchema),
+  asyncHandler(hourConceptResponsiblesController.save),
+);
+hourConceptsRouter.delete("/:id/responsibles/:userId", requireAnyRole(adminRoles), asyncHandler(hourConceptResponsiblesController.revoke));

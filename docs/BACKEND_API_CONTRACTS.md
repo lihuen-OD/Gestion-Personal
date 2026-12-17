@@ -1084,6 +1084,42 @@ La migración limpia todas las filas `deletedAt IS NOT NULL` de la política ant
 
 `countsAsWorked` queda deprecado como criterio para calcular el total trabajado. Mientras continúe en el contrato por compatibilidad, no debe interpretarse como autorización para sumar un concepto adicional a Horas normales.
 
+### Responsables de carga de un concepto (`HourConceptResponsible`)
+
+Sólo Nivel 1 (`docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md`). Sin caché.
+
+```txt
+GET /api/hour-concepts/:id/responsibles?page&take
+GET /api/hour-concepts/:id/responsibles/:userId
+GET /api/hour-concepts/:id/responsible-candidates?search&page&take
+PUT /api/hour-concepts/:id/responsibles/:userId
+DELETE /api/hour-concepts/:id/responsibles/:userId
+```
+
+- `GET .../responsibles` → `{ data: [{ user: { id, name, email, role, status }, coversAllEmployees, employeeCount, updatedAt }], meta: { total, page, pageSize, hasMore } }`, por nombre. `take`: 20 por defecto, 50 como máximo. Sólo resume el alcance.
+- `GET .../responsibles/:userId` → la misma fila más `employees: [{ id, legajo, firstName, lastName, status }]`. Es lo que se lee al editar; su `updatedAt` es la versión que se envía al guardar.
+- `GET .../responsible-candidates` → `{ data: [{ id, name, email, role }], meta }`: usuarios activos de Nivel 2 o 3 que todavía no son responsables del concepto. `search` busca cada palabra en nombre o email.
+- `PUT` (alta o modificación) `{ coversAllEmployees, employeeIds?, expectedUpdatedAt }`. `employeeIds` (1 a 500) sólo con `coversAllEmployees: false`. `expectedUpdatedAt` es obligatorio: `null` para un alta, o el `updatedAt` leído. Guardar lo mismo no escribe ni audita. Responde la fila del listado.
+- `DELETE` → `{ data: { revoked: true } }`.
+- Errores: `404 USER_NOT_FOUND`, `404 HOUR_CONCEPT_NOT_FOUND`, `404 HOUR_CONCEPT_RESPONSIBLE_NOT_FOUND`; `409 HOUR_CONCEPT_RESPONSIBLE_ROLE_NOT_ALLOWED`, `_USER_INACTIVE`, `_NOT_ALLOWED` (concepto base, inactivo o sin carga manual) y `_STALE` (cambió desde que se leyó: no se guarda nada y hay que volver a leer el detalle); `409 HOUR_CONCEPT_NOT_ENABLED`; `409 EMPLOYEE_INACTIVE`.
+- Al eliminar un concepto, la respuesta suma `deletedResponsibles`.
+
+### Carga de conceptos asignados (`/assigned-hour-concepts`)
+
+Sólo Nivel 2 y 3, para los conceptos y empleados que tienen asignados como responsables. No usa ni amplía el alcance habitual. Sin caché.
+
+```txt
+GET /api/assigned-hour-concepts
+GET /api/assigned-hour-concepts/:conceptId/grid
+PUT /api/assigned-hour-concepts/:conceptId/employees/:employeeId/hours
+POST /api/assigned-hour-concepts/:conceptId/employees/:employeeId/hours/revoke
+```
+
+- `GET /` → `{ data: [{ id, name, loadMode, workTreatment }] }`. Lista vacía si no tiene asignaciones.
+- `GET .../grid`: `period` (obligatorio), `search` (legajo, apellido o nombre), `page`, `take` (máx. 50), `sortBy` (`legajo` | `employee`), `sortOrder`. → `{ data: { concept, period, items: [{ employee: { id, legajo, firstName, lastName }, periodClosed, minutesByDay, totalMinutes, manualMinutesByDay, automaticMinutesByDay, accumulatedMinutesByDay, editRevisionByDay }] }, meta: { total, page, pageSize, hasMore } }`. Nunca incluye horas base, otros conceptos, novedades ni francos. `editRevisionByDay` es propio de este canal: cada celda (empleado, concepto y fecha) tiene una revisión firmada con un secreto del servidor, distinta de la de la grilla habitual, así que dos celdas nunca coinciden. Cambia cuando cambia la de la grilla habitual.
+- `PUT .../hours` `{ date, minutes, observation?, expectedRevision }` → `{ data: { saved: true } }`. `POST .../hours/revoke` `{ date, observation?, expectedRevision }` → `{ data: { revoked } }`. `expectedRevision` es obligatorio, es la de `editRevisionByDay` para esa misma celda y no se aceptan otros campos. La de otra celda, otro concepto o la grilla habitual responde `409 MANUAL_BREAKDOWN_STALE`. Escriben la misma fila `MANUAL` que la carga habitual, con sus mismas validaciones.
+- Errores: `404 ASSIGNED_HOURS_NOT_FOUND` (concepto o empleado no asignado, inexistente o revocado: siempre el mismo); `409 ASSIGNED_HOURS_NOT_ALLOWED` (rechazo contable, sin cifras ni causa); `409 PERIOD_CLOSED`, `MANUAL_BREAKDOWN_STALE`, `MANUAL_BREAKDOWN_AUTOMATIC_PENDING`, `MANUAL_BREAKDOWN_CONCURRENT_CONFLICT`; `429 ASSIGNED_HOURS_RATE_LIMITED` (150 escrituras cada 5 minutos por usuario).
+
 ### Reglas de conceptos horarios (`HourConceptRule`)
 
 > Contrato actual/deuda conocida: la clasificación exclusiva documentada debajo todavía existe en la implementación, pero contradice el modelo aditivo objetivo. `priority`, el concepto “ganador” y la exclusión global por solapamiento quedan deprecados y pendientes de rediseño. En el modelo oficial, reglas activas pueden derivar desgloses independientes y superpuestos a partir de la misma fichada.

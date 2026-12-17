@@ -11,6 +11,7 @@ import { formatEmployeeReference } from "../../shared/audit/employeeReference";
 import { employeeAccessWhere } from "../employees/employeeAccess";
 import { auditClosureRecalculations } from "../workforce-management/closureRecalculationAudit";
 import { confirmedClosureResult } from "../workforce-management/closureSnapshot";
+import { hourConceptResponsiblesService } from "./hourConceptResponsibles.service";
 import { hourConceptsRepository, invalidateHourConceptsCache } from "./hourConcepts.repository";
 import type {
   CreateHourConceptInput,
@@ -118,7 +119,8 @@ async function planHourConceptDeletionWithin(tx: PrismaTransactionClient, id: st
     .add("hourConcept.rows", "RECALCULATE", "Registros horarios alcanzados", "Detalle técnico (desgloses, tramos y jornadas).", [...impact.breakdowns, ...impact.segments, ...impact.workShifts].map((row) => ({ id: row.id, name: row.id })), { listed: false })
     .add("hourConcept.employees", "UNLINK", "Legajos que dejan de tenerlo habilitado", "Se quita la habilitación; el legajo no cambia.", impact.assignments.map((row) => ({ id: row.employeeId, name: formatEmployeeReference(row.employee) })), { affectsPeople: true })
     .add("hourConcept.novelties", "UNLINK", "Novedades que dejan de apuntar a este concepto", "La novedad se conserva sin concepto destino.", impact.novelties.map((row) => ({ id: row.id, name: `${row.noveltyType.name} · ${formatEmployeeReference(row.employee)}` })), { affectsPeople: true })
-    .add("hourConcept.rules", "DELETE", "Reglas horarias del concepto", "Configuración exclusiva: se borra con el concepto.", impact.rules.map((row) => ({ id: row.id, name: `${row.startTime}–${row.endTime}` })));
+    .add("hourConcept.rules", "DELETE", "Reglas horarias del concepto", "Configuración exclusiva: se borra con el concepto.", impact.rules.map((row) => ({ id: row.id, name: `${row.startTime}–${row.endTime}` })))
+    .add("hourConcept.responsibles", "DELETE", "Responsables de carga del concepto", "Pierden el permiso de cargar este concepto; sus usuarios no cambian.", impact.responsibles.map((row) => ({ id: row.id, name: `${row.user.name} (${row.user.email})` })));
   if (concept.systemRole === "NORMAL_BASE") builder.block("HOUR_CONCEPT_SYSTEM_MANAGED", "El concepto base Horas normales es administrado por el sistema.");
   if (impact.legacyTimeEntries > 0) builder.block("HOUR_CONCEPT_HAS_LEGACY_TIME_ENTRIES", `Tiene ${impact.legacyTimeEntries} carga(s) de horas del modelo anterior que pueden ser jornada trabajada: deshabilitalo en lugar de eliminarlo.`);
   if (impact.protectedPeriods.size) {
@@ -144,6 +146,8 @@ async function planHourConceptDeletionWithin(tx: PrismaTransactionClient, id: st
         reclassifiedWorkShifts: impact.workShifts.map((row) => ({ ...row, fromHourConceptId: id, toHourConceptId: fallback.id, toHourConceptName: fallback.name })),
         unlinkedNovelties: impact.novelties.map((row) => ({ id: row.id, fromHourConceptId: id, toHourConceptId: null })),
         deletedRules: impact.rules,
+        // Sólo si hay: la huella de un concepto sin responsables no cambia.
+        ...(impact.responsibles.length ? { deletedResponsibles: impact.responsibles.map(({ id: responsibleId, userId, coversAllEmployees }) => ({ id: responsibleId, userId, coversAllEmployees })) } : {}),
         removedAssignments: impact.assignments.map((row) => ({ employeeId: row.employeeId, hourConceptId: id })),
         protectedPeriods: [...impact.protectedPeriods.entries()],
         rebuiltClosures: removal?.rebuiltClosures.map(confirmedClosureResult) ?? [],
@@ -199,7 +203,10 @@ export const hourConceptsService = {
     assertNotSystemManaged(current);
     const treatmentChanged = data.workTreatment !== undefined && data.workTreatment !== current.workTreatment;
     if (!treatmentChanged) {
-      const item = await execute(() => hourConceptsRepository.update(id, data));
+      // El tratamiento sólo se escribe por el camino que reinterpreta la
+      // historia: si otra persona lo cambió recién, este guardado no lo revierte.
+      const { workTreatment: _unchanged, ...changes } = data;
+      const item = await execute(() => hourConceptsRepository.update(id, changes));
       invalidateHourConceptsCache();
       await auditChange("UPDATE", item, audit);
       return item;
@@ -272,7 +279,7 @@ export const hourConceptsService = {
     const existing = await hourConceptsRepository.findEmployeeHourConcept(hourConceptId, employeeId);
     if (!existing) throw new AppError("El empleado no tiene este concepto habilitado", 404, "EMPLOYEE_HOUR_CONCEPT_NOT_FOUND");
 
-    await execute(() => hourConceptsRepository.disableForEmployee(hourConceptId, employeeId));
+    await execute(() => hourConceptsRepository.disableForEmployee(hourConceptId, employeeId, (tx) => hourConceptResponsiblesService.removeEmployeeWithin(tx, employeeId, hourConceptId, audit)));
     await auditService.register({
       ...audit,
       action: "DELETE",
@@ -315,7 +322,7 @@ export const hourConceptsService = {
       entityId: item.id,
       description:
         `Se eliminó definitivamente el concepto horario ${item.code} - ${item.name}: ` +
-        `${summary.deletedBreakdowns} desglose(s), ${summary.deletedRules} regla(s) y ${summary.deletedEmployeeAssignments} habilitación(es) por legajo borradas; ` +
+        `${summary.deletedBreakdowns} desglose(s), ${summary.deletedRules} regla(s) y ${summary.deletedEmployeeAssignments} habilitación(es) por legajo borradas; ${summary.deletedResponsibles ? `${summary.deletedResponsibles} responsable(s) de carga revocados; ` : ""}` +
         `${summary.reclassifiedSegments} tramo(s) y ${summary.reclassifiedWorkShifts} jornada(s) reclasificados a Hora normal; ` +
         `${summary.unlinkedNovelties} novedad(es) desvinculadas; ${rebuiltClosures.length} cierre(s) recalculados. ` +
         "Fichadas, jornadas y Horas base se conservan.",
@@ -354,7 +361,7 @@ export const hourConceptsService = {
         entityId: id,
         description:
           `Se eliminó definitivamente el concepto horario ${plan.concept.code} - ${plan.concept.name}: ` +
-          `${summary.deletedBreakdowns} desglose(s), ${summary.deletedRules} regla(s) y ${summary.deletedEmployeeAssignments} habilitación(es) por legajo borradas; ` +
+          `${summary.deletedBreakdowns} desglose(s), ${summary.deletedRules} regla(s) y ${summary.deletedEmployeeAssignments} habilitación(es) por legajo borradas; ${summary.deletedResponsibles ? `${summary.deletedResponsibles} responsable(s) de carga revocados; ` : ""}` +
           `${summary.reclassifiedSegments} tramo(s) y ${summary.reclassifiedWorkShifts} jornada(s) reclasificados a Hora normal; ` +
           `${summary.unlinkedNovelties} novedad(es) desvinculadas; ${rebuiltClosures.length} cierre(s) recalculados. ` +
           "Fichadas, jornadas y Horas base se conservan.",

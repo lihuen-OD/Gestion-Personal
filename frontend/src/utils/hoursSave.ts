@@ -51,6 +51,8 @@ export function manualBreakdownSaveErrorMessage(error: unknown) {
     if (error.code === "WITHIN_BASE_REQUIRES_BASE_HOURS" || error.code === "WITHIN_BASE_EXCEEDS_BASE_HOURS" || error.code === "MANUAL_BREAKDOWN_STALE" || error.code === "MANUAL_BREAKDOWN_AUTOMATIC_PENDING") {
       return error.message;
     }
+    // Carga de conceptos asignados: el backend también los redacta, sin dar la causa.
+    if (error.code.startsWith("ASSIGNED_HOURS_")) return error.message;
     return "No pudimos guardar la carga del concepto. Revisá los datos e intentá nuevamente.";
   }
   return "No pudimos guardar la carga del concepto. Intentá nuevamente.";

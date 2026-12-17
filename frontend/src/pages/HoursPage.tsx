@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useSearchParams } from "react-router-dom";
 import {
@@ -54,6 +54,9 @@ import {
 } from "../components/hours/NoveltyCoverage";
 import { Pagination } from "../components/ui/Pagination";
 import { SortableHeader } from "../components/ui/SortableHeader";
+import { Tabs, tabPanelProps } from "../components/ui/Tabs";
+import { AssignedHourConceptsPanel } from "../components/hours/AssignedHourConceptsPanel";
+import { assignedHourConceptApiService, type AssignedHourConcept } from "../services/api/assignedHourConceptApiService";
 
 const DAY_POPOVER_WIDTH = 340;
 const DAY_VIEWPORT_PADDING = 16;
@@ -297,7 +300,78 @@ const emptyHoursSummary = {
 
 const pageSize = 25;
 
+const HOURS_TABS_ID = "hours-views";
+const ASSIGNED_VIEW = "conceptos";
+
+/**
+ * Carga de horas. Quien tiene conceptos asignados por responsabilidad
+ * (docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md) ve además la pestaña
+ * «Conceptos asignados»; para el resto la pantalla es la de siempre.
+ */
 export function HoursPage() {
+  const { user } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const canBeResponsible = Boolean(user && roleLevel(user.role) !== 1);
+  // null = todavía no se sabe.
+  const [concepts, setConcepts] = useState<AssignedHourConcept[] | null>(null);
+  const [reload, setReload] = useState(0);
+  const period = searchParams.get("period") || currentMonthPeriod();
+  const wantsAssigned = canBeResponsible && searchParams.get("vista") === ASSIGNED_VIEW;
+
+  useEffect(() => {
+    if (!canBeResponsible) return undefined;
+    let cancelled = false;
+    // Si falla no se bloquea la carga habitual: sólo no aparece la pestaña.
+    assignedHourConceptApiService.list()
+      .then((items) => { if (!cancelled) setConcepts(items); })
+      .catch(() => { if (!cancelled) setConcepts([]); });
+    return () => { cancelled = true; };
+  }, [canBeResponsible, reload, user?.id]);
+
+  const updateParams = (changes: Record<string, string | null>) => setSearchParams((current) => {
+    const next = new URLSearchParams(current);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value) next.set(key, value);
+      else next.delete(key);
+    }
+    return next;
+  }, { replace: true });
+
+  if (wantsAssigned && !concepts) return <LoadingState variant="table" rows={5} columns={9} />;
+  if (!canBeResponsible || !concepts?.length) return <MyEmployeesHours />;
+
+  const view = wantsAssigned ? ASSIGNED_VIEW : "empleados";
+  const tabs = (
+    <Tabs
+      ariaLabel="Secciones de carga de horas"
+      idBase={HOURS_TABS_ID}
+      tabs={[{ key: "empleados", label: "Mis empleados" }, { key: ASSIGNED_VIEW, label: "Conceptos asignados" }]}
+      active={view}
+      onChange={(next) => updateParams({ vista: next === ASSIGNED_VIEW ? next : null, concepto: null })}
+    />
+  );
+  if (!wantsAssigned) return <MyEmployeesHours tabs={tabs} />;
+
+  const conceptId = concepts.find((item) => item.id === searchParams.get("concepto"))?.id ?? concepts[0]!.id;
+  return (
+    <>
+      <PageHeader eyebrow="CONTROL HORARIO" title="Carga de horas" description="Cargá y corregí las horas de los conceptos que RRHH te asignó, aunque los empleados no estén a tu cargo." />
+      {tabs}
+      <div {...tabPanelProps(HOURS_TABS_ID, view)}>
+        <AssignedHourConceptsPanel
+          concepts={concepts}
+          conceptId={conceptId}
+          period={period}
+          onConceptChange={(next) => updateParams({ concepto: next })}
+          onPeriodChange={(next) => updateParams({ period: next || null })}
+          onAccessChanged={() => setReload((value) => value + 1)}
+        />
+      </div>
+    </>
+  );
+}
+
+function MyEmployeesHours({ tabs }: { tabs?: ReactNode }) {
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
@@ -511,6 +585,8 @@ export function HoursPage() {
           </>
         }
       />
+      {tabs}
+      <div {...(tabs ? tabPanelProps(HOURS_TABS_ID, "empleados") : {})}>
       {loadError ? <div className="form-error">{loadError}</div> : null}
       {exportError ? <div className="form-error">{exportError}</div> : null}
 
@@ -693,6 +769,7 @@ export function HoursPage() {
         <Pagination page={periodRowsMeta.page} pageSize={periodRowsMeta.pageSize} total={periodRowsMeta.total} hasMore={periodRowsMeta.hasMore} onPageChange={setPage} itemLabel="legajos" />
       </Section>
 
+      </div>
 
       {manualConflictDialog ? (
         <ManualHoursConflictDialog

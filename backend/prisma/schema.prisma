@@ -578,6 +578,12 @@ model User {
   shiftGroupScopes                   UserShiftGroupScope[]          @relation("UserShiftGroupScopeUser")
   shiftGroupScopesCreated            UserShiftGroupScope[]          @relation("UserShiftGroupScopeCreatedBy")
 
+  // Responsables de carga por concepto (HOUR_CONCEPT_RESPONSIBLES.md).
+  hourConceptResponsibilities            HourConceptResponsible[]         @relation("HourConceptResponsibleUser")
+  hourConceptResponsiblesCreated         HourConceptResponsible[]         @relation("HourConceptResponsibleCreatedBy")
+  hourConceptResponsiblesUpdated         HourConceptResponsible[]         @relation("HourConceptResponsibleUpdatedBy")
+  hourConceptResponsibleEmployeesCreated HourConceptResponsibleEmployee[] @relation("HourConceptResponsibleEmployeeCreatedBy")
+
   @@index([role])
   @@index([status])
 }
@@ -1078,6 +1084,7 @@ model Employee {
   inactivityIncidents       AttendanceInactivityIncident[]
   doubleHourAssignments     DoubleHourRuleEmployee[]
   doubleHourExclusions      DoubleHourRuleExcludedEmployee[]
+  hourConceptResponsibles   HourConceptResponsibleEmployee[]
   shiftAssignments          ShiftAssignment[]
   shiftRotationMemberships  ShiftRotationCrewMember[]
   holidayWorkAssignments    HolidayWorkAssignment[]
@@ -1471,6 +1478,7 @@ model HourConcept {
   workShifts   WorkShift[]
   rules        HourConceptRule[]
   breakdowns   HourConceptBreakdown[]
+  responsibles HourConceptResponsible[]
 
   @@index([status])
 }
@@ -1495,6 +1503,49 @@ model EmployeeHourConcept {
 // el segmento queda con conceptStatus = SIN_CONCEPTO_COMPATIBLE, nunca bloquea
 // la fichada. Los horarios reales del cliente son datos de instancia
 // (seed/demo/testing), nunca valores fijos en el backend.
+// Responsable de carga de UN concepto (docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md):
+// permite a un Nivel 2/3 consultar y cargar sólo ese concepto a empleados que
+// pueden estar fuera de su alcance habitual. Nunca lo amplía: no participa de
+// employeeAccessWhere. Vigente mientras exista la fila; revocar la borra.
+model HourConceptResponsible {
+  id                 String   @id @default(uuid())
+  hourConceptId      String
+  userId             String
+  // true = todos los habilitados para el concepto, también los futuros;
+  // false = sólo las filas de `employees` (vacío = ninguno).
+  coversAllEmployees Boolean
+  createdByUserId    String?
+  updatedByUserId    String?
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @db.Timestamptz(3)
+
+  hourConcept HourConcept                      @relation(fields: [hourConceptId], references: [id], onDelete: Restrict)
+  user        User                             @relation("HourConceptResponsibleUser", fields: [userId], references: [id], onDelete: Restrict)
+  createdBy   User?                            @relation("HourConceptResponsibleCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  updatedBy   User?                            @relation("HourConceptResponsibleUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+  employees   HourConceptResponsibleEmployee[]
+
+  @@unique([hourConceptId, userId])
+  @@index([userId])
+}
+
+// Empleados de un responsable en modo «específicos». Sin FK a
+// EmployeeHourConcept a propósito: esa tabla se borra y recrea al guardar los
+// conceptos de un legajo. La habilitación vigente se exige en cada consulta.
+model HourConceptResponsibleEmployee {
+  responsibleId   String
+  employeeId      String
+  createdByUserId String?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  responsible HourConceptResponsible @relation(fields: [responsibleId], references: [id], onDelete: Cascade)
+  employee    Employee               @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  createdBy   User?                  @relation("HourConceptResponsibleEmployeeCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@id([responsibleId, employeeId])
+  @@index([employeeId])
+}
+
 model HourConceptRule {
   id              String       @id @default(uuid())
   hourConceptId   String

@@ -2,6 +2,9 @@ import type { EmployeeTimeGridRow } from "../services/api/employeeApiService";
 import type { TimeEntry } from "../types";
 import { timeEntryApiService } from "../services/api/timeEntryApiService";
 
+/** Lo que el editor de un concepto necesita de una fila: igual para la grilla por legajo y la de conceptos asignados. */
+export type ConceptHoursRow = Pick<EmployeeTimeGridRow, "minutesByDay" | "manualMinutesByDay" | "automaticMinutesByDay" | "accumulatedMinutesByDay" | "editRevisionByDay">;
+
 export const hourConceptLoadModeLabel = (mode: EmployeeTimeGridRow["concept"]["loadMode"]) =>
   mode === "MANUAL" ? "Manual" : mode === "AUTOMATIC" ? "Automático" : mode === "BOTH" ? "Manual y automático" : "Base del sistema";
 
@@ -108,7 +111,7 @@ function updateBreakdownRow(
  * en un franco no computa, y guardarlo sin cambios lo volvería una corrección.
  * Guardar fija ese total.
  */
-export function breakdownEditorMinutes(row: EmployeeTimeGridRow, day: number): number | null {
+export function breakdownEditorMinutes(row: ConceptHoursRow, day: number): number | null {
   const key = String(day);
   if (key in row.manualMinutesByDay) return row.manualMinutesByDay[key]! + (row.accumulatedMinutesByDay[key] ?? 0);
   const counted = row.minutesByDay[key];

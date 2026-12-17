@@ -11,6 +11,7 @@ import { employeeDayOffsRouter } from "./modules/employee-day-offs/employeeDayOf
 import { employeesRouter } from "./modules/employees/employees.routes";
 import { finnegansExportRouter } from "./modules/finnegans-export/finnegansExport.routes";
 import { healthRouter } from "./modules/health/health.routes";
+import { assignedHourConceptsRouter } from "./modules/hour-concepts/assignedHourConcepts.routes";
 import { hourConceptsRouter } from "./modules/hour-concepts/hourConcepts.routes";
 import { hourConceptRulesByConceptRouter, hourConceptRulesRouter } from "./modules/hour-concepts/hourConceptRules.routes";
 import { noveltyTypesRouter } from "./modules/novelty-types/noveltyTypes.routes";
@@ -28,6 +29,7 @@ import { workforceRouter } from "./modules/workforce-management/workforce.routes
 export const apiRouter = Router();
 
 apiRouter.use("/auth", authRouter);
+apiRouter.use("/assigned-hour-concepts", assignedHourConceptsRouter);
 apiRouter.use("/audit", auditRouter);
 apiRouter.use("/audit-parameters", auditParametersRouter);
 apiRouter.use("/dashboard", dashboardRouter);
