@@ -6,6 +6,7 @@ import { demoMode } from "../config/runtimeMode";
 import { flattenNavigation, navigationForRole, type NavGroupItem, type NavLinkItem } from "./navigation";
 import { confirmAction } from "../services/appDialog";
 import { NOTIFICATIONS_POLL_INTERVAL_MS, workforceApiService } from "../services/api/workforceApiService";
+import { startVisibleInterval } from "../utils/visibleInterval";
 
 function isActivePath(pathname: string, href: string) {
   return pathname === href || (href !== "/" && pathname.startsWith(href));
@@ -73,9 +74,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     let mounted = true;
     const load = () => workforceApiService.unreadNotificationCount().then((count) => { if (mounted) setUnreadNotifications(count); }).catch(() => undefined);
     void load();
-    const timer = window.setInterval(() => void load(), NOTIFICATIONS_POLL_INTERVAL_MS);
+    // Con la pestaña oculta la campana no consulta; al volver, refresca en el acto.
+    const stopPolling = startVisibleInterval(() => void load(), NOTIFICATIONS_POLL_INTERVAL_MS);
     window.addEventListener("app:notifications-changed", load);
-    return () => { mounted = false; window.clearInterval(timer); window.removeEventListener("app:notifications-changed", load); };
+    return () => { mounted = false; stopPolling(); window.removeEventListener("app:notifications-changed", load); };
   }, [user?.id]);
   const reset = async () => {
     if (!await confirmAction("Se eliminarán los cambios realizados en esta sesión de demostración.", { title: "Restablecer datos de demo", confirmLabel: "Restablecer", tone: "danger" })) return;

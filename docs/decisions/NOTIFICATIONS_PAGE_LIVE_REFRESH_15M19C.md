@@ -91,6 +91,8 @@ function mergeNotifications(current, fresh) {
 
 El `dispatchEvent("app:notifications-changed")` que `markRead` ya hacía (para la campana) ahora también dispara el `refreshSilently` propio de `NotificationsPage` — un refresco extra, redundante con la actualización local inmediata pero inofensivo (mismo endpoint, mismo merge idempotente) y coherente con "reaccionar al mismo evento que ya existe" (§11 del pedido).
 
+> Actualización 2026-12-17 (mejoras rápidas de rendimiento): la página ignora su propio aviso de `markRead` (ya actualizó la fila y el total en el acto); el evento sigue sincronizando la campana y un aviso de otro origen sigue refrescando.
+
 ## 11. Evento `app:notifications-changed` y foco de ventana
 
 `NotificationsPage` ahora escucha el mismo evento que ya escuchaba la campana — cualquier disparo (el propio `markRead`, u otro origen futuro) dispara un `refreshSilently` inmediato, sin esperar el próximo tick de 60s. Se agregó además `window.addEventListener("focus", refreshSilently)` (pedido como preferencia "si es simple de implementar", §21 del pedido) — volver a la pestaña/app trae datos frescos de inmediato en vez de esperar hasta 60s. Ambos listeners comparten la misma función `refreshSilently`, sin duplicar lógica.
@@ -139,7 +141,7 @@ El `useEffect` limpia el `timer` (`clearInterval`) y ambos listeners (`removeEve
 
 - **Límite de paginación offset + inserciones en vivo** (§8) — documentado, preexistente a esta etapa, sin impacto en duplicados/visualización incorrecta (sólo un gap teórico y acotado, nunca observado en los escenarios de test). Resolverlo de raíz requeriría paginación cursor-based en el backend — fuera de alcance.
 - **Refresco redundante al marcar como leída** (§10) — un `dispatchEvent` que la propia página ya sabía manejar localmente dispara además un fetch de red extra. Aceptado por simplicidad (reutiliza el mecanismo genérico en vez de suprimirlo condicionalmente) — costo de un request ocasional, no un problema de correctitud.
-- **`document.visibilityState` (pestaña oculta) no se pausa** — evaluado y descartado a propósito (pedido explícito: "no obligatorio si añade complejidad"); el listener de `focus` ya cubre el caso más común (volver a la pestaña).
+- **`document.visibilityState` (pestaña oculta) no se pausa** — evaluado y descartado a propósito (pedido explícito: "no obligatorio si añade complejidad"); el listener de `focus` ya cubre el caso más común (volver a la pestaña). **Actualización 2026-12-17:** ahora sí se pausa (`utils/visibleInterval.ts`, mismo criterio que AttendancePage), en la página y en la campana; al volver refresca una vez (foco y visibilidad juntos no duplican el pedido).
 
 ## 19. Próximas etapas
 
