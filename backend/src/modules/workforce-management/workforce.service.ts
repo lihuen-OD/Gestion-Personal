@@ -15,7 +15,7 @@ import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope,
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
 import type { ClosureHoursExportInput, ListNotificationsQuery } from "./workforce.schemas";
-import { buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf, settlementCompositionOf } from "./closureSnapshot";
+import { assignedHourConceptIdsOf, buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf, settlementCompositionOf } from "./closureSnapshot";
 import { buildClosureHoursExportTable, closedEmployeesFingerprint, compareLegajo } from "./closureHoursExport";
 import { writeClosureHoursExportWorkbook } from "./closureHoursExport.workbook";
 import { findOperationalClosureBlockers, groupClosureBlockers, noveltyReviewBlockers, type ClosureBlocker } from "./closureBlockers";
@@ -712,7 +712,7 @@ export const workforceService = {
       });
       const table = buildClosureHoursExportTable(
         catalog.map((concept) => ({ id: concept.id, code: concept.code, name: concept.name, treatment: concept.workTreatment, active: concept.status === "ACTIVO" })),
-        closed.map((employeeId) => ({ ...employeeById.get(employeeId)!, composition: compositions.get(employeeId)! })),
+        closed.map((employeeId) => ({ ...employeeById.get(employeeId)!, composition: compositions.get(employeeId)!, assignedConceptIds: assignedHourConceptIdsOf(closureByEmployee.get(employeeId)!.snapshot) })),
       );
       const now = new Date();
       const scopeLabel = input.scope === "SELECTED" ? "Legajos seleccionados" : "Todos los legajos cerrados";
