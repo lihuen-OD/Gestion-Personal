@@ -64,6 +64,7 @@ import {
   periodFromCalendarDate,
   todayArgentinaDateKey,
 } from "../../shared/datetime/argentinaTime";
+import { orderExportConcepts, type ExportConcept } from "./hoursExportConcepts";
 import type {
   AdminCloseWorkShiftInput,
   AdminWorkShiftReasonInput,
@@ -175,7 +176,7 @@ async function syncAutomaticBreakdownsAfterProcessedShift({
 export type TimeEntriesExportColumn = { key: string; kind: "text" | "hours" };
 export type TimeEntriesExportRow = Record<string, string>;
 
-type HoursExportConcept = { id: string; name: string; code: string; treatment: WorkTreatment | null };
+type HoursExportConcept = ExportConcept;
 type HoursExportPerson = {
   identity: Record<"CUIL" | "Apellido" | "Nombre" | "Legajo" | "Empresa" | "Centro de costo", string>;
   accounting: PeriodAccounting;
@@ -192,10 +193,8 @@ export function buildHoursExportTable(people: HoursExportPerson[], concepts: Hou
   // "Total trabajado" sigue siendo trabajo real; la equivalencia suma la
   // cobertura × su multiplicador.
   const withNovelties = people.some(({ accounting }) => accounting.noveltyCoveredMinutes > 0 || accounting.settlement.noveltyMinutes > 0);
-  const ordered = [...concepts].sort((a, b) =>
-    (a.treatment === b.treatment ? 0 : a.treatment === "WITHIN_BASE" ? -1 : 1) || a.name.localeCompare(b.name, "es"));
-  const repeatedNames = new Set(ordered.filter((concept, index) => ordered.findIndex((item) => item.name === concept.name) !== index).map((concept) => concept.name));
-  const labels = new Map(ordered.map((concept) => [concept.id, repeatedNames.has(concept.name) ? `${concept.name} (${concept.code})` : concept.name]));
+  const ordered = orderExportConcepts(concepts);
+  const labels = new Map(ordered.map((concept) => [concept.id, concept.label]));
   const text = (key: string): TimeEntriesExportColumn => ({ key, kind: "text" });
   const hours = (key: string): TimeEntriesExportColumn => ({ key, kind: "hours" });
   const columns: TimeEntriesExportColumn[] = [

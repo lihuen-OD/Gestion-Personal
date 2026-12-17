@@ -7,7 +7,7 @@ import { validateQuery } from "../../shared/validation/validateQuery";
 import { roles } from "../../shared/security/roles";
 import { deletionConfirmationSchema } from "../../shared/deletion/deletionPlan";
 import { workforceController as c } from "./workforce.controller";
-import { calendarRangeQuerySchema, closureSubmitSchema, doubleRuleSchema, listNotificationsQuerySchema, periodQuerySchema, reopenClosureSchema, replaceShiftTemplateSchedulePreviewSchema, replaceShiftTemplateScheduleSchema, shiftTemplateSchema, updateDoubleRuleSchema, updateShiftTemplateSchema } from "./workforce.schemas";
+import { calendarRangeQuerySchema, closureHoursExportSchema, closureSubmitSchema, doubleRuleSchema, listNotificationsQuerySchema, periodQuerySchema, reopenClosureSchema, replaceShiftTemplateSchedulePreviewSchema, replaceShiftTemplateScheduleSchema, shiftTemplateSchema, updateDoubleRuleSchema, updateShiftTemplateSchema } from "./workforce.schemas";
 
 export const workforceRouter=Router();
 workforceRouter.use(requireAuth);
@@ -16,6 +16,8 @@ workforceRouter.get("/closures",requireAnyRole(all),validateQuery(periodQuerySch
 // Vista previa estructurada de bloqueantes (sin cache: refleja cada resolución al instante).
 workforceRouter.get("/closures/blockers",requireAnyRole(all),validateQuery(periodQuerySchema),asyncHandler(c.closureBlockers));
 workforceRouter.post("/closures/close",requireAnyRole(all),validateBody(closureSubmitSchema),asyncHandler(c.close));
+// Exportación para liquidación: exclusiva de RRHH (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md).
+workforceRouter.post("/closures/hours-export",requireAnyRole([roles.rrhh]),validateBody(closureHoursExportSchema),asyncHandler(c.closureHoursExport));
 workforceRouter.post("/closures/:id/reopen",requireAnyRole(all),validateBody(reopenClosureSchema),asyncHandler(c.reopen));
 workforceRouter.get("/notifications",requireAnyRole(all),validateQuery(listNotificationsQuerySchema),asyncHandler(c.notifications));
 workforceRouter.post("/notifications/:id/read",requireAnyRole(all),asyncHandler(c.readNotification));

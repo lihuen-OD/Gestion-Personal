@@ -6,6 +6,7 @@ import type { DoubleHourRuleKind } from "@prisma/client";
 import { requestAuditContext } from "../../shared/audit/requestAuditContext";
 import { requireParam } from "../../shared/http/params";
 import { workforceService } from "./workforce.service";
+import { closedEmployeesFingerprint } from "./closureHoursExport";
 import { drainClockPunchPostProcess } from "../clock/clockPunchPostProcess.worker";
 import type { ListNotificationsQuery } from "./workforce.schemas";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
@@ -27,11 +28,10 @@ export const workforceController = {
   // mismo patrón exacto que shiftTemplates/doubleRules/notifications más abajo.
   closures: (async (req,res)=>{
     const key=userScopedCacheKey(req);
-    const cached=closuresCache.get(key);
-    if(cached){ res.json({data:cached}); return; }
-    const data=await workforceService.closures(String(req.query.period),req.user!);
-    closuresCache.set(key,data);
-    res.json({data});
+    let data=closuresCache.get(key);
+    if(!data){ data=await workforceService.closures(String(req.query.period),req.user!); closuresCache.set(key,data); }
+    // Huella de los legajos CERRADO de esta misma respuesta: la exportación "todos los cerrados" la reenvía.
+    res.json({data,meta:{closedEmployeesFingerprint:closedEmployeesFingerprint(data.filter((row)=>row.status==="CERRADO").map((row)=>row.employeeId))}});
   }) satisfies RequestHandler,
   closureBlockers: (async (req,res)=>{
     res.json({data:await workforceService.closureBlockers(String(req.query.period),req.user!)});
@@ -40,6 +40,14 @@ export const workforceController = {
     const data=await workforceService.closeClosures(req.body.period,req.body.employeeIds,req.user!,requestAuditContext(req),{ settleClockPunchPostProcess: drainClockPunchPostProcess });
     clearMonthlyClosuresReadCaches();
     res.status(201).json({data});
+  }) satisfies RequestHandler,
+  // Archivo .xlsx (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md): sin cache ni invalidación, sólo lee cierres.
+  closureHoursExport: (async (req,res)=>{
+    const { file } = await workforceService.closureHoursExport(req.body,req.user!,requestAuditContext(req));
+    res.setHeader("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition",`attachment; filename="horas_liquidacion_${req.body.period}.xlsx"`);
+    res.setHeader("Cache-Control","no-store");
+    res.send(file);
   }) satisfies RequestHandler,
   reopen: (async (req,res)=>{
     const data=await workforceService.reopenClosure(requireParam(req,"id"),req.body,req.user!,requestAuditContext(req));
