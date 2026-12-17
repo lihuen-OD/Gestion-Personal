@@ -1,7 +1,7 @@
 import ExcelJS from "exceljs";
 import { describe, expect, it } from "vitest";
 import { buildClosureHoursExportTable, closedEmployeesFingerprint, compareLegajo, type ClosureHoursExportCatalogConcept } from "./closureHoursExport";
-import { buildClosureHoursExportWorkbook, CLOSURE_HOURS_EXPORT_NOTES, writeClosureHoursExportWorkbook } from "./closureHoursExport.workbook";
+import { buildClosureHoursExportWorkbook, CLOSURE_HOURS_EXPORT_NOTES, missingAssignmentNote, writeClosureHoursExportWorkbook } from "./closureHoursExport.workbook";
 import { settlementCompositionOf } from "./closureSnapshot";
 
 type Concept = { hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; realMinutes: number; settlementMinutes: number; code?: string; name?: string };
@@ -58,8 +58,24 @@ describe("settlementCompositionOf — lee la composición para liquidación cong
 });
 
 describe("buildClosureHoursExportTable", () => {
-  const employee = (legajo: string, normalMinutes: number, concepts: Concept[]) => ({
-    legajo, lastName: `Apellido ${legajo}`, firstName: "Nombre", composition: settlementCompositionOf(snapshot(normalMinutes, concepts) as never)!,
+  // Por defecto, todos los conceptos del catálogo asignados al cerrar (sin horas → 00:00).
+  const allAssigned = new Set(catalog.map((concept) => concept.id));
+  const employee = (legajo: string, normalMinutes: number, concepts: Concept[], assignedConceptIds: ReadonlySet<string> | null = allAssigned) => ({
+    legajo, lastName: `Apellido ${legajo}`, firstName: "Nombre", composition: settlementCompositionOf(snapshot(normalMinutes, concepts) as never)!, assignedConceptIds,
+  });
+
+  it("— si el concepto no estaba asignado al cerrar, 00:00 si estaba asignado sin horas y siempre las horas existentes (aunque ya no esté asignado)", () => {
+    const table = buildClosureHoursExportTable(catalog, [employee("1", 600, [{ ...COLECTIVO, realMinutes: 60, settlementMinutes: 120 }], new Set(["c-sereno"]))]);
+    expect(table.columns.map((column) => column.label)).toEqual(["Sereno", "Adicionales", "Colectivo"]);
+    expect(table.rows[0]).toMatchObject({ conceptMinutes: [0, null, 120], totalMinutes: 720 });
+    expect(table.totals).toEqual({ normalMinutes: 600, conceptMinutes: [0, 0, 120], totalMinutes: 720 });
+    expect(table.legajosWithoutAssignment).toEqual([]);
+  });
+
+  it("cierre anterior sin conceptos asignados: — donde no hay horas, las horas existentes igual, y se informa el legajo", () => {
+    const table = buildClosureHoursExportTable(catalog, [employee("0010", 60, [{ ...SERENO, realMinutes: 30, settlementMinutes: 30 }], null), employee("0002", 60, [])]);
+    expect(table.rows.map((row) => row.conceptMinutes)).toEqual([[0, 0, 0], [30, null, null]]);
+    expect(table.legajosWithoutAssignment).toEqual(["0010"]);
   });
 
   it("Horas totales = suma literal de Horas normales y de cada concepto (multiplicadores incluidos), con 0 donde no hay horas", () => {
@@ -104,11 +120,31 @@ describe("buildClosureHoursExportTable", () => {
 
 describe("libro Excel de la exportación", () => {
   const table = buildClosureHoursExportTable(catalog, [
-    { legajo: "0042", lastName: "Pérez", firstName: "Ana", composition: { normalMinutes: 9_630, concepts: [{ hourConceptId: "c-sereno", treatment: "WITHIN_BASE", settlementMinutes: 125, code: null, name: null }] } },
-    { legajo: "0007", lastName: "Gómez", firstName: "Luis", composition: { normalMinutes: 480, concepts: [] } },
+    { legajo: "0042", lastName: "Pérez", firstName: "Ana", composition: { normalMinutes: 9_630, concepts: [{ hourConceptId: "c-sereno", treatment: "WITHIN_BASE", settlementMinutes: 125, code: null, name: null }] }, assignedConceptIds: new Set(catalog.map((concept) => concept.id)) },
+    { legajo: "0007", lastName: "Gómez", firstName: "Luis", composition: { normalMinutes: 480, concepts: [] }, assignedConceptIds: new Set(catalog.map((concept) => concept.id)) },
   ]);
   const info = { periodLabel: "Noviembre de 2026", scopeLabel: "Todos los legajos cerrados", employeeCount: 2, generatedAtLabel: "17/12/2026 10:00 (hora Argentina)", generatedBy: "RRHH Prueba" };
   const createdAt = new Date("2026-12-17T13:00:00Z");
+
+  it("concepto no asignado: — como texto (SUM lo ignora) sin cambiar fórmulas ni totales; aclaración de cierres sin el dato sólo si los hay", () => {
+    const mixed = buildClosureHoursExportTable(catalog, [
+      { legajo: "0001", lastName: "Ruiz", firstName: "Eva", composition: { normalMinutes: 480, concepts: [{ hourConceptId: "c-colectivo", treatment: "ADDITIVE_TO_WORKED_TOTAL", settlementMinutes: 60, code: null, name: null }] }, assignedConceptIds: new Set(["c-sereno"]) },
+      { legajo: "0002", lastName: "Paz", firstName: "Bruno", composition: { normalMinutes: 60, concepts: [] }, assignedConceptIds: null },
+    ]);
+    const workbook = buildClosureHoursExportWorkbook(mixed, info, createdAt);
+    const sheet = workbook.getWorksheet("Horas")!;
+    expect([sheet.getCell("E5").value, sheet.getCell("F5").value, sheet.getCell("G5").value]).toEqual([0, "—", 60 / 1440]);
+    expect(sheet.getCell("F5").alignment).toMatchObject({ horizontal: "center" });
+    expect(sheet.getCell("C5").value).toEqual({ formula: "SUM(D5:G5)", result: 540 / 1440 });
+    expect([sheet.getCell("E6").value, sheet.getCell("F6").value, sheet.getCell("G6").value]).toEqual(["—", "—", "—"]);
+    expect(sheet.getCell("F7").value).toMatchObject({ formula: "SUM(F5:F6)" });
+    const infoTexts = workbook.getWorksheet("Información")!.getColumn(2).values.map(String);
+    expect(infoTexts).toContain(missingAssignmentNote(["0002"]));
+    expect(missingAssignmentNote(["0002"])).toContain("no se dispone de ese dato histórico");
+
+    const withoutLegacy = buildClosureHoursExportWorkbook(table, info, createdAt).getWorksheet("Información")!.getColumn(2).values.map(String);
+    expect(withoutLegacy.some((text) => text.includes("no se dispone de ese dato histórico"))).toBe(false);
+  });
 
   it("duraciones numéricas [hh]:mm (minutos / 1440), legajo como texto, fórmulas SUM con resultado y filtro sólo sobre legajos", () => {
     const sheet = buildClosureHoursExportWorkbook(table, info, createdAt).getWorksheet("Horas")!;

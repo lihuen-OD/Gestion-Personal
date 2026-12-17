@@ -39,6 +39,8 @@ export type ClosureHoursExportEmployee = {
   lastName: string;
   firstName: string;
   composition: SnapshotSettlementComposition;
+  /** Conceptos asignados al cerrar; null en cierres anteriores que no guardaron el dato. */
+  assignedConceptIds: ReadonlySet<string> | null;
 };
 
 export type ClosureHoursExportColumn = { hourConceptId: string; label: string };
@@ -48,14 +50,20 @@ export type ClosureHoursExportRow = {
   fullName: string;
   totalMinutes: number;
   normalMinutes: number;
-  /** Minutos por concepto, en el orden de `columns`. */
-  conceptMinutes: number[];
+  /**
+   * Minutos por concepto, en el orden de `columns`. null = el concepto no
+   * corresponde al legajo (no asignado al cerrar y sin horas); 0 = asignado
+   * sin horas. Las horas registradas se informan siempre.
+   */
+  conceptMinutes: Array<number | null>;
 };
 
 export type ClosureHoursExportTable = {
   columns: ClosureHoursExportColumn[];
   rows: ClosureHoursExportRow[];
-  totals: Omit<ClosureHoursExportRow, "legajo" | "fullName">;
+  totals: { totalMinutes: number; normalMinutes: number; conceptMinutes: number[] };
+  /** Legajos (ordenados) cuyo cierre no guardó los conceptos asignados. */
+  legajosWithoutAssignment: string[];
 };
 
 /** Orden por legajo con criterio numérico ("2" antes que "10"); "0012" y "12" se desempatan por texto. */
@@ -93,21 +101,23 @@ export function buildClosureHoursExportTable(catalog: ClosureHoursExportCatalogC
   const rows = employees
     .map((employee): ClosureHoursExportRow => {
       const minutesById = new Map(employee.composition.concepts.map((concept) => [concept.hourConceptId, concept.settlementMinutes]));
-      const conceptMinutes = columns.map((column) => minutesById.get(column.hourConceptId) ?? 0);
+      const conceptMinutes = columns.map((column) =>
+        minutesById.get(column.hourConceptId) ?? (employee.assignedConceptIds?.has(column.hourConceptId) ? 0 : null));
       const normalMinutes = employee.composition.normalMinutes;
       return {
         legajo: employee.legajo,
         fullName: `${employee.lastName}, ${employee.firstName}`,
         normalMinutes,
         conceptMinutes,
-        totalMinutes: normalMinutes + conceptMinutes.reduce((sum, minutes) => sum + minutes, 0),
+        totalMinutes: normalMinutes + conceptMinutes.reduce<number>((sum, minutes) => sum + (minutes ?? 0), 0),
       };
     })
     .sort((left, right) => compareLegajo(left.legajo, right.legajo));
   const totals = {
     totalMinutes: rows.reduce((sum, row) => sum + row.totalMinutes, 0),
     normalMinutes: rows.reduce((sum, row) => sum + row.normalMinutes, 0),
-    conceptMinutes: columns.map((_, index) => rows.reduce((sum, row) => sum + row.conceptMinutes[index]!, 0)),
+    conceptMinutes: columns.map((_, index) => rows.reduce((sum, row) => sum + (row.conceptMinutes[index] ?? 0), 0)),
   };
-  return { columns, rows, totals };
+  const legajosWithoutAssignment = employees.filter((employee) => !employee.assignedConceptIds).map((employee) => employee.legajo).sort(compareLegajo);
+  return { columns, rows, totals, legajosWithoutAssignment };
 }

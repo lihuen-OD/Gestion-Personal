@@ -45,6 +45,15 @@ const thinBorder: Partial<ExcelJS.Borders> = {
   right: { style: "thin", color: { argb: COLORS.border } },
 };
 
+/** Celda de un concepto que no corresponde al legajo. */
+export const NOT_APPLICABLE = "—";
+
+/** Aclaración para cierres anteriores sin los conceptos asignados (sólo si hay alguno en el archivo). */
+export function missingAssignmentNote(legajos: string[]) {
+  const listed = `${legajos.slice(0, 10).join(", ")}${legajos.length > 10 ? ` y ${legajos.length - 10} más` : ""}`;
+  return `${legajos.length === 1 ? "El legajo" : "Los legajos"} ${listed} ${legajos.length === 1 ? "tiene" : "tienen"} el mes cerrado antes de que el sistema guardara los conceptos asignados: no se dispone de ese dato histórico, así que un concepto sin horas se muestra con — aunque pudiera haber estado asignado.`;
+}
+
 export const CLOSURE_HOURS_EXPORT_NOTES = [
   "Los valores salen del cierre mensual de cada legajo, tal como quedó al cerrarse. La exportación no recalcula horas.",
   "Todas las horas están expresadas para liquidación: incluyen los multiplicadores de horas especiales (por ejemplo, feriados o domingos) de cada concepto.",
@@ -52,7 +61,7 @@ export const CLOSURE_HOURS_EXPORT_NOTES = [
   "Horas normales no incluye los minutos informados en conceptos dentro de la jornada (por ejemplo, Sereno), así ningún minuto se informa dos veces entre Horas normales y esos conceptos.",
   "Si dos conceptos dentro de la jornada coinciden en el mismo horario, cada uno conserva sus minutos en su propia columna.",
   "Los conceptos adicionales (por ejemplo, Colectivo) suman sus horas por separado.",
-  "Se incluyen todos los conceptos activos y los que tuvieron horas en algún cierre exportado aunque hoy estén deshabilitados. Un concepto sin horas se informa como 00:00.",
+  "Se incluyen todos los conceptos activos y los que tuvieron horas en algún cierre exportado aunque hoy estén deshabilitados. En cada legajo, un guion (—) indica que el concepto no le correspondía (no estaba asignado al cerrar el mes); 00:00, que estaba asignado y no tuvo horas. Las horas registradas se informan siempre, aunque el concepto ya no esté asignado.",
   "No incluye novedades (vacaciones, licencias y similares): se informan en la exportación a Finnegans.",
   "No incluye valores monetarios ni cálculos de sueldos.",
   "Si un mes se reabre después de exportarlo, este archivo deja de reflejar el cierre vigente: volvé a exportarlo después de cerrarlo otra vez.",
@@ -107,7 +116,11 @@ function writeHoursSheet(workbook: ExcelJS.Workbook, table: ClosureHoursExportTa
     excelRow.getCell(2).value = row.fullName;
     excelRow.getCell(3).value = { formula: `SUM(D${rowNumber}:${lastColumn}${rowNumber})`, result: duration(row.totalMinutes) };
     excelRow.getCell(4).value = duration(row.normalMinutes);
-    row.conceptMinutes.forEach((minutes, conceptIndex) => { excelRow.getCell(FIXED_COLUMNS + 1 + conceptIndex).value = duration(minutes); });
+    row.conceptMinutes.forEach((minutes, conceptIndex) => {
+      const cell = excelRow.getCell(FIXED_COLUMNS + 1 + conceptIndex);
+      // "—" es texto: SUM lo ignora, así que fórmulas y totales no cambian.
+      if (minutes === null) { cell.value = NOT_APPLICABLE; cell.alignment = { horizontal: "center" }; } else cell.value = duration(minutes);
+    });
     excelRow.eachCell({ includeEmpty: true }, (cell, column) => {
       cell.border = thinBorder;
       if (column >= 3) cell.numFmt = DURATION_FORMAT;
@@ -145,7 +158,7 @@ function writeHoursSheet(workbook: ExcelJS.Workbook, table: ClosureHoursExportTa
   }));
 }
 
-function writeInfoSheet(workbook: ExcelJS.Workbook, info: ClosureHoursExportInfo) {
+function writeInfoSheet(workbook: ExcelJS.Workbook, info: ClosureHoursExportInfo, table: ClosureHoursExportTable) {
   const sheet = workbook.addWorksheet("Información", { views: [{ showGridLines: false }] });
   sheet.columns = [{ width: 24 }, { width: 100 }];
   sheet.getCell("A1").value = "Exportación de horas para liquidación";
@@ -166,7 +179,8 @@ function writeInfoSheet(workbook: ExcelJS.Workbook, info: ClosureHoursExportInfo
   const notesStart = 3 + facts.length + 1;
   sheet.getCell(`A${notesStart}`).value = "Aclaraciones";
   sheet.getCell(`A${notesStart}`).font = { bold: true, size: 12, color: { argb: COLORS.title } };
-  CLOSURE_HOURS_EXPORT_NOTES.forEach((note, index) => {
+  const notes = table.legajosWithoutAssignment.length ? [...CLOSURE_HOURS_EXPORT_NOTES, missingAssignmentNote(table.legajosWithoutAssignment)] : CLOSURE_HOURS_EXPORT_NOTES;
+  notes.forEach((note, index) => {
     const row = sheet.getRow(notesStart + 1 + index);
     row.getCell(1).value = `${index + 1}.`;
     row.getCell(1).alignment = { vertical: "top", horizontal: "right" };
@@ -182,7 +196,7 @@ export function buildClosureHoursExportWorkbook(table: ClosureHoursExportTable, 
   workbook.modified = createdAt;
   workbook.calcProperties = { fullCalcOnLoad: true };
   writeHoursSheet(workbook, table, info);
-  writeInfoSheet(workbook, info);
+  writeInfoSheet(workbook, info, table);
   return workbook;
 }
 

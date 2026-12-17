@@ -53,6 +53,7 @@ vi.mock("../../shared/prisma/client", () => ({
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
     noveltyDayCoverage: { findMany: vi.fn().mockResolvedValue([]) },
     novelty: { findMany: vi.fn().mockResolvedValue([]) },
+    employeeHourConcept: { findMany: vi.fn().mockResolvedValue([]) },
     monthlyTimeClosure: { findMany: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn(), upsert: vi.fn() },
     // Bloqueantes operativos del cierre y su historial de exportación.
     attendancePunch: { findMany: vi.fn() },

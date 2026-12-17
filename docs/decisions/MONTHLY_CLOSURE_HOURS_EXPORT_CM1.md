@@ -86,7 +86,9 @@ Con esto se puede saber, para un archivo dado, de qué cierres salió. También 
 - **Legajo:** celda de texto (`@`), conserva los ceros iniciales.
 - **Duraciones:**
   - Son números de Excel (`minutos / 1440`) con formato `[hh]:mm`: operables y superan las 24 h.
-  - Sin horas se muestra `00:00`, nunca una celda vacía.
+  - Celda de concepto por legajo (nunca vacía): las horas del cierre si existen, aunque el concepto ya no esté asignado; `00:00` si el concepto estaba asignado al cerrar y no tuvo horas; `—` (texto centrado) si no estaba asignado. `SUM` ignora el texto, así que fórmulas y totales no cambian.
+  - Asignación: `EmployeeHourConcept` no tiene historia, así que el cierre congela en el snapshot los conceptos asignados al legajo (`assignedConcepts`, modelo `ASSIGNED_HOUR_CONCEPTS_V1`, una consulta en `buildClosureSnapshots`). Los recálculos sin nuevo cierre la conservan, igual que la configuración de Finnegans (`rebuildClosureSnapshots`). Refleja la asignación al cerrar, no los cambios dentro del mes.
+  - Cierres anteriores sin ese dato: no se reconstruyen; `—` donde no hay horas, y la hoja Información nombra esos legajos aclarando que no se dispone del dato histórico.
 - **Fórmulas:**
   - Horas totales = `SUM(Horas normales:último concepto)` de la fila.
   - Fila final "Totales generales" = `SUM` por columna.
