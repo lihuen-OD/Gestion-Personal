@@ -12,7 +12,7 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compareInventories, FINNEGANS_IMPORT_FORMAT_CONFIG as CONFIG } from "../../shared/migrationInventory/migrationInventory";
 import { takeInventory } from "../../shared/migrationInventory/migrationInventory.reader";
-import { createMigrationTestHarness } from "../../shared/migrationInventory/migrationTestHarness";
+import { createMigrationTestHarness, resetLocalIntegrationDatabase } from "../../shared/migrationInventory/migrationTestHarness";
 
 const url = process.env.FINNEGANS_IMPORT_FORMAT_IT_DATABASE_URL;
 const backendDir = path.resolve(__dirname, "../../..");
@@ -24,21 +24,26 @@ describe.skipIf(!url)("Formato de importación Finnegans — migración", { time
   // §11.7/§11.8 (Codex Review 1/3 y 2/3): ningún comando de Prisma CLI antes de
   // validar la base; conexión y comandos usan sólo la URL validada; la
   // restauración del afterAll sólo si hubo rollback y sus errores se propagan.
+  const connect = async (validatedUrl: string) => {
+    prisma ??= new PrismaClient({ datasourceUrl: validatedUrl });
+    const [connected] = await prisma.$queryRawUnsafe<Array<{ db: string; addr: string | null }>>("SELECT current_database() AS db, inet_server_addr()::text AS addr");
+    return { database: connected?.db, serverAddress: connected?.addr };
+  };
   const harness = createMigrationTestHarness("FINNEGANS_IMPORT_FORMAT_IT_DATABASE_URL", url, `prisma/rollbacks/${MIGRATION}.down.sql`, {
     runPrisma: (args, validatedUrl) => execFileSync("npx", ["prisma", ...args], { cwd: backendDir, env: { ...process.env, DATABASE_URL: validatedUrl }, stdio: "pipe" }).toString(),
-    connect: async (validatedUrl) => {
-      prisma = new PrismaClient({ datasourceUrl: validatedUrl });
-      const [connected] = await prisma.$queryRawUnsafe<Array<{ db: string; addr: string | null }>>("SELECT current_database() AS db, inet_server_addr()::text AS addr");
-      return { database: connected?.db, serverAddress: connected?.addr };
-    },
+    connect,
     disconnect: async () => { await prisma?.$disconnect(); },
   });
   const rollback = () => harness.rollback();
 
   beforeAll(async () => {
     await harness.validate();
-    const tables = await prisma.$queryRawUnsafe<Array<{ name: string }>>(`SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`);
-    await prisma.$executeRawUnsafe(`TRUNCATE TABLE ${tables.map((table) => `"${table.name}"`).join(", ")}`);
+    // FN3 §18.5: mismo vaciado guardado y calificado con `public` que las demás suites.
+    await resetLocalIntegrationDatabase("FINNEGANS_IMPORT_FORMAT_IT_DATABASE_URL", url, {
+      connect,
+      listPublicTables: async () => (await prisma.$queryRawUnsafe<Array<{ name: string }>>(`SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'`)).map((table) => table.name),
+      execute: (sql) => prisma.$executeRawUnsafe(sql),
+    });
 
     // Estado como el de producción: tipos con nombre Finnegans, sin código, sin
     // unidad y sin exportar; más un historial de exportación y un cierre con la

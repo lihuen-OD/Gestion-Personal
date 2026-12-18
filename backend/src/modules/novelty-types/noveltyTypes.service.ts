@@ -70,7 +70,28 @@ function assertFinnegansConfigCoherent(effective: {
   finnegansCode: string | null | undefined;
   finnegansName: string | null | undefined;
   allowsHours: boolean;
+  coverageMode: string;
+  finnegansPeriodStrategy: string | null | undefined;
 }) {
+  // FN3, D9 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.3/§12):
+  // estrategias explícitas sin fuente de cantidad para Valor 1. Con FIXED_ZERO
+  // o UNIT cualquier combinación es válida.
+  const unit = effective.finnegansValueUnit;
+  const withCoverage = effective.coverageMode !== "NONE";
+  if (effective.finnegansPeriodStrategy === "MONTHLY_SPLIT" && !withCoverage && unit === "HOURS") {
+    throw new AppError(
+      "Un tipo sin cobertura horaria no puede dividirse por mes con Valor 1 en horas: no hay horas por mes para exportar.",
+      400,
+      "NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT",
+    );
+  }
+  if (effective.finnegansPeriodStrategy === "START_MONTH" && withCoverage && (unit === "HOURS" || unit === "DAYS")) {
+    throw new AppError(
+      "Un tipo con cobertura horaria no puede exportarse sólo en el mes de inicio con Valor 1 en horas o días: necesitaría la cobertura de meses que pueden no estar cerrados.",
+      400,
+      "NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT",
+    );
+  }
   if (effective.allowsHours && effective.finnegansValueUnit === "DAYS") {
     throw new AppError(
       "Un tipo con \"Permite cantidad de horas\" activo no puede usar \"Días\" como unidad de Valor 1: nunca habría una cantidad de días para exportar.",
@@ -203,6 +224,8 @@ export const noveltyTypesService = {
       finnegansCode: data.finnegansCode,
       finnegansName: data.finnegansName,
       allowsHours: Boolean(data.allowsHours),
+      coverageMode: data.coverageMode ?? "NONE",
+      finnegansPeriodStrategy: data.finnegansPeriodStrategy,
     });
     assertCoverageConfigCoherent({
       coverageMode: data.coverageMode ?? "NONE",
@@ -233,6 +256,8 @@ export const noveltyTypesService = {
       finnegansCode: data.finnegansCode !== undefined ? data.finnegansCode : current.finnegansCode,
       finnegansName: data.finnegansName !== undefined ? data.finnegansName : current.finnegansName,
       allowsHours: data.allowsHours !== undefined ? data.allowsHours : current.allowsHours,
+      coverageMode: pick(data.coverageMode, current.coverageMode),
+      finnegansPeriodStrategy: data.finnegansPeriodStrategy !== undefined ? data.finnegansPeriodStrategy : current.finnegansPeriodStrategy,
     });
     assertCoverageConfigCoherent({
       coverageMode: pick(data.coverageMode, current.coverageMode),

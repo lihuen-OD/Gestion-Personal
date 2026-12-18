@@ -409,3 +409,460 @@ Pendientes:
 |---|---|
 | Formato de celdas, `Sheet0`, largo de DESCRIPCION | Importación controlada con un archivo de prueba (FN5). |
 | — | Aplicar la migración en Neon development | Autorización aparte, con respaldo e inventario `--config=fn2` antes y después. |
+
+## 13. FN3 — Motor de exportación backend (implementado, 2026-12-18)
+
+Sin commit, sin push. Sin Neon. Ningún tipo de novedad habilitado ni modificado;
+sin cambios en horas, coberturas, fichadas, turnos, rotaciones, el
+funcionamiento interno de novedades ni en cierres históricos.
+
+### 13.1 Cambios
+
+| Archivo (`backend/src/modules/…`) | Cambio |
+|---|---|
+| `novelty-types/noveltyTypes.schemas.ts` | `FIXED_ZERO`, `finnegansPeriodStrategy` (nullable) y `finnegansIncludeDescription` (default `false` sólo en el alta) editables. |
+| `novelty-types/noveltyTypes.service.ts` | D9 sobre el estado resultante (alta y PATCH, también si el PATCH cambia la cobertura): `400 NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT`. |
+| `finnegans-export/finnegansExport.rows.ts` | `effectivePeriodStrategy` (explícita o histórica), `descriptionOf` (observación en una línea, sólo si el tipo lo activa) y `strategyRow` para `FIXED_ZERO` o una estrategia explícita distinta de la histórica. Con estrategia `null` y unidad ≠ `FIXED_ZERO`, las filas son exactamente las de antes. |
+| `finnegans-export/finnegansExport.import.ts` (nuevo) | Nueve columnas oficiales, fecha de aplicación (D3), advertencias D11. |
+| `finnegans-export/finnegansExport.hash.ts` | `computeImportHash` (nueve columnas, prefijo de layout); `computeExportHash` sin cambios. |
+| `finnegans-export/finnegansExport.diff.ts`, `.batch.repository.ts` | `additionalData`/`description` en diff e items; `layout`/`applicationDate` en el lote. |
+| `finnegans-export/finnegansExport.schemas.ts` | `format: "XLS"`; `applicationDate` y `confirmedHash` (renombrado `confirmationFingerprint` en §15) sólo con XLS (preview: `format`, `applicationDate`). |
+| `finnegans-export/finnegansExport.service.ts` | Con XLS: layout `FINNEGANS_IMPORT_V1`, bloque `import` en preview/POST/historial, confirmación atada al hash, auditoría con `layout`/`applicationDate`/`confirmedWarnings`. XLSX/CSV sin cambios de layout. |
+| `.github/workflows/ci.yml` | Clon `clock_it_ci_finnegans_export`, `FINNEGANS_EXPORT_IT_DATABASE_URL` y la suite nueva. |
+
+Contrato y documentación funcional: `docs/BACKEND_API_CONTRACTS.md` (tipos de
+novedad y "formato de importación (FN3)") y `docs/NOVEDADES_HORAS_FINNEGANS.md`.
+
+### 13.2 Reglas implementadas
+
+- **Valor 1:** `FIXED_ZERO` → `0` (las cantidades del sistema no cambian);
+  `UNIT` → `1` sólo en el mes de inicio; `DAYS` dividido sin cobertura → días
+  corridos de la porción; `HOURS`/`DAYS` con cobertura → los de la cobertura
+  (sin cambios). Una combinación sin cantidad posible (D9) que llegue por un
+  snapshot congelado queda en `FALTA_CANTIDAD`, nunca se exporta vacía.
+- **Pertenencia mensual:** `START_MONTH` → fila sólo en el mes de inicio, con el
+  rango completo; `MONTHLY_SPLIT` → una fila por mes con la porción del mes.
+- **Fecha de aplicación (D3):** default último día del período; admitida del día
+  1 del período al último del mes siguiente; fuera de rango `400` antes de
+  consultar nada. Columna en `dd/mm/aaaa`; lote en `applicationDate` (`date`).
+- **Descripción (D6):** con la configuración congelada del cierre; un snapshot
+  anterior a FN2 → vacía.
+- **Advertencias (D7/D10/D11):** por LEGAJO+NOVEDAD, la categoría más fuerte por
+  fila. Exportar con advertencias exige `confirmedHash` igual al hash del
+  contenido actual (que incluye la fecha de aplicación y la descripción); un
+  hash distinto siempre es `409 FINNEGANS_EXPORT_CONTENT_CHANGED`, con o sin
+  advertencias. Se audita lo confirmado por categoría.
+- **Compatibilidad:** los lotes existentes son `LEGACY_V1` y se leen igual; el
+  historial reconstruye el bloque `import` sólo de lotes `FINNEGANS_IMPORT_V1`
+  (con `aviso: null`, no se recalcula). `sameAsCurrent` exige el mismo layout.
+- **Permisos, idempotencia, versiones:** sin cambios (sólo RRHH; atajo por
+  `idempotencyKey` antes de toda validación; reintento ante colisión de versión).
+
+### 13.3 Pruebas y resultados
+
+Unitarias (con las variables JWT de CI de placeholder):
+
+| Suite | Cobertura | Resultado |
+|---|---|---|
+| `finnegansExport.rows.test.ts` | `FIXED_ZERO` con/sin cobertura, revisión, estrategias explícitas, D9 en snapshot, descripción, regresión HOURS/DAYS/UNIT | 31/31 |
+| `finnegansExport.import.test.ts` (nueva) | Fecha por defecto (incl. febrero bisiesto, diciembre→enero), límites, fechas inválidas, orden de columnas, ceros, D11 y precedencia | 20/20 |
+| `finnegansExport.service.test.ts` | +17: preview XLS, fecha editable/400 sin efectos, persistencia, descripción, `FIXED_ZERO`, confirmación (falta/otro contenido/otra fecha/correcta + auditoría), idempotencia, historial V1 y LEGACY, `sameAsCurrent` entre layouts, XLSX sin cambios, snapshots pre-FN2 y FN3 | 58/58 |
+| `finnegansExport.hash/diff/schemas` | Hash de importación (orden, cambios, filas repetidas); diff de descripción/dato adicional; esquemas XLS-only y formato de hash | 27/27 |
+| `finnegansExport.routing.test.ts` (nueva) | Router real: RRHH 200; Supervisión y Carga horaria 403 (preview y POST); 400 de validación sin llamar al servicio | 10/10 |
+| `noveltyTypes.schemas/service` | Campos editables, PATCH sin defaults, D9 en alta y PATCH (incl. cambio de cobertura), combinaciones válidas | 105/105 en el módulo |
+
+Integración en PostgreSQL 18 local aislado (clúster temporal, bases `clock_it_fn3_*`,
+eliminado al terminar):
+
+| Suite | Resultado |
+|---|---|
+| `finnegansExport.integration.test.ts` (nueva): XLS de punta a punta, legajos `00123`/`00456`, `FIXED_ZERO` y descripción vigentes vs. snapshot pre-FN2, lote `LEGACY_V1` byte a byte intacto, `applicationDate` en base, auditoría, confirmación de advertencias sin lotes parciales, 400 sin lote, 3 POST paralelos con la misma key → 1 lote, 3 con keys distintas → versiones consecutivas sin huecos | 5/5 |
+| `finnegansImportFormat.migration.integration.test.ts` (FN2) | 3/3 |
+| `noveltyCoverage` y `noveltyCoverageRecalculation` (usan el servicio de tipos) | 40/40 |
+
+Además: directorios relacionados (`finnegans-export`, `novelty-types`,
+`novelties`, `workforce-management`, `migrationInventory`) 927 pasados; suite
+backend completa 273 archivos / 4967 tests pasados (las integraciones sin URL
+quedan omitidas); `tsc --noEmit` limpio.
+
+### 13.4 Decisiones pendientes
+
+| # | Tema | Propuesta |
+|---|---|---|
+| D12 | ¿El POST sigue aceptando `XLSX`/`CSV` después de FN4? | **Aprobada (2026-12-18):** el backend conserva `XLSX`/`CSV`; en FN4 la interfaz ofrece sólo XLS para exportaciones nuevas. El historial se preserva. |
+| D13 | `FIXED_ZERO` en XLSX/CSV | **Aprobada (2026-12-18):** `FIXED_ZERO` exporta `0` en cualquier formato (comportamiento ya implementado). |
+| D14 | Alcance (`employeeId`) en la idempotencia | **Aprobada (2026-12-18), opción A de §17.4:** columna nullable `FinnegansExportBatch.scopeEmployeeId` en una migración aditiva nueva; implementada en §18. |
+| — | Formato de celdas, `Sheet0`, largo máximo de DESCRIPCION | Importación controlada (FN5); hoy la descripción no se trunca. |
+| — | Escritura del archivo `.xls` | FN4 (frontend, SheetJS BIFF8), con las columnas de `import.rows`. |
+| — | Migración en Neon | Autorización aparte, como en §12. |
+
+Observaciones preexistentes (15L.4), **corregidas en §14** a pedido de la revisión funcional:
+POST concurrentes con la misma key crean un solo lote pero auditan una vez cada
+uno (verificado en la integración local: 3 POST → 1 lote, 3 `AuditLog`); por
+lectura de código, dos primeras exportaciones concurrentes de un período pueden
+crear v1 y v2 sin motivo en la v2, y la confirmación (como la readiness) se
+evalúa antes de la transacción del lote, no dentro de ella.
+
+**Estado:** ver §14.
+
+## 14. FN3 — Correcciones de concurrencia (2026-12-18, previas a Codex Review 1/3)
+
+Revisión funcional de FN3: D12 y D13 aprobadas (§13.4). Se corrigieron los tres
+problemas de concurrencia de §13.4 reutilizando los mecanismos existentes, sin
+tocar cobertura, fichadas, turnos ni novedades internas. Sin commit, sin push, sin Neon.
+
+### 14.1 Diseño
+
+La validación previa (sin bloqueos, para fallar rápido y con los mismos errores)
+se conserva. La creación del lote pasa a una única transacción por intento
+(`finnegansExportBatchRepository.createBatchWithItems` con ganchos
+`revalidate`/`afterCreate`), en este orden:
+
+1. **Permiso:** `SELECT role, status FROM "User" … FOR SHARE` (el módulo de
+   usuarios cambia rol/estado con `FOR UPDATE`): sigue siendo RRHH y activo, si no
+   `403 FORBIDDEN`.
+2. **Cierres:** advisory lock **compartido** de cada par legajo+período incluido
+   (`lockClosurePeriods`, protocolo de `closurePeriodGuard.ts`; es el último eslabón
+   del orden día → cobertura global → cobertura por legajo → cierres, y la
+   exportación no toma ninguno anterior). Cerrar o reabrir toma el exclusivo y espera
+   al commit; un escritor de novedades ve el cierre `CERRADO` y responde `PERIOD_CLOSED`.
+3. **Relectura** del dataset con la transacción (`buildDataset(…, tx)`; los métodos
+   del repositorio aceptan `db`): misma readiness (un cierre reabierto da `409
+   FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`) y mismo hash que lo validado y confirmado;
+   si no, `409 FINNEGANS_EXPORT_CONTENT_CHANGED`.
+4. **Versión** leída dentro de la transacción; si es > 1 y no hay motivo, `400
+   FINNEGANS_EXPORT_REASON_REQUIRED` (dos "primeras" exportaciones simultáneas: la
+   que pierde la carrera por la v1 reintenta como v2 y se rechaza).
+5. **Lote, items y `AuditLog`** (`auditService.registerWithin`) en la misma
+   transacción. Si otro pedido con la misma key ganó, se devuelve su lote como en el
+   atajo de idempotencia, sin auditar; los cachés de auditoría se limpian tras el commit.
+
+Costo: el dataset se lee dos veces por exportación definitiva (validación y
+relectura bajo bloqueo); la transacción contiene sólo la relectura, la inserción y
+la auditoría (timeout 30 s, `maxWait` 10 s, como el módulo de usuarios). Riesgo
+residual: un cierre sin configuración Finnegans congelada (anterior a §16.2) lee el
+tipo vigente, y un cambio del tipo no toma bloqueos de cierre; el lote queda igual
+al contenido leído bajo bloqueo.
+
+### 14.2 Pruebas de regresión
+
+| Suite | Casos | Resultado |
+|---|---|---|
+| `finnegansExport.batch.repository.test.ts` | Orden revalidate → versión → afterCreate en una transacción; errores de ganchos revierten sin reintentar; reintento por versión revalida; colisión de key sin afterCreate | 12/12 |
+| `finnegansExport.service.test.ts` | Bloqueos y relectura con la transacción; key ganada por otro pedido sin auditoría; v2 sin motivo; contenido cambiado (legacy y XLS confirmado); cierre reabierto; usuario sin rol, inactivo o inexistente | 67/67 |
+| `finnegansExport.integration.test.ts` (PostgreSQL 18 local) | +5 con concurrencia real: otra transacción toma el lock exclusivo del cierre (o `FOR UPDATE` del usuario), la exportación queda esperando (verificado en `pg_stat_activity`) y mientras tanto se reabre el cierre (409), se reabre/edita/recierra (409), se quita el rol (403, sin auditoría) o no cambia nada (exporta); 3 primeras exportaciones simultáneas → una v1 y dos 400 de motivo; misma key en paralelo → 1 lote y 1 auditoría | 10/10 |
+
+Contraprueba: con `revalidate` y la regla de versión desactivados, fallan los 5
+casos de concurrencia (los cuatro de bloqueo y la carrera por el motivo). Con el
+código anterior la integración había registrado 3 auditorías para un mismo lote (§13.4).
+
+Además: `tsc --noEmit` limpio; directorios relacionados (`finnegans-export`,
+`novelty-types`, `novelties`, `workforce-management`, `audit`,
+`migrationInventory`, `monthlyClosure`) 1024 pasados, con las integraciones de
+exportación, migración FN2, cobertura y recálculo sobre la base local; suite
+backend completa 273 archivos / 4979 tests. Clúster temporal eliminado.
+
+**Estado:** ver §15.
+
+## 15. FN3 — Correcciones de Codex Review 1/3 (2026-12-18)
+
+Codex Review 1/3 de FN3 (estática): dos P1 y un P2, todos corregidos. Sin commit,
+sin push, sin Neon; sin cambios en cálculos horarios ni en el orden de bloqueos de §14.
+
+### 15.1 P1 — Confirmación de advertencias
+
+El hash del contenido exportable (`computeExportHash`, `computeImportHash`) no
+cambia: sigue siendo el del lote, el de `sameAsCurrent` y el del historial (valores
+fijados en `finnegansExport.hash.test.ts`, el legacy calculado con el código de
+b096029). Nueva huella `computeConfirmationFingerprint` (prefijo
+`FINNEGANS_CONFIRMATION_V1`, filas ordenadas por su forma canónica): por fila,
+`noveltyId`, `employeeId`, rango real (`rangeFromKey`/`rangeToKey`), las nueve
+columnas (o las del layout histórico) y `aviso`; por lote, layout, fecha de
+aplicación y resumen de advertencias. La preview XLS la devuelve en
+`import.confirmationFingerprint`; el POST la recibe como `confirmationFingerprint`
+(reemplaza a `confirmedHash`; sin consumidores, FN4 no empezó). Se compara en la
+validación y otra vez bajo bloqueo; cualquier diferencia es `409
+FINNEGANS_EXPORT_CONTENT_CHANGED` y exige nueva preview y confirmación.
+
+### 15.2 P1 — Identidad de las novedades
+
+La relectura bajo bloqueo exige la misma huella que la validación en todos los
+layouts (en XLSX/CSV es interna), así que un reemplazo de una novedad por otra con
+las mismas columnas da 409. El gancho `revalidate` devuelve las filas releídas y el
+repositorio persiste esas (respuesta, auditoría y diff también salen de ellas). El
+diff entre versiones conserva su regla de 15L.4 (id y, si no coincide, legajo +
+código + fecha): una exportación posterior al reemplazo queda asociada a la novedad
+vigente y el diff la ve sin cambios.
+
+### 15.3 P2 — Idempotencia
+
+La fecha de aplicación se resuelve primero (es parte del pedido). El atajo de
+idempotencia va antes del motivo y, si falta motivo y el período ya tiene lotes, se
+vuelve a buscar la key antes de responder 400: un pedido simultáneo con la misma key
+recibe el lote ganador. En la transacción, la colisión de key devuelve el ganador sin
+auditar (§14). En los tres caminos, el lote de la key tiene que ser del mismo
+pedido (período, formato, fecha de aplicación, motivo); si no, `409
+FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`. `employeeId` no se guarda en el lote:
+no se compara. Permisos (middleware + revalidación §14) y auditoría única sin cambios.
+
+### 15.4 Riesgo residual de cierres sin configuración congelada
+
+Un cierre anterior a §16.2 lee el tipo vigente, y cambiar un tipo no toma bloqueos
+de cierre. No afecta las garantías de §15: el lote se arma con la relectura bajo
+bloqueo y sólo se crea si su huella es igual a la validada (y a la confirmada). Un
+cambio del tipo posterior a esa relectura queda fuera del lote y aparece en la
+próxima preview como diferencia con la última exportación. Las lecturas de novedad
+y tipo son sentencias separadas (READ COMMITTED); una lectura mezclada sólo pasaría
+si su huella coincidiera exactamente con la validada.
+
+### 15.5 Pruebas
+
+| Suite | Casos nuevos | Resultado |
+|---|---|---|
+| `finnegansExport.hash.test.ts` | Hashes fijos (legacy de b096029 e importación); huella determinista y sensible a identidad, rango, aviso, resumen, fecha, layout y columnas | 20/20 |
+| `finnegansExport.service.test.ts` | Rangos separados → superpuestos con las mismas nueve columnas y el mismo hash; cambio de categoría (mismas fechas → superpuesto); reemplazo de novedad bajo bloqueo (XLS y XLSX); se persisten las filas releídas; misma key sin motivo devuelve el ganador; key distinta sin motivo 400; key reutilizada con otro período, formato, fecha o motivo 409; también en la carrera transaccional | 79/79 |
+| `finnegansExport.integration.test.ts` (PostgreSQL 18 local) | Reemplazo real (reapertura, rechazo, alta idéntica, recierre) mientras la exportación espera el bloqueo → 409, hash de contenido igual, y la exportación siguiente queda asociada a la novedad nueva; 4 pedidos simultáneos con la misma key y sin motivo en un período nuevo → mismo lote, 1 auditoría, y la key reutilizada en XLSX → 409 | 12/12 |
+
+Contrapruebas: con la huella reemplazada por el hash de contenido y sin persistir
+las filas releídas (comportamiento anterior) fallan los 6 casos de P1 (5 unitarios
+y el de integración). Sin la búsqueda de la key antes del motivo y sin la
+comparación del pedido fallan los 8 de P2. En la integración, lo que falla es la
+aserción de key incompatible: la ventana exacta de la carrera no se reproduce de
+forma determinista en la base real, y la cubre la prueba unitaria.
+
+Además: `tsc --noEmit` limpio; directorios relacionados 1049 pasados (integraciones
+de exportación, migración FN2, cobertura y recálculo en la base local); suite backend
+completa 273 archivos / 5002 tests. Clúster temporal eliminado.
+
+**Estado:** ver §16.
+
+## 16. FN3 — Correcciones de Codex Review 2/3 (2026-12-18)
+
+Codex Review 2/3 de FN3 (estática): dos P2, ambos corregidos. Sin commit, sin push,
+sin Neon; sin cambios en reglas funcionales, en la huella de confirmación ni en
+las garantías transaccionales de §14–§15.
+
+### 16.1 P2 — Consistencia de fechas
+
+La respuesta del POST que crea el lote ahora sale de las filas persistidas (las
+releídas bajo bloqueo, §15.2), con el mismo constructor que el reintento
+idempotente y el historial (`toExportRowFromSnapshot`, `importRowFromSnapshot`).
+En XLS, `rows[].Fecha Aplicación` e `import.rows[].FECHAAPLICACION` muestran la
+fecha elegida en los tres caminos; antes, la creación devolvía en `rows` la fecha
+de inicio de la novedad. XLSX/CSV no cambian de contenido (su snapshot ya guarda la
+fecha de inicio); el reintento y el historial suman `sourceId`/`employeeId`, que la
+creación ya devolvía (cambio aditivo). En la creación, `import.rows` conserva los
+avisos D11 y la huella; en lotes guardados el aviso sigue siendo `null`.
+
+### 16.2 P2 — Detección de duplicados sin comparaciones cuadráticas
+
+`markDuplicateWarnings` pasa de comparar todos los pares de cada grupo
+(legajo + código) a O(n log n) por grupo: claves de columnas y de rango calculadas
+una vez por fila; mapas de conteo para FILA_IDENTICA (otra fila con las nueve
+columnas iguales) y MISMAS_FECHAS (otra fila con el mismo rango, que entonces
+difiere en columnas); para el resto, filas ordenadas por inicio, búsqueda binaria
+del prefijo que empieza a tiempo y los dos fines más tardíos de ese prefijo (para
+excluir la propia fila) → RANGO_SUPERPUESTO. Misma precedencia D11, mismo orden y
+contenido de filas; la huella de confirmación no cambia porque los avisos son los
+mismos. También se eliminó la copia de arreglo por fila al agrupar.
+
+Tiempos medidos fuera de CI (tsx, mismo equipo, un único grupo, las tres
+categorías presentes, resultados idénticos fila por fila):
+
+| Filas | Versión anterior (de a pares) | Nueva |
+|---|---|---|
+| 1.000 | 131 ms | 1,4 ms |
+| 10.000 | 12,5 s | 10,5 ms |
+
+### 16.3 Pruebas
+
+| Suite | Casos nuevos | Resultado |
+|---|---|---|
+| `finnegansExport.import.test.ts` | Equivalencia exacta (filas y resumen) con la implementación de a pares, copiada como referencia: rangos contenidos, consecutivos, que se tocan en un día, en cadena, idénticos y de un día; coincidencias múltiples con las tres categorías y grupos de otro legajo y código; 20 semillas aleatorias deterministas (300 filas); volumen de 1.000 y 10.000 filas en un mismo grupo con las tres categorías, sin umbrales de tiempo | 49/49 |
+| `finnegansExport.service.test.ts` | XLS con fecha de aplicación distinta del inicio: creación, reintento con la misma key e historial devuelven las mismas `rows` e `import.rows`; XLSX igual en los tres caminos, con la fecha de inicio | 81/81 |
+| `finnegansExport.integration.test.ts` (PostgreSQL 18 local) | Lo mismo con lotes reales, fecha `2026-10-15` | 13/13 |
+
+Contraprueba: con la respuesta de creación armada desde las filas en vivo
+(comportamiento anterior) fallan las dos pruebas de fechas (unitaria e
+integración). Además: `tsc --noEmit` limpio; directorios relacionados 1081
+pasados (integraciones de exportación, migración FN2, cobertura y recálculo en la
+base local); suite backend completa 273 archivos / 5033 tests. Clúster temporal
+eliminado.
+
+**Estado:** ver §17.
+
+## 17. FN3 — Correcciones de Codex Review 3/3 y cierre (2026-12-18)
+
+Codex Review 3/3 de FN3 (`/codex:review --wait --scope working-tree`) informó un
+P1 y un P2. El cupo de FN3 quedó agotado; no se pide una cuarta revisión.
+
+### 17.1 P1 — Seguridad de las pruebas de integración
+
+La suite `finnegansExport.integration.test.ts` truncaba tablas con una validación
+propia y nombres sin esquema. Ahora reutiliza la guarda de FN2, extraída sin
+duplicarla en `shared/migrationInventory/migrationTestHarness.ts`:
+
+- `validateLocalIntegrationDatabase(envName, url, connect)`: las mismas
+  comprobaciones de URL de FN2 (localhost, base `clock_it*`, parámetros
+  permitidos, `schema` sólo `public` y una vez). Después se conecta y exige que
+  `current_database()` sea **exactamente** la base de la URL (antes, en FN2,
+  bastaba el prefijo) y que el servidor sea local.
+  `createMigrationTestHarness().validate()` delega en ella.
+- `resetLocalIntegrationDatabase(envName, url, deps)`: valida primero. Recién
+  entonces lista las tablas de `public` (sin `_prisma_migrations`) y ejecuta
+  `TRUNCATE TABLE "public"."X", …`, con comillas escapadas.
+- El cliente de la suite se crea con la URL validada.
+
+### 17.2 P2 — Validación del período
+
+`periodSchema` (compartido por preview, POST e historial) exige
+`^\d{4}-(0[1-9]|1[0-2])$`. `2026-00` y `2026-13` responden 400 antes de llegar
+al servicio, es decir, antes de cualquier consulta o cálculo de fechas.
+
+### 17.3 Pruebas
+
+| Suite | Casos nuevos | Resultado |
+|---|---|---|
+| `migrationTestHarness.test.ts` | `resetLocalIntegrationDatabase`: 9 rechazos (sin URL, otro esquema, esquema repetido, host remoto, `host=`, base no `clock_it`, conectada a otra base `clock_it`, conectada a una base con el prefijo pedido, servidor no local), en ninguno se lista ni se trunca nada; URL inválida sin conectarse; caso aceptado con `TRUNCATE` calificado y comillas escapadas | 60/60 |
+| `finnegansExport.schemas.test.ts` | Meses 01 y 12 válidos; 00, 13, 1 y 99 inválidos, en query y en request | ok |
+| `finnegansExport.routing.test.ts` | 01 y 12 llegan al servicio; 00 y 13 dan 400 en preview (con y sin XLS) y en POST (XLS y XLSX) sin llamar al servicio | ok |
+| Integración negativa (manual, PostgreSQL local) | Suite de exportación apuntada a `app_real` y a `clock_it_fn3_export?host=app_real`: se rechaza en `beforeAll`, 13 omitidas, y la tabla testigo de `app_real` conserva su fila | ok |
+
+Contraprueba: con el regex anterior (`\d{2}`) y la comparación por prefijo
+fallan 7 pruebas nuevas. Integraciones en PostgreSQL 18 local aislado
+(exportación, migración FN2, cobertura y recálculo): 56/56, sin omitidas. Además:
+`tsc --noEmit` limpio; suite backend completa 273 archivos / 5054 tests. Los
+hashes históricos fijados (`LEGACY_V1` y de importación) no cambian. Clúster
+temporal eliminado.
+
+### 17.4 Limitación de idempotencia con `employeeId` (propuesta; aprobada como D14, ver §18)
+
+El lote no guarda `employeeId`. Por eso una misma `idempotencyKey` enviada con
+otro `employeeId` (o sin él) devuelve el lote original en vez de `409`. Hoy
+ningún cliente envía `employeeId` al POST: `finnegansExportApiService.ts` no lo
+manda. Una solución confiable exige guardar el alcance, así que requiere
+aprobación (esquema o contrato):
+
+- **A (recomendada):** agregar una columna nullable
+  `FinnegansExportBatch.scopeEmployeeId`, con migración aditiva y rollback
+  (`DROP COLUMN`). Los lotes nuevos guardan `input.employeeId ?? null` y el
+  reintento lo compara (`409 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT` si
+  difiere). En los lotes históricos queda `null` ("todo el período o
+  desconocido"); como ningún cliente envió `employeeId`, es el valor real.
+- **B (sin migración, no recomendada):** comparar contra el `after` del
+  `AuditLog` de creación. Acopla la lógica a la auditoría.
+- **C:** quitar `employeeId` del POST, ya que no tiene usos. Es un cambio de
+  contrato.
+
+Inferir el alcance desde las filas del lote da sólo garantías parciales.
+Observación preexistente: una exportación por legajo crea una versión de todo
+el período.
+
+### 17.5 Resumen de las revisiones de Codex de FN3 (cupo 3/3 agotado)
+
+| Revisión | Hallazgos | Corrección |
+|---|---|---|
+| 1/3 | P1 huella de confirmación incompleta; P1 identidad de novedades no comparada; P2 idempotencia después del motivo | §15: `confirmationFingerprint` separada del hash; filas releídas bajo bloqueo y persistidas; idempotencia antes del motivo con `409 …IDEMPOTENCY_KEY_CONFLICT` |
+| 2/3 | P2 fechas distintas entre creación y reintento o historial; P2 detección de duplicados cuadrática | §16: respuestas desde las filas persistidas; `markDuplicateWarnings` O(n log n), equivalente a la versión de a pares |
+| 3/3 | P1 `TRUNCATE` sin guarda estricta ni esquema; P2 mes del período sin validar | §17: guarda de FN2 compartida con base exacta y `public` calificado; mes 01–12 |
+
+**Estado:** ver §18.
+
+## 18. FN3 — D14: alcance de la exportación en la idempotencia (2026-12-18)
+
+D14 aprobada: opción A de §17.4. No se pidió una cuarta revisión general de
+Codex.
+
+### 18.1 Cambios
+
+- Migración aditiva nueva `20261218150000_finnegans_export_batch_scope`. La
+  migración de FN2 no se modifica. Agrega `"FinnegansExportBatch"."scopeEmployeeId" TEXT`
+  nullable, sin default ni backfill: es solo metadato en PostgreSQL y no
+  reescribe la tabla. No lleva FK, porque es un dato del pedido que no debe
+  anularse ni cambiar. `prisma migrate diff` contra el modelo: sin diferencias.
+- Rollback `prisma/rollbacks/20261218150000_finnegans_export_batch_scope.down.sql`:
+  - corre en una sola transacción, con la tabla bloqueada;
+  - aborta si algún lote guarda un alcance (quitar la columna lo convertiría en
+    "todo el período");
+  - borra la fila de `_prisma_migrations`.
+
+  Revertirla antes que la de FN2.
+- Inventario de conservación `FINNEGANS_EXPORT_SCOPE_CONFIG` (`--config=fn3`):
+  preserva las mismas tablas que FN2 y exige `scopeEmployeeId` en NULL en todas
+  las filas previas.
+- El servicio guarda `input.employeeId ?? null`. `assertSameIdempotentRequest`
+  suma el alcance a período, formato, fecha de aplicación y motivo, en los dos
+  caminos: el atajo previo y el lote ganador de la carrera transaccional (P2002).
+  Si difiere, responde `409 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`. La
+  auditoría y el orden de bloqueos no cambian.
+
+### 18.2 Verificación de los lotes históricos (NULL = todo el período)
+
+- **Código.** Los lotes existen desde eaf04a8 (2026-09-16). En todas las versiones
+  desde entonces, el único cliente (`finnegansExportApiService.exportDefinitive`)
+  tipa el cuerpo como `{ period, format, reexportReason?, idempotencyKey }` y
+  nunca envió `employeeId`. La auditoría tampoco lo registró nunca.
+- **Datos.** Antes de aplicar la migración en cualquier base real, correr
+  `scripts/db/finnegans-export-scope-verify.sql`. Es de solo lectura
+  (`BEGIN READ ONLY … ROLLBACK`), no usa la columna nueva y devuelve solo ids,
+  períodos y conteos. Clasifica cada lote:
+  - `SIN_FILTRO_POR_DATOS`: filas de 2 o más legajos; un filtro solo exporta
+    un legajo.
+  - `SIN_FILTRO_POR_CLIENTE`: 0 o 1 legajo, creado desde un navegador.
+  - `REVISAR`: decidir antes de aplicar.
+
+  Probada en local con los tres casos, y por `psql` sobre una base con lotes
+  filtrados (los marca `REVISAR`). **No se corrió sobre Neon:** queda como
+  requisito de la autorización de la migración allí.
+- **Impacto si un lote histórico hubiera sido filtrado.** Solo un reintento con
+  su key original y ese mismo legajo recibiría `409` en vez del lote. Las keys
+  son UUID de un intento ya terminado.
+
+### 18.3 Pruebas
+
+| Suite | Casos | Resultado |
+|---|---|---|
+| `finnegansExport.service.test.ts` | Persiste el legajo o `null`. Misma key y mismo legajo: lote sin revalidar ni auditar. Otro legajo, legajo → todo el período y todo el período → legajo: 409 sin crear. Lote histórico (`null`) sin filtro: se devuelve. Carrera transaccional con otro alcance: 409 sin auditar | ok (88) |
+| `finnegansExport.batch.repository.test.ts` | Guarda el alcance o `null` | ok (13) |
+| `migrationInventory.test.ts` | Configuración `fn3` | ok |
+| `finnegansExport.integration.test.ts` (PostgreSQL local) | Lote histórico (la key sin filtro lo devuelve; con legajo, 409). Lote filtrado: guarda el legajo y solo sus filas; mismo legajo, mismo lote; otro legajo o todo el período, 409; todo el período → legajo, 409; dos auditorías. Concurrencia: 3 pedidos con la misma key y el mismo legajo → 1 lote, 1 auditoría. 3 pedidos simultáneos con la misma key y alcances distintos → 1 lote con el alcance del ganador, 1 auditoría, los otros 409 | 17/17 |
+| `finnegansExportScope.migration.integration.test.ts` (nueva, en CI) | Verificación previa con las tres clasificaciones. Rollback y nueva aplicación: inventario `ok`, solo la migración nueva, tablas idénticas, 3 lotes y 3 filas, todos en NULL. El rollback se niega con un lote filtrado (columna y dato intactos); sin él, revierte y conserva los lotes | 2/2 |
+
+Contrapruebas:
+- Sin la comparación del alcance fallan 7 pruebas (4 unitarias y 3 de integración).
+- Con la guarda del rollback anulada falla la prueba de rollback.
+
+Integraciones relacionadas (exportación, migraciones de FN2 y D14, cobertura y
+recálculo): 62/62. Además, `tsc --noEmit` limpio y suite backend completa
+273 archivos / 5063 tests. Clúster temporal eliminado.
+
+### 18.4 Revisión puntual de la implementación y la migración
+
+Hecha por Claude; no se usó Codex.
+
+- **Migración.** `ADD COLUMN` nullable sin default: bloqueo breve, sin
+  reescritura. Rollback atómico y con guarda. Orden respecto de FN2 documentado.
+- **Idempotencia.**
+  - Ambos caminos comparan el alcance.
+  - `undefined` y `null` se normalizan.
+  - El perdedor de la carrera no audita.
+  - El filtro se sigue aplicando igual que antes al dataset y a los bloqueos.
+- **Observaciones preexistentes, no cambiadas:**
+  - Una exportación por legajo crea una versión del período completo.
+  - `lastExport.sameAsCurrent` y el diff comparan contra la versión anterior
+    sin mirar el alcance.
+  - El historial no muestra el alcance (`batch` no lo expone).
+
+  Se proponen para FN4 si la interfaz llega a ofrecer el filtro. Hoy no lo
+  ofrece.
+
+### 18.5 Ajuste adicional (§17, P1)
+
+La suite de migración de FN2 (`finnegansImportFormat.migration.integration.test.ts`)
+también vaciaba tablas sin calificar. Ahora usa `resetLocalIntegrationDatabase`
+(3/3). Las suites de inventario R4.9 y R8 (`migrationInventory*.integration.test.ts`,
+anteriores a FN) mantienen ese patrón; queda como pendiente fuera de alcance.
+
+**Estado:** FN3 completa, a la espera del cierre definitivo del usuario. Los
+cambios están sin commit sobre b096029. Sin Neon, push ni merge; no se avanza
+con FN4.

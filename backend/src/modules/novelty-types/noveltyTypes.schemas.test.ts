@@ -61,18 +61,34 @@ describe("código interno del tipo", () => {
   });
 });
 
-// FN2 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11): el modelo ya
-// tiene FIXED_ZERO, estrategia de período y descripción, pero la API no los
-// acepta hasta FN3/FN4. Ninguna configuración cambia por esta etapa.
-describe("tipos de novedad — configuración Finnegans de FN2 todavía no editable", () => {
-  it("rechaza FIXED_ZERO como unidad de Valor 1", () => {
-    expect(createNoveltyTypeSchema.safeParse({ ...base, finnegansValueUnit: "FIXED_ZERO" }).success).toBe(false);
-    expect(updateNoveltyTypeSchema.safeParse({ finnegansValueUnit: "FIXED_ZERO" }).success).toBe(false);
+// FN3 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): la configuración
+// Finnegans nueva es editable; los defaults no habilitan ni cambian nada.
+describe("tipos de novedad — configuración Finnegans de FN3", () => {
+  it("acepta FIXED_ZERO como unidad de Valor 1", () => {
+    expect(createNoveltyTypeSchema.parse({ ...base, finnegansValueUnit: "FIXED_ZERO" }).finnegansValueUnit).toBe("FIXED_ZERO");
+    expect(updateNoveltyTypeSchema.parse({ finnegansValueUnit: "FIXED_ZERO" }).finnegansValueUnit).toBe("FIXED_ZERO");
   });
 
-  it("descarta la estrategia de período y la descripción", () => {
-    const extras = { finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true };
-    expect(createNoveltyTypeSchema.parse({ ...base, ...extras })).not.toHaveProperty("finnegansPeriodStrategy");
-    expect(updateNoveltyTypeSchema.parse(extras)).not.toHaveProperty("finnegansIncludeDescription");
+  it("conserva la estrategia de período y la descripción", () => {
+    const extras = { finnegansPeriodStrategy: "MONTHLY_SPLIT", finnegansIncludeDescription: true };
+    expect(createNoveltyTypeSchema.parse({ ...base, ...extras })).toMatchObject(extras);
+    expect(updateNoveltyTypeSchema.parse(extras)).toMatchObject(extras);
+    expect(updateNoveltyTypeSchema.parse({ finnegansPeriodStrategy: null }).finnegansPeriodStrategy).toBeNull();
+  });
+
+  it("el alta sin configuración no habilita exportación ni descripción; un PATCH parcial no inyecta defaults", () => {
+    const created = createNoveltyTypeSchema.parse(base);
+    expect(created.exportsToFinnegans).toBe(false);
+    expect(created.finnegansIncludeDescription).toBe(false);
+    expect(created.finnegansPeriodStrategy ?? null).toBeNull();
+    const patch = updateNoveltyTypeSchema.parse({ name: "Otro" });
+    expect(patch).not.toHaveProperty("finnegansIncludeDescription");
+    expect(patch).not.toHaveProperty("finnegansPeriodStrategy");
+    expect(patch).not.toHaveProperty("exportsToFinnegans");
+  });
+
+  it("rechaza estrategias y unidades desconocidas", () => {
+    expect(createNoveltyTypeSchema.safeParse({ ...base, finnegansPeriodStrategy: "WEEKLY" }).success).toBe(false);
+    expect(updateNoveltyTypeSchema.safeParse({ finnegansValueUnit: "PESOS" }).success).toBe(false);
   });
 });

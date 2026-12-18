@@ -24,9 +24,15 @@ vi.mock("./finnegansExport.batch.repository", () => ({
   },
 }));
 
-vi.mock("../audit/audit.service", () => ({
-  auditService: { register: vi.fn().mockResolvedValue(null) },
-}));
+vi.mock("../audit/audit.service", () => {
+  // FN3 §14: la exportación audita dentro de la transacción del lote
+  // (registerWithin); se reenvía a `register` para mantener las aserciones.
+  const register = vi.fn().mockResolvedValue(null);
+  return {
+    auditService: { register, registerWithin: vi.fn((_db: unknown, input: unknown) => register(input)) },
+    clearAuditDerivedCaches: vi.fn(),
+  };
+});
 
 const repo = vi.mocked(finnegansExportRepository, true);
 const batchRepo = vi.mocked(finnegansExportBatchRepository, true);
@@ -92,6 +98,7 @@ function batchFixture(overrides: Partial<{
   createdBy: { name: string } | null;
   previousBatch: { hash: string } | null;
   previousBatchId: string | null;
+  scopeEmployeeId: string | null;
 }> = {}) {
   return {
     id: overrides.id || "batch-1",
@@ -109,13 +116,33 @@ function batchFixture(overrides: Partial<{
     previousBatchId: overrides.previousBatchId === undefined ? null : overrides.previousBatchId,
     layout: "LEGACY_V1" as const,
     applicationDate: null,
+    scopeEmployeeId: overrides.scopeEmployeeId === undefined ? null : overrides.scopeEmployeeId,
   };
 }
 
-function requestInput(overrides: Partial<{ period: string; format: "XLSX" | "CSV"; reexportReason?: string; idempotencyKey: string; employeeId?: string }> = {}) {
+// FN3 §14: el mock del repositorio corre los ganchos transaccionales con una
+// transacción falsa (usuario RRHH activo; los bloqueos de cierre no hacen nada).
+const fakeTx = {
+  $executeRaw: vi.fn(),
+  $queryRaw: vi.fn(),
+};
+type BatchHooks = { revalidate?: (tx: never) => Promise<unknown>; afterCreate?: (tx: never, batch: never) => Promise<void> };
+// Filas que el gancho `revalidate` entregó para persistir (FN3 §15).
+let persistedItems: unknown;
+function runHooks(batch: ReturnType<typeof batchFixture>) {
+  return async (_input: unknown, hooks?: BatchHooks) => {
+    persistedItems = await hooks?.revalidate?.(fakeTx as never);
+    await hooks?.afterCreate?.(fakeTx as never, batch as never);
+    return batch as never;
+  };
+}
+
+function requestInput(overrides: Partial<{ period: string; format: "XLSX" | "CSV" | "XLS"; reexportReason?: string; idempotencyKey: string; employeeId?: string; applicationDate?: string; confirmationFingerprint?: string }> = {}) {
   return {
     period: overrides.period || "2026-09",
     format: overrides.format || ("XLSX" as const),
+    applicationDate: overrides.applicationDate,
+    confirmationFingerprint: overrides.confirmationFingerprint,
     reexportReason: overrides.reexportReason,
     idempotencyKey: overrides.idempotencyKey || "idem-1",
     employeeId: overrides.employeeId,
@@ -129,7 +156,8 @@ beforeEach(() => {
   repo.findCoverageDaysForExport.mockResolvedValue(new Map());
   batchRepo.findByIdempotencyKey.mockResolvedValue(null);
   batchRepo.hasAnyBatch.mockResolvedValue(false);
-  batchRepo.createBatchWithItems.mockResolvedValue(batchFixture());
+  fakeTx.$queryRaw.mockResolvedValue([{ role: "NIVEL_1_RRHH", status: "ACTIVO" }]);
+  batchRepo.createBatchWithItems.mockImplementation(runHooks(batchFixture()));
   batchRepo.findByIdWithItems.mockResolvedValue(null);
   batchRepo.findLatestForPeriod.mockResolvedValue(null);
   batchRepo.findManyForPeriod.mockResolvedValue([]);
@@ -269,7 +297,7 @@ describe("finnegansExportService.exportDefinitive — versionado (tests A/B/D)",
     repo.findExportableNovelties.mockResolvedValue([novelty()]);
     repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
     batchRepo.hasAnyBatch.mockResolvedValue(false);
-    batchRepo.createBatchWithItems.mockResolvedValue(batchFixture({ version: 1, previousBatchId: null }));
+    batchRepo.createBatchWithItems.mockImplementation(runHooks(batchFixture({ version: 1, previousBatchId: null })));
 
     const result = await finnegansExportService.exportDefinitive(requestInput());
 
@@ -281,7 +309,7 @@ describe("finnegansExportService.exportDefinitive — versionado (tests A/B/D)",
     repo.findExportableNovelties.mockResolvedValue([novelty()]);
     repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
     batchRepo.hasAnyBatch.mockResolvedValue(true);
-    batchRepo.createBatchWithItems.mockResolvedValue(batchFixture({ version: 2, previousBatchId: "batch-1", reason: "Se corrigió una licencia" }));
+    batchRepo.createBatchWithItems.mockImplementation(runHooks(batchFixture({ version: 2, previousBatchId: "batch-1", reason: "Se corrigió una licencia" })));
 
     const result = await finnegansExportService.exportDefinitive(requestInput({ reexportReason: "Se corrigió una licencia", idempotencyKey: "idem-2" }));
 
@@ -297,7 +325,7 @@ describe("finnegansExportService.exportDefinitive — versionado (tests A/B/D)",
 
     await finnegansExportService.exportDefinitive(requestInput({ reexportReason: "corrección", idempotencyKey: "idem-2" }));
 
-    expect(batchRepo.createBatchWithItems).toHaveBeenCalledWith(expect.objectContaining({ period: "2026-09" }));
+    expect(batchRepo.createBatchWithItems.mock.calls[0]![0]).toMatchObject({ period: "2026-09" });
     // previousBatchId lo resuelve finnegansExportBatchRepository.createBatchWithItems
     // internamente (probado en finnegansExport.batch.repository.test.ts) — acá sólo se
     // confirma que el service no lo calcula por su cuenta ni lo pisa.
@@ -331,7 +359,7 @@ describe("finnegansExportService.exportDefinitive — motivo de reexportación (
     batchRepo.hasAnyBatch.mockResolvedValue(true);
 
     await expect(finnegansExportService.exportDefinitive(requestInput({ reexportReason: "Corrección de licencia" }))).resolves.toBeDefined();
-    expect(batchRepo.createBatchWithItems).toHaveBeenCalledWith(expect.objectContaining({ reason: "Corrección de licencia" }));
+    expect(batchRepo.createBatchWithItems.mock.calls[0]![0]).toMatchObject({ reason: "Corrección de licencia" });
   });
 
   it("el backend nunca confía sólo en el frontend: aunque no venga readiness bloqueada, exige el motivo antes de tocar el dataset", async () => {
@@ -365,6 +393,7 @@ describe("finnegansExportService.exportDefinitive — snapshot (test E)", () => 
           }),
         ],
       }),
+      expect.anything(),
     );
   });
 });
@@ -413,7 +442,7 @@ describe("finnegansExportService.exportDefinitive — idempotencia (tests J/K)",
 
     await finnegansExportService.exportDefinitive(requestInput({ reexportReason: "motivo válido", idempotencyKey: "idem-nueva" }));
 
-    expect(batchRepo.createBatchWithItems).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey: "idem-nueva" }));
+    expect(batchRepo.createBatchWithItems.mock.calls[0]![0]).toMatchObject({ idempotencyKey: "idem-nueva" });
   });
 });
 
@@ -424,7 +453,7 @@ describe("finnegansExportService.exportDefinitive — formato (tests O/P)", () =
 
     await finnegansExportService.exportDefinitive(requestInput({ format: "CSV" }));
 
-    expect(batchRepo.createBatchWithItems).toHaveBeenCalledWith(expect.objectContaining({ format: "CSV" }));
+    expect(batchRepo.createBatchWithItems.mock.calls[0]![0]).toMatchObject({ format: "CSV" });
   });
 
   it("P. format=XLSX se guarda en el batch", async () => {
@@ -433,7 +462,7 @@ describe("finnegansExportService.exportDefinitive — formato (tests O/P)", () =
 
     await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX" }));
 
-    expect(batchRepo.createBatchWithItems).toHaveBeenCalledWith(expect.objectContaining({ format: "XLSX" }));
+    expect(batchRepo.createBatchWithItems.mock.calls[0]![0]).toMatchObject({ format: "XLSX" });
   });
 });
 
@@ -562,7 +591,7 @@ describe("finnegansExportService — cobertura en revisión", () => {
       message: "No se puede generar la exportación porque hay 2 días de novedades pendientes de revisión.",
     });
     expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
-    expect(repo.findCoverageDaysForExport).toHaveBeenCalledWith("2026-09", ["employee-1"]);
+    expect(repo.findCoverageDaysForExport).toHaveBeenCalledWith("2026-09", ["employee-1"], undefined);
   });
 
   it("la vista previa lo informa sin bloquear la pantalla", async () => {
@@ -585,7 +614,7 @@ describe("finnegansExportService — cobertura en revisión", () => {
     repo.findExportableNovelties.mockResolvedValue([novelty(), novelty({ id: "novelty-2", employeeId: "employee-2" })]);
     await finnegansExportService.getPreview({ period: "2026-09" });
     expect(repo.findCoverageDaysForExport).toHaveBeenCalledTimes(1);
-    expect(repo.findCoverageDaysForExport).toHaveBeenCalledWith("2026-09", ["employee-1", "employee-2"]);
+    expect(repo.findCoverageDaysForExport).toHaveBeenCalledWith("2026-09", ["employee-1", "employee-2"], undefined);
   });
 });
 
@@ -596,6 +625,8 @@ describe("finnegansExportService — una versión generada no depende del Tipo v
     repo.findExportableNovelties.mockResolvedValue([novelty({ finnegansValueUnit: "HOURS", quantityHours: decimal("4"), finnegansCode: "TB", noveltyTypeName: "Trámite bancario" })]);
     repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
     const first = await finnegansExportService.exportDefinitive(requestInput({ idempotencyKey: "idem-v1" }));
+    // FN3 §14: la exportación lee el dataset dos veces (validación y relectura bajo bloqueo).
+    const readsByFirstExport = repo.findExportableNovelties.mock.calls.length;
     const storedItems = batchRepo.createBatchWithItems.mock.calls[0]![0].items;
     const stored = { ...batchFixture({ idempotencyKey: "idem-v1", rowCount: storedItems.length }), items: storedItems.map((item, index) => ({ id: `item-${index}`, batchId: "batch-1", createdAt: new Date(), ...item })) };
 
@@ -613,7 +644,7 @@ describe("finnegansExportService — una versión generada no depende del Tipo v
     expect(retry.rows[0]).toMatchObject({ Novedad: "TB", "Valor 1": "4", detail: "Trámite bancario" });
     expect(retry.batch.version).toBe(first.batch.version);
     expect(batchRepo.createBatchWithItems).toHaveBeenCalledTimes(1);
-    expect(repo.findExportableNovelties).toHaveBeenCalledTimes(1);
+    expect(repo.findExportableNovelties).toHaveBeenCalledTimes(readsByFirstExport);
   });
 });
 
@@ -688,5 +719,433 @@ describe("finnegansExportService — configuración del período (snapshot del c
     repo.findExportableNovelties.mockResolvedValue([novelty({ ...crossMonth, finnegansValueUnit: "DAYS", coverageMode: "EXPECTED_SCHEDULE" })]);
     repo.findCoverageDaysForExport.mockResolvedValue(new Map([["novelty-1", [{ dateKey: "2026-09-01", state: "COUNTED", baseMinutes: 480 }, { dateKey: "2026-09-02", state: "COUNTED", baseMinutes: 480 }]]]) as never);
     expect((await finnegansExportService.getPreview({ period: "2026-09" })).rows).toEqual([expect.objectContaining({ "Valor 1": "2", "Fecha Aplicación": "01/09/2026" })]);
+  });
+});
+
+// FN3 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): formato de
+// importación de nueve columnas (sólo con format XLS), fecha de aplicación,
+// descripción, advertencias D11 con confirmación atada al contenido.
+describe("finnegansExportService — FN3, formato de importación XLS", () => {
+  const closed = (snapshot: unknown = null) => [{ employeeId: "employee-1", status: "CERRADO", snapshot }] as never;
+  const fn3Novelty = (overrides: Parameters<typeof novelty>[0] & { observation?: string | null; includeDescription?: boolean; periodStrategy?: "START_MONTH" | "MONTHLY_SPLIT" | null; unit?: "HOURS" | "DAYS" | "UNIT" | "FIXED_ZERO" } = {}) => {
+    const base = novelty({ legajo: "00123", ...overrides });
+    return {
+      ...base,
+      observation: overrides.observation ?? null,
+      noveltyType: {
+        ...base.noveltyType,
+        ...(overrides.unit ? { finnegansValueUnit: overrides.unit } : {}),
+        finnegansIncludeDescription: overrides.includeDescription ?? false,
+        finnegansPeriodStrategy: overrides.periodStrategy ?? null,
+      },
+    } as never;
+  };
+  const twin = (id: string) => fn3Novelty({ id });
+  const storedImportBatch = () => ({
+    ...batchFixture({ format: "XLSX" }),
+    format: "XLS" as const,
+    layout: "FINNEGANS_IMPORT_V1" as const,
+    applicationDate: new Date("2026-09-30T00:00:00Z"),
+    items: [{
+      id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1",
+      legajo: "00123", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones",
+      costCenter: "", value1: "1", applicationDate: "30/09/2026", validFrom: "", validTo: "", additionalData: "", description: "Reposo",
+      createdAt: new Date("2026-09-16T12:00:00Z"),
+    }],
+  });
+
+  beforeEach(() => {
+    repo.findClosuresForExport.mockResolvedValue(closed());
+  });
+
+  it("vista previa XLS: nueve columnas en orden, legajo con ceros, fecha de aplicación al último día y hash propio del layout", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty()]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+    const legacy = await finnegansExportService.getPreview({ period: "2026-09" });
+
+    expect(preview.import).toMatchObject({ applicationDate: "2026-09-30", warnings: { total: 0 } });
+    expect(Object.keys(preview.import!.rows[0]!).slice(0, 9)).toEqual(["LEGAJO", "NOVEDAD", "CENTROCOSTO", "VALOR1", "DATOADICIONAL", "FECHAAPLICACION", "FECHADESDE", "FECHAHASTA", "DESCRIPCION"]);
+    expect(preview.import!.rows[0]).toMatchObject({ LEGAJO: "00123", NOVEDAD: "VAC", CENTROCOSTO: "", VALOR1: "1", DATOADICIONAL: "", FECHAAPLICACION: "30/09/2026", DESCRIPCION: "", aviso: null });
+    expect(legacy.import).toBeUndefined();
+    expect(preview.hash).not.toBe(legacy.hash);
+  });
+
+  it("la fecha de aplicación es editable dentro del período o el mes siguiente; fuera de rango, 400 sin consultar nada", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty()]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS", applicationDate: "2026-10-15" });
+    expect(preview.import!.rows[0]!.FECHAAPLICACION).toBe("15/10/2026");
+
+    vi.clearAllMocks();
+    batchRepo.findByIdempotencyKey.mockResolvedValue(null);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", applicationDate: "2026-11-01" }))).rejects.toMatchObject({ statusCode: 400, code: "FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE" });
+    expect(batchRepo.hasAnyBatch).not.toHaveBeenCalled();
+    expect(repo.findExportableNovelties).not.toHaveBeenCalled();
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+  });
+
+  it("definitiva XLS: persiste layout, fecha de aplicación, descripción y dato adicional, con el mismo hash que la vista previa", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ includeDescription: true, observation: "  Reposo\n  médico " })]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+    const result = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }), { userId: "user-1" });
+
+    const created = batchRepo.createBatchWithItems.mock.calls[0]![0];
+    expect(created).toMatchObject({ format: "XLS", layout: "FINNEGANS_IMPORT_V1", hash: preview.hash });
+    expect(created.applicationDate!.toISOString().slice(0, 10)).toBe("2026-09-30");
+    expect(created.items[0]).toMatchObject({ legajo: "00123", applicationDate: "30/09/2026", additionalData: "", description: "Reposo médico" });
+    expect(result.import!.rows[0]).toMatchObject({ DESCRIPCION: "Reposo médico" });
+    expect(mockedRegister).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining("Fecha de aplicación: 30/09/2026") }));
+  });
+
+  it("sin descripción configurada, DESCRIPCION queda vacía aunque haya observación", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ observation: "Privado" })]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+    expect(preview.import!.rows[0]!.DESCRIPCION).toBe("");
+  });
+
+  it("FIXED_ZERO exporta Valor 1 = 0", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ unit: "FIXED_ZERO" })]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+    expect(preview.import!.rows[0]!.VALOR1).toBe("0");
+    expect(preview.readiness.ready).toBe(true);
+  });
+
+  describe("advertencias (D7/D10/D11)", () => {
+    beforeEach(() => {
+      repo.findExportableNovelties.mockResolvedValue([twin("novelty-1"), twin("novelty-2")]);
+    });
+
+    it("la vista previa marca las filas idénticas sin eliminar ni fusionar ninguna", async () => {
+      const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+      expect(preview.import!.rows.map((row) => row.aviso)).toEqual(["FILA_IDENTICA", "FILA_IDENTICA"]);
+      expect(preview.import!.warnings).toEqual({ total: 2, overlappingRanges: 0, sameDates: 0, identicalRows: 2 });
+    });
+
+    it("sin confirmación: 409 con el resumen, sin crear lote ni auditar", async () => {
+      await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }))).rejects.toMatchObject({
+        statusCode: 409, code: "FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED", details: { warnings: { total: 2, identicalRows: 2 } },
+      });
+      expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+      expect(mockedRegister).not.toHaveBeenCalled();
+    });
+
+    it("confirmación de otro contenido (cambió entre la vista previa y la exportación): 409", async () => {
+      const confirmed = (await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" })).import!.confirmationFingerprint;
+      repo.findExportableNovelties.mockResolvedValue([twin("novelty-1"), twin("novelty-2"), fn3Novelty({ id: "novelty-3", finnegansCode: "OTRA" })]);
+      await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: confirmed }))).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+      expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+    });
+
+    it("la confirmación de una fecha de aplicación distinta no sirve: el hash incluye la fecha", async () => {
+      const confirmed = (await finnegansExportService.getPreview({ period: "2026-09", format: "XLS", applicationDate: "2026-09-15" })).import!.confirmationFingerprint;
+      await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: confirmed }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+    });
+
+    it("con la confirmación del contenido vigente: exporta todas las filas y audita las advertencias confirmadas", async () => {
+      const confirmed = (await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" })).import!.confirmationFingerprint;
+      const result = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: confirmed }), { userId: "user-1" });
+
+      expect(batchRepo.createBatchWithItems.mock.calls[0]![0].items).toHaveLength(2);
+      expect(result.import!.rows).toHaveLength(2);
+      expect(mockedRegister).toHaveBeenCalledWith(expect.objectContaining({
+        description: expect.stringContaining("Advertencias confirmadas: 2 filas idénticas"),
+        after: expect.objectContaining({ layout: "FINNEGANS_IMPORT_V1", applicationDate: "2026-09-30", confirmedWarnings: { total: 2, overlappingRanges: 0, sameDates: 0, identicalRows: 2 } }),
+      }));
+    });
+  });
+
+  it("idempotencia: el reintento devuelve las filas de nueve columnas guardadas, sin recalcular", async () => {
+    batchRepo.findByIdempotencyKey.mockResolvedValue(storedImportBatch() as never);
+    const result = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS", idempotencyKey: "idem-1" }));
+    expect(result.import).toMatchObject({ applicationDate: "2026-09-30", rows: [expect.objectContaining({ LEGAJO: "00123", DESCRIPCION: "Reposo", aviso: null })] });
+    expect(result.batch).toMatchObject({ layout: "FINNEGANS_IMPORT_V1", applicationDate: "2026-09-30" });
+    expect(repo.findExportableNovelties).not.toHaveBeenCalled();
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+  });
+
+  it("historial: el detalle de un lote V1 trae el bloque de importación; uno histórico (LEGACY_V1), no", async () => {
+    batchRepo.findByIdWithItems.mockResolvedValue(storedImportBatch() as never);
+    expect((await finnegansExportService.getHistoryDetail("batch-1")).import).toMatchObject({ applicationDate: "2026-09-30" });
+    batchRepo.findByIdWithItems.mockResolvedValue({ ...storedImportBatch(), layout: "LEGACY_V1", applicationDate: null, format: "XLSX" } as never);
+    const legacy = await finnegansExportService.getHistoryDetail("batch-1");
+    expect(legacy.import).toBeUndefined();
+    expect(legacy.batch).toMatchObject({ layout: "LEGACY_V1", applicationDate: null });
+  });
+
+  it("un lote de otro layout nunca es 'igual' a la vista previa actual", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty()]);
+    const xls = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+    batchRepo.findLatestForPeriod.mockResolvedValue(batchFixture({ hash: xls.hash }) as never);
+    expect((await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" })).lastExport).toMatchObject({ sameAsCurrent: false, layout: "LEGACY_V1" });
+  });
+
+  it("XLSX sigue con el layout histórico: sin bloque de importación, sin fecha de aplicación, sin descripción", async () => {
+    repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ includeDescription: true, observation: "Reposo" })]);
+    const result = await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX" }));
+    const created = batchRepo.createBatchWithItems.mock.calls[0]![0];
+    expect(created).toMatchObject({ layout: "LEGACY_V1", applicationDate: null });
+    expect(result.import).toBeUndefined();
+    expect(result.rows[0]).toMatchObject({ Legajo: "00123", "Valor 1": "1", "Fecha Aplicación": "05/09/2026" });
+  });
+
+  describe("cierres con configuración congelada", () => {
+    const frozenType = (overrides: Record<string, unknown> = {}) => ({
+      noveltyTypeId: "type-1", name: "Vacaciones", status: "ACTIVO", exportsToFinnegans: true,
+      finnegansCode: "VAC", finnegansValueUnit: "UNIT", finnegansRequiresValidity: false, coverageMode: "NONE", ...overrides,
+    });
+    const snapshotWith = (type: Record<string, unknown>) => ({ finnegans: { model: "FINNEGANS_CONFIG_V1", types: [type] } });
+
+    it("snapshot anterior a FN2: ignora la descripción y la estrategia vigentes (comportamiento histórico)", async () => {
+      repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ includeDescription: true, observation: "Reposo", unit: "FIXED_ZERO", periodStrategy: "MONTHLY_SPLIT" })]);
+      repo.findClosuresForExport.mockResolvedValue(closed(snapshotWith(frozenType())));
+      const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+      expect(preview.import!.rows[0]).toMatchObject({ VALOR1: "1", DESCRIPCION: "" });
+    });
+
+    it("snapshot con la configuración FN3 congelada: la usa aunque el tipo vigente la haya quitado", async () => {
+      repo.findExportableNovelties.mockResolvedValue([fn3Novelty({ observation: "Reposo" })]);
+      repo.findClosuresForExport.mockResolvedValue(closed(snapshotWith(frozenType({ finnegansValueUnit: "FIXED_ZERO", finnegansIncludeDescription: true, finnegansPeriodStrategy: "START_MONTH" }))));
+      const preview = await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+      expect(preview.import!.rows[0]).toMatchObject({ VALOR1: "0", DESCRIPCION: "Reposo" });
+    });
+  });
+});
+
+// FN3 §14: correcciones de concurrencia previas a la revisión R2.
+describe("finnegansExportService.exportDefinitive — FN3 §14 (concurrencia)", () => {
+  const closed = (status = "CERRADO") => [{ employeeId: "employee-1", status, snapshot: null }] as never;
+
+  beforeEach(() => {
+    repo.findExportableNovelties.mockResolvedValue([novelty()]);
+    repo.findClosuresForExport.mockResolvedValue(closed());
+  });
+
+  it("revalida dentro de la transacción: usuario con FOR SHARE, cierres con lock compartido y relectura del dataset con la transacción", async () => {
+    await finnegansExportService.exportDefinitive(requestInput(), { userId: "user-1" });
+    expect(fakeTx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(String(fakeTx.$queryRaw.mock.calls[0]![0])).toContain("FOR SHARE");
+    expect(fakeTx.$executeRaw).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining("pg_advisory_xact_lock_shared")]), ["closure:employee-1:2026-09"]);
+    expect(repo.findExportableNovelties).toHaveBeenLastCalledWith("2026-09", undefined, fakeTx);
+    expect(repo.findClosuresForExport).toHaveBeenLastCalledWith(["employee-1"], "2026-09", fakeTx);
+  });
+
+  it("1. misma key ganada por un pedido simultáneo: devuelve ese lote sin auditar de nuevo", async () => {
+    const winner = { ...batchFixture({ id: "batch-winner", idempotencyKey: "idem-1" }), items: [] };
+    batchRepo.createBatchWithItems.mockResolvedValue(winner as never);
+    const result = await finnegansExportService.exportDefinitive(requestInput({ idempotencyKey: "idem-1" }), { userId: "user-1" });
+    expect(result.batch.id).toBe("batch-winner");
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("2. un pedido que obtiene la versión 2 sin motivo (ambos empezaron como primera exportación) se rechaza sin auditar", async () => {
+    batchRepo.hasAnyBatch.mockResolvedValue(false);
+    batchRepo.createBatchWithItems.mockImplementation(runHooks(batchFixture({ version: 2, previousBatchId: "batch-1" })));
+    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject({ statusCode: 400, code: "FINNEGANS_EXPORT_REASON_REQUIRED" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("3a. el contenido cambió entre la validación y el bloqueo: 409 sin lote ni auditoría", async () => {
+    repo.findExportableNovelties.mockResolvedValueOnce([novelty()]).mockResolvedValueOnce([novelty({ finnegansCode: "OTRO" })]);
+    await expect(finnegansExportService.exportDefinitive(requestInput(), { userId: "user-1" })).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("3b. el contenido XLS confirmado cambió bajo el bloqueo (descripción): 409 aunque el hash confirmado coincidiera con la validación", async () => {
+    const withObservation = (observation: string) => ({ ...novelty(), observation, noveltyType: { ...novelty().noveltyType, finnegansIncludeDescription: true, finnegansPeriodStrategy: null } }) as never;
+    repo.findExportableNovelties.mockResolvedValue([withObservation("A")]);
+    const confirmed = (await finnegansExportService.getPreview({ period: "2026-09", format: "XLS" })).import!.confirmationFingerprint;
+    repo.findExportableNovelties.mockResolvedValueOnce([withObservation("A")]).mockResolvedValueOnce([withObservation("B")]);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: confirmed }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+  });
+
+  it("3c. el cierre se reabrió entre la validación y el bloqueo: 409 de cierre pendiente", async () => {
+    repo.findClosuresForExport.mockResolvedValueOnce(closed()).mockResolvedValueOnce(closed("ABIERTO"));
+    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED" });
+  });
+
+  it.each([
+    ["perdió el rol de RRHH", [{ role: "NIVEL_2_SUPERVISION", status: "ACTIVO" }]],
+    ["quedó inactivo", [{ role: "NIVEL_1_RRHH", status: "INACTIVO" }]],
+    ["ya no existe", []],
+  ])("3d. el usuario %s antes del commit: 403", async (_label, rows) => {
+    fakeTx.$queryRaw.mockResolvedValue(rows);
+    await expect(finnegansExportService.exportDefinitive(requestInput(), { userId: "user-1" })).rejects.toMatchObject({ statusCode: 403, code: "FORBIDDEN" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+});
+
+// FN3 §15: hallazgos de Codex Review 1/3.
+describe("finnegansExportService.exportDefinitive — FN3 §15 (huella de confirmación, identidad, idempotencia)", () => {
+  // Tipo DAYS sin vigencia: FECHADESDE/FECHAHASTA vacías, Valor 1 = quantityDays.
+  const days = (id: string, from: string, to: string, quantity: string) =>
+    ({ ...novelty({ id, fromDate: new Date(from), toDate: new Date(to), finnegansValueUnit: "DAYS", quantityDays: decimal(quantity) }), observation: null }) as never;
+  const preview = () => finnegansExportService.getPreview({ period: "2026-09", format: "XLS" });
+
+  beforeEach(() => {
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }] as never);
+  });
+
+  it("rangos que pasan de separados a superpuestos sin cambiar las nueve columnas: la confirmación anterior no sirve", async () => {
+    repo.findExportableNovelties.mockResolvedValue([days("a", "2026-09-05", "2026-09-06", "2"), days("b", "2026-09-10", "2026-09-12", "3")]);
+    const before = await preview();
+    expect(before.import!.warnings.total).toBe(0);
+
+    repo.findExportableNovelties.mockResolvedValue([days("a", "2026-09-05", "2026-09-06", "2"), days("b", "2026-09-06", "2026-09-08", "3")]);
+    const after = await preview();
+    expect(after.import!.rows.map(({ aviso: _aviso, ...columns }) => columns)).toEqual(before.import!.rows.map(({ aviso: _aviso, ...columns }) => columns));
+    expect(after.hash).toBe(before.hash);
+    expect(after.import!.confirmationFingerprint).not.toBe(before.import!.confirmationFingerprint);
+
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: before.import!.confirmationFingerprint }))).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+  });
+
+  it("cambio de categoría de advertencia con idéntico contenido exportable (mismas fechas → rango superpuesto)", async () => {
+    repo.findExportableNovelties.mockResolvedValue([days("a", "2026-09-05", "2026-09-07", "2"), days("b", "2026-09-05", "2026-09-07", "3")]);
+    const before = await preview();
+    expect(before.import!.warnings).toMatchObject({ sameDates: 2 });
+
+    repo.findExportableNovelties.mockResolvedValue([days("a", "2026-09-05", "2026-09-07", "2"), days("b", "2026-09-06", "2026-09-08", "3")]);
+    const after = await preview();
+    expect(after.import!.warnings).toMatchObject({ overlappingRanges: 2, sameDates: 0 });
+    expect(after.hash).toBe(before.hash);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: before.import!.confirmationFingerprint }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+  });
+
+  it.each(["XLS", "XLSX"] as const)("%s: una novedad reemplazada por otra con las mismas columnas bajo el bloqueo → 409, sin lote", async (format) => {
+    repo.findExportableNovelties.mockResolvedValueOnce([novelty({ id: "original" })]).mockResolvedValueOnce([novelty({ id: "reemplazo" })]);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format }))).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("se persisten y responden las filas releídas bajo el bloqueo, no las anteriores", async () => {
+    const renamed = novelty();
+    repo.findExportableNovelties
+      .mockResolvedValueOnce([novelty()])
+      .mockResolvedValueOnce([{ ...renamed, employee: { ...renamed.employee, firstName: "Ana María" } }] as never);
+    const result = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }));
+    expect(persistedItems).toEqual([expect.objectContaining({ noveltyId: "novelty-1", employeeName: "Gomez, Ana María" })]);
+    expect(result.rows[0]).toMatchObject({ employeeName: "Gomez, Ana María" });
+  });
+
+  it("misma key sin motivo: si el lote ya existe cuando se evalúa el motivo, devuelve ese lote en vez de 400", async () => {
+    const winner = { ...batchFixture({ id: "batch-winner", idempotencyKey: "idem-1" }), items: [] };
+    batchRepo.findByIdempotencyKey.mockResolvedValueOnce(null).mockResolvedValueOnce(winner as never);
+    batchRepo.hasAnyBatch.mockResolvedValue(true);
+    const result = await finnegansExportService.exportDefinitive(requestInput({ idempotencyKey: "idem-1" }));
+    expect(result.batch.id).toBe("batch-winner");
+    expect(repo.findExportableNovelties).not.toHaveBeenCalled();
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("key distinta sin motivo con un lote ya existente: 400", async () => {
+    batchRepo.hasAnyBatch.mockResolvedValue(true);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ idempotencyKey: "otra" }))).rejects.toMatchObject({ statusCode: 400, code: "FINNEGANS_EXPORT_REASON_REQUIRED" });
+  });
+
+  it.each([
+    ["otro período", { period: "2026-10" }],
+    ["otro formato", { format: "CSV" as const }],
+    ["otra fecha de aplicación", { format: "XLS" as const, applicationDate: "2026-09-15" }],
+    ["otro motivo", { reexportReason: "Motivo distinto" }],
+  ])("una key reutilizada con %s es incompatible: 409, sin devolver el lote", async (_label, overrides) => {
+    const stored = { ...batchFixture({ period: "2026-09", format: "XLSX", reason: null }), items: [] };
+    batchRepo.findByIdempotencyKey.mockResolvedValue(stored as never);
+    await expect(finnegansExportService.exportDefinitive(requestInput(overrides))).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT" });
+  });
+
+  it("la key del lote ganador en la carrera transaccional también se compara con el pedido", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty()]);
+    batchRepo.createBatchWithItems.mockResolvedValue({ ...batchFixture({ format: "CSV" }), items: [] } as never);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLSX" }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT" });
+  });
+});
+
+// FN3 D14 (§18): el alcance (legajo filtrado o todo el período) es parte de la identidad del pedido.
+describe("finnegansExportService.exportDefinitive — D14 (alcance en la idempotencia)", () => {
+  const EMPLOYEE_A = "11111111-1111-4111-8111-111111111111";
+  const EMPLOYEE_B = "22222222-2222-4222-8222-222222222222";
+  const stored = (scopeEmployeeId: string | null) => ({ ...batchFixture({ id: "batch-stored", scopeEmployeeId }), items: [] }) as never;
+
+  it("persiste el legajo filtrado; sin filtro guarda null", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty()]);
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
+    await finnegansExportService.exportDefinitive(requestInput({ employeeId: EMPLOYEE_A, idempotencyKey: "idem-a" }));
+    await finnegansExportService.exportDefinitive(requestInput({ idempotencyKey: "idem-all" }));
+    expect(batchRepo.createBatchWithItems.mock.calls.map(([input]) => input.scopeEmployeeId)).toEqual([EMPLOYEE_A, null]);
+  });
+
+  it("misma key y mismo legajo: devuelve el lote guardado sin revalidar ni auditar", async () => {
+    batchRepo.findByIdempotencyKey.mockResolvedValue(stored(EMPLOYEE_A));
+    const result = await finnegansExportService.exportDefinitive(requestInput({ employeeId: EMPLOYEE_A }));
+    expect(result.batch.id).toBe("batch-stored");
+    expect(repo.findExportableNovelties).not.toHaveBeenCalled();
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["otro legajo", EMPLOYEE_A, EMPLOYEE_B],
+    ["de un legajo a todo el período", EMPLOYEE_A, undefined],
+    ["de todo el período a un legajo", null, EMPLOYEE_A],
+  ])("misma key con %s: 409, sin devolver el lote ni crear otro", async (_label, storedScope, requested) => {
+    batchRepo.findByIdempotencyKey.mockResolvedValue(stored(storedScope));
+    await expect(finnegansExportService.exportDefinitive(requestInput({ employeeId: requested }))).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT" });
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+  });
+
+  it("lote histórico (alcance null, previo a D14): el reintento sin filtro lo sigue devolviendo", async () => {
+    batchRepo.findByIdempotencyKey.mockResolvedValue({ ...batchFixture({ id: "batch-legacy" }), scopeEmployeeId: null, items: [] } as never);
+    const result = await finnegansExportService.exportDefinitive(requestInput());
+    expect(result.batch.id).toBe("batch-legacy");
+  });
+
+  it("la carrera transaccional por la misma key con otro alcance también responde 409", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty()]);
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
+    batchRepo.createBatchWithItems.mockResolvedValue({ ...batchFixture({ scopeEmployeeId: EMPLOYEE_A }), items: [] } as never);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ employeeId: EMPLOYEE_B }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+});
+
+// FN3 §16 (Codex Review 2/3): creación, reintento e historial salen de las mismas filas persistidas.
+describe("finnegansExportService — FN3 §16 (respuesta desde las filas persistidas)", () => {
+  beforeEach(() => {
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }] as never);
+    repo.findExportableNovelties.mockResolvedValue([novelty({ fromDate: new Date("2026-09-05") })]);
+  });
+
+  const storedFrom = (format: "XLS" | "XLSX", applicationDate: Date | null) => {
+    const items = batchRepo.createBatchWithItems.mock.calls[0]![0].items.map((item, index) => ({ id: `item-${index}`, batchId: "batch-1", createdAt: new Date(), additionalData: "", description: "", ...item }));
+    return { ...batchFixture({ idempotencyKey: "idem-1" }), format, layout: format === "XLS" ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1", applicationDate, items } as never;
+  };
+
+  it("XLS con fecha de aplicación distinta del inicio: la creación, el reintento y el historial devuelven las mismas filas", async () => {
+    const first = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS", applicationDate: "2026-09-20", idempotencyKey: "idem-1" }));
+    expect(first.rows[0]).toMatchObject({ "Fecha Aplicación": "20/09/2026" });
+    expect(first.import!.rows[0]).toMatchObject({ FECHAAPLICACION: "20/09/2026" });
+
+    const stored = storedFrom("XLS", new Date("2026-09-20T00:00:00Z"));
+    batchRepo.findByIdempotencyKey.mockResolvedValue(stored);
+    batchRepo.findByIdWithItems.mockResolvedValue(stored);
+    const retry = await finnegansExportService.exportDefinitive(requestInput({ format: "XLS", applicationDate: "2026-09-20", idempotencyKey: "idem-1" }));
+    const detail = await finnegansExportService.getHistoryDetail("batch-1");
+
+    expect(retry.rows).toEqual(first.rows);
+    expect(detail.rows).toEqual(first.rows);
+    const columns = (rows: Array<Record<string, unknown>>) => rows.map(({ aviso: _aviso, ...rest }) => rest);
+    expect(columns(retry.import!.rows)).toEqual(columns(first.import!.rows));
+    expect(columns(detail.import!.rows)).toEqual(columns(first.import!.rows));
+  });
+
+  it("XLSX conserva la fecha de inicio y también coincide entre creación, reintento e historial", async () => {
+    const first = await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX", idempotencyKey: "idem-1" }));
+    expect(first.rows[0]).toMatchObject({ "Fecha Aplicación": "05/09/2026", sourceId: "novelty-1", employeeId: "employee-1", estado: "LISTO" });
+    expect(first.import).toBeUndefined();
+    const stored = storedFrom("XLSX", null);
+    batchRepo.findByIdempotencyKey.mockResolvedValue(stored);
+    batchRepo.findByIdWithItems.mockResolvedValue(stored);
+    expect((await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX", idempotencyKey: "idem-1" }))).rows).toEqual(first.rows);
+    expect((await finnegansExportService.getHistoryDetail("batch-1")).rows).toEqual(first.rows);
   });
 });

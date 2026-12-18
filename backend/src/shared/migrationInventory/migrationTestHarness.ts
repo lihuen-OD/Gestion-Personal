@@ -64,6 +64,40 @@ function isLocalServer(connected: ConnectedDatabase) {
   return !!address && LOOPBACK_SERVER_ADDRESSES.has(address);
 }
 
+/**
+ * FN3 §17 (Codex Review 3/3 de FN3): la misma guarda, reutilizable por cualquier
+ * suite que escriba en una base local. Valida la URL (mismas reglas), abre la
+ * conexión con esa URL y exige que el servidor confirme EXACTAMENTE la base
+ * pedida y una dirección local. Devuelve la URL validada; si algo falla, lanza
+ * sin haber ejecutado nada más.
+ */
+export async function validateLocalIntegrationDatabase(envName: string, url: string | undefined, connect: (validatedUrl: string) => Promise<ConnectedDatabase>): Promise<string> {
+  if (!url || !isLocalIntegrationDatabaseUrl(url)) {
+    throw new Error(`${envName} debe ser localhost/${DATABASE_PREFIX}* sin parámetros fuera de: ${[...ALLOWED_URL_PARAMETERS].join(", ")} (schema sólo "public", una vez).`);
+  }
+  const expected = decodeURIComponent(new URL(url).pathname.slice(1));
+  const connected = await connect(url);
+  if (connected.database !== expected) throw new Error(`Conectado a una base distinta de la pedida (${DATABASE_PREFIX}*): se aborta.`);
+  if (!isLocalServer(connected)) throw new Error("El servidor conectado no es local: se aborta.");
+  return url;
+}
+
+/**
+ * FN3 §17: vacía las tablas de `public` (salvo `_prisma_migrations`) de una base
+ * local recién validada. Los nombres van calificados con `public` y entre
+ * comillas: nunca dependen del `search_path`. Sin validación no hay TRUNCATE.
+ */
+export async function resetLocalIntegrationDatabase(
+  envName: string,
+  url: string | undefined,
+  deps: { connect: (validatedUrl: string) => Promise<ConnectedDatabase>; listPublicTables: () => Promise<string[]>; execute: (sql: string) => Promise<unknown> },
+): Promise<string> {
+  const validatedUrl = await validateLocalIntegrationDatabase(envName, url, deps.connect);
+  const tables = (await deps.listPublicTables()).filter((name) => name !== "_prisma_migrations");
+  if (tables.length) await deps.execute(`TRUNCATE TABLE ${tables.map((name) => `"public"."${name.replace(/"/g, '""')}"`).join(", ")}`);
+  return validatedUrl;
+}
+
 export function createMigrationTestHarness(envName: string, url: string | undefined, rollbackFile: string, deps: MigrationTestHarnessDeps) {
   let validatedUrl: string | null = null;
   let rollbackStarted = false;
@@ -75,13 +109,7 @@ export function createMigrationTestHarness(envName: string, url: string | undefi
 
   return {
     async validate() {
-      if (!url || !isLocalIntegrationDatabaseUrl(url)) {
-        throw new Error(`${envName} debe ser localhost/${DATABASE_PREFIX}* sin parámetros fuera de: ${[...ALLOWED_URL_PARAMETERS].join(", ")} (schema sólo "public", una vez).`);
-      }
-      const connected = await deps.connect(url);
-      if (!connected.database?.startsWith(DATABASE_PREFIX)) throw new Error(`Conectado a una base que no es ${DATABASE_PREFIX}*: se aborta.`);
-      if (!isLocalServer(connected)) throw new Error("El servidor conectado no es local: se aborta.");
-      validatedUrl = url;
+      validatedUrl = await validateLocalIntegrationDatabase(envName, url, deps.connect);
     },
 
     rollback() {

@@ -1830,6 +1830,11 @@ model FinnegansExportBatch {
   // recibe el mismo batch ya creado; una reexportación voluntaria nueva
   // siempre manda una key distinta.
   idempotencyKey  String                @unique
+  // FN3 D14 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §18): legajo interno del
+  // filtro de la exportación; null = todo el período (también en los lotes
+  // previos a D14: ningún cliente envió el filtro). Parte de la identidad del
+  // pedido idempotente. Snapshot del pedido, sin FK: nunca cambia ni se anula.
+  scopeEmployeeId String?
   createdByUserId String?
   createdAt       DateTime              @default(now()) @db.Timestamptz(3)
 

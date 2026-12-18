@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createMigrationTestHarness, isLocalIntegrationDatabaseUrl, type ConnectedDatabase } from "./migrationTestHarness";
+import { createMigrationTestHarness, isLocalIntegrationDatabaseUrl, resetLocalIntegrationDatabase, type ConnectedDatabase } from "./migrationTestHarness";
 
 // FN2, Codex Review 1/3 (P1/P2) y 2/3 (P1) — FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.7/§11.8.
 // Sin base: las URLs son ficticias y Prisma CLI está mockeado.
@@ -154,5 +154,44 @@ describe("createMigrationTestHarness — conexión validada y restauración", ()
 
     await expect(harness.restore()).rejects.toThrow(/migrate deploy falló/);
     expect(deps.disconnect).toHaveBeenCalledTimes(1);
+  });
+});
+
+// FN3 §17 (Codex Review 3/3 de FN3): la guarda reutilizada por las suites que
+// vacían una base local. Una conexión rechazada nunca llega al TRUNCATE.
+describe("resetLocalIntegrationDatabase", () => {
+  const setupReset = (connected: ConnectedDatabase = LOCAL_SERVER, tables = ["Employee", "_prisma_migrations", "Weird\"Name"]) => {
+    const deps = { connect: vi.fn(async () => connected), listPublicTables: vi.fn(async () => tables), execute: vi.fn(async () => undefined) };
+    return deps;
+  };
+
+  it.each([
+    ["sin URL", undefined, LOCAL_SERVER],
+    ["otro esquema", `${LOCAL}?schema=otro`, LOCAL_SERVER],
+    ["esquema repetido", `${LOCAL}?schema=public&schema=public`, LOCAL_SERVER],
+    ["host remoto", "postgresql://user@db.example.com:5432/clock_it_fn2", LOCAL_SERVER],
+    ["parámetro host=", `${LOCAL}?host=db.example.com`, LOCAL_SERVER],
+    ["base que no es clock_it*", "postgresql://user@localhost:5432/produccion", LOCAL_SERVER],
+    ["conectada a otra base clock_it*", LOCAL, { database: "clock_it_otra", serverAddress: "127.0.0.1/32" }],
+    ["conectada a una base con el prefijo de la pedida", LOCAL, { database: "clock_it_fn2_copia", serverAddress: "127.0.0.1/32" }],
+    ["servidor no local", LOCAL, { database: "clock_it_fn2", serverAddress: "10.0.0.5/32" }],
+  ] as const)("rechaza %s sin listar ni truncar nada", async (_label, url, connected) => {
+    const deps = setupReset(connected);
+    await expect(resetLocalIntegrationDatabase("TEST_IT_DATABASE_URL", url, deps)).rejects.toThrow(/se aborta|debe ser/);
+    expect(deps.listPublicTables).not.toHaveBeenCalled();
+    expect(deps.execute).not.toHaveBeenCalled();
+  });
+
+  it("una URL rechazada ni siquiera abre la conexión", async () => {
+    const deps = setupReset();
+    await expect(resetLocalIntegrationDatabase("TEST_IT_DATABASE_URL", `${LOCAL}?schema=otro`, deps)).rejects.toThrow();
+    expect(deps.connect).not.toHaveBeenCalled();
+  });
+
+  it("base validada: trunca sólo tablas de public, calificadas y entre comillas, sin _prisma_migrations", async () => {
+    const deps = setupReset();
+    expect(await resetLocalIntegrationDatabase("TEST_IT_DATABASE_URL", `${LOCAL}?schema=public`, deps)).toBe(`${LOCAL}?schema=public`);
+    expect(deps.connect).toHaveBeenCalledWith(`${LOCAL}?schema=public`);
+    expect(deps.execute).toHaveBeenCalledWith('TRUNCATE TABLE "public"."Employee", "public"."Weird""Name"');
   });
 });

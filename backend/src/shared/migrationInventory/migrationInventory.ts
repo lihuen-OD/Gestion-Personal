@@ -100,11 +100,25 @@ export const FINNEGANS_IMPORT_FORMAT_CONFIG: InventoryConfig = {
   createdTables: [],
 };
 
+/**
+ * FN3, D14 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §18):
+ * `20261218150000_finnegans_export_batch_scope`. Sólo agrega
+ * `FinnegansExportBatch.scopeEmployeeId` (nullable): todo lo demás idéntico y
+ * todos los lotes previos en NULL.
+ */
+export const FINNEGANS_EXPORT_SCOPE_CONFIG: InventoryConfig = {
+  preservedTables: FINNEGANS_IMPORT_FORMAT_CONFIG.preservedTables,
+  newColumns: { FinnegansExportBatch: ["scopeEmployeeId"] },
+  droppedTables: [],
+  createdTables: [],
+};
+
 export const INVENTORY_CONFIGS: Readonly<Record<string, InventoryConfig>> = {
   r49: R49_PENDING_MIGRATIONS_CONFIG,
   r8: R8_PENDING_MIGRATIONS_CONFIG,
   hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG,
   fn2: FINNEGANS_IMPORT_FORMAT_CONFIG,
+  fn3: FINNEGANS_EXPORT_SCOPE_CONFIG,
 };
 
 export type TableInventory = { rows: number; idsHash: string; rowsHash: string; columns: number } | "ABSENT";

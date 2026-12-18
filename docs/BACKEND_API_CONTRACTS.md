@@ -1209,12 +1209,17 @@ NOVELTY_TYPE_FINNEGANS_LINK_REQUIRED` / `NOVELTY_TYPE_FINNEGANS_VALUE_UNIT_REQUI
 NOVELTY_TYPE_HOURS_DAYS_CONFLICT`, Etapa 15L.5) — estructuralmente inviable,
 ese tipo nunca tendría `quantityDays` para exportar.
 
-**FN2 (2026-12-18, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §11):**
-las respuestas incluyen además `finnegansPeriodStrategy` (`null` |
-`START_MONTH` | `MONTHLY_SPLIT`; `null` = comportamiento histórico) y
-`finnegansIncludeDescription` (`false` por defecto). `finnegansValueUnit`
-admite en el modelo `FIXED_ZERO`. Los tres son **sólo lectura** hasta FN3/FN4:
-`POST`/`PATCH` siguen rechazando `FIXED_ZERO` y descartan los dos campos nuevos.
+**FN2/FN3 (2026-12-18, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §11/§13):**
+`POST`/`PATCH` aceptan y las respuestas incluyen `finnegansPeriodStrategy`
+(`null` | `START_MONTH` | `MONTHLY_SPLIT`; `null` = comportamiento histórico:
+sin cobertura, mes de inicio; con cobertura, división mensual) y
+`finnegansIncludeDescription` (`false` por defecto; exporta la observación de la
+novedad en DESCRIPCION). `finnegansValueUnit` admite `FIXED_ZERO` (Valor 1 = `0`
+sin perder horas, días ni unidades en el sistema). Un `PATCH` parcial no inyecta
+defaults. Con el estado resultante (fila actual + patch), `MONTHLY_SPLIT` +
+`HOURS` sin cobertura y `START_MONTH` + cobertura + `HOURS`/`DAYS` responden
+`400 NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT` (D9); con `FIXED_ZERO` o
+`UNIT` cualquier combinación es válida. Ningún tipo cambia por esta etapa.
 
 **Color (`uiColor`, paleta fija de 22, 2026-11-16):** `blue`, `orange`,
 `violet`, `emerald`, `red`, `cyan`, `fuchsia`, `yellow`, `pine`, `pink`,
@@ -1900,6 +1905,83 @@ batch.isReexport         boolean  (version > 1)
 batch.sameAsPrevious     boolean  (hash igual al batch anterior)
 batch.diff               { added, removed, modified } | null  (null en v1)
 ```
+
+### Finnegans novedades — formato de importación (FN3)
+
+`docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §13. Sólo con
+`format: "XLS"` (preview: `GET .../novelties?period=…&format=XLS`); sin
+`format` o con `XLSX`/`CSV` todo sigue como arriba (layout `LEGACY_V1`).
+
+Campos adicionales, sólo válidos con `XLS` (si no, `400` de validación):
+
+```txt
+applicationDate?: "YYYY-MM-DD"  (preview y POST; default: último día del período;
+                                 admitida del día 1 del período al último del mes
+                                 siguiente; si no, 400 FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE,
+                                 antes de cualquier consulta o efecto)
+confirmationFingerprint?: string (sólo POST; SHA-256 hex en minúsculas: el
+                                 `import.confirmationFingerprint` de la preview XLS
+                                 que RRHH confirmó)
+```
+
+Con `XLS`, `hash` de la preview es el del contenido de nueve columnas (incluye
+la fecha de aplicación y la descripción) y `lastExport.sameAsCurrent` exige el
+mismo layout. La preview, el POST y `GET /history/:batchId` (para lotes
+`FINNEGANS_IMPORT_V1`) devuelven además:
+
+```txt
+import.applicationDate   "YYYY-MM-DD"
+import.rows[]            LEGAJO, NOVEDAD, CENTROCOSTO, VALOR1, DATOADICIONAL,
+                         FECHAAPLICACION (dd/mm/aaaa), FECHADESDE, FECHAHASTA,
+                         DESCRIPCION (en ese orden; LEGAJO siempre texto, con
+                         ceros iniciales; CENTROCOSTO y DATOADICIONAL vacíos)
+                         + employeeName, detail, estado, aviso
+                         (null | RANGO_SUPERPUESTO | MISMAS_FECHAS | FILA_IDENTICA)
+import.warnings          { total, overlappingRanges, sameDates, identicalRows }
+import.confirmationFingerprint  string (preview y POST; ausente en lotes guardados)
+```
+
+`hash` es el del contenido exportable (el que se guarda en el lote; los hashes
+históricos no cambian). `import.confirmationFingerprint` (plan §15) es la huella de
+lo que RRHH ve y confirma: identidad de cada novedad, legajo interno, rango real
+(aunque FECHADESDE/FECHAHASTA estén vacías), columnas, `aviso`, resumen de
+advertencias, layout y fecha de aplicación.
+
+`aviso` (D11) compara filas del mismo LEGAJO y NOVEDAD y marca sólo la
+categoría más fuerte; nunca se elimina ni se fusiona una fila. En un lote
+guardado `aviso` es `null` (no se recalcula). En el POST, después de la
+readiness: si viene `confirmationFingerprint` distinta de la actual, `409
+FINNEGANS_EXPORT_CONTENT_CHANGED`; si hay advertencias y no viene, `409
+FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED` (`details.warnings`). El lote
+guarda `layout: "FINNEGANS_IMPORT_V1"`, `applicationDate` y por fila
+`additionalData`/`description`; el `AuditLog` agrega `layout`, `applicationDate`
+y `confirmedWarnings`. `batch` (POST e historial) suma `layout`
+(`LEGACY_V1` | `FINNEGANS_IMPORT_V1`) y `applicationDate` (`"YYYY-MM-DD"` | `null`);
+`batch.format` admite `"XLS"`.
+
+Concurrencia (plan §14, cualquier formato): la creación del lote revalida en una
+única transacción el rol del usuario (`403 FORBIDDEN`), los cierres bajo su lock
+compartido (`409 FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`), el contenido (`409
+FINNEGANS_EXPORT_CONTENT_CHANGED`) y el motivo según la versión asignada (`400
+FINNEGANS_EXPORT_REASON_REQUIRED`). Lote, filas y `AuditLog` se escriben juntos;
+pedidos simultáneos con la misma `idempotencyKey` reciben el mismo lote y dejan un
+solo registro de auditoría. Plan §15: la relectura bajo bloqueo exige la misma huella
+(identidad de las novedades incluida, también en XLSX/CSV) y el lote guarda las filas
+releídas. El atajo de idempotencia se resuelve antes del motivo (un pedido simultáneo
+con la misma key y sin motivo recibe el lote ganador) y una key reutilizada con otro
+período, formato, fecha de aplicación, motivo o alcance (`employeeId`, D14) responde
+`409 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`. Plan §16: `rows` e `import.rows` de la creación salen de las filas
+persistidas, igual que en el reintento y el historial (en XLS, la fecha de aplicación
+elegida en ambos).
+
+Plan §17: `period` (preview, POST e historial, cualquier formato) debe ser
+`YYYY-MM` con mes `01`–`12`; `2026-00` o `2026-13` responden `400` de validación
+antes de consultar datos o calcular fechas. Plan §18 (D14): el lote guarda el
+alcance del POST (`scopeEmployeeId`: el `employeeId` filtrado, o `null` = todo el
+período; los lotes anteriores quedan en `null`). Una `idempotencyKey` reutilizada con
+otro legajo, o pasando de un legajo a todo el período o al revés, responde `409
+FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`, también entre pedidos simultáneos (uno crea
+el lote; los demás reciben 409). El alcance no se expone todavía en `batch`.
 
 ### Finnegans novedades — historial (Etapa 15L.4)
 

@@ -90,7 +90,7 @@ No se exportan:
 
 - Novedades internas sin código Finnegans.
 - Horas especiales.
-- Observaciones internas.
+- Observaciones internas (salvo como DESCRIPCION en el formato de importación, sólo si el tipo lo tiene activado; ver abajo).
 - Alertas.
 - Información sin código exportable.
 
@@ -173,6 +173,36 @@ julio, con el rango real completo (`Fecha desde=30/07/2026`,
 repetirse en los meses siguientes. `toDate` no decide en qué mes se exporta
 — sólo sigue siendo la vigencia real exportada y lo que usa la grilla
 horaria para mostrar la novedad en pantalla.
+
+**Formato de importación Finnegans (FN3,
+`docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §13):** con
+`format: "XLS"` la exportación genera las nueve columnas oficiales, en este
+orden: LEGAJO (texto, con ceros), NOVEDAD, CENTROCOSTO (vacío), VALOR1,
+DATOADICIONAL (vacío), FECHAAPLICACION, FECHADESDE, FECHAHASTA y DESCRIPCION.
+CSV y XLSX conservan el formato histórico de arriba sin cambios.
+
+- **Fecha de aplicación:** una para todo el lote; por defecto el último día del
+  período, editable por RRHH entre el día 1 del período y el último día del mes
+  siguiente. Queda guardada en el lote.
+- **Valor 1 = 0 (`FIXED_ZERO`):** el tipo exporta `0` sin dejar de registrar
+  horas, días ni unidades en el sistema.
+- **Estrategia de período por tipo** (`finnegansPeriodStrategy`): `START_MONTH`
+  (una fila, en el mes de inicio, con el rango completo) o `MONTHLY_SPLIT` (una
+  fila por mes, con la porción del mes). Sin configurar, el comportamiento
+  histórico (sin cobertura, mes de inicio; con cobertura, por mes). Las
+  combinaciones sin cantidad posible para Valor 1 se rechazan al configurar el
+  tipo (D9).
+- **Descripción:** sólo si el tipo tiene `finnegansIncludeDescription`; es la
+  observación de la novedad en una línea. Si no, vacía.
+- **Advertencias:** filas del mismo legajo y código con rangos superpuestos,
+  mismas fechas o idénticas se marcan (sólo la categoría más fuerte) y exigen
+  que RRHH confirme el contenido exacto que vio; si cambió entre la vista previa
+  y la exportación, hay que volver a confirmar. Nunca se elimina ni se fusiona
+  una fila. La confirmación queda en la auditoría.
+- **Períodos cerrados:** la estrategia, la unidad y la descripción son las
+  congeladas en el cierre; un cierre anterior a esta configuración usa el
+  comportamiento histórico. Los lotes ya generados no cambian.
+- Ningún tipo de novedad queda habilitado ni modificado por esta etapa.
 
 ## Criterios de aceptación
 
