@@ -18,6 +18,12 @@ export interface InventoryConfig {
   preservedTables: readonly string[];
   /** Columnas que la migración agrega, por tabla: fuera del hash y NULL después (sin backfill). */
   newColumns: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Columnas nuevas NOT NULL con DEFAULT (subconjunto de `newColumns`), por tabla:
+   * literal SQL del default. Después de migrar, toda fila preexistente debe
+   * tenerlo (se cuentan las que difieren, en vez de las no nulas).
+   */
+  newColumnDefaults?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** Tablas que la migración elimina: deben estar vacías antes y ausentes después. */
   droppedTables: readonly string[];
   /** Tablas que la migración crea: ausentes antes y presentes (vacías) después. */
@@ -70,10 +76,49 @@ export const HOUR_CONCEPT_RESPONSIBLES_CONFIG: InventoryConfig = {
 };
 
 /** Configuraciones por etapa para el CLI (`--config=`). `r49` sigue siendo el default. */
+/**
+ * FN2 — formato de importación Finnegans (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11):
+ * `20261218120000_finnegans_import_format`. Sólo agrega columnas; las NOT NULL
+ * llevan su default en todas las filas existentes y las nullable quedan en NULL.
+ */
+export const FINNEGANS_IMPORT_FORMAT_CONFIG: InventoryConfig = {
+  preservedTables: [...new Set([
+    ...HOUR_CONCEPT_RESPONSIBLES_CONFIG.preservedTables,
+    "HourConceptResponsible", "HourConceptResponsibleEmployee", "FinnegansExportBatch", "FinnegansExportBatchItem",
+  ])],
+  newColumns: {
+    NoveltyType: ["finnegansPeriodStrategy", "finnegansIncludeDescription"],
+    FinnegansExportBatch: ["layout", "applicationDate"],
+    FinnegansExportBatchItem: ["additionalData", "description"],
+  },
+  newColumnDefaults: {
+    NoveltyType: { finnegansIncludeDescription: "false" },
+    FinnegansExportBatch: { layout: "'LEGACY_V1'" },
+    FinnegansExportBatchItem: { additionalData: "''", description: "''" },
+  },
+  droppedTables: [],
+  createdTables: [],
+};
+
+/**
+ * FN3, D14 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §18):
+ * `20261218150000_finnegans_export_batch_scope`. Sólo agrega
+ * `FinnegansExportBatch.scopeEmployeeId` (nullable): todo lo demás idéntico y
+ * todos los lotes previos en NULL.
+ */
+export const FINNEGANS_EXPORT_SCOPE_CONFIG: InventoryConfig = {
+  preservedTables: FINNEGANS_IMPORT_FORMAT_CONFIG.preservedTables,
+  newColumns: { FinnegansExportBatch: ["scopeEmployeeId"] },
+  droppedTables: [],
+  createdTables: [],
+};
+
 export const INVENTORY_CONFIGS: Readonly<Record<string, InventoryConfig>> = {
   r49: R49_PENDING_MIGRATIONS_CONFIG,
   r8: R8_PENDING_MIGRATIONS_CONFIG,
   hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG,
+  fn2: FINNEGANS_IMPORT_FORMAT_CONFIG,
+  fn3: FINNEGANS_EXPORT_SCOPE_CONFIG,
 };
 
 export type TableInventory = { rows: number; idsHash: string; rowsHash: string; columns: number } | "ABSENT";
@@ -104,6 +149,16 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function quoteIdent(name: string): string {
   if (!IDENTIFIER.test(name)) throw new Error(`Identificador inválido para el inventario: ${JSON.stringify(name)}`);
   return `"${name}"`;
+}
+
+const DEFAULT_LITERAL = /^(?:'[A-Za-z0-9_ ]*'|true|false|-?\d+)$/;
+
+/** Condición SQL de "fila con valor" de una columna nueva: no nula, o distinta de su default declarado. */
+export function newColumnValueCondition(table: string, column: string, config: InventoryConfig): string {
+  const literal = config.newColumnDefaults?.[table]?.[column];
+  if (literal === undefined) return `${quoteIdent(column)} IS NOT NULL`;
+  if (!DEFAULT_LITERAL.test(literal)) throw new Error(`Default inválido para el inventario: ${table}.${column}`);
+  return `${quoteIdent(column)} IS DISTINCT FROM ${literal}`;
 }
 
 /** Columnas que entran en el hash de conservación: todas menos las que agrega la migración. */

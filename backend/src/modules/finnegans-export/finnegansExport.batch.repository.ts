@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
-import type { FinnegansExportFormat } from "@prisma/client";
-import { prisma } from "../../shared/prisma/client";
+import type { FinnegansExportFormat, FinnegansExportLayout } from "@prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 
 export interface CreateBatchItemInput {
   noveltyId: string | null;
@@ -14,14 +14,22 @@ export interface CreateBatchItemInput {
   applicationDate: string;
   validFrom: string;
   validTo: string;
+  /** FN3: sólo FINNEGANS_IMPORT_V1 (default "" en la base). */
+  additionalData?: string;
+  description?: string;
 }
 
 export interface CreateBatchInput {
   period: string;
   format: FinnegansExportFormat;
+  /** FN3: LEGACY_V1 (XLSX/CSV, sin fecha) o FINNEGANS_IMPORT_V1 (XLS, con fecha; CHECK en la base). */
+  layout: FinnegansExportLayout;
+  applicationDate: Date | null;
   hash: string;
   reason: string | null;
   idempotencyKey: string;
+  /** FN3 D14: legajo interno del filtro; null = todo el período. */
+  scopeEmployeeId: string | null;
   createdByUserId: string | null;
   items: CreateBatchItemInput[];
 }
@@ -36,12 +44,27 @@ const batchWithCreatedBy = {
 
 const MAX_VERSION_ATTEMPTS = 5;
 
+/**
+ * FN3 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §14): ganchos que corren DENTRO
+ * de la transacción de cada intento. `revalidate` antes de crear (bloqueos y
+ * revalidación de lo que pudo cambiar); `afterCreate` con la versión ya
+ * asignada (reglas que dependen de ella y auditoría). Si cualquiera lanza, no
+ * queda nada escrito.
+ */
+export interface CreateBatchHooks<TBatch> {
+  /** FN3 §15: si devuelve filas, son las que se persisten (las releídas bajo bloqueo). */
+  revalidate?: (tx: PrismaTransactionClient) => Promise<CreateBatchItemInput[] | void>;
+  afterCreate?: (tx: PrismaTransactionClient, batch: TBatch) => Promise<void>;
+}
+
 function isUniqueConstraintOn(error: unknown, fields: string[]): boolean {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") return false;
   const target = error.meta?.target;
   const targetFields = Array.isArray(target) ? target.map(String) : typeof target === "string" ? [target] : [];
   return fields.every((field) => targetFields.some((entry) => entry.includes(field)));
 }
+
+type BatchWithCreatedBy = Prisma.FinnegansExportBatchGetPayload<{ include: typeof batchWithCreatedBy }>;
 
 export const finnegansExportBatchRepository = {
   findByIdempotencyKey(idempotencyKey: string) {
@@ -102,38 +125,46 @@ export const finnegansExportBatchRepository = {
   // Un P2002 sobre `idempotencyKey` (dos requests concurrentes con la MISMA
   // key) no se reintenta con otra versión -- se devuelve el batch que la
   // request ganadora ya creó, sin duplicar.
-  async createBatchWithItems(input: CreateBatchInput) {
+  //
+  // FN3 §14: la versión se calcula dentro de la transacción, después de
+  // `revalidate`; la auditoría de creación va en `afterCreate`, en la misma
+  // transacción. Así un pedido que pierde la carrera por la misma key devuelve
+  // el lote ganador sin auditar ni crear nada.
+  async createBatchWithItems(input: CreateBatchInput, hooks: CreateBatchHooks<BatchWithCreatedBy> = {}) {
     for (let attempt = 1; attempt <= MAX_VERSION_ATTEMPTS; attempt += 1) {
-      const last = await prisma.finnegansExportBatch.findFirst({
-        where: { period: input.period },
-        orderBy: { version: "desc" },
-        select: { id: true, version: true },
-      });
-      const version = (last?.version ?? 0) + 1;
-
       try {
         return await prisma.$transaction(async (tx) => {
+          const items = (hooks.revalidate ? await hooks.revalidate(tx) : undefined) ?? input.items;
+          const last = await tx.finnegansExportBatch.findFirst({
+            where: { period: input.period },
+            orderBy: { version: "desc" },
+            select: { id: true, version: true },
+          });
           const batch = await tx.finnegansExportBatch.create({
             data: {
               period: input.period,
-              version,
+              version: (last?.version ?? 0) + 1,
               format: input.format,
+              layout: input.layout,
+              applicationDate: input.applicationDate,
               hash: input.hash,
-              rowCount: input.items.length,
+              rowCount: items.length,
               reason: input.reason,
               idempotencyKey: input.idempotencyKey,
+              scopeEmployeeId: input.scopeEmployeeId,
               createdByUserId: input.createdByUserId,
               previousBatchId: last?.id ?? null,
             },
             include: batchWithCreatedBy,
           });
-          if (input.items.length) {
+          if (items.length) {
             await tx.finnegansExportBatchItem.createMany({
-              data: input.items.map((item) => ({ ...item, batchId: batch.id })),
+              data: items.map((item) => ({ ...item, batchId: batch.id })),
             });
           }
+          if (hooks.afterCreate) await hooks.afterCreate(tx, batch);
           return batch;
-        });
+        }, { timeout: 30_000, maxWait: 10_000 });
       } catch (error) {
         if (isUniqueConstraintOn(error, ["idempotencyKey"])) {
           const existing = await finnegansExportBatchRepository.findByIdempotencyKey(input.idempotencyKey);

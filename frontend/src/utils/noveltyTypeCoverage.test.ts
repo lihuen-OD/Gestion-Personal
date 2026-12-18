@@ -88,6 +88,23 @@ describe("noveltyTypeIssues", () => {
   it("horas al cargar + Valor 1 en días es una combinación inviable", () => {
     expect(issueFields(build({}, { allowsHours: true, finnegansValueUnit: "DAYS" }))).toEqual(["finnegansValueUnit"]);
   });
+
+  // FN4, D9: mismas combinaciones que rechaza el backend.
+  it.each([
+    ["sin cobertura, dividir por mes, horas", { mode: "NONE" as const }, "MONTHLY_SPLIT" as const, "HOURS" as const, true],
+    ["con cobertura, mes de inicio, horas", { mode: "FIXED_MINUTES" as const, fixedMinutes: 480, onDayOff: "COVER" as const, onHoliday: "COVER" as const }, "START_MONTH" as const, "HOURS" as const, true],
+    ["con cobertura, mes de inicio, días", { mode: "FIXED_MINUTES" as const, fixedMinutes: 480, onDayOff: "COVER" as const, onHoliday: "COVER" as const }, "START_MONTH" as const, "DAYS" as const, true],
+    ["sin cobertura, dividir por mes, días", { mode: "NONE" as const }, "MONTHLY_SPLIT" as const, "DAYS" as const, false],
+    ["con cobertura, mes de inicio, cero fijo", { mode: "FIXED_MINUTES" as const, fixedMinutes: 480, onDayOff: "COVER" as const, onHoliday: "COVER" as const }, "START_MONTH" as const, "FIXED_ZERO" as const, false],
+    ["con cobertura, mes de inicio, unidad", { mode: "FIXED_MINUTES" as const, fixedMinutes: 480, onDayOff: "COVER" as const, onHoliday: "COVER" as const }, "START_MONTH" as const, "UNIT" as const, false],
+    ["estrategia automática", { mode: "NONE" as const }, null, "HOURS" as const, false],
+  ])("estrategia de período: %s", (_label, coverage, finnegansPeriodStrategy, finnegansValueUnit, rejected) => {
+    expect(issueFields(build(coverage, { finnegansPeriodStrategy, finnegansValueUnit })).includes("finnegansPeriodStrategy")).toBe(rejected);
+  });
+
+  it("un tipo nuevo no habilita la exportación ni las opciones nuevas por defecto", () => {
+    expect(emptyNoveltyType().rules).toMatchObject({ exportsToFinnegans: false, finnegansValueUnit: null, finnegansPeriodStrategy: null, finnegansIncludeDescription: false });
+  });
 });
 
 describe("describeNoveltyTypeConfig — resumen generado sólo desde la configuración", () => {

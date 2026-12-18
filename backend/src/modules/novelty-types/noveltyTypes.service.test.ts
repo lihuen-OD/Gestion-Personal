@@ -447,3 +447,62 @@ describe("noveltyTypesService — configuración de cobertura horaria", () => {
     await expect(noveltyTypesService.update("nt-1", { name: "Otro nombre" } as UpdateNoveltyTypeInput)).resolves.toBeDefined();
   });
 });
+
+// FN3, D9 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §12/§13): la
+// estrategia de período explícita se valida contra la unidad y la cobertura
+// RESULTANTES; FIXED_ZERO y UNIT son válidas en cualquier combinación.
+describe("noveltyTypesService — FN3 (estrategia de período, FIXED_ZERO y descripción)", () => {
+  const fixed = { coverageMode: "FIXED_MINUTES", coverageFixedMinutes: 480, coverageOnDayOff: "NO_COVERAGE", coverageOnHoliday: "NO_COVERAGE" } as const;
+  const conflict = { statusCode: 400, code: "NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    repo.create.mockResolvedValue({ id: "nt-1", code: "NOV-001", name: "Vacaciones" });
+    repo.update.mockResolvedValue({ id: "nt-1", code: "NOV-001", name: "Vacaciones" });
+  });
+
+  it("alta: MONTHLY_SPLIT + HOURS sin cobertura rechaza", async () => {
+    await expect(noveltyTypesService.create(createInput({ finnegansValueUnit: "HOURS", finnegansPeriodStrategy: "MONTHLY_SPLIT" }))).rejects.toMatchObject(conflict);
+    expect(repo.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["HOURS", "DAYS"] as const)("alta: START_MONTH + cobertura + %s rechaza", async (unit) => {
+    const input = createInput({ ...fixed, finnegansValueUnit: unit, finnegansPeriodStrategy: "START_MONTH" });
+    await expect(noveltyTypesService.create(input)).rejects.toMatchObject(conflict);
+  });
+
+  it.each([
+    ["FIXED_ZERO", "START_MONTH", "FIXED_MINUTES"],
+    ["FIXED_ZERO", "MONTHLY_SPLIT", "NONE"],
+    ["UNIT", "START_MONTH", "FIXED_MINUTES"],
+    ["UNIT", "MONTHLY_SPLIT", "NONE"],
+    ["DAYS", "MONTHLY_SPLIT", "NONE"],
+  ] as const)("alta: %s + %s + cobertura %s se acepta y persiste tal cual", async (unit, strategy, coverageMode) => {
+    const coverage = coverageMode === "FIXED_MINUTES" ? fixed : { coverageMode };
+    await noveltyTypesService.create(createInput({ ...coverage, finnegansValueUnit: unit, finnegansPeriodStrategy: strategy, finnegansIncludeDescription: true }));
+    expect(repo.create).toHaveBeenCalledWith(expect.objectContaining({ finnegansValueUnit: unit, finnegansPeriodStrategy: strategy, finnegansIncludeDescription: true }));
+  });
+
+  it("update: un PATCH que agrega cobertura a un tipo START_MONTH + DAYS rechaza antes de escribir", async () => {
+    repo.findById.mockResolvedValue(currentRow({ finnegansValueUnit: "DAYS", finnegansPeriodStrategy: "START_MONTH" }));
+    await expect(noveltyTypesService.update("nt-1", { ...fixed } as UpdateNoveltyTypeInput)).rejects.toMatchObject(conflict);
+    expect(repo.update).not.toHaveBeenCalled();
+  });
+
+  it("update: un PATCH que pasa a HOURS un tipo MONTHLY_SPLIT sin cobertura rechaza", async () => {
+    repo.findById.mockResolvedValue(currentRow({ finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "MONTHLY_SPLIT" }));
+    await expect(noveltyTypesService.update("nt-1", { finnegansValueUnit: "HOURS" } as UpdateNoveltyTypeInput)).rejects.toMatchObject(conflict);
+  });
+
+  it("update: volver a la estrategia histórica (null) resuelve el conflicto y persiste sólo lo enviado", async () => {
+    repo.findById.mockResolvedValue(currentRow({ ...fixed, finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "START_MONTH" }));
+    await noveltyTypesService.update("nt-1", { finnegansValueUnit: "HOURS", finnegansPeriodStrategy: null } as UpdateNoveltyTypeInput);
+    expect(repo.update).toHaveBeenCalledWith("nt-1", { finnegansValueUnit: "HOURS", finnegansPeriodStrategy: null });
+  });
+
+  it("update: activar la descripción no habilita la exportación ni toca otros campos", async () => {
+    repo.findById.mockResolvedValue(currentRow());
+    await noveltyTypesService.update("nt-1", { finnegansIncludeDescription: true } as UpdateNoveltyTypeInput);
+    expect(repo.update).toHaveBeenCalledWith("nt-1", { finnegansIncludeDescription: true });
+  });
+});

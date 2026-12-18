@@ -8,6 +8,9 @@ import {
   R49_PENDING_MIGRATIONS_CONFIG,
   R8_PENDING_MIGRATIONS_CONFIG,
   HOUR_CONCEPT_RESPONSIBLES_CONFIG,
+  FINNEGANS_EXPORT_SCOPE_CONFIG,
+  FINNEGANS_IMPORT_FORMAT_CONFIG,
+  newColumnValueCondition,
   INVENTORY_CONFIGS,
   tableInventorySql,
   type InventoryConfig,
@@ -77,7 +80,34 @@ describe("configuración de R8", () => {
     expect(R8_PENDING_MIGRATIONS_CONFIG).toMatchObject({ newColumns: {}, droppedTables: [], createdTables: ["UserShiftGroupScope"] });
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).toEqual(expect.arrayContaining([...R49_PENDING_MIGRATIONS_CONFIG.preservedTables, "ShiftRotationDay", "ShiftRotationBlock", "UserSupervisionAssignment"]));
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).not.toContain("UserShiftGroupScope");
-    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG, hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG });
+    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG, hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG, fn2: FINNEGANS_IMPORT_FORMAT_CONFIG, fn3: FINNEGANS_EXPORT_SCOPE_CONFIG });
+  });
+});
+
+describe("configuración de FN3 D14 (alcance del lote Finnegans)", () => {
+  it("sólo agrega una columna nullable, sin default (lotes previos en NULL), y preserva las mismas tablas que FN2", () => {
+    expect(FINNEGANS_EXPORT_SCOPE_CONFIG).toEqual({
+      preservedTables: FINNEGANS_IMPORT_FORMAT_CONFIG.preservedTables,
+      newColumns: { FinnegansExportBatch: ["scopeEmployeeId"] },
+      droppedTables: [],
+      createdTables: [],
+    });
+  });
+});
+
+describe("configuración de FN2 (formato de importación Finnegans)", () => {
+  it("sólo agrega columnas; las NOT NULL declaran su default y las tablas Finnegans quedan preservadas", () => {
+    expect(FINNEGANS_IMPORT_FORMAT_CONFIG).toMatchObject({ droppedTables: [], createdTables: [] });
+    expect(FINNEGANS_IMPORT_FORMAT_CONFIG.preservedTables).toEqual(expect.arrayContaining(["NoveltyType", "Novelty", "MonthlyTimeClosure", "FinnegansExportBatch", "FinnegansExportBatchItem"]));
+    for (const [table, defaults] of Object.entries(FINNEGANS_IMPORT_FORMAT_CONFIG.newColumnDefaults!)) {
+      expect(FINNEGANS_IMPORT_FORMAT_CONFIG.newColumns[table]).toEqual(expect.arrayContaining(Object.keys(defaults)));
+    }
+  });
+
+  it("una columna con default cuenta las filas distintas del default; sin default, las no nulas", () => {
+    expect(newColumnValueCondition("FinnegansExportBatch", "layout", FINNEGANS_IMPORT_FORMAT_CONFIG)).toBe(`"layout" IS DISTINCT FROM 'LEGACY_V1'`);
+    expect(newColumnValueCondition("FinnegansExportBatch", "applicationDate", FINNEGANS_IMPORT_FORMAT_CONFIG)).toBe(`"applicationDate" IS NOT NULL`);
+    expect(() => newColumnValueCondition("T", "c", { ...FINNEGANS_IMPORT_FORMAT_CONFIG, newColumnDefaults: { T: { c: "1; DROP TABLE x" } } })).toThrow(/Default inválido/);
   });
 });
 
