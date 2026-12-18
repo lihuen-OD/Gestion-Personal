@@ -58,10 +58,23 @@ export function isLocalIntegrationDatabaseUrl(url: string | undefined): boolean 
   return [...parsed.searchParams.keys()].every((key) => ALLOWED_URL_PARAMETERS.has(key));
 }
 
-function isLocalServer(connected: ConnectedDatabase) {
+/**
+ * En GitHub Actions, PostgreSQL corre como contenedor de servicio publicado en
+ * localhost: el servidor ve su propia IP de la red bridge de Docker
+ * (172.16.0.0/12), no 127.0.0.1. Sólo ahí, y sólo en ese rango, se acepta. La
+ * variable la define el runner, no el workflow; fuera de Actions la guarda sigue
+ * exigiendo loopback o socket Unix.
+ */
+function isDockerBridgeAddressOnGithubActions(address: string, env: NodeJS.ProcessEnv) {
+  if (env.GITHUB_ACTIONS !== "true") return false;
+  const octets = address.split(".").map(Number);
+  return octets.length === 4 && octets.every((octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255) && octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31;
+}
+
+function isLocalServer(connected: ConnectedDatabase, env: NodeJS.ProcessEnv) {
   if (connected.serverAddress === null) return true;
   const address = connected.serverAddress?.split("/")[0];
-  return !!address && LOOPBACK_SERVER_ADDRESSES.has(address);
+  return !!address && (LOOPBACK_SERVER_ADDRESSES.has(address) || isDockerBridgeAddressOnGithubActions(address, env));
 }
 
 /**
@@ -71,14 +84,14 @@ function isLocalServer(connected: ConnectedDatabase) {
  * pedida y una dirección local. Devuelve la URL validada; si algo falla, lanza
  * sin haber ejecutado nada más.
  */
-export async function validateLocalIntegrationDatabase(envName: string, url: string | undefined, connect: (validatedUrl: string) => Promise<ConnectedDatabase>): Promise<string> {
+export async function validateLocalIntegrationDatabase(envName: string, url: string | undefined, connect: (validatedUrl: string) => Promise<ConnectedDatabase>, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   if (!url || !isLocalIntegrationDatabaseUrl(url)) {
     throw new Error(`${envName} debe ser localhost/${DATABASE_PREFIX}* sin parámetros fuera de: ${[...ALLOWED_URL_PARAMETERS].join(", ")} (schema sólo "public", una vez).`);
   }
   const expected = decodeURIComponent(new URL(url).pathname.slice(1));
   const connected = await connect(url);
   if (connected.database !== expected) throw new Error(`Conectado a una base distinta de la pedida (${DATABASE_PREFIX}*): se aborta.`);
-  if (!isLocalServer(connected)) throw new Error("El servidor conectado no es local: se aborta.");
+  if (!isLocalServer(connected, env)) throw new Error("El servidor conectado no es local: se aborta.");
   return url;
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createMigrationTestHarness, isLocalIntegrationDatabaseUrl, resetLocalIntegrationDatabase, type ConnectedDatabase } from "./migrationTestHarness";
+import { createMigrationTestHarness, validateLocalIntegrationDatabase, isLocalIntegrationDatabaseUrl, resetLocalIntegrationDatabase, type ConnectedDatabase } from "./migrationTestHarness";
 
 // FN2, Codex Review 1/3 (P1/P2) y 2/3 (P1) — FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.7/§11.8.
 // Sin base: las URLs son ficticias y Prisma CLI está mockeado.
@@ -193,5 +193,29 @@ describe("resetLocalIntegrationDatabase", () => {
     expect(await resetLocalIntegrationDatabase("TEST_IT_DATABASE_URL", `${LOCAL}?schema=public`, deps)).toBe(`${LOCAL}?schema=public`);
     expect(deps.connect).toHaveBeenCalledWith(`${LOCAL}?schema=public`);
     expect(deps.execute).toHaveBeenCalledWith('TRUNCATE TABLE "public"."Employee", "public"."Weird""Name"');
+  });
+});
+
+describe("validateLocalIntegrationDatabase — PostgreSQL como contenedor de servicio en GitHub Actions", () => {
+  const URL_OK = "postgresql://ci:ci@localhost:5432/clock_it_ci";
+  const connectedAt = (serverAddress: string) => async (): Promise<ConnectedDatabase> => ({ database: "clock_it_ci", serverAddress });
+  const ACTIONS = { GITHUB_ACTIONS: "true" } as NodeJS.ProcessEnv;
+
+  it.each(["172.17.0.2/32", "172.18.0.5/32", "172.31.255.254/32"])("en GitHub Actions acepta la IP bridge de Docker %s", async (address) => {
+    await expect(validateLocalIntegrationDatabase("TEST_IT_DATABASE_URL", URL_OK, connectedAt(address), ACTIONS)).resolves.toBe(URL_OK);
+  });
+
+  it.each(["10.0.0.5/32", "192.168.1.10/32", "172.15.0.2/32", "172.32.0.2/32", "8.8.8.8/32", "fd00::1/128"])("en GitHub Actions sigue rechazando %s", async (address) => {
+    await expect(validateLocalIntegrationDatabase("TEST_IT_DATABASE_URL", URL_OK, connectedAt(address), ACTIONS)).rejects.toThrow(/no es local/);
+  });
+
+  it.each([{}, { GITHUB_ACTIONS: "false" }, { CI: "true" }])("fuera de GitHub Actions (%o) rechaza la IP bridge de Docker", async (env) => {
+    await expect(validateLocalIntegrationDatabase("TEST_IT_DATABASE_URL", URL_OK, connectedAt("172.17.0.2/32"), env as NodeJS.ProcessEnv)).rejects.toThrow(/no es local/);
+  });
+
+  it("aun en GitHub Actions exige la URL local: un host remoto se rechaza sin conectar", async () => {
+    const connect = vi.fn(connectedAt("172.17.0.2/32"));
+    await expect(validateLocalIntegrationDatabase("TEST_IT_DATABASE_URL", "postgresql://ci:ci@db.example.com:5432/clock_it_ci", connect, ACTIONS)).rejects.toThrow(/debe ser/);
+    expect(connect).not.toHaveBeenCalled();
   });
 });
