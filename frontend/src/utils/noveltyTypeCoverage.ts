@@ -169,7 +169,8 @@ export type NoveltyTypeIssueField =
   | "onDayOff"
   | "onHoliday"
   | "finnegansLink"
-  | "finnegansValueUnit";
+  | "finnegansValueUnit"
+  | "finnegansPeriodStrategy";
 
 export type NoveltyTypeIssue = { field: NoveltyTypeIssueField; message: string };
 
@@ -205,7 +206,26 @@ export function noveltyTypeIssues(item: NoveltyType): NoveltyTypeIssue[] {
   if (item.rules.allowsHours && item.rules.finnegansValueUnit === "DAYS") {
     issues.push({ field: "finnegansValueUnit", message: "Si al cargar la novedad se indican horas, la unidad de Valor 1 no puede ser \"Días\": nunca habría una cantidad de días para exportar." });
   }
+  const strategyIssue = finnegansPeriodStrategyIssue(item);
+  if (strategyIssue) issues.push({ field: "finnegansPeriodStrategy", message: strategyIssue });
   return issues;
+}
+
+/**
+ * FN4, D9: las mismas combinaciones que rechaza el backend
+ * (noveltyTypes.service.ts): estrategias sin fuente de cantidad para Valor 1.
+ * Con "Cero fijo" o "Unidad" cualquier estrategia es válida.
+ */
+export function finnegansPeriodStrategyIssue(item: NoveltyType): string | null {
+  const unit = item.rules.finnegansValueUnit;
+  const withCoverage = item.coverage.mode !== "NONE";
+  if (item.rules.finnegansPeriodStrategy === "MONTHLY_SPLIT" && !withCoverage && unit === "HOURS") {
+    return "Una novedad sin tiempo cubierto no puede dividirse por mes con Valor 1 en horas: no hay horas por mes para exportar. Elegí otra unidad o exportala en el mes de inicio.";
+  }
+  if (item.rules.finnegansPeriodStrategy === "START_MONTH" && withCoverage && (unit === "HOURS" || unit === "DAYS")) {
+    return "Una novedad que cubre tiempo no puede exportarse sólo en el mes de inicio con Valor 1 en horas o días: necesitaría las horas de meses que pueden no estar cerrados. Elegí «Dividir por mes» o otra unidad.";
+  }
+  return null;
 }
 
 export const MISSING_DATA_MESSAGE = "Faltan datos para guardar. Revisá los campos marcados.";

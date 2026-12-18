@@ -2,6 +2,7 @@ import { apiRequest } from "./apiClient";
 import { collectAllPages } from "./listQuery";
 import { cachePolicies, cachedData, invalidateCacheFamily, NOVELTY_COVERAGE_DERIVED_CACHE_FAMILIES } from "../cache";
 import type {
+  FinnegansPeriodStrategy,
   FinnegansValueUnit,
   NoveltyCoverageDayOffPolicy,
   NoveltyCoverageDayRule,
@@ -43,6 +44,8 @@ export type ApiNoveltyType = {
   allowsDateRange: boolean;
   finnegansValueUnit: FinnegansValueUnit | null;
   finnegansRequiresValidity: boolean;
+  finnegansPeriodStrategy?: FinnegansPeriodStrategy | null;
+  finnegansIncludeDescription?: boolean;
   // Etapa 15L.6: reemplaza FinnegansNoveltyLink (1:N) -- 1:1 físico.
   finnegansCode?: string | null;
   finnegansName?: string | null;
@@ -92,6 +95,8 @@ export function mapNoveltyTypeFromApi(item: ApiNoveltyType): NoveltyType {
       allowsDateRange: item.allowsDateRange,
       finnegansValueUnit: item.finnegansValueUnit,
       finnegansRequiresValidity: item.finnegansRequiresValidity,
+      finnegansPeriodStrategy: item.finnegansPeriodStrategy ?? null,
+      finnegansIncludeDescription: Boolean(item.finnegansIncludeDescription),
       requiresObservation: Boolean(item.requiresObservation),
     },
     coverage: {
@@ -138,6 +143,8 @@ export function mapNoveltyTypeToApi(item: NoveltyType) {
     allowsDateRange: item.rules.allowsDateRange,
     finnegansValueUnit: item.rules.finnegansValueUnit,
     finnegansRequiresValidity: item.rules.finnegansRequiresValidity,
+    finnegansPeriodStrategy: item.rules.finnegansPeriodStrategy,
+    finnegansIncludeDescription: item.rules.finnegansIncludeDescription,
     finnegansCode: item.finnegansCode?.trim() || null,
     finnegansName: item.finnegansName?.trim() || null,
     allowedLoadRoles: item.allowedLoadRoles,

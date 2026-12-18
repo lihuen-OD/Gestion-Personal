@@ -13,7 +13,7 @@ const baseRules = {
   timeEntryBehavior: "NO_BLOQUEA" as const,
   allowsDateRange: true,
   finnegansValueUnit: null as "HOURS" | "DAYS" | "UNIT" | null,
-  finnegansRequiresValidity: true,
+  finnegansRequiresValidity: true, finnegansPeriodStrategy: null, finnegansIncludeDescription: false,
   requiresObservation: false,
 };
 
@@ -63,7 +63,7 @@ export const mockNoveltyTypes: NoveltyType[] = [
     kind: "HORARIA",
     description: "Novedad horaria por ingreso posterior al horario asignado. Registra horas no trabajadas.",
     status: "ACTIVO",
-    rules: { ...baseRules, allowsDateRange: false, allowsHours: true, finnegansRequiresValidity: false, finnegansValueUnit: "HOURS" },
+    rules: { ...baseRules, allowsDateRange: false, allowsHours: true, finnegansRequiresValidity: false, finnegansPeriodStrategy: null, finnegansIncludeDescription: false, finnegansValueUnit: "HOURS" },
     coverage: defaultNoveltyTypeCoverage(),
     allowedLoadRoles: [rrhh, supervisor, carga],
     finnegansCode: null,

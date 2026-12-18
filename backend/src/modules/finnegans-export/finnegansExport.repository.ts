@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { prisma } from "../../shared/prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { periodNoveltyCoverageDaysForExport } from "../novelties/noveltyCoverageAccounting";
 
 export type FinnegansExportNovelty = Awaited<ReturnType<typeof finnegansExportRepository.findExportableNovelties>>[number];
@@ -60,8 +60,9 @@ function buildWhere(period: string, employeeId?: string): Prisma.NoveltyWhereInp
 }
 
 export const finnegansExportRepository = {
-  findExportableNovelties(period: string, employeeId?: string) {
-    return prisma.novelty.findMany({
+  // FN3 §14: `db` permite releer dentro de la transacción de la exportación.
+  findExportableNovelties(period: string, employeeId?: string, db: Pick<PrismaTransactionClient, "novelty"> = prisma) {
+    return db.novelty.findMany({
       where: buildWhere(period, employeeId),
       include: {
         employee: { select: { id: true, legajo: true, legajoFinnegans: true, firstName: true, lastName: true, costCenter: { select: { code: true } } } },
@@ -79,13 +80,13 @@ export const finnegansExportRepository = {
   // cuenta como "aprobado" sí se comparte vía
   // `shared/monthlyClosure/closureLock.ts`.
   /** Estado contable diario de la cobertura del período, por novedad (en lote). */
-  findCoverageDaysForExport(period: string, employeeIds: string[]) {
-    return periodNoveltyCoverageDaysForExport(period, employeeIds);
+  findCoverageDaysForExport(period: string, employeeIds: string[], db: PrismaTransactionClient = prisma) {
+    return periodNoveltyCoverageDaysForExport(period, employeeIds, db);
   },
 
-  findClosuresForExport(employeeIds: string[], period: string) {
+  findClosuresForExport(employeeIds: string[], period: string, db: Pick<PrismaTransactionClient, "monthlyTimeClosure"> = prisma) {
     if (!employeeIds.length) return Promise.resolve([]);
-    return prisma.monthlyTimeClosure.findMany({
+    return db.monthlyTimeClosure.findMany({
       where: { employeeId: { in: employeeIds }, period },
       // §16.2: el snapshot trae la configuración de Finnegans congelada.
       select: { employeeId: true, status: true, snapshot: true },

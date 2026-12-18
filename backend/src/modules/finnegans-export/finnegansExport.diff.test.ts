@@ -71,3 +71,12 @@ describe("diffBatchItems — Etapa 15L.4 §15", () => {
     expect(diffBatchItems(previous, current)).toEqual({ added: 1, removed: 1, modified: 1 });
   });
 });
+
+// FN3: la descripción y el dato adicional son contenido exportado.
+describe("diffBatchItems — FN3", () => {
+  it("un cambio de descripción o dato adicional marca la fila como modificada; ausente equivale a vacío", () => {
+    expect(diffBatchItems([item()], [item({ description: "Reposo" })])!.modified).toBe(1);
+    expect(diffBatchItems([item()], [item({ additionalData: "X" })])!.modified).toBe(1);
+    expect(diffBatchItems([item()], [item({ description: "", additionalData: "" })])!.modified).toBe(0);
+  });
+});

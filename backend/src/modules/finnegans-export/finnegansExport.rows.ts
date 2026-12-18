@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import type { FinnegansPeriodStrategy, Prisma } from "@prisma/client";
 import { calendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { NoveltyExportCoverageDay } from "../novelties/noveltyCoverageAccounting";
 import type { FinnegansExportNovelty } from "./finnegansExport.repository";
@@ -29,6 +29,30 @@ export interface DatasetRow {
   reasonCodes: FinnegansReadinessReasonCode[];
   /** Días de cobertura en revisión dentro del período (0 si no aplica). */
   reviewDays: number;
+  /** FN3: DESCRIPCION del formato de importación ("" salvo tipo con descripción habilitada). */
+  description: string;
+  /** FN3: rango de la fila (porción del mes o rango completo), "YYYY-MM-DD", para detectar superposiciones (D11). */
+  rangeFromKey: string;
+  rangeToKey: string;
+}
+
+/**
+ * FN3, D4 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.3): estrategia
+ * efectiva de un tipo. `null` conserva el comportamiento histórico: sin
+ * cobertura, una fila en el mes de fromDate; con cobertura, una por mes.
+ */
+export function effectivePeriodStrategy(type: { finnegansPeriodStrategy?: FinnegansPeriodStrategy | null; coverageMode: string }): FinnegansPeriodStrategy {
+  return type.finnegansPeriodStrategy ?? (type.coverageMode === "NONE" ? "START_MONTH" : "MONTHLY_SPLIT");
+}
+
+/** FN3, D6: observación como DESCRIPCION sólo si el tipo (o su configuración congelada) lo habilita; en una línea. */
+function descriptionOf(item: FinnegansExportNovelty): string {
+  if (!item.noveltyType.finnegansIncludeDescription) return "";
+  return (item.observation ?? "").replace(/\s+/g, " ").trim();
+}
+
+function rangeKeys(from: Date, to: Date | null) {
+  return { rangeFromKey: calendarDateKey(from), rangeToKey: calendarDateKey(to ?? from) };
 }
 
 const DAY_MS = 86_400_000;
@@ -115,6 +139,8 @@ function legacyRow(item: FinnegansExportNovelty, closureApproved: boolean, days:
     hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
     reasonCodes: readiness.reasonCodes,
     reviewDays,
+    description: descriptionOf(item),
+    ...rangeKeys(item.fromDate, item.toDate),
   };
 }
 
@@ -177,6 +203,60 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
     hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
     reasonCodes: readiness.reasonCodes,
     reviewDays,
+    description: descriptionOf(item),
+    ...rangeKeys(portionFrom, portionTo),
+  };
+}
+
+/**
+ * FN3 (plan §11.3, D4/D9): Valor 1 fijo en cero (cualquier estrategia) y
+ * estrategias explícitas distintas de la histórica del tipo. Las combinaciones
+ * válidas por D9 son: FIXED_ZERO con cualquiera; sin cobertura + MONTHLY_SPLIT
+ * con DAYS o UNIT; con cobertura + START_MONTH con UNIT. Cualquier otra (sólo
+ * posible con datos inconsistentes) queda bloqueada por falta de cantidad.
+ *   - START_MONTH: una fila, en el mes de fromDate, con el rango real completo.
+ *   - MONTHLY_SPLIT: una fila por mes, con la porción del mes.
+ * La Fecha Aplicación de esta fila sólo se usa en el layout legado; el formato
+ * de importación la reemplaza por la elegida (D3).
+ */
+function strategyRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined, closureApproved: boolean): DatasetRow | null {
+  const unit = item.noveltyType.finnegansValueUnit;
+  const split = effectivePeriodStrategy(item.noveltyType) === "MONTHLY_SPLIT";
+  const bounds = periodBounds(period);
+  const startsInPeriod = calendarDateKey(item.fromDate).slice(0, 7) === period;
+  if (!startsInPeriod && (!split || unit === "UNIT")) return null;
+  const rangeTo = item.toDate ?? item.fromDate;
+  const from = split && item.fromDate < bounds.start ? bounds.start : item.fromDate;
+  const to = split && rangeTo > bounds.end ? bounds.end : rangeTo;
+  const withoutCoverage = item.noveltyType.coverageMode === "NONE";
+
+  const value1 = unit === "FIXED_ZERO"
+    ? "0"
+    : unit === "UNIT"
+      ? "1"
+      : unit === "DAYS" && split && withoutCoverage
+        ? String(inclusiveDays(from, to))
+        : "";
+  const reviewDays = reviewDaysOf(days);
+  const readiness = evaluateNoveltyReadiness({
+    quantityHours: unit === "HOURS" ? null : { toString: () => value1 },
+    quantityDays: unit === "DAYS" && value1 === "" ? null : { toString: () => value1 },
+    toDate: item.toDate,
+    finnegansValueUnit: unit,
+    finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
+    hasFinnegansCode: !!item.noveltyType.finnegansCode,
+    closureApproved,
+    reviewDays,
+  });
+  return {
+    employeeId: item.employeeId,
+    row: baseRow(item, split ? from : item.fromDate, from, item.toDate ? to : null, value1, readiness.estado),
+    ready: readiness.ready,
+    hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
+    reasonCodes: readiness.reasonCodes,
+    reviewDays,
+    description: descriptionOf(item),
+    ...rangeKeys(from, to),
   };
 }
 
@@ -195,6 +275,13 @@ export function buildFinnegansNoveltyExportRows(input: {
   const rows: DatasetRow[] = [];
   for (const item of input.novelties) {
     const closureApproved = input.isClosureApproved(item.employeeId);
+    const type = item.noveltyType;
+    // FN3: FIXED_ZERO o una estrategia explícita distinta de la histórica.
+    if (type.finnegansValueUnit === "FIXED_ZERO" || (type.finnegansPeriodStrategy && type.finnegansPeriodStrategy !== effectivePeriodStrategy({ coverageMode: type.coverageMode }))) {
+      const row = strategyRow(item, input.period, input.coverageByNovelty.get(item.id), closureApproved);
+      if (row) rows.push(row);
+      continue;
+    }
     if (item.noveltyType.coverageMode === "NONE") {
       rows.push(legacyRow(item, closureApproved, input.coverageByNovelty.get(item.id)));
       continue;

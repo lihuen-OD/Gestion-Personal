@@ -237,6 +237,7 @@ const fallbackMessagesByCode: Record<string, string> = {
   NOVELTY_TYPE_HOURS_DAYS_CONFLICT: "Si al cargar la novedad se indican horas, la unidad de Valor 1 no puede ser \"Días\".",
   NOVELTY_TYPE_FINNEGANS_LINK_REQUIRED: "Para exportar a Finnegans completá el código y el nombre Finnegans.",
   NOVELTY_TYPE_FINNEGANS_VALUE_UNIT_REQUIRED: "Para exportar a Finnegans elegí la unidad de Valor 1.",
+  NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT: "La forma de exportar las novedades de más de un mes no es compatible con la unidad de Valor 1 y el tiempo cubierto.",
 };
 
 export function formatApiErrorMessage(payload: ApiErrorPayload) {

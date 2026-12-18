@@ -10,6 +10,9 @@ export interface DiffableBatchItem {
   value1: string;
   validFrom: string;
   validTo: string;
+  /** FN3: "" en batches LEGACY_V1. */
+  additionalData?: string;
+  description?: string;
 }
 
 export interface BatchDiffSummary {
@@ -28,7 +31,9 @@ function hasChanged(previous: DiffableBatchItem, current: DiffableBatchItem): bo
     previous.value1 !== current.value1 ||
     previous.applicationDate !== current.applicationDate ||
     previous.validFrom !== current.validFrom ||
-    previous.validTo !== current.validTo
+    previous.validTo !== current.validTo ||
+    (previous.additionalData ?? "") !== (current.additionalData ?? "") ||
+    (previous.description ?? "") !== (current.description ?? "")
   );
 }
 

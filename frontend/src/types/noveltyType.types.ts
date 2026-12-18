@@ -34,7 +34,10 @@ export type NoveltyUiColor =
 export type NoveltyTimeEntryBehavior = "NO_BLOQUEA" | "BLOQUEA_NUEVA_CARGA";
 // Etapa 15L.2A: unidad real de "Valor 1" para exportación Finnegans. null =
 // todavía sin determinar (no se infiere sin evidencia).
-export type FinnegansValueUnit = "HOURS" | "DAYS" | "UNIT";
+export type FinnegansValueUnit = "HOURS" | "DAYS" | "UNIT" | "FIXED_ZERO";
+// FN4, D4: cómo se reparte entre meses una novedad que cruza períodos. null =
+// comportamiento histórico del tipo (sin cobertura: mes de inicio; con cobertura: por mes).
+export type FinnegansPeriodStrategy = "START_MONTH" | "MONTHLY_SPLIT";
 
 // Motor de cobertura (docs/decisions/NOVELTY_COVERAGE_ENGINE.md §4). Mismos
 // valores que backend/src/modules/novelty-types/noveltyTypes.schemas.ts; la
@@ -68,6 +71,10 @@ export interface NoveltyTypeRules {
   allowsDateRange: boolean;
   finnegansValueUnit: FinnegansValueUnit | null;
   finnegansRequiresValidity: boolean;
+  /** FN4, D4: null = comportamiento histórico. */
+  finnegansPeriodStrategy: FinnegansPeriodStrategy | null;
+  /** FN4, D6: exporta la observación de la novedad como DESCRIPCION. */
+  finnegansIncludeDescription: boolean;
   requiresObservation: boolean;
 }
 

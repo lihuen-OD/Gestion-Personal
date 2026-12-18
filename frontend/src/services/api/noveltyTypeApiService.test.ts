@@ -7,7 +7,7 @@ import { mapNoveltyTypeFromApi, mapNoveltyTypeToApi, type ApiNoveltyType } from 
 const base: ApiNoveltyType = {
   id: "nt", code: "NOV-001", name: "Tipo", uiColor: "blue", kind: "AUSENCIA", status: "ACTIVO", description: "Descripción", notes: null,
   exportsToFinnegans: false, requiresDocumentation: false, allowsHours: false, timeEntryBehavior: "NO_BLOQUEA",
-  allowsDateRange: true, finnegansValueUnit: null, finnegansRequiresValidity: false, finnegansCode: null, finnegansName: null,
+  allowsDateRange: true, finnegansValueUnit: null, finnegansRequiresValidity: false, finnegansPeriodStrategy: null, finnegansIncludeDescription: false, finnegansCode: null, finnegansName: null,
   allowedLoadRoles: ["Nivel 1 - RRHH"],
   coverageMode: "NONE", coverageFixedMinutes: null, coverageDayRule: "EVERY_DAY", coverageWeekdays: [], coverageOnDayOff: null, coverageOnHoliday: null,
   coverageAppliesSpecialHours: false, coverageCountsTowardTotal: false, realWorkCompatibility: "COMPATIBLE", requiresObservation: false,

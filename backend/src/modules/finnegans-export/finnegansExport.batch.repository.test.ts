@@ -5,13 +5,16 @@ import { prisma } from "../../shared/prisma/client";
 import { finnegansExportBatchRepository, type CreateBatchInput } from "./finnegansExport.batch.repository";
 
 vi.mock("../../shared/prisma/client", () => {
+  // FN3 §14: la versión se lee dentro de la transacción; el mismo mock sirve
+  // para las lecturas fuera de ella.
+  const findFirst = vi.fn();
   const tx = {
-    finnegansExportBatch: { create: vi.fn() },
+    finnegansExportBatch: { create: vi.fn(), findFirst },
     finnegansExportBatchItem: { createMany: vi.fn() },
   };
   return {
     prisma: {
-      finnegansExportBatch: { findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
+      finnegansExportBatch: { findFirst, findMany: vi.fn(), findUnique: vi.fn() },
       $transaction: vi.fn((arg: unknown) => (arg as (tx: unknown) => unknown)(tx)),
       __tx: tx,
     },
@@ -32,9 +35,12 @@ function batchInput(overrides: Partial<CreateBatchInput> = {}): CreateBatchInput
   return {
     period: "2026-07",
     format: "XLSX",
+    layout: "LEGACY_V1",
+    applicationDate: null,
     hash: "hash-1",
     reason: null,
     idempotencyKey: "idem-1",
+    scopeEmployeeId: null,
     createdByUserId: "user-1",
     items: [
       {
@@ -86,6 +92,13 @@ describe("finnegansExportBatchRepository.createBatchWithItems — Etapa 15L.4 §
     );
   });
 
+  it("FN3 D14: guarda el alcance del pedido (legajo filtrado o null)", async () => {
+    mockedPrisma.finnegansExportBatch.findFirst.mockResolvedValue(null);
+    await finnegansExportBatchRepository.createBatchWithItems(batchInput({ scopeEmployeeId: "employee-9" }));
+    await finnegansExportBatchRepository.createBatchWithItems(batchInput({ idempotencyKey: "idem-2" }));
+    expect(mockedPrisma.__tx.finnegansExportBatch.create.mock.calls.map(([args]) => args.data.scopeEmployeeId)).toEqual(["employee-9", null]);
+  });
+
   it("crea los items dentro de la misma transacción, con el batchId correcto", async () => {
     mockedPrisma.__tx.finnegansExportBatch.create.mockResolvedValue({ id: "batch-xyz", version: 1, previousBatchId: null, createdBy: null, previousBatch: null });
 
@@ -126,6 +139,42 @@ describe("finnegansExportBatchRepository.createBatchWithItems — Etapa 15L.4 §
 
     await expect(finnegansExportBatchRepository.createBatchWithItems(batchInput())).rejects.toThrow("boom");
     expect(mockedPrisma.__tx.finnegansExportBatch.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("finnegansExportBatchRepository.createBatchWithItems — FN3 §14 (ganchos transaccionales)", () => {
+  it("revalidate corre antes de leer la versión y afterCreate recibe el lote, todo en la misma transacción", async () => {
+    const order: string[] = [];
+    mockedPrisma.finnegansExportBatch.findFirst.mockImplementation(async () => { order.push("version"); return { id: "batch-prev", version: 1 }; });
+    const tx = mockedPrisma.__tx;
+    await finnegansExportBatchRepository.createBatchWithItems(batchInput(), {
+      revalidate: async (db) => { expect(db).toBe(tx); order.push("revalidate"); },
+      afterCreate: async (db, batch) => { expect(db).toBe(tx); order.push(`after:v${batch.version}`); },
+    });
+    expect(order).toEqual(["revalidate", "version", "after:v2"]);
+    expect(mockedPrisma.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("si revalidate o afterCreate lanzan, el error se propaga sin reintentar (la transacción se revierte)", async () => {
+    await expect(finnegansExportBatchRepository.createBatchWithItems(batchInput(), { revalidate: async () => { throw new Error("cambió"); } })).rejects.toThrow("cambió");
+    expect(mockedPrisma.__tx.finnegansExportBatch.create).not.toHaveBeenCalled();
+    await expect(finnegansExportBatchRepository.createBatchWithItems(batchInput(), { afterCreate: async () => { throw new Error("sin motivo"); } })).rejects.toThrow("sin motivo");
+    expect(mockedPrisma.$transaction).toHaveBeenCalledTimes(2);
+  });
+
+  it("colisión de versión: cada reintento vuelve a revalidar; colisión de key: devuelve el ganador sin afterCreate", async () => {
+    const revalidate = vi.fn(async () => undefined);
+    const afterCreate = vi.fn(async () => undefined);
+    mockedPrisma.__tx.finnegansExportBatch.create.mockRejectedValueOnce(p2002(["period", "version"]));
+    await finnegansExportBatchRepository.createBatchWithItems(batchInput(), { revalidate, afterCreate });
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    expect(afterCreate).toHaveBeenCalledTimes(1);
+
+    revalidate.mockClear(); afterCreate.mockClear();
+    mockedPrisma.__tx.finnegansExportBatch.create.mockRejectedValueOnce(p2002(["idempotencyKey"]));
+    mockedPrisma.finnegansExportBatch.findUnique.mockResolvedValue({ id: "batch-winner" });
+    expect(await finnegansExportBatchRepository.createBatchWithItems(batchInput(), { revalidate, afterCreate })).toMatchObject({ id: "batch-winner" });
+    expect(afterCreate).not.toHaveBeenCalled();
   });
 });
 

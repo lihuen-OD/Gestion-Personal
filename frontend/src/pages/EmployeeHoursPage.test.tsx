@@ -738,7 +738,7 @@ function buildHourlyNoveltyType(overrides: Partial<NoveltyType> = {}): NoveltyTy
       timeEntryBehavior: "NO_BLOQUEA",
       allowsDateRange: false,
       finnegansValueUnit: "HOURS",
-      finnegansRequiresValidity: false,
+      finnegansRequiresValidity: false, finnegansPeriodStrategy: null, finnegansIncludeDescription: false,
       requiresObservation: false,
     },
     coverage: defaultNoveltyTypeCoverage(),
