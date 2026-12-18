@@ -1,4 +1,5 @@
-import { Prisma, type DoubleHourRuleKind } from "@prisma/client";
+import { createHash } from "node:crypto";
+import { Prisma, type DoubleHourRuleKind, type SystemNotification } from "@prisma/client";
 import { shiftTemplateWhereForScope, type ShiftGroupScope } from "../shifts/shiftGroupAccess";
 import { assertEmployeesWritable, assertShiftGroupWritable, canManageShiftGroup, isGlobalActor, type ShiftActor } from "../shifts/shiftWriteAccess";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
@@ -10,19 +11,22 @@ import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { argentinaDateKey, argentinaDayRange, calendarDateKey, humanizePeriodEs, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./employeeNotificationRecipients";
+import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
-import type { ListNotificationsQuery } from "./workforce.schemas";
-import { buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf } from "./closureSnapshot";
+import type { ClosureHoursExportInput, ListNotificationsQuery } from "./workforce.schemas";
+import { assignedHourConceptIdsOf, buildClosureSnapshots, confirmedClosureResult, pendingNoveltyReviewOf, settlementCompositionOf } from "./closureSnapshot";
+import { buildClosureHoursExportTable, closedEmployeesFingerprint, compareLegajo } from "./closureHoursExport";
+import { writeClosureHoursExportWorkbook } from "./closureHoursExport.workbook";
 import { findOperationalClosureBlockers, groupClosureBlockers, noveltyReviewBlockers, type ClosureBlocker } from "./closureBlockers";
 import { employeeReferenceSelect, formatEmployeeReference, loadEmployeeReferences } from "../../shared/audit/employeeReference";
-import { formatArgentinaDate } from "../../shared/datetime/argentinaTime";
+import { formatArgentinaDate, formatArgentinaTime } from "../../shared/datetime/argentinaTime";
 import { auditClosureRecalculations } from "./closureRecalculationAudit";
 import { reinterpretSpecialHours, type RuleCalendar, type SpecialHourReinterpretation } from "./specialHourReinterpretation";
 import { lockNoveltyCoverageGlobally } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, describeNoveltyCoverageRecalculation, recalculateNoveltyCoverage } from "../novelties/noveltyCoverageRecalculation";
 import { describeReinterpretation, reinterpretationMetadata } from "./specialHourReinterpretationSummary";
-import { afterNotificationCursor, formatNotificationCursor, NOTIFICATION_ORDER_BY, notificationEventDateWhere, throughNotificationCursor } from "./notificationListing";
+import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
 import { assertClockPunchPostProcessSettled } from "../clock/clockPunchPostProcess.guard";
 import { computeExpectedMinutes } from "../shifts/shiftTemplateTime";
 import { assertShiftGroupAssignable, describeShiftGroup } from "../shifts/shiftGroup.service";
@@ -151,15 +155,16 @@ async function rotationTemplateCoverageRanges(tx: PrismaTransactionClient, shift
 
 /**
  * R8.3 (§26): legajos cuyo horario u obligación REAL cambia si cambia esta
- * plantilla desde hoy: fijos HABILITADOS vigentes o futuros, convocatorias
+ * plantilla desde hoy: fijos vigentes o futuros, convocatorias
  * ACTIVAS futuras y miembros vigentes o futuros de rotaciones ACTIVAS cuyas
  * versiones la usan. Mismas fuentes que el recálculo de cobertura, sin la
- * historia ni lo inactivo.
+ * historia ni lo inactivo. Los fijos DESHABILITADOS cuentan: sin ninguno
+ * habilitado, la fichada adopta su plantilla con sus límites.
  */
 async function templateAffectedEmployeeIds(tx: PrismaTransactionClient, shiftTemplateId: string): Promise<string[]> {
   const today = new Date(`${todayArgentinaDateKey()}T00:00:00.000Z`);
   const [assignments, convocations, rotationRanges] = await Promise.all([
-    tx.shiftAssignment.findMany({ where: { shiftTemplateId, status: "HABILITADO", OR: [{ effectiveTo: null }, { effectiveTo: { gte: today } }] }, select: { employeeId: true } }),
+    tx.shiftAssignment.findMany({ where: { shiftTemplateId, OR: [{ effectiveTo: null }, { effectiveTo: { gte: today } }] }, select: { employeeId: true } }),
     tx.holidayWorkAssignment.findMany({ where: { shiftTemplateId, status: "ACTIVA", date: { gte: today } }, select: { employeeId: true } }),
     rotationTemplateCoverageRanges(tx, shiftTemplateId, { activeRotationsOnly: true }),
   ]);
@@ -414,6 +419,84 @@ export function closureBlockersMessage(blockers: ClosureBlocker[]) {
   return `No se puede cerrar: hay ${blockers.length} ${blockers.length === 1 ? "pendiente que puede" : "pendientes que pueden"} cambiar las horas del período. ${listed.join("; ")}${rest > 0 ? `; y ${rest} más` : ""}. Resolvelos desde Asistencia o Carga de horas y volvé a cerrar.`;
 }
 
+/**
+ * Campos de horario según el tipo del turno. Sin horario fijo nunca guarda
+ * horas, minutos esperados, tolerancias ni mínimo (UNSCHEDULED_SHIFT_TEMPLATES.md).
+ */
+function scheduleFieldsOf(scheduleType: "PROGRAMADO" | "SIN_HORARIO_FIJO", input: { startTime?: string | null; endTime?: string | null; controlsDailyAbsence?: boolean }) {
+  const { startTime, endTime } = input;
+  if (scheduleType === "SIN_HORARIO_FIJO") {
+    if (startTime || endTime) throw new AppError("Un turno sin horario fijo no lleva entrada ni salida.", 400, "SHIFT_TEMPLATE_SCHEDULE_NOT_ALLOWED");
+    return {
+      startTime: null,
+      endTime: null,
+      crossesMidnight: false,
+      expectedMinutes: null,
+      controlsDailyAbsence: input.controlsDailyAbsence ?? false,
+      entryToleranceBeforeMinutes: 0,
+      entryToleranceAfterMinutes: 0,
+      exitToleranceBeforeMinutes: 0,
+      exitToleranceAfterMinutes: 0,
+      minimumMinutesForCompliance: null,
+    };
+  }
+  if (!startTime || !endTime) throw new AppError("Indicá la entrada y la salida del turno.", 400, "SHIFT_TEMPLATE_SCHEDULE_REQUIRED");
+  const crossesMidnight = endTime <= startTime;
+  return { startTime, endTime, crossesMidnight, expectedMinutes: computeExpectedMinutes(startTime, endTime, crossesMidnight), controlsDailyAbsence: false };
+}
+
+type NotificationPage = { notifications: SystemNotification[]; total: number; hasMore: boolean; boundary: NotificationCursor | undefined };
+
+/** Página del listado por el camino Prisma (todo usuario salvo el Nivel 3 restringido). */
+async function notificationPage(query: ListNotificationsQuery, recipientUserId: string): Promise<NotificationPage> {
+  const where: Prisma.SystemNotificationWhereInput = {
+    recipientUserId,
+    ...(query.status ? { status: query.status } : {}),
+    ...notificationEventDateWhere(query.dateFrom, query.dateTo),
+  };
+  const position = query.after ? afterNotificationCursor(query.after) : query.through ? throughNotificationCursor(query.through) : undefined;
+  const skip = position ? 0 : (query.page - 1) * query.take;
+  const [notifications, total] = await Promise.all([
+    prisma.systemNotification.findMany({ where: position ? { AND: [where, position] } : where, orderBy: NOTIFICATION_ORDER_BY, skip, take: query.take }),
+    prisma.systemNotification.count({ where }),
+  ]);
+  const boundary = notifications.at(-1) ?? query.through ?? query.after;
+  const hasMore = boundary
+    ? Boolean(await prisma.systemNotification.findFirst({ where: { AND: [where, afterNotificationCursor(boundary)] }, select: { id: true } }))
+    : false;
+  return { notifications, total, hasMore, boundary };
+}
+
+/**
+ * La misma página para el Nivel 3 restringido: mismos filtros, orden, cursor y
+ * paginación (notificationListing.ts), con el predicado de visibilidad dentro
+ * de cada sentencia, junto con el alcance VIGENTE (`notificationScopeCte`).
+ * Devuelve las filas completas desde la misma sentencia que las autoriza.
+ * 3 consultas, como el camino Prisma.
+ */
+async function restrictedNotificationPage(query: ListNotificationsQuery, recipientUserId: string, scope: RestrictedNotificationScope): Promise<NotificationPage> {
+  const scopeCte = notificationScopeCte(scope);
+  const visible = Prisma.sql`${notificationFilterSql({ recipientUserId, status: query.status, dateFrom: query.dateFrom, dateTo: query.dateTo })} AND ${notificationVisibleSql()}`;
+  const position = query.after ? afterNotificationCursorSql(query.after) : query.through ? throughNotificationCursorSql(query.through) : undefined;
+  const skip = position ? 0 : (query.page - 1) * query.take;
+  const [notifications, [counted]] = await Promise.all([
+    prisma.$queryRaw<SystemNotification[]>`
+      ${scopeCte}
+      SELECT n.id, n."recipientUserId", n.type, n.priority, n.title, n.message, n."entityType", n."entityId", n.link,
+             n.status::text AS status, n."readAt", n."eventAt", n."createdAt"
+      FROM "SystemNotification" n
+      WHERE ${visible}${position ? Prisma.sql` AND ${position}` : Prisma.empty}
+      ${NOTIFICATION_ORDER_BY_SQL}
+      OFFSET ${skip} LIMIT ${query.take}`,
+    prisma.$queryRaw<Array<{ total: number }>>`${scopeCte} SELECT count(*)::int AS total FROM "SystemNotification" n WHERE ${visible}`,
+  ]);
+  const boundary = notifications.at(-1) ?? query.through ?? query.after;
+  const hasMore = boundary
+    ? Boolean((await prisma.$queryRaw<Array<{ found: boolean }>>`${scopeCte} SELECT EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${afterNotificationCursorSql(boundary)}) AS found`)[0]?.found)
+    : false;
+  return { notifications, total: counted?.total ?? 0, hasMore, boundary };
+}
+
 export const workforceService = {
   async closures(period: string, user: Express.AuthUser) {
     const rows = await prisma.monthlyTimeClosure.findMany({ where: { period, employee: employeeAccessWhere(user) }, include: { employee: { select: { id: true, legajo: true, firstName: true, lastName: true } }, closedBy: { select: { name: true } }, reopenedBy: { select: { name: true } } }, orderBy: { employee: { lastName: "asc" } } });
@@ -522,6 +605,157 @@ export const workforceService = {
     await auditService.register({ ...audit, action: "RETURN", entity: "MonthlyTimeClosure", entityId: id, description: `Se reabrió ${humanizePeriodEs(item.period)} de ${formatEmployeeReference(before.employee)} — motivo: ${input.reason}.`, before: before as Prisma.InputJsonValue, after: { item, exportedHistoryPreserved: exportedBatches } as unknown as Prisma.InputJsonValue });
     return item;
   },
+  /**
+   * Exportación mensual de horas para liquidación (docs/decisions/
+   * MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md). Sólo lee los snapshots congelados
+   * de cierres CERRADO: no recalcula horas ni toca cierres, fichadas o
+   * conceptos. Todo o nada: si un legajo incluido no está cerrado o su cierre
+   * no guarda la composición para liquidación, no se exporta ninguno.
+   *
+   * Concurrencia: lock COMPARTIDO de cierre por legajo + período dentro de la
+   * transacción. Una reapertura (lock EXCLUSIVO) espera a que termine la
+   * exportación, o ya terminó y acá se lee ABIERTO: el archivo nunca mezcla
+   * un estado intermedio. En "todos los cerrados", después del lock una sola
+   * consulta vuelve a leer el universo completo de cerrados del período (punto
+   * de consistencia) y se compara como CONJUNTO con los candidatos: un cierre
+   * nuevo, una reapertura o un cambio de alcance entre la primera lectura y el
+   * lock rechaza la exportación aunque la cantidad coincida. Ese conjunto
+   * también se compara con la huella del listado que vio la pantalla
+   * (`closedEmployeesFingerprint`): cubre los cambios previos al pedido. Los cierres
+   * posteriores a ese punto quedan ordenados después de la exportación. No se
+   * toman locks adicionales (mismo orden y modo que antes: sin riesgo nuevo de
+   * deadlock). El AuditLog se escribe en la misma transacción (si no se puede
+   * registrar, no se entrega el archivo).
+   */
+  async closureHoursExport(input: ClosureHoursExportInput, user: Express.AuthUser, audit?: AuditContext) {
+    const { period } = input;
+    const periodLabel = humanizePeriodEs(period);
+    // "Todos los cerrados" siempre llega con la cantidad que mostró la pantalla
+    // (≥ 1): cualquier otra cantidad, incluido 0 porque se reabrió el último
+    // cierre, es un cambio de alcance y la pantalla recarga el listado.
+    const scopeChanged = (employeeCount: number) => new AppError(
+      employeeCount
+        ? `Los legajos cerrados de ${periodLabel} cambiaron mientras preparabas la exportación (ahora son ${employeeCount}). Revisá el listado y volvé a exportar.`
+        : `Ya no quedan legajos con ${periodLabel} cerrado: el mes se reabrió mientras preparabas la exportación. Revisá el listado.`,
+      409,
+      "CLOSURE_EXPORT_SCOPE_CHANGED",
+      { employeeCount },
+    );
+    return execute(() => prisma.$transaction(async (tx) => {
+      const candidateIds = input.scope === "SELECTED"
+        ? [...new Set(input.employeeIds)]
+        : (await tx.monthlyTimeClosure.findMany({ where: { period, status: "CERRADO", employee: employeeAccessWhere(user) }, select: { employeeId: true } })).map((row) => row.employeeId);
+      if (!candidateIds.length) throw input.scope === "ALL_CLOSED" ? scopeChanged(0) : new AppError(`No hay legajos cerrados para exportar en ${periodLabel}.`, 409, "CLOSURE_EXPORT_EMPTY");
+
+      await lockClosurePeriods(tx, candidateIds.map((employeeId) => ({ employeeId, period })), "SHARED");
+      // Leídos DESPUÉS del lock: el estado y el snapshot de los candidatos ya no pueden cambiar hasta el commit.
+      // "Todos los cerrados" relee el universo completo (no sólo los candidatos) en una única sentencia.
+      const closureSelect = { id: true, employeeId: true, status: true, snapshot: true, closedAt: true } as const;
+      const [employees, closures] = await Promise.all([
+        tx.employee.findMany({ where: { AND: [{ id: { in: candidateIds } }, employeeAccessWhere(user)] }, select: { id: true, legajo: true, firstName: true, lastName: true } }),
+        input.scope === "SELECTED"
+          ? tx.monthlyTimeClosure.findMany({ where: { period, employeeId: { in: candidateIds } }, select: closureSelect })
+          : tx.monthlyTimeClosure.findMany({ where: { period, status: "CERRADO", employee: employeeAccessWhere(user) }, select: closureSelect }),
+      ]);
+      if (input.scope === "ALL_CLOSED") {
+        const current = new Set(closures.map((closure) => closure.employeeId));
+        const sameSet = current.size === candidateIds.length && candidateIds.every((employeeId) => current.has(employeeId));
+        // Además, el conjunto tiene que ser el que mostró la pantalla (huella del listado), aunque la cantidad coincida.
+        if (!sameSet || closedEmployeesFingerprint(current) !== input.closedEmployeesFingerprint) throw scopeChanged(current.size);
+      }
+      if (employees.length !== candidateIds.length) throw new AppError("Uno o más legajos están fuera de tu alcance", 403, "EMPLOYEE_SCOPE_FORBIDDEN");
+      const employeeById = new Map(employees.map((employee) => [employee.id, employee]));
+      const closureByEmployee = new Map(closures.map((closure) => [closure.employeeId, closure]));
+      const identity = (employeeId: string) => {
+        const employee = employeeById.get(employeeId)!;
+        return { legajo: employee.legajo, name: `${employee.lastName}, ${employee.firstName}` };
+      };
+      const byLegajo = (left: { legajo: string }, right: { legajo: string }) => compareLegajo(left.legajo, right.legajo);
+      // El detalle estructurado no llega en production (errorHandler): el mensaje nombra los legajos.
+      const listed = (items: Array<{ legajo: string; name: string }>) =>
+        `${items.slice(0, 10).map((item) => `${item.legajo} ${item.name}`).join("; ")}${items.length > 10 ? ` y ${items.length - 10} más` : ""}`;
+
+      const closed = candidateIds
+        .filter((employeeId) => closureByEmployee.get(employeeId)?.status === "CERRADO")
+        .sort((left, right) => compareLegajo(employeeById.get(left)!.legajo, employeeById.get(right)!.legajo));
+      if (input.scope === "SELECTED") {
+        const open = candidateIds.filter((employeeId) => !closed.includes(employeeId)).map(identity).sort(byLegajo);
+        if (open.length) {
+          throw new AppError(
+            `${open.length === 1 ? "Un legajo seleccionado no tiene" : `${open.length} legajos seleccionados no tienen`} ${periodLabel} cerrado (${listed(open)}). ${open.length === 1 ? "Cerralo o quitalo" : "Cerralos o quitalos"} de la selección para exportar.`,
+            409,
+            "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES",
+            { employees: open },
+          );
+        }
+      } else if (closed.length !== input.expectedEmployeeCount) {
+        throw scopeChanged(closed.length);
+      }
+      // Defensa: con las validaciones anteriores no debería alcanzarse.
+      if (!closed.length) throw new AppError(`No hay legajos cerrados para exportar en ${periodLabel}.`, 409, "CLOSURE_EXPORT_EMPTY");
+
+      const compositions = new Map(closed.map((employeeId) => [employeeId, settlementCompositionOf(closureByEmployee.get(employeeId)!.snapshot)]));
+      const unsupported = closed.filter((employeeId) => !compositions.get(employeeId)).map(identity).sort(byLegajo);
+      if (unsupported.length) {
+        throw new AppError(
+          `${unsupported.length === 1 ? "Un legajo tiene" : `${unsupported.length} legajos tienen`} el cierre de ${periodLabel} hecho con una versión anterior del sistema que no guarda el detalle de horas para liquidación (${listed(unsupported)}). Reabrí y volvé a cerrar el mes de ${unsupported.length === 1 ? "ese legajo" : "esos legajos"} para exportarlo.`,
+          409,
+          "CLOSURE_EXPORT_UNSUPPORTED_CLOSURE",
+          { employees: unsupported },
+        );
+      }
+
+      const snapshotConceptIds = [...new Set([...compositions.values()].flatMap((composition) => composition!.concepts.map((concept) => concept.hourConceptId)))];
+      const catalog = await tx.hourConcept.findMany({
+        where: { systemRole: null, OR: [{ status: "ACTIVO" }, { id: { in: snapshotConceptIds } }] },
+        select: { id: true, code: true, name: true, status: true, workTreatment: true },
+      });
+      const table = buildClosureHoursExportTable(
+        catalog.map((concept) => ({ id: concept.id, code: concept.code, name: concept.name, treatment: concept.workTreatment, active: concept.status === "ACTIVO" })),
+        closed.map((employeeId) => ({ ...employeeById.get(employeeId)!, composition: compositions.get(employeeId)!, assignedConceptIds: assignedHourConceptIdsOf(closureByEmployee.get(employeeId)!.snapshot) })),
+      );
+      const now = new Date();
+      const scopeLabel = input.scope === "SELECTED" ? "Legajos seleccionados" : "Todos los legajos cerrados";
+      const file = await writeClosureHoursExportWorkbook(table, {
+        periodLabel: periodLabel.charAt(0).toUpperCase() + periodLabel.slice(1),
+        scopeLabel,
+        employeeCount: table.rows.length,
+        generatedAtLabel: `${formatArgentinaDate(argentinaDateKey(now))} ${formatArgentinaTime(now)} (hora Argentina)`,
+        generatedBy: user.name,
+      }, now);
+      const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+      // Registro de qué se exportó y desde qué cierre; el archivo no se guarda.
+      await auditService.registerWithin(tx, {
+        ...audit,
+        action: "EXPORT",
+        entity: "MonthlyClosureHoursExport",
+        entityId: null,
+        description: `Se exportaron las horas para liquidación de ${periodLabel}: ${table.rows.length} ${table.rows.length === 1 ? "legajo" : "legajos"} (${scopeLabel.toLowerCase()}). El archivo no queda guardado en el sistema.`,
+        after: {
+          period,
+          scope: input.scope,
+          employeeCount: table.rows.length,
+          fileSha256: sha256(file),
+          columns: ["Horas totales", "Horas normales", ...table.columns.map((column) => column.label)],
+          totals: table.totals,
+          closures: closed.map((employeeId) => {
+            const closure = closureByEmployee.get(employeeId)!;
+            const recalculation = (closure.snapshot as { recalculation?: { at?: string } } | null)?.recalculation;
+            return {
+              employeeId,
+              legajo: employeeById.get(employeeId)!.legajo,
+              closureId: closure.id,
+              closedAt: closure.closedAt,
+              snapshotRecalculatedAt: recalculation?.at ?? null,
+              snapshotSha256: sha256(JSON.stringify(closure.snapshot)),
+            };
+          }),
+        } as unknown as Prisma.InputJsonValue,
+      });
+      return { file, employeeCount: table.rows.length };
+    }, CLOSURE_TRANSACTION_OPTIONS));
+  },
   // Etapa 9I: antes hacía fetch-all con take:200 fijo, sin paginación real.
   // Ahora pagina por page/take real y filtra por status server-side.
   // Etapa 14G.6: `prisma.$transaction([...])` (forma array, findMany+count)
@@ -550,23 +784,17 @@ export const workforceService = {
   // que sigue a una fila; `through` devuelve la ventana visible completa
   // (hasta esa fila inclusive, acotada por `take`). `meta.nextCursor` es la
   // última fila cubierta y `hasMore` dice si existe algo después de ella.
-  async notifications(query: ListNotificationsQuery, user: Express.AuthUser) {
-    const where: Prisma.SystemNotificationWhereInput = {
-      recipientUserId: user.id,
-      ...(query.status ? { status: query.status } : {}),
-      ...notificationEventDateWhere(query.dateFrom, query.dateTo),
-    };
-    const position = query.after ? afterNotificationCursor(query.after) : query.through ? throughNotificationCursor(query.through) : undefined;
-    const skip = position ? 0 : (query.page - 1) * query.take;
-    const [notifications, total] = await Promise.all([
-      prisma.systemNotification.findMany({ where: position ? { AND: [where, position] } : where, orderBy: NOTIFICATION_ORDER_BY, skip, take: query.take }),
-      prisma.systemNotification.count({ where }),
-    ]);
-    const lastRow = notifications.at(-1);
-    const boundary = lastRow ?? query.through ?? query.after;
-    const hasMore = boundary
-      ? Boolean(await prisma.systemNotification.findFirst({ where: { AND: [where, afterNotificationCursor(boundary)] }, select: { id: true } }))
-      : false;
+  //
+  // Visibilidad (notificationVisibility.ts, único criterio): el Nivel 3
+  // restringido por grupos lee por `restrictedNotificationPage`, que evalúa el
+  // predicado en la misma sentencia que devuelve, cuenta o pagina. El resto de
+  // los usuarios sigue exactamente por el camino Prisma de siempre. `scope`
+  // lo pasa el controller cuando ya lo resolvió (huella de la caché).
+  async notifications(query: ListNotificationsQuery, user: Express.AuthUser, scope?: NotificationScope) {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    const { notifications, total, hasMore, boundary } = resolvedScope.restricted
+      ? await restrictedNotificationPage(query, user.id, resolvedScope)
+      : await notificationPage(query, user.id);
     const shiftAlertIds = notifications.filter((item) => item.entityType === "ShiftAlert" && item.entityId).map((item) => item.entityId!);
     const workShiftIds = notifications.filter((item) => item.entityType === "WorkShift" && item.entityId).map((item) => item.entityId!);
     const employeeIds = notifications.filter((item) => item.entityType === "Employee" && item.entityId).map((item) => item.entityId!);
@@ -600,8 +828,32 @@ export const workforceService = {
     });
     return { items, meta: { total, page: query.page, pageSize: query.take, hasMore, nextCursor: boundary ? formatNotificationCursor(boundary) : null } };
   },
-  unreadNotificationCount(user: Express.AuthUser) { return prisma.systemNotification.count({ where: { recipientUserId: user.id, status: "NO_LEIDA" } }); },
-  markNotificationRead(id: string, user: Express.AuthUser) { return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt: new Date() } }); },
+  // Campana: un COUNT de las no leídas del usuario (índice recipientUserId +
+  // status); para el Nivel 3 restringido, con el predicado de visibilidad en
+  // la misma sentencia.
+  async unreadNotificationCount(user: Express.AuthUser, scope?: NotificationScope) {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    if (!resolvedScope.restricted) return prisma.systemNotification.count({ where: { recipientUserId: user.id, status: "NO_LEIDA" } });
+    const [row] = await prisma.$queryRaw<Array<{ count: number }>>`
+      ${notificationScopeCte(resolvedScope)}
+      SELECT count(*)::int AS count FROM "SystemNotification" n
+      WHERE ${notificationFilterSql({ recipientUserId: user.id, status: "NO_LEIDA" })} AND ${notificationVisibleSql()}`;
+    return row?.count ?? 0;
+  },
+  // Único camino que marca como leída (no hay "marcar todas"). El Nivel 3
+  // restringido sólo puede marcar un aviso que hoy le es visible: alcance
+  // vigente y predicado van en el propio UPDATE, así una revocación rige
+  // aunque conserve el id o el alcance se haya resuelto antes.
+  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope): Promise<{ count: number }> {
+    const resolvedScope = scope ?? resolveNotificationScope(user);
+    const readAt = new Date();
+    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt } });
+    const count = await prisma.$executeRaw`
+      ${notificationScopeCte(resolvedScope)}
+      UPDATE "SystemNotification" n SET status = 'LEIDA'::"NotificationStatus", "readAt" = ${readAt.toISOString()}::timestamptz
+      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id} AND ${notificationVisibleSql()}`;
+    return { count };
+  },
   /**
    * R8: sólo plantillas de grupos administrables (`shiftGroupAccess.ts`); una
    * plantilla sin grupo es sólo de Nivel 1.
@@ -625,14 +877,12 @@ export const workforceService = {
   /** R8.3: el grupo de la plantilla tiene que ser administrable (sin grupo = sólo Nivel 1). */
   async createShiftTemplate(input: any, actor: ShiftActor, audit?: AuditContext) {
     assertShiftGroupWritable(actor, input.shiftGroupId ?? null);
-    const crossesMidnight = input.endTime <= input.startTime;
     // R3.1: un grupo nuevo para la plantilla debe existir y estar ACTIVO.
     const group = await assertShiftGroupAssignable(input.shiftGroupId, null);
     const item = await execute(() => prisma.shiftTemplate.create({
       data: {
         ...input,
-        crossesMidnight,
-        expectedMinutes: computeExpectedMinutes(input.startTime, input.endTime, crossesMidnight),
+        ...scheduleFieldsOf(input.scheduleType ?? "PROGRAMADO", input),
         createdByUserId: audit?.userId || null,
         updatedByUserId: audit?.userId || null,
       },
@@ -659,14 +909,23 @@ export const workforceService = {
       const groupChanged = input.shiftGroupId !== undefined && (input.shiftGroupId ?? null) !== (before.shiftGroupId ?? null);
       if (groupChanged) assertShiftGroupWritable(actor, input.shiftGroupId ?? null);
       // R8.3: horario, tolerancias, límites o estado cambian lo que rige para
-      // quienes la usan; nombre, código o categoría no.
+      // quienes la usan; nombre, categoría o código de un turno con horario, no.
       const changesEffect = Object.keys(input).some((field) => !SHIFT_TEMPLATE_DESCRIPTIVE_FIELDS.has(field) && input[field] !== (before as unknown as Record<string, unknown>)[field]);
-      if (changesEffect) await assertTemplateEffectWritable(tx, actor, id);
+      // Sin horario fijo, el código decide cuál rige entre varios turnos de una
+      // persona (matchShiftForEmployee): cambiarlo también tiene efecto.
+      const precedenceChanged = before.scheduleType === "SIN_HORARIO_FIJO" && input.code !== undefined && input.code !== before.code;
+      if (changesEffect || precedenceChanged) await assertTemplateEffectWritable(tx, actor, id);
       const nextGroup = groupChanged ? await assertShiftGroupAssignable(input.shiftGroupId, before.shiftGroupId ?? null, tx) : null;
-      const startTime = input.startTime ?? before.startTime;
-      const endTime = input.endTime ?? before.endTime;
-      const crossesMidnight = endTime <= startTime;
-      const expectedMinutes = computeExpectedMinutes(startTime, endTime, crossesMidnight);
+      // Cambiar el tipo reinterpretaría jornadas e incidentes ya registrados.
+      if (input.scheduleType !== undefined && input.scheduleType !== before.scheduleType) {
+        throw new AppError("El tipo de horario no se puede cambiar. Creá otro turno y asignalo a las personas desde la fecha que corresponda.", 409, "SHIFT_TEMPLATE_TYPE_IMMUTABLE");
+      }
+      const schedule = scheduleFieldsOf(before.scheduleType, {
+        startTime: input.startTime ?? before.startTime,
+        endTime: input.endTime ?? before.endTime,
+        controlsDailyAbsence: input.controlsDailyAbsence ?? before.controlsDailyAbsence,
+      });
+      const { startTime, endTime, crossesMidnight, expectedMinutes } = schedule;
       const scheduleChanged = startTime !== before.startTime || endTime !== before.endTime;
       const retiring = (input.status !== undefined && input.status !== before.status && input.status === "INACTIVO") || groupChanged;
       if (scheduleChanged || retiring) {
@@ -682,9 +941,9 @@ export const workforceService = {
         "entryToleranceBeforeMinutes", "entryToleranceAfterMinutes", "exitToleranceBeforeMinutes", "exitToleranceAfterMinutes",
         "minimumMinutesForCompliance", "maximumInformativeMinutes", "missingOutAlertAfterMinutes", "absoluteOpenShiftLimitMinutes",
       ].some((field) => input[field] !== undefined && input[field] !== (before as unknown as Record<string, unknown>)[field]);
-      if (rulesChanged) {
+      if (rulesChanged || precedenceChanged) {
         const pending = await pendingFixedEntryJobs(id, tx);
-        if (pending > 0) throw new AppError(`Hay ${pending} fichada(s) de entrada pendientes de procesar para este turno. Reprocesalas antes de cambiar tolerancias o límites.`, 409, "SHIFT_TEMPLATE_RULES_PENDING_PUNCHES", { pending });
+        if (pending > 0) throw new AppError(`Hay ${pending} fichada(s) de entrada pendientes de procesar para este turno. Reprocesalas antes de cambiar ${rulesChanged ? "tolerancias o límites" : "su código"}.`, 409, "SHIFT_TEMPLATE_RULES_PENDING_PUNCHES", { pending });
       }
       // Horario, minutos o estado cambian la jornada esperada de quienes usan
       // el turno: misma transacción que el recálculo de su cobertura (etapa 5).
@@ -693,8 +952,7 @@ export const workforceService = {
         where: { id },
         data: {
           ...input,
-          crossesMidnight,
-          expectedMinutes,
+          ...schedule,
           updatedByUserId: audit?.userId || null,
         },
         include: SHIFT_TEMPLATE_GROUP_INCLUDE,

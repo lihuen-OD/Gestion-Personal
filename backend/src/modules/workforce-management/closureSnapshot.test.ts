@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildClosureSnapshots, findClosuresForHourConcept, frozenFinnegansConfigOf, rebuildClosureSnapshots } from "./closureSnapshot";
+import { assignedHourConceptIdsOf, buildClosureSnapshots, findClosuresForHourConcept, frozenFinnegansConfigOf, rebuildClosureSnapshots } from "./closureSnapshot";
 
 // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md §9/§14: el snapshot de cierre
 // es lo único que persiste la lectura de un concepto; si RRHH corrige o
@@ -12,6 +12,7 @@ function db(overrides: { closures?: unknown[]; base?: unknown[]; breakdowns?: un
     employeeDayOff: { findMany: vi.fn().mockResolvedValue([]) },
     noveltyDayCoverage: { findMany: vi.fn().mockResolvedValue([]) },
     novelty: { findMany: vi.fn().mockResolvedValue([]) },
+    employeeHourConcept: { findMany: vi.fn().mockResolvedValue([]) },
     manualHoursCorrectionShift: { findMany: vi.fn().mockResolvedValue([]) },
   };
 }
@@ -180,5 +181,41 @@ describe("snapshot del cierre — configuración de Finnegans congelada", () => 
 
     expect(client.monthlyTimeClosure.update.mock.calls[0]![0].data.snapshot).not.toHaveProperty("finnegans");
     expect(frozenFinnegansConfigOf({ accounting: {} })).toBeNull();
+  });
+});
+
+describe("snapshot del cierre — conceptos asignados congelados", () => {
+  const recalc = { reason: "SPECIAL_HOUR_RECONCILIATION" } as const;
+
+  it("congela los conceptos asignados de cada legajo al cerrar, en 1 consulta", async () => {
+    const client = db();
+    client.employeeHourConcept.findMany.mockResolvedValue([{ employeeId: "emp-1", hourConceptId: "c-b" }, { employeeId: "emp-1", hourConceptId: "c-a" }]);
+
+    const snapshots = await buildClosureSnapshots(client as never, ["emp-1", "emp-2"], "2026-11");
+
+    expect(client.employeeHourConcept.findMany).toHaveBeenCalledTimes(1);
+    expect(snapshots.get("emp-1")).toMatchObject({ assignedConcepts: { model: "ASSIGNED_HOUR_CONCEPTS_V1", hourConceptIds: ["c-a", "c-b"] } });
+    expect([...assignedHourConceptIdsOf(snapshots.get("emp-1"))!]).toEqual(["c-a", "c-b"]);
+    expect(assignedHourConceptIdsOf(snapshots.get("emp-2"))!.size).toBe(0);
+  });
+
+  it("una reconstrucción conserva los asignados al cerrar aunque la asignación haya cambiado", async () => {
+    const client = db();
+    client.employeeHourConcept.findMany.mockResolvedValue([{ employeeId: "emp-1", hourConceptId: "c-nuevo" }]);
+    const frozen = { model: "ASSIGNED_HOUR_CONCEPTS_V1", hourConceptIds: ["c-a"] };
+
+    await rebuildClosureSnapshots(client as never, [{ id: "c-1", employeeId: "emp-1", period: "2026-11", snapshot: { accounting: {}, assignedConcepts: frozen } }], recalc);
+
+    expect(client.monthlyTimeClosure.update.mock.calls[0]![0].data.snapshot.assignedConcepts).toEqual(frozen);
+  });
+
+  it("a un cierre anterior sin el dato no se le inventan asignaciones al reconstruirlo", async () => {
+    const client = db();
+    client.employeeHourConcept.findMany.mockResolvedValue([{ employeeId: "emp-1", hourConceptId: "c-a" }]);
+
+    await rebuildClosureSnapshots(client as never, [{ id: "c-1", employeeId: "emp-1", period: "2026-11", snapshot: { accounting: {} } }], recalc);
+
+    expect(client.monthlyTimeClosure.update.mock.calls[0]![0].data.snapshot).not.toHaveProperty("assignedConcepts");
+    expect(assignedHourConceptIdsOf({ accounting: {} })).toBeNull();
   });
 });

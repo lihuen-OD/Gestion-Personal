@@ -1330,12 +1330,12 @@ export const employeesRepository = {
     };
   },
 
-  findEmployeeForManualBreakdown(id: string, accessWhere: Prisma.EmployeeWhereInput) {
-    return prisma.employee.findFirst({ where: { AND: [{ id }, accessWhere] }, select: { id: true, ...employeeReferenceSelect } });
+  findEmployeeForManualBreakdown(id: string, accessWhere: Prisma.EmployeeWhereInput, db: Pick<PrismaTransactionClient, "employee"> = prisma) {
+    return db.employee.findFirst({ where: { AND: [{ id }, accessWhere] }, select: { id: true, ...employeeReferenceSelect } });
   },
 
-  findHourConceptForManualBreakdown(id: string) {
-    return prisma.hourConcept.findUnique({
+  findHourConceptForManualBreakdown(id: string, db: Pick<PrismaTransactionClient, "hourConcept"> = prisma) {
+    return db.hourConcept.findUnique({
       where: { id },
       select: { id: true, code: true, name: true, status: true, loadMode: true, systemRole: true, workTreatment: true },
     });
@@ -1393,8 +1393,19 @@ export const employeesRepository = {
     return { minutes, revision: conceptEditRevision(rows, dayOffs, currentShiftIds) };
   },
 
-  async isHourConceptEnabled(employeeId: string, hourConceptId: string) {
-    return Boolean(await prisma.employeeHourConcept.findUnique({
+  // Retiene la configuración con la que se valida una carga manual hasta el
+  // commit: un cambio de tratamiento, modo, estado o habilitación espera, o ya
+  // se ve al releer. Siempre concepto antes que habilitación.
+  // Devuelve la habilitación que retuvo: la fila bloqueada ya es la lectura
+  // vigente hasta el commit, no hace falta volver a consultarla.
+  async lockManualBreakdownConcept(tx: PrismaTransactionClient, employeeId: string, hourConceptId: string) {
+    await tx.$queryRaw`SELECT id FROM "HourConcept" WHERE id = ${hourConceptId} FOR SHARE`;
+    const enabled = await tx.$queryRaw<Array<{ employeeId: string }>>`SELECT "employeeId" FROM "EmployeeHourConcept" WHERE "hourConceptId" = ${hourConceptId} AND "employeeId" = ${employeeId} FOR SHARE`;
+    return { enabled: enabled.length > 0 };
+  },
+
+  async isHourConceptEnabled(employeeId: string, hourConceptId: string, db: Pick<PrismaTransactionClient, "employeeHourConcept"> = prisma) {
+    return Boolean(await db.employeeHourConcept.findUnique({
       where: { employeeId_hourConceptId: { employeeId, hourConceptId } },
       select: { employeeId: true },
     }));
@@ -1430,11 +1441,14 @@ export const employeesRepository = {
     // Validaciones que dependen del estado del día: corren con el lock tomado
     // (y otra vez en el reintento), nunca antes de la transacción.
     validate?: (tx: PrismaTransactionClient, shiftIds: string[]) => Promise<void>;
-    requiresAutomaticBreakdowns?: boolean;
+    // Permiso y configuración vigentes del concepto: se releen y retienen
+    // después de los locks del día, antes de cualquier otra validación.
+    prepare?: PrepareManualBreakdown;
   }) {
     return prisma.$transaction(async (tx) => {
       await lockManualBreakdownDay(tx, input);
-      if (input.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
+      const prepared = await input.prepare?.(tx);
+      if (prepared?.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
       const dateKey = calendarDateKey(input.date);
       const approvedAt = new Date();
       const shiftIds = await contemplatedShiftIds(tx, { employeeId: input.employeeId, dateKey, now: approvedAt });
@@ -1478,7 +1492,7 @@ export const employeesRepository = {
       });
       const cutoff = await recordManualCorrection(tx, { breakdownId: item.id }, { employeeId: input.employeeId, dateKey, baselineMinutes: null, now: approvedAt, shiftIds });
       return { item, before: null, operation: "CREATE" as const, coveredShiftIds: cutoff.coveredShiftIds };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    }, MANUAL_BREAKDOWN_TRANSACTION_OPTIONS);
   },
 
   // Restaurar el cálculo automático (MANUAL_BREAKDOWN_PRECEDENCE.md): borra la
@@ -1487,18 +1501,19 @@ export const employeesRepository = {
   // todas, una sola vez cada una. Idempotente: sin corrección no escribe
   // nada (`removed: []`). Mismas garantías que el guardado: cierre, lock
   // persona+día y exclusión mutua con el Motor B.
-  revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string; validate?: (tx: PrismaTransactionClient) => Promise<void>; requiresAutomaticBreakdowns?: boolean }) {
+  revokeManualHourConceptBreakdown(input: { employeeId: string; hourConceptId: string; date: Date; period: string; validate?: (tx: PrismaTransactionClient) => Promise<void>; prepare?: PrepareManualBreakdown }) {
     return prisma.$transaction(async (tx) => {
       await lockManualBreakdownDay(tx, input);
+      const prepared = await input.prepare?.(tx);
       const where = { employeeId: input.employeeId, hourConceptId: input.hourConceptId, date: input.date, source: "MANUAL" as const };
       const removed = await tx.hourConceptBreakdown.findMany({ where, orderBy: { createdAt: "asc" } });
       if (removed.length) {
-        if (input.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
+        if (prepared?.requiresAutomaticBreakdowns) await assertAutomaticBreakdownsReady(tx, input);
         await input.validate?.(tx);
         await tx.hourConceptBreakdown.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
       }
       return { removed };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    }, MANUAL_BREAKDOWN_TRANSACTION_OPTIONS);
   },
 
   findLaborAuditSnapshot(id: string) {
@@ -1712,17 +1727,22 @@ export const employeesRepository = {
     return findEmployeeDetailByIdOrThrow(employeeId);
   },
 
-  async replaceHourConcepts(employeeId: string, hourConceptIds: string[]) {
+  // Borra sólo lo que se quita y agrega sólo lo nuevo: una habilitación que
+  // sigue no se recrea, así que nada que dependa de ella la ve desaparecer.
+  // `onRemoved` corre en la misma transacción (HOUR_CONCEPT_RESPONSIBLES.md §3).
+  async replaceHourConcepts(employeeId: string, hourConceptIds: string[], onRemoved: (tx: PrismaTransactionClient, keptIds: string[]) => Promise<void>) {
     // Etapa 6Q: mismo criterio que replaceAssignments — el re-fetch pesado
     // se hace fuera de la transacción interactiva.
     const uniqueIds = Array.from(new Set(hourConceptIds.filter(Boolean)));
     await prisma.$transaction(async (tx) => {
-      await tx.employeeHourConcept.deleteMany({ where: { employeeId } });
+      await tx.employeeHourConcept.deleteMany({ where: { employeeId, hourConceptId: { notIn: uniqueIds } } });
       if (uniqueIds.length) {
         await tx.employeeHourConcept.createMany({
           data: uniqueIds.map((hourConceptId) => ({ employeeId, hourConceptId })),
+          skipDuplicates: true,
         });
       }
+      await onRemoved(tx, uniqueIds);
     });
     return findEmployeeDetailByIdOrThrow(employeeId);
   },
@@ -1888,6 +1908,24 @@ export const employeesRepository = {
 };
 
 type ManualBreakdownDay = { employeeId: string; period: string; date: Date };
+
+/**
+ * Guardado y restauración de una carga manual de concepto. La transacción
+ * encadena 15-20 sentencias secuenciales (locks, relectura del permiso y del
+ * concepto, validaciones contables y escrituras) y cada una es un viaje a la
+ * base, o dos si la conexión todavía no la tiene preparada. Con ~350 ms por
+ * viaje (Neon lejos) dura 7-12 s: los 5 s por defecto de Prisma la cerraban y
+ * la sentencia siguiente fallaba con P2028. Mismo límite que las demás
+ * transacciones largas de este archivo; acota cuánto se retienen los locks
+ * persona+día (manualBreakdownLatency.integration.test.ts).
+ */
+export const MANUAL_BREAKDOWN_TRANSACTION_OPTIONS = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+  timeout: 30_000,
+  maxWait: 10_000,
+} as const;
+
+type PrepareManualBreakdown = (tx: PrismaTransactionClient) => Promise<{ requiresAutomaticBreakdowns: boolean }>;
 
 async function lockManualBreakdownDay(tx: PrismaTransactionClient, input: ManualBreakdownDay) {
   await assertClosurePeriodsWritable(tx, [{ employeeId: input.employeeId, period: input.period }], {

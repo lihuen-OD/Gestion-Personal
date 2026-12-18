@@ -20,6 +20,7 @@ import { LoadingState } from "../ui/LoadingState";
 import { Modal } from "../ui/Modal";
 import { SearchInput } from "../ui/SearchInput";
 import { TableShell } from "../ui/TableShell";
+import { hasFixedSchedule } from "../../utils/shiftSchedule";
 
 function monthRange(year: number, month: number) {
   const from = new Date(Date.UTC(year, month, 1));
@@ -290,7 +291,7 @@ export function HolidayWorkAssignmentDialog({
   // turnos reales de las personas de su alcance ese día y los ya guardados.
   const templateChoices = useMemo(() => {
     const choices = new Map<string, string>();
-    for (const template of shiftTemplates) choices.set(template.id, `${template.code} ${template.startTime}–${template.endTime}`);
+    for (const template of shiftTemplates.filter(hasFixedSchedule)) choices.set(template.id, `${template.code} ${template.startTime}–${template.endTime}`);
     for (const candidate of candidates ?? []) {
       for (const block of candidate.expectedSchedule?.blocks ?? []) if (!choices.has(block.templateId)) choices.set(block.templateId, `${block.code} ${block.startTime}–${block.endTime}`);
     }

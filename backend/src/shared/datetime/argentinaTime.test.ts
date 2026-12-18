@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   argentinaCalendarDayOfInstant,
   argentinaCalendarDate,
+  argentinaDateRangeBounds,
   argentinaDateKey,
   argentinaDayRange,
   calendarDateKey,
@@ -206,6 +207,42 @@ describe("argentinaCalendarDate / argentinaDayRange", () => {
     // 2026-08-14 00:00 ART = 2026-08-14 03:00 UTC.
     expect(startAt.toISOString()).toBe("2026-08-14T03:00:00.000Z");
     expect(endAt.toISOString()).toBe("2026-08-15T03:00:00.000Z");
+  });
+});
+
+describe("argentinaDateRangeBounds (filtros Desde/Hasta por fecha del hecho)", () => {
+  it("sin fechas no filtra", () => {
+    expect(argentinaDateRangeBounds()).toBeUndefined();
+    expect(argentinaDateRangeBounds(undefined, undefined)).toBeUndefined();
+  });
+
+  it("un día específico (Desde = Hasta) cubre [00:00, 24:00) Argentina de ese día", () => {
+    expect(argentinaDateRangeBounds("2026-12-10", "2026-12-10")).toEqual({
+      gte: new Date("2026-12-10T03:00:00.000Z"),
+      lt: new Date("2026-12-11T03:00:00.000Z"),
+    });
+  });
+
+  it("un rango incluye ambos extremos completos", () => {
+    expect(argentinaDateRangeBounds("2026-12-01", "2026-12-15")).toEqual({
+      gte: new Date("2026-12-01T03:00:00.000Z"),
+      lt: new Date("2026-12-16T03:00:00.000Z"),
+    });
+  });
+
+  it("sólo Desde o sólo Hasta dejan abierto el otro extremo", () => {
+    expect(argentinaDateRangeBounds("2026-12-01")).toEqual({ gte: new Date("2026-12-01T03:00:00.000Z") });
+    expect(argentinaDateRangeBounds(undefined, "2026-12-15")).toEqual({ lt: new Date("2026-12-16T03:00:00.000Z") });
+  });
+
+  it("23:59 Argentina del último día entra; 00:00 Argentina del día siguiente no (no usa días UTC)", () => {
+    const bounds = argentinaDateRangeBounds("2026-12-10", "2026-12-10")!;
+    const lastMinute = new Date("2026-12-11T02:59:59.999Z"); // 10/12 23:59:59.999 ART
+    const nextMidnight = new Date("2026-12-11T03:00:00.000Z"); // 11/12 00:00 ART
+    const previousNight = new Date("2026-12-10T02:59:59.999Z"); // 09/12 23:59:59.999 ART
+    expect(lastMinute >= bounds.gte! && lastMinute < bounds.lt!).toBe(true);
+    expect(nextMidnight < bounds.lt!).toBe(false);
+    expect(previousNight >= bounds.gte!).toBe(false);
   });
 });
 

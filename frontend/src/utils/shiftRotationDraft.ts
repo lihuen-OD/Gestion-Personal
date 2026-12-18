@@ -17,6 +17,7 @@ import type {
 } from "../services/api/shiftRotationApiService";
 import { gridIssueSummary } from "./shiftRotationGrid";
 import { cycleWeeksForCrew, humanizeRotationMessage } from "./shiftRotation";
+import { hasFixedSchedule, type ScheduledShiftTemplate } from "./shiftSchedule";
 
 /** Máximo de semanas del ciclo y de bloques por día del contrato (MAX_ROTATION_CYCLE_WEEKS, blocks.max(10)). */
 export const MAX_CYCLE_WEEKS = 12;
@@ -209,13 +210,14 @@ export function describeDraftSaveError(error: unknown, crews: ShiftRotationCrew[
 
 // ── Turnos elegibles ────────────────────────────────────────────────────────
 
-/** Turnos que se ofrecen en el selector: activos del grupo de la rotación (mismo filtro que valida el backend). */
+/** Turnos que se ofrecen en el selector: con horario, activos y del grupo de la rotación (mismo filtro que valida el backend). */
 export function eligibleTemplates(templates: ShiftTemplate[], shiftGroupId: string) {
   return templates
+    .filter(hasFixedSchedule)
     .filter((template) => template.status === "ACTIVO" && template.shiftGroupId === shiftGroupId)
     .sort((a, b) => a.startTime.localeCompare(b.startTime) || a.code.localeCompare(b.code));
 }
 
-export function draftTemplateOf(template: Pick<ShiftTemplate, "code" | "name" | "startTime" | "endTime">): DraftTemplate {
+export function draftTemplateOf(template: Pick<ScheduledShiftTemplate, "code" | "name" | "startTime" | "endTime">): DraftTemplate {
   return { code: template.code, name: template.name, startTime: template.startTime, endTime: template.endTime };
 }

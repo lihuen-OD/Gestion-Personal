@@ -111,6 +111,10 @@ async function validateDraft(db: Db, rotation: RotationFullRow, input: CreateVer
   if (foreign.length) {
     throw new AppError(`La grilla usa turnos de otro grupo: ${foreign.map((row) => row.code).join(", ")}. Una rotación sólo usa turnos activos de su grupo (${rotation.shiftGroup.code}).`, 422, "ROTATION_TEMPLATE_OTHER_GROUP", { templates: foreign.map((row) => row.code) });
   }
+  const unscheduled = rows.filter((row) => row.startTime === null);
+  if (unscheduled.length) {
+    throw new AppError(`Los turnos sin horario fijo no pueden formar parte de una rotación: ${unscheduled.map((row) => row.code).join(", ")}.`, 422, "ROTATION_TEMPLATE_UNSCHEDULED");
+  }
   const draft: RotationVersionSnapshot<TemplateRefWithGroup> = {
     id: "draft",
     rotationId: rotation.id,

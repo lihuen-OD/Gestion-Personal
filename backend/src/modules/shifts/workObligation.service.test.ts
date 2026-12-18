@@ -301,3 +301,28 @@ describe("resolveWorkObligationCandidates — franco (docs/decisions/EMPLOYEE_DA
     expect(mockedPrisma.employeeDayOff.findMany).not.toHaveBeenCalled();
   });
 });
+
+describe("resolveWorkObligationCandidates — turno sin horario fijo", () => {
+  const unscheduled = (controlsDailyAbsence: boolean) => assignment({ shiftTemplate: template({ startTime: null, endTime: null, controlsDailyAbsence }) });
+
+  it("nunca exige un ingreso; sólo con el control activado obliga a tener actividad en el día", async () => {
+    mockedPrisma.shiftAssignment.findMany.mockResolvedValue([unscheduled(true)]);
+    expect(await resolveWorkObligationCandidates(dateKey)).toMatchObject({ candidates: [], unscheduledWithDailyControl: ["employee-1"] });
+
+    mockedPrisma.shiftAssignment.findMany.mockResolvedValue([unscheduled(false)]);
+    const result = await resolveWorkObligationCandidates(dateKey);
+    expect(result.candidates).toEqual([]);
+    expect(result).not.toHaveProperty("unscheduledWithDailyControl");
+  });
+
+  it("franco o turno programado el mismo día: sin control de día", async () => {
+    mockedPrisma.shiftAssignment.findMany.mockResolvedValue([unscheduled(true), assignment()]);
+    const both = await resolveWorkObligationCandidates(dateKey);
+    expect(both.candidates).toHaveLength(1);
+    expect(both).not.toHaveProperty("unscheduledWithDailyControl");
+
+    mockedPrisma.shiftAssignment.findMany.mockResolvedValue([unscheduled(true)]);
+    mockedPrisma.employeeDayOff.findMany.mockResolvedValue([{ employeeId: "employee-1" }]);
+    expect(await resolveWorkObligationCandidates(dateKey)).not.toHaveProperty("unscheduledWithDailyControl");
+  });
+});

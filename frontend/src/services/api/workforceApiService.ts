@@ -1,4 +1,4 @@
-import { apiRequest } from "./apiClient";
+import { ApiError, apiDownload, apiRequest } from "./apiClient";
 import { cachePolicies, cachedData, invalidateCacheFamily, NOVELTY_COVERAGE_DERIVED_CACHE_FAMILIES } from "../cache";
 import type { ShiftGroupSummary } from "./shiftGroupApiService";
 
@@ -20,6 +20,25 @@ export type MonthlyClosure = {
   reopenedBy?: { name: string } | null;
   exportHistory?: { count: number; latestVersion: number; latestExportedAt: string } | null;
 };
+
+/** Tope de legajos de una exportación por selección (mismo que `closureHoursExportSchema`); "todos los cerrados" no tiene tope. */
+export const CLOSURE_HOURS_EXPORT_MAX_SELECTED = 500;
+
+/**
+ * Cierres del período y huella del conjunto de legajos CERRADO que calculó el
+ * backend sobre esa misma respuesta. La exportación "todos los cerrados" la
+ * reenvía tal cual: si el conjunto cambió, el backend rechaza aunque la
+ * cantidad sea igual. Para la pantalla es un valor opaco.
+ */
+export type MonthlyClosuresList = { items: MonthlyClosure[]; closedEmployeesFingerprint: string };
+const CLOSED_FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/** Rechazos de la exportación que indican que el listado de cierres quedó desactualizado: se invalida y se recarga. */
+export const CLOSURE_EXPORT_STALE_LIST_CODES: ReadonlySet<string> = new Set(["CLOSURE_EXPORT_SCOPE_CHANGED", "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES"]);
+
+export type ClosureHoursExportRequest =
+  | { period: string; scope: "SELECTED"; employeeIds: string[] }
+  | { period: string; scope: "ALL_CLOSED"; expectedEmployeeCount: number; closedEmployeesFingerprint: string };
 
 export type ClosureBlockerType = "OPEN_SHIFT" | "INCOMPLETE_SHIFT" | "MANUAL_CLOCK_CONFLICT" | "NOVELTY_REVIEW";
 
@@ -81,6 +100,8 @@ export const NOTIFICATIONS_REFRESH_WINDOW_MAX = 100;
 // esta etapa sólo la campana tenía este número, hardcodeado inline. Evita
 // dos constantes mágicas que puedan divergir con el tiempo.
 export const NOTIFICATIONS_POLL_INTERVAL_MS = 60_000;
+/** Turno con horario o sin horario fijo (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md). */
+export type ShiftScheduleType = "PROGRAMADO" | "SIN_HORARIO_FIJO";
 export type ShiftTemplate = {
   id: string;
   code: string;
@@ -90,8 +111,11 @@ export type ShiftTemplate = {
   // R3: grupo (lugar) de la plantilla. null/ausente = sin grupo, estado válido.
   shiftGroupId?: string | null;
   shiftGroup?: ShiftGroupSummary | null;
-  startTime: string;
-  endTime: string;
+  scheduleType: ShiftScheduleType;
+  /** Sólo sin horario fijo: un día laboral sin actividad genera un aviso. */
+  controlsDailyAbsence: boolean;
+  startTime: string | null;
+  endTime: string | null;
   crossesMidnight: boolean;
   expectedMinutes?: number | null;
   entryToleranceBeforeMinutes: number;
@@ -113,8 +137,10 @@ export type ShiftTemplateInput = {
   categoryName?: string | null;
   // R3: null desasigna; ausente no cambia el grupo.
   shiftGroupId?: string | null;
-  startTime: string;
-  endTime: string;
+  scheduleType: ShiftScheduleType;
+  controlsDailyAbsence: boolean;
+  startTime: string | null;
+  endTime: string | null;
   entryToleranceBeforeMinutes: number;
   entryToleranceAfterMinutes: number;
   exitToleranceBeforeMinutes: number;
@@ -196,13 +222,20 @@ async function invalidateDoubleHourRuleDependentCaches(reason: string) {
 export const workforceApiService = {
   // Etapa 14G.8: envuelto con `cachedData` (dedupe in-flight, familia
   // "monthly-closures" compartida con `corrections` -- ver cachePolicy.ts).
-  closures(period: string) {
+  closures(period: string): Promise<MonthlyClosuresList> {
     const key = `/workforce/closures?period=${encodeURIComponent(period)}`;
+    const isList = (value: MonthlyClosuresList | undefined): value is MonthlyClosuresList =>
+      Boolean(value && Array.isArray(value.items) && CLOSED_FINGERPRINT.test(value.closedEmployeesFingerprint));
     return cachedData({
       requestKey: `GET:${key}`,
       policy: cachePolicies.monthlyClosuresList,
-      fetcher: () => apiRequest<{ data: MonthlyClosure[] }>(key, { apiCache: false }).then((response) => response.data),
-      validate: (value: MonthlyClosure[]) => Array.isArray(value),
+      fetcher: async () => {
+        const response = await apiRequest<{ data: MonthlyClosure[]; meta?: { closedEmployeesFingerprint?: string } }>(key, { apiCache: false });
+        const list = { items: response.data, closedEmployeesFingerprint: response.meta?.closedEmployeesFingerprint ?? "" };
+        if (!isList(list)) throw new Error("Respuesta inválida de cierres mensuales.");
+        return list;
+      },
+      validate: isList,
     });
   },
   /**
@@ -219,6 +252,22 @@ export const workforceApiService = {
     const result = await apiRequest<{ data: MonthlyClosure[] }>("/workforce/closures/close", { method: "POST", body: { period, employeeIds } }).then((response) => response.data);
     await invalidateCacheFamily("monthly-closures", "closures closed");
     return result;
+  },
+  /**
+   * Exportación para liquidación (sólo RRHH): devuelve el .xlsx que arma el
+   * backend desde los cierres. "Todos los cerrados" envía la cantidad que la
+   * pantalla mostró, para que el backend rechace si cambió entretanto; en ese
+   * caso el listado en cache quedó viejo (lo cambió otra persona) y se
+   * invalida para que la pantalla muestre la cantidad vigente.
+   */
+  async exportClosureHours(input: ClosureHoursExportRequest) {
+    try {
+      const result = await apiDownload("/workforce/closures/hours-export", { method: "POST", body: input });
+      return { blob: result.blob, fileName: result.fileName || `horas_liquidacion_${input.period}.xlsx` };
+    } catch (error) {
+      if (error instanceof ApiError && CLOSURE_EXPORT_STALE_LIST_CODES.has(error.code)) await invalidateCacheFamily("monthly-closures", `closure export rejected: ${error.code}`);
+      throw error;
+    }
   },
   async reopenClosure(id: string, reason: string, acknowledgeExportedHistory = false) {
     const result = await apiRequest<{ data: MonthlyClosure }>(`/workforce/closures/${id}/reopen`, { method: "POST", body: { reason, acknowledgeExportedHistory } }).then((response) => response.data);

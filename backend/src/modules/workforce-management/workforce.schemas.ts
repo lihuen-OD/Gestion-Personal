@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { calendarDateKeyQuerySchema, DATE_RANGE_ORDER_MESSAGE, isOrderedDateRange } from "../../shared/validation/dateRange";
 import { parseNotificationCursor } from "./notificationListing";
 
 export const periodQuerySchema = z.object({ period: z.string().regex(/^\d{4}-\d{2}$/) });
@@ -6,6 +7,18 @@ export const periodQuerySchema = z.object({ period: z.string().regex(/^\d{4}-\d{
 // (antes: fetch de las últimas 500 de todos los períodos + filtro en el
 // cliente, que perdía en silencio correcciones del período fuera de esas 500).
 export const closureSubmitSchema = z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), employeeIds: z.array(z.string().uuid()).min(1).max(500) });
+// Exportación para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md): legajos
+// elegidos (mismo tope que el cierre) o todos los cerrados del período. En
+// "todos" la pantalla informa cuántos legajos va a exportar; si al exportar el
+// backend encuentra otra cantidad (alguien cerró o reabrió entretanto) rechaza
+// en vez de entregar un archivo distinto del confirmado.
+/** Tope de legajos de una exportación por selección (el frontend lo valida con el mismo valor); "todos los cerrados" no lo tiene. */
+export const CLOSURE_HOURS_EXPORT_MAX_SELECTED = 500;
+export const closureHoursExportSchema = z.discriminatedUnion("scope", [
+  z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), scope: z.literal("SELECTED"), employeeIds: z.array(z.string().uuid()).min(1).max(CLOSURE_HOURS_EXPORT_MAX_SELECTED) }),
+  z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), scope: z.literal("ALL_CLOSED"), expectedEmployeeCount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), closedEmployeesFingerprint: z.string().regex(/^[0-9a-f]{64}$/) }),
+]);
+export type ClosureHoursExportInput = z.infer<typeof closureHoursExportSchema>;
 export const reopenClosureSchema = z.object({ reason: z.string().trim().min(5).max(600), acknowledgeExportedHistory: z.boolean().default(false) });
 // Etapa 9I: page/take real (antes take:200 fijo, sin paginación) — mismo
 // tope máximo de take que shiftAlerts/otras listas chicas de la app (no hace
@@ -17,10 +30,6 @@ export const reopenClosureSchema = z.object({ reason: z.string().trim().min(5).m
 // (sólo sin cursor). `take` máximo = NOTIFICATIONS_MAX_TAKE, que también
 // acota el refresco de ventana.
 export const NOTIFICATIONS_MAX_TAKE = 100;
-const notificationDateKeySchema = (label: string) => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, `La fecha «${label}» debe tener el formato AAAA-MM-DD.`).refine((value) => {
-  const parsed = new Date(`${value}T00:00:00.000Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
-}, `La fecha «${label}» no es una fecha válida.`);
 const notificationCursorSchema = z.string().transform((value, ctx) => {
   const cursor = parseNotificationCursor(value);
   if (!cursor) {
@@ -31,26 +40,31 @@ const notificationCursorSchema = z.string().transform((value, ctx) => {
 });
 export const listNotificationsQuerySchema = z.object({
   status: z.enum(["NO_LEIDA", "LEIDA"]).optional(),
-  dateFrom: notificationDateKeySchema("Desde").optional(),
-  dateTo: notificationDateKeySchema("Hasta").optional(),
+  dateFrom: calendarDateKeyQuerySchema("Desde").optional(),
+  dateTo: calendarDateKeyQuerySchema("Hasta").optional(),
   after: notificationCursorSchema.optional(),
   through: notificationCursorSchema.optional(),
   page: z.coerce.number().int().positive().max(10000).default(1),
   take: z.coerce.number().int().positive().max(NOTIFICATIONS_MAX_TAKE).default(20),
 })
-  .refine((value) => !value.dateFrom || !value.dateTo || value.dateFrom <= value.dateTo, { message: "La fecha «Desde» no puede ser posterior a «Hasta»." })
+  .refine(isOrderedDateRange, { message: DATE_RANGE_ORDER_MESSAGE })
   .refine((value) => !(value.after && value.through), { message: "No se puede pedir la página siguiente y refrescar la lista a la vez." })
   .refine((value) => value.page === 1 || (!value.after && !value.through), { message: "La paginación por número de página no se combina con la posición de la lista." });
 export type ListNotificationsQuery = z.infer<typeof listNotificationsQuerySchema>;
-export const shiftTemplateSchema = z.object({
+// Un turno sin horario fijo no tiene entrada, salida, tolerancias ni mínimo
+// (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md): el alta no necesita enviarlos.
+const TOLERANCE_FIELDS = ["entryToleranceBeforeMinutes", "entryToleranceAfterMinutes", "exitToleranceBeforeMinutes", "exitToleranceAfterMinutes"] as const;
+const shiftTemplateBase = z.object({
   code: z.string().trim().min(2).max(30),
   name: z.string().trim().min(2).max(100),
   description: z.string().trim().max(500).optional().nullable(),
   categoryName: z.string().trim().max(60).optional().nullable(),
   // R3.1: grupo de turnos (lugar). null = sin grupo (válido); en PATCH, null desasigna.
   shiftGroupId: z.string().uuid().optional().nullable(),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/),
+  scheduleType: z.enum(["PROGRAMADO", "SIN_HORARIO_FIJO"]).default("PROGRAMADO"),
+  controlsDailyAbsence: z.boolean().default(false),
+  startTime: z.string().regex(/^\d{2}:\d{2}$/).optional().nullable(),
+  endTime: z.string().regex(/^\d{2}:\d{2}$/).optional().nullable(),
   entryToleranceBeforeMinutes: z.coerce.number().int().min(0).max(180),
   entryToleranceAfterMinutes: z.coerce.number().int().min(0).max(180),
   exitToleranceBeforeMinutes: z.coerce.number().int().min(0).max(180),
@@ -61,7 +75,20 @@ export const shiftTemplateSchema = z.object({
   absoluteOpenShiftLimitMinutes: z.coerce.number().int().min(60).max(1440).default(1200),
   status: z.enum(["ACTIVO", "INACTIVO"]).default("ACTIVO"),
 });
-export const updateShiftTemplateSchema = shiftTemplateSchema.partial().refine((value) => Object.keys(value).length > 0, { message: "Indicá al menos un dato para actualizar" });
+export const shiftTemplateSchema = z
+  .preprocess(
+    (value) => (value && typeof value === "object" && "scheduleType" in value && value.scheduleType === "SIN_HORARIO_FIJO"
+      ? { ...Object.fromEntries(TOLERANCE_FIELDS.map((field) => [field, 0])), ...value }
+      : value),
+    shiftTemplateBase,
+  )
+  .superRefine((value, context) => {
+    for (const field of ["startTime", "endTime"] as const) {
+      if (value.scheduleType === "PROGRAMADO" && !value[field]) context.addIssue({ code: "custom", path: [field], message: "Indicá la entrada y la salida del turno" });
+      if (value.scheduleType === "SIN_HORARIO_FIJO" && value[field]) context.addIssue({ code: "custom", path: [field], message: "Un turno sin horario fijo no lleva entrada ni salida" });
+    }
+  });
+export const updateShiftTemplateSchema = shiftTemplateBase.partial().refine((value) => Object.keys(value).length > 0, { message: "Indicá al menos un dato para actualizar" });
 const replacementDateKey = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Usá una fecha con formato AAAA-MM-DD").refine((value) => {
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;

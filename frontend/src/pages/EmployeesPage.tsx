@@ -80,7 +80,9 @@ export function EmployeesPage() {
         // efectivamente pasa de página, ese fetch encuentra la respuesta ya
         // en caché (o el pedido en curso, deduplicado por `cachedData`); si
         // no la pasa, la entrada expira sola con el TTL normal (30s).
-        if (result.meta.hasMore) {
+        // Con una búsqueda activa no se precarga: cada término nuevo la
+        // invalidaría y sólo duplicaría la consulta (listado + total).
+        if (result.meta.hasMore && !debouncedSearch.trim()) {
           employeeApiService
             .list({ search: debouncedSearch, companyId: selectedCompanyId, costCenterId: selectedCostCenterId, structure: structureParams, page: page + 1, take: pageSize, sort })
             .catch(() => {});

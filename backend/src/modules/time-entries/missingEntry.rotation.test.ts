@@ -66,7 +66,7 @@ const template = (code: string, startTime: string, endTime: string): LoadedRotat
 
 function blockCandidate(blockIndex: number, tpl: LoadedRotationTemplate): WorkObligationCandidate {
   const block = buildExpectedBlock({ employeeId: "jose", dateKey: FRI, blockIndex, template: tpl, source: "ROTATION", origin: null })!;
-  return { employeeId: "jose", template: tpl, scheduledStartAt: block.scheduledStartAt, block };
+  return { employeeId: "jose", template: block.template, scheduledStartAt: block.scheduledStartAt, block };
 }
 
 const MORNING = blockCandidate(0, template("PLANTA-07-11", "07:00", "11:00"));

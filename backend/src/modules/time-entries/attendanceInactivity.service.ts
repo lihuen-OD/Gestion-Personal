@@ -461,7 +461,7 @@ async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, res
 // novedad vigente que lo exima.
 export async function detectAttendanceInactivity(dateKey: string): Promise<{ date: string } & PersistInactivityResult> {
   const ranges = operationalDateRanges(dateKey);
-  const { isHoliday, candidates: allCandidates, convokedWithoutSchedule = [], defaultConvocation } = await resolveWorkObligationCandidates(dateKey);
+  const { isHoliday, candidates: allCandidates, convokedWithoutSchedule = [], unscheduledWithDailyControl = [], defaultConvocation } = await resolveWorkObligationCandidates(dateKey);
   // R4.3b (§25.5): una obligación por BLOQUES de rotación registra sus
   // ausencias sólo por bloque (falta de ingreso por bloque) — nunca
   // SIN_ACTIVIDAD_REGISTRADA. Se excluye desde el principio, así el resultado
@@ -469,8 +469,9 @@ export async function detectAttendanceInactivity(dateKey: string): Promise<{ dat
   const blockObligated = new Set(allCandidates.filter((candidate) => candidate.block).map((candidate) => candidate.employeeId));
   const obligationCandidates = blockObligated.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId)) : allCandidates;
   // Convocados al feriado sin turno (§20): obligación de día sin horario; la
-  // única alerta posible es ésta, al terminar el día.
-  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule])];
+  // única alerta posible es ésta, al terminar el día. Lo mismo para un turno sin
+  // horario fijo con control de ausencia diaria.
+  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule, ...unscheduledWithDailyControl])];
   if (!obligationEmployeeIds.length) return { date: dateKey, detected: 0, notified: 0 };
 
   const [hasEvidence, excludedByNovelty] = await Promise.all([

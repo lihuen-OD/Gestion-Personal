@@ -226,6 +226,8 @@ function isInternalMessage(message: string) {
 // específico que cualquier genérico (por eso no van en errorMessagesByCode).
 const fallbackMessagesByCode: Record<string, string> = {
   USER_SUPERVISION_INVALID_TARGET: "Revisá los responsables de carga seleccionados: sólo se pueden supervisar usuarios Nivel 3 - Administrativo de Carga Horaria.",
+  // El código del turno existente puede parecer un término técnico (p. ej. GR_LIBRE).
+  SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP: "Una o más personas ya tienen otro turno sin horario fijo en esas fechas. Cerrá o deshabilitá el anterior, o elegí fechas que no se superpongan.",
   SHIFT_GROUP_FORBIDDEN: "No administrás ese grupo de turnos. Elegí uno de tus grupos o pedile a RRHH que te lo asigne.",
   ROTATION_FIXED_ASSIGNMENT_OUT_OF_SCOPE: "Hay turnos fijos superpuestos de otro grupo: no podés cerrarlos desde esta rotación. Pedíselo a RRHH o a quien administre ese grupo.",
   USER_SHIFT_GROUP_INVALID: "Uno de los grupos de turnos seleccionados ya no existe. Recargá la pantalla e intentá nuevamente.",
@@ -405,39 +407,41 @@ function fileNameFromContentDisposition(value: string | null) {
   return value.match(/filename="?([^";]+)"?/i)?.[1];
 }
 
-export async function apiDownload(path: string, options: Omit<RequestOptions, "body"> = {}) {
-  const headers = new Headers(options.headers);
-  if (options.auth !== false) {
-    const token = tokenStorage.get();
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  let response = await fetch(`${API_URL}${path}`, {
-    ...options,
-    headers,
-  });
+/**
+ * Descarga un archivo (blob). Acepta método y cuerpo JSON como apiRequest
+ * (p. ej. una exportación que recibe su alcance por POST); el error usa el
+ * mismo mensaje de negocio que el resto de la API.
+ */
+export async function apiDownload(path: string, options: RequestOptions = {}) {
+  await ensureFreshAccessToken(options);
+  let response = await requestRaw(path, options);
 
   if (response.status === 401 && options.auth !== false) {
     const refreshed = await refreshAccessToken();
-    if (refreshed) {
-      const retryHeaders = new Headers(options.headers);
-      const token = tokenStorage.get();
-      if (token) retryHeaders.set("Authorization", `Bearer ${token}`);
-      response = await fetch(`${API_URL}${path}`, {
-        ...options,
-        headers: retryHeaders,
-      });
-    }
+    if (refreshed) response = await requestRaw(path, options);
   }
 
   if (!response.ok) {
     const payload = await parseResponse(response);
-    const error = typeof payload === "object" && payload && "error" in payload ? (payload as { error?: { code?: string; message?: string } }).error : undefined;
-    throw new ApiError(error?.message || "No se pudo descargar el archivo.", error?.code || "API_DOWNLOAD_ERROR", response.status);
+    const parsed = typeof payload === "object" && payload ? payload as ApiErrorPayload : {};
+    throw new ApiError(parsed.error ? formatApiErrorMessage(parsed) : "No se pudo descargar el archivo.", parsed.error?.code || "API_DOWNLOAD_ERROR", response.status, parsed);
   }
 
   return {
     blob: await response.blob(),
     fileName: fileNameFromContentDisposition(response.headers.get("content-disposition")),
   };
+}
+
+/** Entrega un blob descargado al navegador como archivo. */
+export function saveDownloadedFile(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const link = window.document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  link.rel = "noopener";
+  window.document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }

@@ -6,12 +6,14 @@ import type { DoubleHourRuleKind } from "@prisma/client";
 import { requestAuditContext } from "../../shared/audit/requestAuditContext";
 import { requireParam } from "../../shared/http/params";
 import { workforceService } from "./workforce.service";
+import { closedEmployeesFingerprint } from "./closureHoursExport";
 import { drainClockPunchPostProcess } from "../clock/clockPunchPostProcess.worker";
 import type { ListNotificationsQuery } from "./workforce.schemas";
 import { clearNoveltyCoverageReadCaches } from "../novelties/noveltyCoverageReadCaches";
 import { clearDoubleRulesReadCache, clearMonthlyClosuresReadCaches, clearNotificationsListCache, clearShiftTemplatesReadCache, closuresCache, doubleRulesCache, notificationsListCache, shiftTemplatesCache } from "./workforce.cache";
 import { clearShiftAssignmentSummaryCache } from "../shifts/shiftAssignment.cache";
 import { invalidateEmployeeScopeCaches } from "../employees/employeeScopeCaches";
+import { resolveNotificationScope } from "./notificationVisibility";
 
 // Etapa 9C: mismo patrón ya usado en novelties/documents/time-entries/employees
 // controllers — clave por usuario+rol+URL (ninguno de los dos endpoints tiene
@@ -26,11 +28,10 @@ export const workforceController = {
   // mismo patrón exacto que shiftTemplates/doubleRules/notifications más abajo.
   closures: (async (req,res)=>{
     const key=userScopedCacheKey(req);
-    const cached=closuresCache.get(key);
-    if(cached){ res.json({data:cached}); return; }
-    const data=await workforceService.closures(String(req.query.period),req.user!);
-    closuresCache.set(key,data);
-    res.json({data});
+    let data=closuresCache.get(key);
+    if(!data){ data=await workforceService.closures(String(req.query.period),req.user!); closuresCache.set(key,data); }
+    // Huella de los legajos CERRADO de esta misma respuesta: la exportación "todos los cerrados" la reenvía.
+    res.json({data,meta:{closedEmployeesFingerprint:closedEmployeesFingerprint(data.filter((row)=>row.status==="CERRADO").map((row)=>row.employeeId))}});
   }) satisfies RequestHandler,
   closureBlockers: (async (req,res)=>{
     res.json({data:await workforceService.closureBlockers(String(req.query.period),req.user!)});
@@ -40,6 +41,14 @@ export const workforceController = {
     clearMonthlyClosuresReadCaches();
     res.status(201).json({data});
   }) satisfies RequestHandler,
+  // Archivo .xlsx (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md): sin cache ni invalidación, sólo lee cierres.
+  closureHoursExport: (async (req,res)=>{
+    const { file } = await workforceService.closureHoursExport(req.body,req.user!,requestAuditContext(req));
+    res.setHeader("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition",`attachment; filename="horas_liquidacion_${req.body.period}.xlsx"`);
+    res.setHeader("Cache-Control","no-store");
+    res.send(file);
+  }) satisfies RequestHandler,
   reopen: (async (req,res)=>{
     const data=await workforceService.reopenClosure(requireParam(req,"id"),req.body,req.user!,requestAuditContext(req));
     clearMonthlyClosuresReadCaches();
@@ -48,10 +57,23 @@ export const workforceController = {
   // Etapa 14G.6: cache de lectura TTL corto (10s, ver workforce.cache.ts) --
   // mismo patrón exacto que shiftTemplates/doubleRules más abajo.
   notifications: (async (req,res)=>{
+    const query=req.query as unknown as ListNotificationsQuery;
+    // Nivel 3 restringido por grupos: SIN caché de backend (ni lectura ni
+    // escritura). Su autorización se evalúa dentro de cada sentencia SQL
+    // (notificationVisibility.ts) y ninguna clave de caché puede atar una
+    // respuesta al alcance vigente: un permiso otorgado y revocado mientras se
+    // atiende el request dejaría datos ajenos bajo la clave del alcance
+    // anterior. El resto de los usuarios conserva la caché de siempre.
+    const scope=resolveNotificationScope(req.user!);
+    if(scope.restricted){
+      const result=await workforceService.notifications(query,req.user!,scope);
+      res.json({data:result.items,meta:result.meta});
+      return;
+    }
     const key=userScopedCacheKey(req);
     const cached=notificationsListCache.get(key);
     if(cached){ res.json({data:cached.items,meta:cached.meta}); return; }
-    const result=await workforceService.notifications(req.query as unknown as ListNotificationsQuery,req.user!);
+    const result=await workforceService.notifications(query,req.user!,scope);
     notificationsListCache.set(key,result);
     res.json({data:result.items,meta:result.meta});
   }) satisfies RequestHandler,

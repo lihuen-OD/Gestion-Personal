@@ -8,6 +8,7 @@ import type { ShiftTemplate } from "../../services/api/workforceApiService";
 import { blockCrossesMidnight } from "../../utils/shiftRotationGrid";
 import { draftTemplateOf, MAX_BLOCKS_PER_DAY, type DraftBlock, type DraftCell } from "../../utils/shiftRotationDraft";
 import type { GridCellTarget } from "./RotationCycleGrid";
+import type { ScheduledShiftTemplate } from "../../utils/shiftSchedule";
 
 type DayKind = "SHIFT" | "REST" | "CONTINUATION" | "MISSING";
 
@@ -27,7 +28,7 @@ export function RotationCellEditorModal({ target, cell, templates, groupName, cl
   target: GridCellTarget;
   cell: DraftCell | null;
   /** Turnos elegibles (activos del grupo de la rotación). */
-  templates: ShiftTemplate[];
+  templates: ScheduledShiftTemplate[];
   groupName: string;
   close: () => void;
   onApply: (cell: DraftCell | null) => void;

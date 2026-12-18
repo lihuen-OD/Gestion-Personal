@@ -56,7 +56,7 @@ export function ShiftCreatePage() {
 
   return (
     <form onSubmit={save}>
-      <PageHeader eyebrow="TURNOS" title="Crear turno" description="Definí el horario de referencia, sus tolerancias y las reglas de control." />
+      <PageHeader eyebrow="TURNOS" title="Crear turno" description="Definí si el turno tiene horario, sus tolerancias y las reglas de control." />
       <Section title="Datos generales, horario, tolerancias y control" subtitle="Los empleados se asocian una vez creado el turno.">
         <ShiftTemplateFormFields value={value} onChange={setValue} groupField={groupField} />
       </Section>

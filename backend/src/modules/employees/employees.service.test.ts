@@ -33,6 +33,7 @@ vi.mock("./employees.repository", () => ({
     findWithinBaseDayContext: vi.fn(),
     findConceptEditState: vi.fn(),
     isHourConceptEnabled: vi.fn(),
+    lockManualBreakdownConcept: vi.fn(),
     findMonthlyClosure: vi.fn(),
     saveManualHourConceptBreakdown: vi.fn(),
     revokeManualHourConceptBreakdown: vi.fn(),
@@ -64,6 +65,7 @@ const repo = employeesRepository as unknown as {
   findWithinBaseDayContext: Mock;
   findConceptEditState: Mock;
   isHourConceptEnabled: Mock;
+  lockManualBreakdownConcept: Mock;
   findMonthlyClosure: Mock;
   saveManualHourConceptBreakdown: Mock;
   revokeManualHourConceptBreakdown: Mock;
@@ -300,6 +302,7 @@ describe("employeesService manual hour concept breakdowns", () => {
     repo.findEmployeeForManualBreakdown.mockResolvedValue({ id: "emp-1" });
     repo.findHourConceptForManualBreakdown.mockResolvedValue(concept);
     repo.isHourConceptEnabled.mockResolvedValue(true);
+    repo.lockManualBreakdownConcept.mockResolvedValue({ enabled: true });
     repo.findMonthlyClosure.mockResolvedValue(null);
     // Como el repositorio real: las validaciones del día corren dentro de la
     // transacción, con el lock tomado, antes de escribir.
@@ -407,6 +410,27 @@ describe("employeesService manual hour concept breakdowns", () => {
     expect(repo.saveManualHourConceptBreakdown).not.toHaveBeenCalled();
   });
 
+  it("valida con el concepto releído dentro de la transacción, no con el leído antes", async () => {
+    repo.findHourConceptForManualBreakdown.mockResolvedValueOnce(concept).mockResolvedValue({ ...concept, loadMode: "BOTH", workTreatment: "WITHIN_BASE" });
+    repo.findWithinBaseDayContext.mockResolvedValue({ baseMinutes: 0, withinBaseBreakdowns: [] });
+    repo.saveManualHourConceptBreakdown.mockImplementation(async (saveInput: { prepare: (tx: unknown) => Promise<unknown>; validate: (tx: unknown) => Promise<void> }) => {
+      expect(await saveInput.prepare(txStub)).toEqual({ requiresAutomaticBreakdowns: true });
+      await saveInput.validate(txStub);
+    });
+    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "WITHIN_BASE_REQUIRES_BASE_HOURS" });
+    expect(repo.lockManualBreakdownConcept).toHaveBeenCalledWith(txStub, "emp-1", input.hourConceptId);
+    expect(repo.findHourConceptForManualBreakdown).toHaveBeenLastCalledWith(input.hourConceptId, txStub);
+  });
+
+  it("dentro de la transacción usa la habilitación que retuvo el lock, sin volver a consultarla", async () => {
+    repo.lockManualBreakdownConcept.mockResolvedValue({ enabled: false });
+    repo.saveManualHourConceptBreakdown.mockImplementation(async (saveInput: { prepare: (tx: unknown) => Promise<unknown> }) => saveInput.prepare(txStub));
+    await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "HOUR_CONCEPT_NOT_ENABLED" });
+    // Sólo la lectura previa a la transacción (rechazo temprano), nunca con `tx`.
+    expect(repo.isHourConceptEnabled).toHaveBeenCalledTimes(1);
+    expect(repo.isHourConceptEnabled).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), txStub);
+  });
+
   it("rechaza conceptos no habilitados", async () => {
     repo.isHourConceptEnabled.mockResolvedValue(false);
     await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "HOUR_CONCEPT_NOT_ENABLED" });
@@ -415,7 +439,7 @@ describe("employeesService manual hour concept breakdowns", () => {
   it("respeta scope operativo y no revela empleados fuera de alcance", async () => {
     repo.findEmployeeForManualBreakdown.mockResolvedValue(null);
     await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject({ code: "EMPLOYEE_NOT_FOUND" });
-    expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledWith("emp-1", expect.any(Object));
+    expect(repo.findEmployeeForManualBreakdown).toHaveBeenCalledWith("emp-1", expect.any(Object), undefined);
   });
 
   it("un período CERRADO bloquea también a RRHH, aun con motivo, hasta reabrirlo", async () => {
@@ -478,6 +502,34 @@ describe("employeesService manual hour concept breakdowns", () => {
     expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledTimes(2);
   });
 
+  describe("timeout de la transacción (P2028)", () => {
+    const timeout = () => new Prisma.PrismaClientKnownRequestError("Transaction API error: Transaction not found. Transaction ID is invalid, refers to an old closed transaction Prisma doesn't have information about anymore, or was obtained before disconnecting.", { code: "P2028", clientVersion: "6.19.3" });
+    const friendly = { statusCode: 503, code: "TRANSACTION_TIMEOUT", message: expect.stringContaining("No se guardó ningún cambio") };
+
+    it("al guardar: 503 sin detalle técnico, sin reintentar ni auditar", async () => {
+      repo.saveManualHourConceptBreakdown.mockRejectedValue(timeout());
+      const error = await employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser).catch((caught: unknown) => caught);
+      expect(error).toMatchObject(friendly);
+      expect((error as Error).message).not.toMatch(/Transaction|Prisma|P2028|\d+ ms/);
+      expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledTimes(1);
+      expect(auditService.register).not.toHaveBeenCalled();
+    });
+
+    it("al restaurar el cálculo automático: mismo 503", async () => {
+      repo.revokeManualHourConceptBreakdown.mockRejectedValue(timeout());
+      await expect(employeesService.revokeManualHourConceptBreakdown("emp-1", { date: input.date, hourConceptId: input.hourConceptId, observation: "Vuelve a lo fichado" }, rrhhUser)).rejects.toMatchObject(friendly);
+      expect(repo.revokeManualHourConceptBreakdown).toHaveBeenCalledTimes(1);
+    });
+
+    it("si vence en el reintento de una carrera concurrente, también 503", async () => {
+      repo.saveManualHourConceptBreakdown
+        .mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError("unique conflict", { code: "P2002", clientVersion: "0.0.0" }))
+        .mockRejectedValueOnce(timeout());
+      await expect(employeesService.upsertManualHourConceptBreakdown("emp-1", input, rrhhUser)).rejects.toMatchObject(friendly);
+      expect(repo.saveManualHourConceptBreakdown).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("responde 409 controlado si el conflicto concurrente persiste", async () => {
     const conflict = new Prisma.PrismaClientKnownRequestError("unique conflict", { code: "P2002", clientVersion: "0.0.0" });
     repo.saveManualHourConceptBreakdown.mockRejectedValue(conflict);
@@ -498,6 +550,7 @@ describe("employeesService manual hour concept breakdowns — flujo de aprobaci�
     repo.findEmployeeForManualBreakdown.mockResolvedValue({ id: "emp-1" });
     repo.findHourConceptForManualBreakdown.mockResolvedValue(concept);
     repo.isHourConceptEnabled.mockResolvedValue(true);
+    repo.lockManualBreakdownConcept.mockResolvedValue({ enabled: true });
     repo.findMonthlyClosure.mockResolvedValue(null);
     repo.saveManualHourConceptBreakdown.mockResolvedValue({ item: { id: "breakdown-1", minutes: 120, status: "APROBADO", source: "MANUAL" }, deleted: 0, operation: "CREATE" });
   });
@@ -566,7 +619,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
 
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: ["additional-1", "additional-1"] });
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", ["additional-1"]);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", ["additional-1"], expect.any(Function));
   });
 
   it.each([
@@ -578,7 +631,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.findHourConceptsAuditSnapshot.mockResolvedValue({ hourConcepts: [] });
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: [conceptId] });
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [conceptId]);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [conceptId], expect.any(Function));
   });
 
   it("permite quitar todos los conceptos adicionales", async () => {
@@ -586,7 +639,7 @@ describe("employeesService.replaceHourConcepts", () => {
     repo.replaceHourConcepts.mockResolvedValue({ id: "emp-1", legajo: "1", hourConcepts: [] });
     await employeesService.replaceHourConcepts("emp-1", { hourConceptIds: [] });
     expect(repo.findAssignableHourConceptIds).not.toHaveBeenCalled();
-    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", []);
+    expect(repo.replaceHourConcepts).toHaveBeenCalledWith("emp-1", [], expect.any(Function));
   });
 });
 
@@ -858,6 +911,7 @@ describe("employeesService — auditoría del desglose manual con identidad huma
     repo.findEmployeeForManualBreakdown.mockResolvedValue(juan);
     repo.findHourConceptForManualBreakdown.mockResolvedValue(colectivo);
     repo.isHourConceptEnabled.mockResolvedValue(true);
+    repo.lockManualBreakdownConcept.mockResolvedValue({ enabled: true });
     repo.findMonthlyClosure.mockResolvedValue(null);
     mockedResolveMultipliers.mockResolvedValue(new Map());
   });

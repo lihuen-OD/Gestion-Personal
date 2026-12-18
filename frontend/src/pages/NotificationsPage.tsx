@@ -13,6 +13,8 @@ import { NoveltyFromContextModal } from "../components/novelties/NoveltyFromCont
 import { buildNoveltyPrefillFromNotification, type NoveltyPrefillContext } from "../utils/noveltyFromAlert";
 import { TOAST_SUCCESS_MS } from "../utils/toast";
 import { formatDateTime, formatInstantDate } from "../utils/date";
+import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange, useDebouncedDateRange } from "../utils/dateRangeFilter";
+import { startVisibleInterval } from "../utils/visibleInterval";
 import { groupNotifications, isGroupPossiblyIncomplete, notificationDayLabel, type NotificationGroup } from "../utils/notificationGroups";
 
 const PAGE_SIZE = 20;
@@ -21,7 +23,6 @@ type Filters = { status: StatusFilter; dateFrom: string; dateTo: string };
 
 const emptyFilters: Filters = { status: "", dateFrom: "", dateTo: "" };
 const emptyMeta: SystemNotificationListMeta = { total: 0, page: 1, pageSize: PAGE_SIZE, hasMore: false, nextCursor: null };
-const INVALID_RANGE_MESSAGE = "La fecha «Desde» no puede ser posterior a «Hasta».";
 
 function filterParams(filters: Filters): SystemNotificationListParams {
   return { status: filters.status || undefined, dateFrom: filters.dateFrom || undefined, dateTo: filters.dateTo || undefined };
@@ -100,6 +101,10 @@ export function NotificationsPage() {
   // "Leída" es monótono (no existe "marcar como no leída"): una respuesta
   // pedida antes del POST de lectura nunca revierte lo que ya se marcó acá.
   const readIdsRef = useRef(new Set<string>());
+  // `markRead` avisa a la campana con "app:notifications-changed"; esta misma
+  // página ya actualizó la fila (y el total) en el acto, así que ignora su
+  // propio aviso en vez de volver a pedir toda la ventana visible.
+  const ownNotifyRef = useRef(false);
   // Tarjetas (empleado + día) desplegadas, por clave de grupo: plegadas por
   // defecto y nunca se limpian, así que sobreviven al refresco silencioso,
   // a "Cargar más" y a marcar como leída (que reemplazan `items`).
@@ -115,7 +120,11 @@ export function NotificationsPage() {
     });
   };
 
-  const invalidRange = Boolean(filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo);
+  // El aviso de rango usa lo tipeado; las consultas, el rango ya asentado.
+  const invalidRange = isInvalidDateRange(filters.dateFrom, filters.dateTo);
+  const queryRange = useDebouncedDateRange(filters.dateFrom, filters.dateTo);
+  const queryFilters: Filters = { status: filters.status, ...queryRange };
+  const queryInvalidRange = isInvalidDateRange(queryRange.dateFrom, queryRange.dateTo);
 
   function commitMeta(next: SystemNotificationListMeta) {
     cursorRef.current = next.nextCursor;
@@ -139,14 +148,14 @@ export function NotificationsPage() {
     cursorRef.current = null;
     setMeta((current) => ({ ...current, hasMore: false, nextCursor: null }));
     setError("");
-    if (invalidRange) {
+    if (queryInvalidRange) {
       setItems([]);
       setMeta(emptyMeta);
       setStatus("success");
       return () => { mounted = false; };
     }
     if (!items.length) setStatus("loading");
-    const params = filterParams(filters);
+    const params = filterParams(queryFilters);
     workforceApiService
       .notifications({ ...params, page: 1, take: PAGE_SIZE })
       .then((result) => {
@@ -171,8 +180,12 @@ export function NotificationsPage() {
     // respuesta corta ahí (prefijo correcto) y "Cargar más" sigue desde su
     // última fila — nunca crece indefinidamente ni pierde filas. Un fallo se
     // ignora: el próximo tick/evento reintenta.
+    // Foco y visibilidad suelen llegar juntos al volver a la pestaña: con un
+    // refresco en vuelo, el segundo disparo no pide otra vez.
+    let refreshing = false;
     function refreshSilently() {
-      if (loadingMoreRef.current) return;
+      if (loadingMoreRef.current || refreshing) return;
+      refreshing = true;
       const through = cursorRef.current;
       const request = through
         ? workforceApiService.notifications({ ...params, through, take: NOTIFICATIONS_REFRESH_WINDOW_MAX })
@@ -184,24 +197,29 @@ export function NotificationsPage() {
           setItems(reconcileReads(result.items, filters.status));
           commitMeta(result.meta);
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => { refreshing = false; });
+    }
+    function onNotificationsChanged() {
+      if (!ownNotifyRef.current) refreshSilently();
     }
 
-    const timer = window.setInterval(refreshSilently, NOTIFICATIONS_POLL_INTERVAL_MS);
+    // Con la pestaña oculta no se consulta; al volver, refresca en el acto.
+    const stopPolling = startVisibleInterval(refreshSilently, NOTIFICATIONS_POLL_INTERVAL_MS);
     // Etapa 15M.19C §11/21: mismo evento que ya usa la campana del topbar
     // (AppShell.tsx) — reacciona sin esperar al próximo tick. `markRead`, más
     // abajo, ya lo dispara al marcar como leída; también puede llegar de
     // otra pestaña/flujo futuro. `focus` cubre volver a la pestaña/app.
-    window.addEventListener("app:notifications-changed", refreshSilently);
+    window.addEventListener("app:notifications-changed", onNotificationsChanged);
     window.addEventListener("focus", refreshSilently);
 
     return () => {
       mounted = false;
-      window.clearInterval(timer);
-      window.removeEventListener("app:notifications-changed", refreshSilently);
+      stopPolling();
+      window.removeEventListener("app:notifications-changed", onNotificationsChanged);
       window.removeEventListener("focus", refreshSilently);
     };
-  }, [filters.status, filters.dateFrom, filters.dateTo, refresh]);
+  }, [filters.status, queryRange.dateFrom, queryRange.dateTo, refresh]);
 
   const loadMore = async () => {
     const after = cursorRef.current;
@@ -213,7 +231,7 @@ export function NotificationsPage() {
     try {
       // Cursor (eventAt, createdAt, id) de la última fila, mismos filtros:
       // estable aunque entren notificaciones nuevas o atrasadas entre medio.
-      const result = await workforceApiService.notifications({ ...filterParams(filters), after, take: PAGE_SIZE });
+      const result = await workforceApiService.notifications({ ...filterParams(queryFilters), after, take: PAGE_SIZE });
       if (generation !== generationRef.current || cursorRef.current !== after) return;
       setItems((current) => {
         const existingIds = new Set(current.map((row) => row.id));
@@ -244,7 +262,12 @@ export function NotificationsPage() {
           : current.map((row) => (row.id === item.id ? { ...row, status: "LEIDA" } : row)),
       );
       if (filters.status === "NO_LEIDA") setMeta((current) => ({ ...current, total: Math.max(0, current.total - 1) }));
-      window.dispatchEvent(new Event("app:notifications-changed"));
+      ownNotifyRef.current = true;
+      try {
+        window.dispatchEvent(new Event("app:notifications-changed"));
+      } finally {
+        ownNotifyRef.current = false;
+      }
     } catch {
       setError("No se pudo marcar la notificación como leída.");
     }
@@ -273,7 +296,7 @@ export function NotificationsPage() {
           <option value="LEIDA">Leídas</option>
         </select></label>
       </FilterPanel>
-      {invalidRange ? <div className="form-error" role="alert">{INVALID_RANGE_MESSAGE}</div> : null}
+      {invalidRange ? <div className="form-error" role="alert">{DATE_RANGE_ORDER_MESSAGE}</div> : null}
       {error && status !== "error" ? <div className="form-error">{error}</div> : null}
       <div className="notification-list">
         {status === "loading" ? <LoadingState text="Cargando notificaciones..." /> : null}

@@ -683,7 +683,7 @@ async function invalidateEmployeeDependentCaches(reason: string) {
 // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: un concepto de horas
 // adicionales cambia el total trabajado, así que también el KPI "Horas
 // cargadas" del dashboard.
-async function invalidateHourConceptBreakdownDependentCaches(reason: string) {
+export async function invalidateHourConceptBreakdownDependentCaches(reason: string) {
   await Promise.all([
     invalidateCacheFamily("time-entries", reason),
     invalidateCacheFamily("dashboard", reason),

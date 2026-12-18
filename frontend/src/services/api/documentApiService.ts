@@ -1,4 +1,4 @@
-import { apiDownload, apiRequest } from "./apiClient";
+import { apiDownload, apiRequest, saveDownloadedFile } from "./apiClient";
 import { appendSortParams, collectAllPages } from "./listQuery";
 import type { SortState } from "../../utils/sort";
 import { invalidateCacheFamily } from "../cache";
@@ -168,14 +168,6 @@ export const documentApiService = {
 
   async download(document: Pick<DocumentMock, "id" | "fileName">) {
     const result = await apiDownload(`/documents/${document.id}/download`);
-    const url = URL.createObjectURL(result.blob);
-    const link = window.document.createElement("a");
-    link.href = url;
-    link.download = result.fileName || document.fileName;
-    link.rel = "noopener";
-    window.document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    saveDownloadedFile(result.blob, result.fileName || document.fileName);
   },
 };

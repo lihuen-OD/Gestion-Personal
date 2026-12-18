@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import { argentinaDateRangeBounds } from "../../shared/datetime/argentinaTime";
 import { prisma } from "../../shared/prisma/client";
 import type { ListShiftAlertsQuery } from "./shiftAlert.schemas";
 
@@ -7,6 +8,7 @@ const workShiftSelect = { id: true, startAt: true, endAt: true, status: true, sh
 
 function buildWhere(query: ListShiftAlertsQuery, employeeAccessWhere: Prisma.EmployeeWhereInput): Prisma.ShiftAlertWhereInput {
   const search = query.search?.trim();
+  const actualAt = argentinaDateRangeBounds(query.dateFrom, query.dateTo);
   return {
     employee: {
       AND: [
@@ -28,6 +30,9 @@ function buildWhere(query: ListShiftAlertsQuery, employeeAccessWhere: Prisma.Emp
     ...(query.type ? { type: query.type } : {}),
     ...(query.severity ? { severity: query.severity } : {}),
     ...(query.status !== "ALL" ? { status: query.status } : {}),
+    // Mismo `where` para la página y para el total: el rango se resuelve en la
+    // base antes de paginar (el cursor `before` sigue siendo sobre createdAt).
+    ...(actualAt ? { actualAt } : {}),
   };
 }
 

@@ -162,4 +162,8 @@ describe("turnos elegibles", () => {
     const template = (id: string, status: string, shiftGroupId: string | null, startTime: string) => ({ id, code: id, name: id, status, shiftGroupId, startTime, endTime: "07:00" }) as ShiftTemplate;
     expect(eligibleTemplates([template("night", "ACTIVO", "g", "19:00"), template("off", "INACTIVO", "g", "08:00"), template("other", "ACTIVO", "h", "06:00"), template("none", "ACTIVO", null, "05:00"), template("day", "ACTIVO", "g", "07:00")], "g").map((item) => item.id)).toEqual(["day", "night"]);
   });
+
+  it("los turnos sin horario fijo no se ofrecen como bloque", () => {
+    expect(eligibleTemplates([{ id: "free", code: "free", name: "free", status: "ACTIVO", shiftGroupId: "g", startTime: null, endTime: null } as ShiftTemplate, { id: "day", code: "day", name: "day", status: "ACTIVO", shiftGroupId: "g", startTime: "07:00", endTime: "15:00" } as ShiftTemplate], "g").map((item) => item.id)).toEqual(["day"]);
+  });
 });

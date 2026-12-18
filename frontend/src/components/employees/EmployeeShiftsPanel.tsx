@@ -17,6 +17,7 @@ import { ShiftAssignmentVigencyFields } from "../shared/ShiftAssignmentVigencyFi
 import { argentinaDateKey } from "../../utils/argentinaDateKey";
 import { shiftGroupLabel } from "../../utils/shiftGroups";
 import { useShiftGroupAccess } from "../../utils/shiftGroupAccess";
+import { shiftScheduleLabel } from "../../utils/shiftSchedule";
 
 function todayDateInput() {
   return argentinaDateKey(new Date());
@@ -51,7 +52,7 @@ function ShiftAssignmentTable({ rows, canEditRow, onToggle, onRemove, templatesB
               <td><b>{assignment.shiftTemplate.name}</b></td>
               <td>{templatesById.has(assignment.shiftTemplateId) ? shiftGroupLabel(templatesById.get(assignment.shiftTemplateId)?.shiftGroup) : <span className="shift-assignment-foreign">Otro grupo</span>}</td>
               <td>{assignment.shiftTemplate.categoryName || <em>Sin categoría</em>}</td>
-              <td>{assignment.shiftTemplate.startTime}–{assignment.shiftTemplate.endTime}</td>
+              <td>{shiftScheduleLabel(assignment.shiftTemplate)}</td>
               <td>{formatAssignmentDate(assignment.effectiveFrom)}</td>
               <td>{formatAssignmentDate(assignment.effectiveTo)}</td>
               <td>{formatWeekdays(assignment.weekdays)}</td>

@@ -281,7 +281,11 @@ describe("disableForEmployee — quitar un empleado del concepto (Etapa 8N)", ()
   it("borra por la PK compuesta, no toca otros conceptos habilitados del empleado", async () => {
     mockedPrisma.employeeHourConcept.delete.mockResolvedValue({ employeeId: "employee-1", hourConceptId: "concept-1" });
 
-    await hourConceptsRepository.disableForEmployee("concept-1", "employee-1");
+    const onDisabled = vi.fn();
+    mockedPrisma.$transaction.mockImplementationOnce((callback: (client: unknown) => Promise<unknown>) => callback(mockedPrisma));
+    await hourConceptsRepository.disableForEmployee("concept-1", "employee-1", onDisabled);
+    expect(onDisabled).toHaveBeenCalledWith(mockedPrisma);
+    expect(mockedPrisma.employeeHourConcept.delete.mock.invocationCallOrder[0]).toBeLessThan(onDisabled.mock.invocationCallOrder[0]!);
 
     expect(mockedPrisma.employeeHourConcept.delete).toHaveBeenCalledWith({
       where: { employeeId_hourConceptId: { employeeId: "employee-1", hourConceptId: "concept-1" } },
@@ -290,7 +294,7 @@ describe("disableForEmployee — quitar un empleado del concepto (Etapa 8N)", ()
 });
 
 describe("findWithUsage — uso real antes de eliminar", () => {
-  it("selecciona el concepto completo para la auditoría y el _count de las 7 relaciones reales de HourConcept", async () => {
+  it("selecciona el concepto completo para la auditoría y el _count de las 8 relaciones reales de HourConcept", async () => {
     mockedPrisma.hourConcept.findUniqueOrThrow.mockResolvedValue({ id: "concept-1" });
 
     await hourConceptsRepository.findWithUsage("concept-1");
@@ -306,7 +310,8 @@ describe("findWithUsage — uso real antes de eliminar", () => {
         loadMode: true,
         workTreatment: true,
         systemRole: true,
-        _count: { select: { employees: true, timeEntries: true, novelties: true, timeSegments: true, workShifts: true, rules: true, breakdowns: true } },
+        _count: { select: { employees: true, timeEntries: true, novelties: true, timeSegments: true, workShifts: true, rules: true, breakdowns: true, responsibles: true } },
+        responsibles: { select: { coversAllEmployees: true, user: { select: { id: true, name: true, email: true } }, employees: { select: { employeeId: true } } } },
       },
     });
   });
@@ -317,6 +322,8 @@ describe("findWithUsage — uso real antes de eliminar", () => {
 function transactionClient() {
   return {
     ...closureGuardMocks(),
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    hourConceptResponsible: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }), findMany: vi.fn().mockResolvedValue([]) },
     hourConcept: { update: vi.fn(), delete: vi.fn(), findFirstOrThrow: vi.fn() },
     hourConceptBreakdown: { groupBy: vi.fn(), deleteMany: vi.fn(), updateMany: vi.fn(), update: vi.fn(), create: vi.fn(), createMany: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     timeSegment: { updateMany: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
@@ -407,6 +414,7 @@ describe("deletePermanently — eliminación definitiva transaccional", () => {
       deletedBreakdowns: 12,
       deletedRules: 2,
       deletedEmployeeAssignments: 3,
+      deletedResponsibles: 0,
       reclassifiedSegments: 8,
       reclassifiedWorkShifts: 1,
       unlinkedNovelties: 1,
@@ -456,6 +464,8 @@ describe("deletePermanently — eliminación definitiva transaccional", () => {
     expect(order(tx.timeSegment.updateMany)).toBeLessThan(order(tx.hourConceptRule.deleteMany));
     expect(order(tx.hourConceptRule.deleteMany)).toBeLessThan(order(tx.hourConcept.delete));
     expect(order(tx.employeeHourConcept.deleteMany)).toBeLessThan(order(tx.hourConcept.delete));
+    expect(order(tx.$queryRaw)).toBeLessThan(order(tx.employeeHourConcept.deleteMany));
+    expect(order(tx.hourConceptResponsible.deleteMany)).toBeLessThan(order(tx.hourConcept.delete));
     expect(order(tx.hourConcept.delete)).toBeLessThan(order(vi.mocked(rebuildClosureSnapshots)));
     expect(rebuildClosureSnapshots).toHaveBeenCalledWith(tx, closures, recalculation);
   });
