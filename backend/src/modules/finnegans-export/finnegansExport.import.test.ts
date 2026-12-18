@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeDuplicateWarnings, FINNEGANS_IMPORT_COLUMNS, markDuplicateWarnings, resolveApplicationDate, toImportRow, type FinnegansDuplicateWarning, type FinnegansDuplicateWarningSummary, type FinnegansImportRow } from "./finnegansExport.import";
+import { assertXlsCellLengths, assertXlsRowLimit, FINNEGANS_XLS_MAX_CELL_LENGTH, describeDuplicateWarnings, FINNEGANS_IMPORT_COLUMNS, FINNEGANS_XLS_MAX_DATA_ROWS, markDuplicateWarnings, resolveApplicationDate, toImportRow, type FinnegansDuplicateWarning, type FinnegansDuplicateWarningSummary, type FinnegansImportRow } from "./finnegansExport.import";
 import type { DatasetRow } from "./finnegansExport.rows";
 
 // FN3 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): D3, columnas
@@ -205,4 +205,36 @@ describe("markDuplicateWarnings — FN3 §16 (equivalencia con la comparación d
     const summary = compareWithReference(entries);
     expect(summary.identicalRows && summary.sameDates && summary.overlappingRanges).toBeGreaterThan(0);
   }, 60_000);
+});
+
+// FN4 §20 (Codex Review 1/3 de FN4, P1): límite de filas de una hoja BIFF8.
+describe("assertXlsRowLimit", () => {
+  it("admite hasta 65.535 filas de datos (65.536 con la cabecera)", () => {
+    expect(FINNEGANS_XLS_MAX_DATA_ROWS).toBe(65_535);
+    expect(() => assertXlsRowLimit(65_534)).not.toThrow();
+    expect(() => assertXlsRowLimit(65_535)).not.toThrow();
+  });
+
+  it("65.536 filas: 422 explícito con la cantidad y el máximo", () => {
+    expect(() => assertXlsRowLimit(65_536)).toThrow(expect.objectContaining({ statusCode: 422, code: "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED", details: { rowCount: 65_536, maxRows: 65_535 } }));
+  });
+});
+
+// FN4 §21 (Codex Review 2/3 de FN4, P1): largo máximo por celda del XLS.
+describe("assertXlsCellLengths", () => {
+  const row = (DESCRIPCION: string): FinnegansImportRow => ({
+    LEGAJO: "00123", NOVEDAD: "ENF", CENTROCOSTO: "", VALOR1: "0", DATOADICIONAL: "", FECHAAPLICACION: "31/12/2026", FECHADESDE: "", FECHAHASTA: "", DESCRIPCION, aviso: null,
+  });
+  const text = (length: number) => "Reposo médico «ñ€» ".repeat(Math.ceil(length / 19)).slice(0, length);
+
+  it.each([255, 256, 800, 4_110])("%i caracteres: se admite", (length) => {
+    expect(FINNEGANS_XLS_MAX_CELL_LENGTH).toBe(4_110);
+    expect(() => assertXlsCellLengths([row(text(length))])).not.toThrow();
+  });
+
+  it("4.111 caracteres: 422 explícito con fila, columna y largo, sin el texto", () => {
+    expect(() => assertXlsCellLengths([row("ok"), row(text(4_111))])).toThrow(expect.objectContaining({
+      statusCode: 422, code: "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG", details: { row: 2, column: "DESCRIPCION", length: 4_111, maxLength: 4_110 },
+    }));
+  });
 });

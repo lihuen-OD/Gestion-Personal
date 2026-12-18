@@ -863,6 +863,270 @@ también vaciaba tablas sin calificar. Ahora usa `resetLocalIntegrationDatabase`
 (3/3). Las suites de inventario R4.9 y R8 (`migrationInventory*.integration.test.ts`,
 anteriores a FN) mantienen ese patrón; queda como pendiente fuera de alcance.
 
-**Estado:** FN3 completa, a la espera del cierre definitivo del usuario. Los
-cambios están sin commit sobre b096029. Sin Neon, push ni merge; no se avanza
-con FN4.
+**Estado:** FN3 aprobada y cerrada para desarrollo local (2026-12-18), commit
+local **a9da3b8**, sin push. Sin más revisiones de Codex en FN3. Ver §19.
+
+## 19. FN4 — Configuración y pantallas frontend (2026-12-18)
+
+Riesgo R1: solo frontend, sin backend, esquema ni cálculos. Se reutilizan las
+pantallas existentes. No se creó ninguna pantalla nueva.
+
+### 19.1 Configuración de tipos de novedad (sección «Integración y otras opciones»)
+
+- **Unidad de Valor 1:** suma «Cero fijo» (`FIXED_ZERO`).
+- **«Novedades que abarcan más de un mes»** (D4):
+  - Automático (`null`, el comportamiento histórico): la opción muestra qué
+    significa para el tiempo cubierto del tipo;
+  - una fila en el mes de inicio;
+  - una fila por mes.
+
+  La ayuda aclara que solo cambia el archivo y no el tiempo cubierto ni las
+  horas. Así queda separada de la cobertura interna (sección «Tiempo que cubre»).
+- **«Enviar la observación de la novedad como Descripción»** (D6): desactivada
+  por defecto. Al activarla, advierte que puede contener datos sensibles.
+- **D9 en el frontend** (`finnegansPeriodStrategyIssue`): las mismas dos
+  combinaciones que rechaza el backend. Bloquea el guardado con un mensaje
+  claro. El código `NOVELTY_TYPE_FINNEGANS_PERIOD_STRATEGY_CONFLICT` tiene su
+  texto en `apiClient`.
+- **Sin cambios automáticos:** los tipos existentes se leen con
+  `finnegansPeriodStrategy` en `null` y `finnegansIncludeDescription` en `false`
+  si faltan, y nada se habilita solo. Un tipo nuevo nace sin exportar. No hay
+  equivalencias de RRHH en el código.
+
+### 19.2 Exportación (`/configuracion/liquidacion`)
+
+- **Preview y exportación:** la preview y la exportación usan siempre
+  `format: "XLS"` (D12). La pantalla no ofrece XLSX ni CSV para exportaciones
+  nuevas.
+- **Período y fecha de aplicación:**
+  - el período tiene un selector;
+  - la fecha de aplicación es editable y por defecto toma la del backend (D3);
+  - fuera de rango, o con un período incompleto, avisa y no consulta.
+- **Tabla:** muestra Persona, las nueve columnas oficiales en orden, Estado y
+  Aviso (D11). Sobre la tabla, el banner de readiness (pendientes y bloqueos) y
+  cuatro indicadores: registros, legajos, con advertencia y pendientes.
+- **Descripciones:** quedan ocultas («Oculta») hasta que se pulsa «Mostrar
+  descripciones». La búsqueda no las incluye.
+- **Advertencias:**
+  - un banner con la cantidad por categoría y la casilla «Revisé las
+    advertencias…»;
+  - la confirmación guarda la `confirmationFingerprint` de la preview vista y
+    solo vale para esa huella: si cambian el contenido o la fecha, la preview
+    nueva trae otra huella y la casilla se desmarca;
+  - también se desmarca después de cada exportación;
+  - el POST envía siempre la huella de la preview mostrada. Un
+    `409 FINNEGANS_EXPORT_CONTENT_CHANGED` avisa y recarga la preview, sin
+    generar el archivo.
+- **Reexportación:** pide motivo, como antes (15L.4).
+- **Archivo** (`utils/finnegansExportFile.ts`):
+  - SheetJS 0.18.5, `bookType: "biff8"`, `.xls`, una sola hoja `Sheet0` y los
+    encabezados oficiales;
+  - todas las celdas son texto, como el archivo anterior: LEGAJO conserva sus
+    ceros y las fechas quedan en dd/mm/aaaa;
+  - se arma con `import.rows` del POST, que son las filas persistidas.
+- **Historial:** se conserva. Cada versión indica su formato (XLS con su fecha
+  de aplicación, o «XLSX/CSV (formato anterior)») y tiene el botón
+  «Descargar», que rearma el archivo en su formato original desde el lote
+  guardado.
+- **Sin filtro por empleado** (decisión de FN4).
+
+### 19.3 Pruebas y verificación
+
+| Verificación | Resultado |
+|---|---|
+| `tsc -b` y `vite build` | limpios |
+| `FinnegansExportPage.test.tsx`: 35 adaptadas y 6 nuevas (nueve columnas; confirmación invalidada al cambiar la huella; fecha fuera de rango; 409 de contenido cambiado; descripción oculta; descarga histórica XLS y XLSX) | 41/41 |
+| `finnegansExportFile.test.ts`, con SheetJS real: firma OLE2 `D0 CF 11 E0 A1 B1 1A E1` (no ZIP), relectura, `Sheet0`, encabezados, rango `A1:I4`, legajos `00123`/`0042` como texto, fechas y valores exactos | 3/3 |
+| `noveltyTypeCoverage.test.ts`: combinaciones D9 y defaults de un tipo nuevo | ok |
+| Suite frontend completa | 166 archivos / 2070 tests |
+| Integración backend `finnegansExport.integration.test.ts` (PostgreSQL local) | 17/17 |
+
+**Recorrido de punta a punta en local**, con PostgreSQL aislado, backend en
+4012, frontend en 5184, Playwright y datos ficticios:
+- login de RRHH;
+- preview con advertencia FILA_IDENTICA: exportar queda deshabilitado hasta
+  confirmar;
+- descripciones ocultas y luego visibles;
+- reexportación con motivo (el período ya tenía una versión XLSX anterior);
+- descarga del `.xls` real y del `.xlsx` histórico.
+
+Archivo descargado:
+- firma `d0cf11e0a1b11ae1`, hoja `["Sheet0"]`, rango `A1:I4`;
+- encabezados oficiales;
+- `00123` con ceros iniciales como texto, ENF con Valor 1 en `0` (cero fijo) y
+  VAC en `1`, fecha de aplicación `31/12/2026` y la descripción.
+
+El histórico se descargó como XLSX (firma `PK`).
+
+**Comprobación visual:** pantalla de exportación antes y después de exportar,
+modal de reexportación y configuración del tipo con la combinación D9 inválida
+(mensaje visible, guardado bloqueado, base sin cambios).
+
+Ajustes hechos tras la revisión visual:
+- los campos nuevos usan las clases de la unidad de Valor 1 (no la tarjeta de
+  `.form-wide`);
+- la confirmación se reinicia después de exportar.
+
+El clúster, los servidores y los datos temporales fueron eliminados.
+
+### 19.4 Pendiente para FN5 (validación real en Finnegans)
+
+- Tipos de celda: hoy todo es texto. Falta definir si VALOR1 y las fechas deben
+  ser numéricas o de fecha.
+- Representación de fechas y separador decimal de VALOR1.
+- Longitud máxima de DESCRIPCION (hoy no se trunca).
+
+Deuda técnica separada, fuera de FN:
+`docs/decisions/TECH_DEBT_INTEGRATION_SUITES_UNQUALIFIED_TRUNCATE.md` (suites de
+inventario R4.9 y R8).
+
+**Estado:** ver §20.
+
+## 20. FN4 — Correcciones de Codex Review 1/3 (2026-12-18)
+
+### 20.1 P1 — Límite de filas de BIFF8
+
+Una hoja BIFF8 admite 65.536 filas, cabecera incluida, así que el máximo es
+65.535 filas de datos. Nunca se trunca, divide ni agrega otra hoja.
+
+- **Backend.** `assertXlsRowLimit` (`finnegansExport.import.ts`) responde
+  `422 FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED` con
+  `details: { rowCount, maxRows }` y un mensaje en español. Se aplica:
+  - antes de la transacción, sobre el contenido validado;
+  - dentro de `revalidate`, sobre las filas definitivas, antes de crear el lote
+    y de auditar.
+
+  Solo afecta a XLS: XLSX y CSV no cambian.
+- **Frontend, página.** Si la preview supera el límite, muestra el error y
+  deshabilita la exportación antes del POST. El 422 del backend se muestra tal
+  cual.
+- **Frontend, generador y descarga.** `buildFinnegansImportWorkbook` lanza
+  `FinnegansXlsRowLimitError`. La descarga desde el historial muestra ese mismo
+  mensaje.
+
+### 20.2 P2 — Privacidad de las descripciones
+
+Cambiar o borrar el período vuelve a ocultar las descripciones. Para verlas hay
+que pulsar «Mostrar descripciones» de nuevo.
+
+### 20.3 P2 — Período vacío o inválido
+
+Al borrar el período (o dejarlo incompleto):
+- se limpian la preview, los indicadores, las advertencias y la confirmación;
+- no se consultan la preview ni el historial (el historial muestra «Elegí un
+  período para ver el historial.»);
+- la exportación queda deshabilitada.
+
+La limpieza del efecto descarta las respuestas pendientes del período anterior.
+
+### 20.4 Pruebas
+
+| Suite | Casos | Resultado |
+|---|---|---|
+| `finnegansExport.import.test.ts` | `assertXlsRowLimit` con 65.534, 65.535 y 65.536 | ok |
+| `finnegansExport.service.test.ts` | Pedido XLS: 65.534 y 65.535 pasan el límite; 65.536 da 422 sin crear lote ni auditar. XLSX con 65.536 no se ve afectado | ok |
+| Backend `finnegans-export` | — | 271 + integración 17/17 |
+| `finnegansExportFile.test.ts` (SheetJS real) | 65.534 se arma completo. 65.535 se escribe en BIFF8 y al releerlo conserva la última fila (`A1:I65536`). 65.536 da `FinnegansXlsRowLimitError` sin libro | ok |
+| `FinnegansExportPage.test.tsx` | Preview sobre el límite (con límite reducido en la prueba); 422 del backend; error en la descarga histórica; descripciones ocultas al cambiar de período; período borrado (vista limpia, sin consultas, exportación deshabilitada, respuesta pendiente descartada) | 46/46 |
+| Suite frontend completa, `tsc -b` y `vite build` | — | 2078 tests, limpios |
+
+La prueba 9G («no blanquea al cambiar de período») ahora cambia de un período
+válido a otro directamente, porque borrar el período ahora limpia la vista a
+propósito.
+
+**Comprobación visual** (PostgreSQL local, 4012/5184, datos ficticios):
+- descripciones de diciembre visibles → cambio a noviembre → «Oculta»;
+- período vacío → vista en cero, «Elegí un período válido.», historial sin
+  consultar y exportación deshabilitada.
+
+El entorno temporal fue eliminado.
+
+## 21. FN4 — Correcciones de Codex Review 2/3
+
+**P1 — Integridad de las descripciones XLS.**
+- Medido con SheetJS 0.18.5: sin `bookSST`, BIFF8 trunca cada texto a 255 caracteres.
+- `FINNEGANS_XLS_WRITE_OPTIONS = { bookType: "biff8", bookSST: true }` se usa en las exportaciones nuevas y en las descargas históricas XLS. XLSX y CSV históricos no cambian.
+- Límite real del escritor: SheetJS no divide un texto entre registros BIFF. Una celda de más de **4.110 unidades UTF-16** agota la memoria o cuelga el escritor; exactamente 4.110 funciona, tanto con caracteres latinos como anchos. Muchos textos que juntos superan un registro sí funcionan (probado con 3.000 × 800).
+- Backend: `assertXlsCellLengths` responde `422 FINNEGANS_EXPORT_XLS_CELL_TOO_LONG` (`details: { row, column, length, maxLength }`, sin el texto) antes de crear el lote o auditar. Se aplica tanto antes de la transacción como en la revalidación.
+- Frontend: el mismo límite se verifica en el generador (`FinnegansXlsCellTooLongError`), en la vista, que muestra el error y bloquea la exportación, y en la descarga histórica. Nunca se trunca.
+- El límite de descripción propio de Finnegans sigue pendiente para FN5.
+
+**P2 — Privacidad durante la carga.** La visibilidad de las descripciones queda vinculada al objeto de vista previa vigente (`descriptionsRevealedFor`). Durante la recarga se ocultan y el botón queda deshabilitado. Una respuesta nueva, aunque sea del mismo período, no restaura el permiso anterior.
+
+**P2 — Validación invisible.** Si la exportación está desactivada, el conflicto de estrategia (D9, que el backend valida igual) se muestra con instrucciones para corregirlo: activar la exportación, corregir y, si se quiere, volver a desactivarla. No se modifica ninguna configuración automáticamente.
+
+**Pruebas.**
+- Ida y vuelta real del XLS con 255, 256, 800 y 4.110 caracteres, con tildes y caracteres especiales. Se verifican la firma OLE2, Sheet0, las nueve cabeceras y los ceros iniciales. Con 4.111 se lanza el error.
+- Backend: límites de 255 a 4.110 aceptados; con 4.111, 422 sin crear el lote ni auditar; XLSX no se ve afectado.
+- Vista: respuesta demorada que reproduce el hallazgo de privacidad, y celda demasiado larga.
+- `NoveltyTypeIntegrationFields.test.tsx`: error de estrategia con la exportación desactivada.
+
+**Resultados.**
+- Backend: tsc limpio; módulo finnegans-export 277 pruebas pasadas.
+- Frontend: tsc limpio; 2087 pruebas pasadas (167 archivos); build OK.
+- Comprobación visual en 4012/5184 con datos ficticios:
+  - con respuestas demoradas a 2026-11 y 2026-12, el botón queda deshabilitado y el texto oculto durante la carga, y sigue «Oculta» al terminar;
+  - el error de estrategia es visible con la exportación desactivada.
+- El entorno temporal fue eliminado.
+
+**Estado al cierre de §21:** quedaba pendiente Codex Review 3/3 de FN4.
+
+## 22. FN4 — Correcciones de Codex Review 3/3 y cierre
+
+**P2 — Separar exportación y descarga.** Después de un POST exitoso, el lote ya está creado y auditado. La página actualiza el estado antes de generar el archivo:
+- invalida la confirmación;
+- cierra el modal y limpia el motivo;
+- recarga la vista previa y el historial.
+
+Si después falla la carga de `xlsx` o la escritura del archivo, el mensaje es: «La versión N quedó registrada, pero no se pudo descargar el archivo… Descargala desde el historial; no hace falta exportar de nuevo.» Nunca se crea otro lote.
+
+**P2 — Exportación pendiente.** Mientras se procesa el POST, los campos Periodo y Fecha de aplicación están deshabilitados. Así, el aviso, el error, el modal de motivo y la confirmación corresponden siempre al período y la fecha del intento. Los controles se restauran al terminar, con éxito o con error.
+
+**P2 — Fecha inválida durante una recarga.** Con una fecha fuera de rango, el efecto descarta la vista previa, que ya no corresponde a período + fecha. También:
+- cierra `refreshing`;
+- limpia la confirmación y la visibilidad de las descripciones, y con ellas indicadores y advertencias;
+- deja la exportación deshabilitada.
+
+Una respuesta tardía del período anterior se descarta.
+
+**Pruebas.**
+- `FinnegansExportPage.test.tsx` (§22):
+  - POST exitoso con descarga fallida;
+  - exportación demorada con éxito y con error `REASON_REQUIRED`;
+  - el escenario exacto de Codex: A → B cargando → fecha fuera de rango → respuesta tardía de B → fecha válida.
+- Las cuatro fallan si se revierten las correcciones.
+- `finnegansExport.integration.test.ts` (§21, contra PostgreSQL real):
+  - una descripción de 800 caracteres con tildes y caracteres especiales se persiste completa;
+  - una de 4.111 responde 422 `FINNEGANS_EXPORT_XLS_CELL_TOO_LONG` sin crear el lote ni auditar.
+- Sin cambios en la lógica del backend.
+
+**Resultados.**
+- Frontend: tsc limpio; 2091 pruebas pasadas (167 archivos); build OK.
+- Backend:
+  - tsc limpio;
+  - módulo finnegans-export con las tres integraciones activas en un PostgreSQL local aislado (`clock_it_fn3_export`, `clock_it_fn3_scope`, `clock_it_fn2_import`): 300 pruebas pasadas, 0 omitidas, incluidos los límites XLS de filas y de celda.
+- Comprobación visual en 4012/5184 con datos ficticios:
+  - con el POST demorado, período y fecha quedan deshabilitados;
+  - con el chunk de `xlsx` bloqueado, aparece el aviso de versión registrada, el historial muestra la versión 2, la confirmación se reinicia y los controles se rehabilitan;
+  - con 2026-11 cargando y la fecha 15/01/2027, desaparecen las filas anteriores, se ve el error de fecha y la exportación queda deshabilitada; la respuesta tardía no se aplica.
+- El entorno temporal fue eliminado.
+
+### Resumen de las revisiones de Codex de FN4 (cupo 3/3 agotado)
+
+| Revisión | Hallazgos | Corrección |
+|---|---|---|
+| 1/3 | P1 límite de 65.535 filas BIFF8; P2 descripciones visibles al cambiar de período; P2 vista previa obsoleta con período inválido | §20 |
+| 2/3 | P1 BIFF8 truncaba descripciones a 255 caracteres (sin `bookSST`); P2 revelado durante la carga; P2 error de estrategia invisible con la exportación desactivada | §21 (incluye el límite medido de 4.110 caracteres por celda) |
+| 3/3 | P2 descarga fallida después del POST; P2 exportación pendiente con cambio de período; P2 fecha inválida durante una recarga | §22 |
+
+**Pendientes para FN5:** tipos de celda; formato de fechas y decimales; largo de DESCRIPCION admitido por Finnegans.
+
+**Estado:** FN4 aprobada y cerrada (2026-12-18).
+
+**Verificación previa al commit:**
+- 29 archivos revisados.
+- Sin secretos, código de depuración ni rutas locales.
+- Sin cambios en `prisma/`, en migraciones ni en scripts.
+- Las migraciones de FN2 (`20261218120000_finnegans_import_format`) y FN3 (`20261218150000_finnegans_export_batch_scope`) siguen intactas.
+
+Commit local sobre a9da3b8, sin push. Siguiente fase: FN5, pendiente de autorización.

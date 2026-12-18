@@ -1983,6 +1983,14 @@ otro legajo, o pasando de un legajo a todo el período o al revés, responde `40
 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`, también entre pedidos simultáneos (uno crea
 el lote; los demás reciben 409). El alcance no se expone todavía en `batch`.
 
+FN4 §20: con `XLS`, más de 65.535 filas (límite de una hoja BIFF8) responde `422
+FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED` (`details: { rowCount, maxRows }`) antes de crear
+el lote o auditar; nunca se trunca. XLSX/CSV sin cambios.
+
+FN4 §21: con `XLS`, una celda de más de 4.110 caracteres (UTF-16), que es el límite del escritor
+BIFF8 con SST, responde `422 FINNEGANS_EXPORT_XLS_CELL_TOO_LONG` (`details: { row, column,
+length, maxLength }`, sin el contenido) antes de crear el lote o auditar; nunca se trunca.
+
 ### Finnegans novedades — historial (Etapa 15L.4)
 
 ```txt

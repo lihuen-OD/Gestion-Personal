@@ -43,16 +43,18 @@ export function noveltyTimeEntryBehaviorLabel(value?: string) {
 }
 
 // Unidad real de "Valor 1" para exportación Finnegans.
-export const finnegansValueUnits: FinnegansValueUnit[] = ["HOURS", "DAYS", "UNIT"];
+export const finnegansValueUnits: FinnegansValueUnit[] = ["HOURS", "DAYS", "UNIT", "FIXED_ZERO"];
 export const finnegansValueUnitLabels: Record<FinnegansValueUnit, string> = {
   HOURS: "Horas",
   DAYS: "Días",
   UNIT: "Unidad",
+  FIXED_ZERO: "Cero fijo",
 };
 export const finnegansValueUnitDescriptions: Record<FinnegansValueUnit, string> = {
   HOURS: "Valor 1 se toma de la cantidad de horas cargada en la novedad.",
   DAYS: "Valor 1 se toma de la cantidad de días cargada en la novedad.",
   UNIT: "Valor 1 se exporta como 1.",
+  FIXED_ZERO: "Valor 1 se exporta siempre como 0 (por ejemplo, licencias que Finnegans registra sólo por fechas).",
 };
 
 export const roleOptions = ["Nivel 1 - RRHH", "Nivel 2 - Supervisión / Gestión", "Nivel 3 - Administrativo de Carga Horaria"] as const;
@@ -99,6 +101,8 @@ export function emptyNoveltyType(): NoveltyType {
       allowsDateRange: true,
       finnegansValueUnit: null,
       finnegansRequiresValidity: false,
+      finnegansPeriodStrategy: null,
+      finnegansIncludeDescription: false,
       requiresObservation: false,
     },
     coverage: defaultNoveltyTypeCoverage(),

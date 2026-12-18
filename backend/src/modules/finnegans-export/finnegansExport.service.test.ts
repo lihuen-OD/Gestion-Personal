@@ -1060,6 +1060,45 @@ describe("finnegansExportService.exportDefinitive — FN3 §15 (huella de confir
   });
 });
 
+// FN4 §20 (Codex Review 1/3 de FN4, P1): un lote XLS que no entra en una hoja
+// BIFF8 se rechaza antes de crear el lote y de auditar; XLSX no tiene ese límite.
+describe("finnegansExportService.exportDefinitive — límite de filas XLS", () => {
+  const many = (count: number) => Array.from({ length: count }, (_value, index) => novelty({ id: `novelty-${index}` }));
+  beforeEach(() => {
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "CERRADO", snapshot: null }]);
+  });
+
+  it.each([65_534, 65_535])("%i filas: pasa el límite (sigue a la confirmación de advertencias)", async (count) => {
+    repo.findExportableNovelties.mockResolvedValue(many(count));
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED" });
+  }, 60_000);
+
+  it("65.536 filas: 422 FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED sin crear lote ni auditar", async () => {
+    repo.findExportableNovelties.mockResolvedValue(many(65_536));
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }))).rejects.toMatchObject({ statusCode: 422, code: "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED" });
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+    expect(mockedRegister).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it("FN4 §21: una descripción más larga que una celda XLS da 422 sin crear lote ni auditar; XLSX no se ve afectado", async () => {
+    const long = novelty({ id: "novelty-long" });
+    long.observation = "x".repeat(4_111);
+    long.noveltyType.finnegansIncludeDescription = true;
+    repo.findExportableNovelties.mockResolvedValue([long]);
+    await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS" }))).rejects.toMatchObject({ statusCode: 422, code: "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG" });
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+    expect(mockedRegister).not.toHaveBeenCalled();
+    await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX", idempotencyKey: "idem-xlsx" }));
+    expect(batchRepo.createBatchWithItems).toHaveBeenCalled();
+  });
+
+  it("XLSX histórico con 65.536 filas no se ve afectado", async () => {
+    repo.findExportableNovelties.mockResolvedValue(many(65_536));
+    await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX" }));
+    expect(batchRepo.createBatchWithItems).toHaveBeenCalled();
+  }, 60_000);
+});
+
 // FN3 D14 (§18): el alcance (legajo filtrado o todo el período) es parte de la identidad del pedido.
 describe("finnegansExportService.exportDefinitive — D14 (alcance en la idempotencia)", () => {
   const EMPLOYEE_A = "11111111-1111-4111-8111-111111111111";

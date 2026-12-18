@@ -16,6 +16,8 @@ import {
   describeDuplicateWarnings,
   formatApplicationDate,
   markDuplicateWarnings,
+  assertXlsCellLengths,
+  assertXlsRowLimit,
   resolveApplicationDate,
   toImportRow,
   type FinnegansDuplicateWarningSummary,
@@ -540,6 +542,9 @@ export const finnegansExportService = {
     assertDatasetReady(rows, readiness);
 
     const validated = prepareExportContent(rows, applicationDate);
+    // FN4 §20: el límite de BIFF8 se controla antes de cualquier efecto…
+    if (validated.importResult) assertXlsRowLimit(validated.snapshots.length);
+    if (validated.importResult) assertXlsCellLengths(validated.importResult.rows);
     if (validated.importResult) assertConfirmedContent(validated.fingerprint, validated.importResult.warnings, input.confirmationFingerprint);
 
     const lockedPairs = [...new Set(rows.map((entry) => entry.employeeId))].map((employeeId) => ({ employeeId, period: input.period }));
@@ -574,6 +579,9 @@ export const finnegansExportService = {
         assertDatasetReady(current.rows, current.readiness);
         const content = prepareExportContent(current.rows, applicationDate);
         if (content.fingerprint !== validated.fingerprint) throw contentChangedError();
+        // …y otra vez sobre las filas definitivas, antes de persistir y auditar.
+        if (content.importResult) assertXlsRowLimit(content.snapshots.length);
+        if (content.importResult) assertXlsCellLengths(content.importResult.rows);
         final = { rows: current.rows, content };
         return content.snapshots;
       },

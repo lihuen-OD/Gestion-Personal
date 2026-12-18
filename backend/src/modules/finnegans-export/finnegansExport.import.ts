@@ -57,6 +57,50 @@ function lastDayOfPeriod(period: string) {
 }
 
 /**
+ * FN4 §20 (Codex Review 1/3 de FN4, P1): una hoja BIFF8 admite 65.536 filas,
+ * cabecera incluida. Un lote XLS con más filas de datos no podría descargarse
+ * íntegro: se rechaza antes de persistirlo y auditarlo. Nunca se trunca ni se
+ * divide. No aplica a XLSX/CSV.
+ */
+export const FINNEGANS_XLS_MAX_DATA_ROWS = 65_535;
+/**
+ * FN4 §21 (Codex Review 2/3 de FN4, P1): el XLS se escribe con tabla de textos
+ * compartidos (SheetJS `bookSST`), que conserva textos de más de 255
+ * caracteres. SheetJS 0.18.5 no puede partir un texto entre registros BIFF: el
+ * máximo medido es 4.110 unidades UTF-16 por celda (`String#length`). Una celda
+ * más larga se rechaza antes de persistir y auditar; nunca se trunca. El límite
+ * propio de Finnegans para DESCRIPCION queda para FN5.
+ */
+export const FINNEGANS_XLS_MAX_CELL_LENGTH = 4_110;
+
+export function assertXlsCellLengths(rows: FinnegansImportRow[]) {
+  for (const [index, row] of rows.entries()) {
+    for (const column of FINNEGANS_IMPORT_COLUMNS) {
+      const length = row[column].length;
+      if (length > FINNEGANS_XLS_MAX_CELL_LENGTH) {
+        throw new AppError(
+          `La columna ${column} de la fila ${index + 1} (legajo ${row.LEGAJO}) tiene ${length.toLocaleString("es-AR")} caracteres y el archivo XLS admite hasta ${FINNEGANS_XLS_MAX_CELL_LENGTH.toLocaleString("es-AR")}. Acortá la observación de la novedad y volvé a exportar.`,
+          422,
+          "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG",
+          { row: index + 1, column, length, maxLength: FINNEGANS_XLS_MAX_CELL_LENGTH },
+        );
+      }
+    }
+  }
+}
+
+export function assertXlsRowLimit(rowCount: number) {
+  if (rowCount > FINNEGANS_XLS_MAX_DATA_ROWS) {
+    throw new AppError(
+      `El archivo XLS admite hasta ${FINNEGANS_XLS_MAX_DATA_ROWS.toLocaleString("es-AR")} novedades y este período tiene ${rowCount.toLocaleString("es-AR")}. No se generó la exportación.`,
+      422,
+      "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED",
+      { rowCount, maxRows: FINNEGANS_XLS_MAX_DATA_ROWS },
+    );
+  }
+}
+
+/**
  * D3: fecha de aplicación del archivo. Por defecto, el último día del período;
  * RRHH puede elegir cualquier día del período o del mes siguiente. Devuelve la
  * clave "YYYY-MM-DD".

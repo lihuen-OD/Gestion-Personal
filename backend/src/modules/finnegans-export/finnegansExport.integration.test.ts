@@ -359,4 +359,28 @@ describe.skipIf(!url)("Exportación Finnegans FN3 contra PostgreSQL local", () =
       expect(await holder.auditLog.count({ where: { entity: "FinnegansExport", entityId: stored[0]!.id } })).toBe(1);
     });
   });
+
+  // FN4 §21/§22: límites de celda del XLS contra la base real (al final: agrega filas al período).
+  it("§21. XLS: una descripción de 800 caracteres se persiste completa; una de 4.111 se rechaza antes de crear el lote o auditar", async () => {
+    const employeeId = (await holder.employee.create({ data: { legajo: "00789", dni: "30000789", firstName: "Eva", lastName: "Ríos" } })).id;
+    await holder.monthlyTimeClosure.create({ data: { employeeId, period: PERIOD, status: "CERRADO", snapshot: { accounting: {} } } });
+    const long = "Reposo médico ñandú «año» & <ok> — ".repeat(30).slice(0, 800);
+    const novelty = await holder.novelty.create({ data: { employeeId, noveltyTypeId: typeId, fromDate: day("2026-09-21"), toDate: day("2026-09-21"), status: "APROBADO", observation: long } });
+
+    const preview = await service.getPreview({ period: PERIOD, format: "XLS" });
+    expect(preview.import!.rows.find((row) => row.LEGAJO === "00789")?.DESCRIPCION).toBe(long);
+    const ok = await exportXls({ reexportReason: "Descripción larga", confirmationFingerprint: preview.import!.confirmationFingerprint });
+    const item = await holder.finnegansExportBatchItem.findFirstOrThrow({ where: { batchId: ok.batch.id, legajo: "00789" } });
+    expect(item.description).toBe(long);
+    expect(item.description).toHaveLength(800);
+
+    await holder.novelty.update({ where: { id: novelty.id }, data: { observation: "é".repeat(4_111) } });
+    const tooLong = await service.getPreview({ period: PERIOD, format: "XLS" });
+    const batches = await holder.finnegansExportBatch.count();
+    const audits = await holder.auditLog.count({ where: { entity: "FinnegansExport" } });
+    await expect(exportXls({ reexportReason: "Demasiado larga", confirmationFingerprint: tooLong.import!.confirmationFingerprint }))
+      .rejects.toMatchObject({ statusCode: 422, code: "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG", details: { column: "DESCRIPCION", length: 4_111, maxLength: 4_110 } });
+    expect(await holder.finnegansExportBatch.count()).toBe(batches);
+    expect(await holder.auditLog.count({ where: { entity: "FinnegansExport" } })).toBe(audits);
+  });
 });
