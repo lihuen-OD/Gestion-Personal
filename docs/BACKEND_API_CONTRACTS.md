@@ -1209,6 +1209,13 @@ NOVELTY_TYPE_FINNEGANS_LINK_REQUIRED` / `NOVELTY_TYPE_FINNEGANS_VALUE_UNIT_REQUI
 NOVELTY_TYPE_HOURS_DAYS_CONFLICT`, Etapa 15L.5) — estructuralmente inviable,
 ese tipo nunca tendría `quantityDays` para exportar.
 
+**FN2 (2026-12-18, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §11):**
+las respuestas incluyen además `finnegansPeriodStrategy` (`null` |
+`START_MONTH` | `MONTHLY_SPLIT`; `null` = comportamiento histórico) y
+`finnegansIncludeDescription` (`false` por defecto). `finnegansValueUnit`
+admite en el modelo `FIXED_ZERO`. Los tres son **sólo lectura** hasta FN3/FN4:
+`POST`/`PATCH` siguen rechazando `FIXED_ZERO` y descartan los dos campos nuevos.
+
 **Color (`uiColor`, paleta fija de 22, 2026-11-16):** `blue`, `orange`,
 `violet`, `emerald`, `red`, `cyan`, `fuchsia`, `yellow`, `pine`, `pink`,
 `indigo`, `lime`, `brown`, `sky`, `tangerine`, `purple`, `green`, `rose`,
@@ -1871,7 +1878,7 @@ Revalida todo desde cero: si hay días de cobertura en revisión responde
 `409 FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING` ("No se puede generar la
 exportación porque hay N días de novedades pendientes de revisión.", con
 precedencia sobre los demás); exige que el cierre mensual de cada empleado
-incluido esté `APROBADO` (si no, `409 FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`),
+incluido esté `CERRADO` (si no, `409 FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`; el código conserva su nombre),
 que cada fila esté completamente lista (si no, `409 FINNEGANS_EXPORT_NOT_READY`
 — con precedencia sobre el de cierre si ambos aplican), y que venga motivo
 si corresponde (si no, `400 FINNEGANS_EXPORT_REASON_REQUIRED`). Si autoriza,

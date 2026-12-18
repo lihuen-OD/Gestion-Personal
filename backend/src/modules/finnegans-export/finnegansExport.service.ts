@@ -1,11 +1,11 @@
-import type { Prisma } from "@prisma/client";
+import type { FinnegansExportFormat, Prisma } from "@prisma/client";
 import { AppError } from "../../shared/errors/AppError";
 import { humanizePeriodEs } from "../../shared/datetime/argentinaTime";
 import { isMonthlyClosureApproved } from "../../shared/monthlyClosure/closureLock";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { finnegansExportRepository, type FinnegansExportNovelty } from "./finnegansExport.repository";
-import { frozenFinnegansConfigOf } from "../workforce-management/closureSnapshot";
+import { frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
 import { calendarDateKey } from "../../shared/datetime/argentinaTime";
 import { buildReadinessSummary, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
 import { buildFinnegansNoveltyExportRows, type DatasetRow, type FinnegansExportRow } from "./finnegansExport.rows";
@@ -29,7 +29,7 @@ export type FinnegansExportResult = {
 export type FinnegansExportBatchSummary = {
   id: string;
   version: number;
-  format: "XLSX" | "CSV";
+  format: FinnegansExportFormat;
   createdAt: string;
   createdByName: string | null;
   rowCount: number;
@@ -124,6 +124,8 @@ function withPeriodFinnegansConfig(
           finnegansValueUnit: frozen.finnegansValueUnit,
           finnegansRequiresValidity: frozen.finnegansRequiresValidity,
           coverageMode: frozen.coverageMode,
+          // FN2: nunca la configuración vigente para un período cerrado antes.
+          ...frozenFinnegansExtrasOf(frozen),
         }
       : item.noveltyType;
     if (noveltyType.status !== "ACTIVO" || !noveltyType.exportsToFinnegans) return [];
@@ -205,7 +207,7 @@ function toExportRowFromSnapshot(item: { legajo: string; noveltyCode: string; co
 function toBatchSummary(batch: {
   id: string;
   version: number;
-  format: "XLSX" | "CSV";
+  format: FinnegansExportFormat;
   createdAt: Date;
   createdBy: { name: string } | null;
   rowCount: number;

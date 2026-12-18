@@ -60,3 +60,19 @@ describe("código interno del tipo", () => {
     expect(updateNoveltyTypeSchema.parse({ name: "Otro nombre" })).not.toHaveProperty("code");
   });
 });
+
+// FN2 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11): el modelo ya
+// tiene FIXED_ZERO, estrategia de período y descripción, pero la API no los
+// acepta hasta FN3/FN4. Ninguna configuración cambia por esta etapa.
+describe("tipos de novedad — configuración Finnegans de FN2 todavía no editable", () => {
+  it("rechaza FIXED_ZERO como unidad de Valor 1", () => {
+    expect(createNoveltyTypeSchema.safeParse({ ...base, finnegansValueUnit: "FIXED_ZERO" }).success).toBe(false);
+    expect(updateNoveltyTypeSchema.safeParse({ finnegansValueUnit: "FIXED_ZERO" }).success).toBe(false);
+  });
+
+  it("descarta la estrategia de período y la descripción", () => {
+    const extras = { finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true };
+    expect(createNoveltyTypeSchema.parse({ ...base, ...extras })).not.toHaveProperty("finnegansPeriodStrategy");
+    expect(updateNoveltyTypeSchema.parse(extras)).not.toHaveProperty("finnegansIncludeDescription");
+  });
+});

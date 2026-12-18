@@ -153,6 +153,8 @@ enum FinnegansValueUnit {
   HOURS
   DAYS
   UNIT
+  /// FN (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md): Valor 1 = 0, sin cantidad.
+  FIXED_ZERO
 }
 
 // Etapa 15L.4: formato con el que se autorizó una exportación definitiva
@@ -161,6 +163,27 @@ enum FinnegansValueUnit {
 enum FinnegansExportFormat {
   XLSX
   CSV
+  /// FN: XLS BIFF8 de importación masiva de Finnegans (layout FINNEGANS_IMPORT_V1).
+  XLS
+}
+
+// FN: columnas de un FinnegansExportBatch. LEGACY_V1 = 7 columnas (15L.3A,
+// todos los batches anteriores a FN); FINNEGANS_IMPORT_V1 = 9 columnas del
+// formato oficial de importación. Decide qué columnas entran en hash y diff.
+enum FinnegansExportLayout {
+  LEGACY_V1
+  FINNEGANS_IMPORT_V1
+}
+
+// FN, D4: en qué período(s) se exporta una novedad cuyo rango cruza meses.
+// NoveltyType.finnegansPeriodStrategy = null conserva el comportamiento
+// histórico: sin cobertura, una vez en el mes de fromDate (15L.3B.1); con
+// cobertura, una fila por mes (NOVELTY_COVERAGE_ENGINE.md §16).
+enum FinnegansPeriodStrategy {
+  /// Una sola fila, en el mes de fromDate, con el rango real completo.
+  START_MONTH
+  /// Una fila por cada mes que toca, con la porción del mes.
+  MONTHLY_SPLIT
 }
 
 enum ApprovalStatus {
@@ -1641,6 +1664,11 @@ model NoveltyType {
   finnegansCode               String?
   /// Etapa 15L.6: reemplaza FinnegansNoveltyLink.name.
   finnegansName               String?
+  /// FN, D4: null = comportamiento histórico (ver enum FinnegansPeriodStrategy).
+  finnegansPeriodStrategy     FinnegansPeriodStrategy?
+  /// FN, D6: exporta Novelty.observation en DESCRIPCION. Opt-in: puede
+  /// contener datos de salud.
+  finnegansIncludeDescription Boolean                       @default(false)
   allowedLoadRoles            Json                          @default("[]")
   /// Motor de cobertura (docs/decisions/NOVELTY_COVERAGE_ENGINE.md). La
   /// coherencia entre estos campos la exige el backend y el CHECK
@@ -1781,6 +1809,11 @@ model FinnegansExportBatch {
   period          String
   version         Int
   format          FinnegansExportFormat
+  // FN: LEGACY_V1 en todos los batches previos. FINNEGANS_IMPORT_V1 exige
+  // applicationDate (CHECK "FinnegansExportBatch_layout_application_date_check").
+  layout          FinnegansExportLayout @default(LEGACY_V1)
+  // FN, D3: FECHAAPLICACION elegida para todo el archivo. null en LEGACY_V1.
+  applicationDate DateTime?             @db.Date
   // SHA-256 hex sobre la representación canónica de las 7 columnas
   // exportadas de cada fila (orden estable, sin ids) -- ver
   // finnegansExport.hash.ts. Permite saber si una reexportación tiene
@@ -1839,6 +1872,9 @@ model FinnegansExportBatchItem {
   applicationDate String
   validFrom       String
   validTo         String
+  // FN (FINNEGANS_IMPORT_V1): DATOADICIONAL y DESCRIPCION. "" en LEGACY_V1.
+  additionalData  String @default("")
+  description     String @default("")
 
   createdAt DateTime @default(now()) @db.Timestamptz(3)
 

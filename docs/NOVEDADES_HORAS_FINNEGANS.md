@@ -76,6 +76,8 @@ Resultado: Horas normales 5 + Sereno 3 + Colectivo 1 = **9 h trabajadas** (no 8,
 > Reconfirmado el 2026-10-02 (`docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md` §11): `finnegans-export` lee sólo `Novelty`, el cierre mensual y su historial de lotes — no consume `TimeEntry` ni `HourConceptBreakdown`, así que el modelo de tiempo trabajado no lo modificó. El export de horas para liquidación es `GET /api/time-entries/export`.
 >
 > Confirmado en el diagnóstico de la Etapa 15E.2 (`docs/decisions/TIME_EXPORT_CLOSURE_GATE_15E2.md`): el módulo `finnegans-export` (`GET /api/finnegans-export/novelties[.csv]`) exporta exclusivamente novedades, tal como ya documentaba esta sección — nunca horas/liquidación. Por eso el requisito de cierre mensual `APROBADO` de 15E.2 se aplicó a `GET /api/time-entries/export(.csv)`; este módulo tiene, desde la Etapa 15L.3A (`docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md`), su **propio** gate de cierre mensual, independiente del de horas (ver más abajo).
+>
+> Desde la simplificación operativa (2026-11-27) el cierre mensual sólo tiene los estados `ABIERTO` y `CERRADO`: donde esta sección o las decisiones 15E.2/15L.3A dicen "cierre `APROBADO`", el estado exigido hoy es `CERRADO` (`backend/src/shared/monthlyClosure/closureLock.ts`). El código de error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` conserva su nombre por compatibilidad.
 
 Exportación Finnegans reemplaza el enfoque de liquidación dentro de la app.
 
@@ -129,18 +131,18 @@ con ese mismo valor completo — nunca `2` (los días de julio solamente).
 actualizado en la Etapa 15L.4): `GET .../novelties?period=YYYY-MM&preview=true`
 sólo informa — muestra todas las novedades candidatas del período,
 incluidas las que todavía no están completamente configuradas (marcadas
-con un estado de "readiness"), y nunca exige cierre mensual aprobado ni
+con un estado de "readiness"), y nunca exige cierre mensual cerrado ni
 queda registrada como una exportación realizada. `POST .../novelties/export`
 (`{ period, format: "XLSX"|"CSV", reexportReason?, idempotencyKey }`) es la
 exportación **definitiva**: revalida todo, bloquea con `409` si alguna
 novedad no está lista (código Finnegans configurado, unidad de Valor 1,
 cantidad, vigencia) o si el cierre mensual de algún empleado incluido no
-está `APROBADO`, y sólo entonces genera el archivo — nunca una exportación
+está `CERRADO`, y sólo entonces genera el archivo — nunca una exportación
 parcial. El GET sin `preview` y `.novelties.csv` se retiraron (sin ningún
 caller real) a favor de este único endpoint POST.
 
 **Gate de cierre mensual propio de este módulo**: sólo se exige el cierre
-`APROBADO` de los empleados que tienen alguna novedad candidata en el
+`CERRADO` de los empleados que tienen alguna novedad candidata en el
 período — un legajo sin ninguna novedad exportable nunca bloquea la
 exportación de los demás.
 

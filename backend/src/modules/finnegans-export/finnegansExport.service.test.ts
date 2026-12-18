@@ -107,6 +107,8 @@ function batchFixture(overrides: Partial<{
     createdBy: overrides.createdBy === undefined ? { name: "RRHH" } : overrides.createdBy,
     previousBatch: overrides.previousBatch === undefined ? null : overrides.previousBatch,
     previousBatchId: overrides.previousBatchId === undefined ? null : overrides.previousBatchId,
+    layout: "LEGACY_V1" as const,
+    applicationDate: null,
   };
 }
 
@@ -388,7 +390,7 @@ describe("finnegansExportService.exportDefinitive — idempotencia (tests J/K)",
         {
           id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1",
           legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones",
-          costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "",
+          costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "", additionalData: "", description: "",
           createdAt: new Date("2026-09-16T12:00:00Z"),
         },
       ],
@@ -449,7 +451,7 @@ describe("finnegansExportService.getHistory — orden y diff por versión (test 
   });
 
   it("cada versión trae el diff contra su anterior inmediata, resuelto sin consultas extra por versión", async () => {
-    const itemV1 = { id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "", createdAt: new Date() };
+    const itemV1 = { id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "", additionalData: "", description: "", createdAt: new Date() };
     const itemV2 = { ...itemV1, value1: "2" };
     batchRepo.findManyForPeriodWithItems.mockResolvedValue([
       { ...batchFixture({ id: "batch-2", version: 2, previousBatchId: "batch-1" }), items: [itemV2] },
@@ -470,13 +472,13 @@ describe("finnegansExportService.getHistoryDetail — detalle (test R)", () => {
       .mockResolvedValueOnce({
         ...batchFixture({ id: "batch-2", version: 2, previousBatchId: "batch-1" }),
         items: [
-          { id: "item-2", batchId: "batch-2", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "2", applicationDate: "05/09/2026", validFrom: "", validTo: "", createdAt: new Date() },
+          { id: "item-2", batchId: "batch-2", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "2", applicationDate: "05/09/2026", validFrom: "", validTo: "", additionalData: "", description: "", createdAt: new Date() },
         ],
       })
       .mockResolvedValueOnce({
         ...batchFixture({ id: "batch-1", version: 1, previousBatchId: null }),
         items: [
-          { id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "", createdAt: new Date() },
+          { id: "item-1", batchId: "batch-1", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones", costCenter: "", value1: "1", applicationDate: "05/09/2026", validFrom: "", validTo: "", additionalData: "", description: "", createdAt: new Date() },
         ],
       });
 
