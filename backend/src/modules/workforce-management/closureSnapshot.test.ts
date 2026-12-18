@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { assignedHourConceptIdsOf, buildClosureSnapshots, findClosuresForHourConcept, frozenFinnegansConfigOf, rebuildClosureSnapshots } from "./closureSnapshot";
+import { assignedHourConceptIdsOf, buildClosureSnapshots, findClosuresForHourConcept, frozenFinnegansConfigOf, frozenFinnegansExtrasOf, rebuildClosureSnapshots } from "./closureSnapshot";
 
 // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md §9/§14: el snapshot de cierre
 // es lo único que persiste la lectura de un concepto; si RRHH corrige o
@@ -181,6 +181,24 @@ describe("snapshot del cierre — configuración de Finnegans congelada", () => 
 
     expect(client.monthlyTimeClosure.update.mock.calls[0]![0].data.snapshot).not.toHaveProperty("finnegans");
     expect(frozenFinnegansConfigOf({ accounting: {} })).toBeNull();
+  });
+
+  // FN2 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.4).
+  it("FN2: congela la estrategia de período y la descripción del tipo", async () => {
+    const client = db();
+    client.novelty.findMany.mockResolvedValue([{ employeeId: "emp-1", noveltyType: { ...tipoTB, finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true } }]);
+
+    const snapshots = await buildClosureSnapshots(client as never, ["emp-1"], "2026-11");
+    const frozen = frozenFinnegansConfigOf(snapshots.get("emp-1"))!.get("type-tb")!;
+
+    expect(client.novelty.findMany.mock.calls[0]![0].select.noveltyType.select).toMatchObject({ finnegansPeriodStrategy: true, finnegansIncludeDescription: true });
+    expect(frozen).toMatchObject({ finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true });
+    expect(frozenFinnegansExtrasOf(frozen)).toEqual({ finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true });
+  });
+
+  it("FN2: un tipo congelado antes de FN2 se lee con el comportamiento histórico, nunca con la configuración vigente", () => {
+    const legacy = frozenFinnegansConfigOf({ finnegans: { model: "FINNEGANS_CONFIG_V1", types: [{ noveltyTypeId: "type-tb", finnegansCode: "TB", finnegansValueUnit: "HOURS" }] } })!.get("type-tb")!;
+    expect(frozenFinnegansExtrasOf(legacy)).toEqual({ finnegansPeriodStrategy: null, finnegansIncludeDescription: false });
   });
 });
 

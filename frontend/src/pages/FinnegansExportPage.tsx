@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
-import { Download, FileBarChart, History } from "lucide-react";
+import { Download, Eye, EyeOff, FileBarChart, History } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { roleLevel } from "../utils/roles";
 import { useAsyncAction } from "../utils/useAsyncAction";
@@ -16,64 +16,45 @@ import { Modal } from "../components/ui/Modal";
 import { ApiError } from "../services/api/apiClient";
 import {
   finnegansExportApiService,
+  type FinnegansDuplicateWarning,
+  type FinnegansDuplicateWarnings,
   type FinnegansExportHistoryEntry,
   type FinnegansExportPreview,
-  type FinnegansExportRow,
   type FinnegansRowStatus,
 } from "../services/api/finnegansExportApiService";
+import { downloadFinnegansImportXls, downloadLegacyFinnegansFile, FINNEGANS_IMPORT_COLUMNS, FINNEGANS_XLS_MAX_DATA_ROWS, FinnegansXlsCellTooLongError, FinnegansXlsRowLimitError, findXlsCellTooLong, xlsRowLimitMessage } from "../utils/finnegansExportFile";
 import { currentMonthPeriod } from "../utils/period";
 import { formatDateTime } from "../utils/date";
 
-const exportHeaders = [
-  "Legajo",
-  "Novedad",
-  "Centro de costo",
-  "Valor 1",
-  "Fecha Aplicacion",
-  "Fecha desde",
-  "Fecha hasta",
-];
+// FN4: el archivo (XLS BIFF8 del formato de importación, o el formato anterior
+// para versiones históricas) se arma sólo con filas que devolvió el backend al
+// exportar o desde el historial guardado — nunca con la preview ni con el
+// subconjunto filtrado por la búsqueda en pantalla.
 
-// Etapa 15L.3A §26: sólo se llama con el resultado de exportDefinitive() —
-// nunca con las filas de preview ni con el subconjunto filtrado por
-// búsqueda en pantalla, para que el archivo generado sea siempre
-// exactamente lo que el backend autorizó.
-async function exportFinnegansExcel(rows: FinnegansExportRow[], period: string) {
-  const XLSX = await import("xlsx");
-  const sheetRows = [
-    exportHeaders,
-    ...rows.map((row) => [
-      row.legajo,
-      row.novedad,
-      row.centroCosto,
-      row.valor1,
-      row.fechaAplicacion,
-      row.fechaDesde,
-      row.fechaHasta,
-    ]),
-  ];
-  const worksheet = XLSX.utils.aoa_to_sheet(sheetRows);
+const warningLabels: Record<FinnegansDuplicateWarning, string> = {
+  FILA_IDENTICA: "Fila idéntica",
+  MISMAS_FECHAS: "Mismas fechas",
+  RANGO_SUPERPUESTO: "Rango superpuesto",
+};
 
-  rows.forEach((row, index) => {
-    const cellRef = `A${index + 2}`;
-    worksheet[cellRef] = { t: "s", v: row.legajo, z: "@" };
-  });
+function warningsSentence(warnings: FinnegansDuplicateWarnings) {
+  const parts: string[] = [];
+  if (warnings.identicalRows) parts.push(`${warnings.identicalRows} idéntica${warnings.identicalRows === 1 ? "" : "s"}`);
+  if (warnings.sameDates) parts.push(`${warnings.sameDates} con las mismas fechas`);
+  if (warnings.overlappingRanges) parts.push(`${warnings.overlappingRanges} con rangos superpuestos`);
+  return parts.join(", ");
+}
 
-  worksheet["!cols"] = [
-    { wch: 14 },
-    { wch: 18 },
-    { wch: 18 },
-    { wch: 12 },
-    { wch: 18 },
-    { wch: 14 },
-    { wch: 14 },
-  ];
+/** D3: del primer día del período al último del mes siguiente ("YYYY-MM-DD"); null mientras el período está incompleto. */
+function applicationDateBounds(period: string) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) return null;
+  const [year, month] = period.split("-").map(Number);
+  const lastOfNextMonth = new Date(Date.UTC(year!, month! + 1, 0)).toISOString().slice(0, 10);
+  return { min: `${period}-01`, max: lastOfNextMonth };
+}
 
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "Novedades");
-  XLSX.writeFile(workbook, `finnegans_novedades_${period}.xlsx`, {
-    compression: true,
-  });
+function formatDateKey(dateKey: string) {
+  return `${dateKey.slice(8, 10)}/${dateKey.slice(5, 7)}/${dateKey.slice(0, 4)}`;
 }
 
 const rowStatusBadge: Record<FinnegansRowStatus, { tone: "success" | "warning"; label: string }> = {
@@ -141,65 +122,110 @@ function diffSummaryLabel(diff: FinnegansExportHistoryEntry["diff"]) {
   return parts.length ? parts.join(" · ") : null;
 }
 
-function ExportHistoryTimeline({ status, batches }: { status: "loading" | "success" | "error"; batches: FinnegansExportHistoryEntry[] }) {
+// FN4: cada versión se descarga con su formato original (XLS de importación o
+// el XLSX/CSV anterior), siempre desde las filas guardadas en el lote.
+function ExportHistoryTimeline({ status, batches, period }: { status: "loading" | "success" | "error"; batches: FinnegansExportHistoryEntry[]; period: string }) {
+  const [downloadError, setDownloadError] = useState("");
+  const { isRunning: downloading, run: download } = useAsyncAction(async (batch: FinnegansExportHistoryEntry) => {
+    setDownloadError("");
+    try {
+      const detail = await finnegansExportApiService.getHistoryDetail(batch.id);
+      if (detail.batch.layout === "FINNEGANS_IMPORT_V1" && detail.import) await downloadFinnegansImportXls(detail.import.rows, period);
+      else await downloadLegacyFinnegansFile(detail.rows, period, detail.batch.format === "CSV" ? "CSV" : "XLSX");
+    } catch (error) {
+      setDownloadError(error instanceof FinnegansXlsRowLimitError || error instanceof FinnegansXlsCellTooLongError ? error.message : "No pudimos descargar esa versión. Intentá nuevamente.");
+    }
+  });
+
   if (status === "loading") return <div className="empty"><span>Cargando historial...</span></div>;
   if (status === "error") return <div className="empty"><span>No pudimos cargar el historial de este período.</span></div>;
   if (!batches.length) return <div className="empty"><span>Todavía no se generó ninguna exportación para este período.</span></div>;
 
   return (
-    <div className="timeline">
-      {batches.map((batch) => {
-        const diffLabel = diffSummaryLabel(batch.diff);
-        return (
-          <div key={batch.id}>
-            <i />
-            <b>
-              Versión {batch.version}{" "}
-              <Badge tone={batch.isReexport ? "warning" : "success"}>{batch.isReexport ? "Reexportación" : "Primera exportación"}</Badge>
-            </b>
-            <span>
-              {formatDateTime(batch.createdAt)} · {batch.format} · {batch.rowCount} novedades
-              {batch.createdByName ? ` · ${batch.createdByName}` : ""}
-            </span>
-            {batch.reason ? <p>Motivo: {batch.reason}</p> : null}
-            {diffLabel ? <p className="table-sub">{diffLabel}</p> : batch.sameAsPrevious ? <p className="table-sub">Sin cambios respecto de la versión anterior.</p> : null}
-          </div>
-        );
-      })}
-    </div>
+    <>
+      {downloadError ? <div className="form-error">{downloadError}</div> : null}
+      <div className="timeline">
+        {batches.map((batch) => {
+          const diffLabel = diffSummaryLabel(batch.diff);
+          const formatLabel = batch.layout === "FINNEGANS_IMPORT_V1"
+            ? `XLS Finnegans${batch.applicationDate ? ` · aplicación ${formatDateKey(batch.applicationDate)}` : ""}`
+            : `${batch.format} (formato anterior)`;
+          return (
+            <div key={batch.id}>
+              <i />
+              <b>
+                Versión {batch.version}{" "}
+                <Badge tone={batch.isReexport ? "warning" : "success"}>{batch.isReexport ? "Reexportación" : "Primera exportación"}</Badge>
+              </b>
+              <span>
+                {formatDateTime(batch.createdAt)} · {formatLabel} · {batch.rowCount} novedades
+                {batch.createdByName ? ` · ${batch.createdByName}` : ""}
+              </span>
+              {batch.reason ? <p>Motivo: {batch.reason}</p> : null}
+              {diffLabel ? <p className="table-sub">{diffLabel}</p> : batch.sameAsPrevious ? <p className="table-sub">Sin cambios respecto de la versión anterior.</p> : null}
+              <Button variant="ghost" icon={Download} disabled={downloading} onClick={() => void download(batch)} aria-label={`Descargar versión ${batch.version}`}>
+                Descargar
+              </Button>
+            </div>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
 export function FinnegansExportPage() {
   const { user } = useAuth();
   const [period, setPeriod] = useState(currentMonthPeriod());
+  // "" = la fecha por defecto del backend (último día del período, D3).
+  const [applicationDate, setApplicationDate] = useState("");
   const [search, setSearch] = useState("");
+  // FN4 §21 (privacidad): ver descripciones se autoriza para UNA preview recibida;
+  // cualquier preview nueva (otro período, otra fecha o una respuesta tardía) llega oculta.
+  const [descriptionsRevealedFor, setDescriptionsRevealedFor] = useState<FinnegansExportPreview | null>(null);
   const [preview, setPreview] = useState<FinnegansExportPreview | undefined>();
   const [status, setStatus] = useState<"loading" | "success" | "error">("loading");
+  const [refreshing, setRefreshing] = useState(true);
   const [retry, setRetry] = useState(0);
   const [exportError, setExportError] = useState("");
+  const [exportNotice, setExportNotice] = useState("");
+  // D7/D10: la confirmación vale sólo para la huella exacta que RRHH vio; si
+  // cambia el contenido o la fecha, la preview trae otra huella y deja de valer.
+  const [confirmedFingerprint, setConfirmedFingerprint] = useState<string | null>(null);
   const [historyBatches, setHistoryBatches] = useState<FinnegansExportHistoryEntry[]>([]);
   const [historyStatus, setHistoryStatus] = useState<"loading" | "success" | "error">("loading");
   const [reexportModalOpen, setReexportModalOpen] = useState(false);
   const [reexportReason, setReexportReason] = useState("");
 
-  useEffect(() => {
-    let mounted = true;
-    // Etapa 9G: sólo mostrar el loading grande cuando todavía no hay filas
-    // en pantalla — a diferencia de Dashboard/Reportes (sin ningún filtro
-    // interactivo, sólo reintento tras error), esta pantalla sí tiene un
-    // selector de período en vivo que antes blanqueaba la tabla de vista
-    // previa en cada cambio, con datos ya cargados (mismo patrón ya
-    // corregido en Novedades/Documentos/Auditoría/Horas Especiales/Turnos en
-    // 9B/9C, y en Puestos/Usuarios en 9E).
-    if (!preview?.rows.length) setStatus("loading");
+  const bounds = applicationDateBounds(period);
+  const dateError = !bounds
+    ? "Elegí un período válido."
+    : applicationDate && (applicationDate < bounds.min || applicationDate > bounds.max)
+    ? `La fecha de aplicación tiene que estar entre el ${formatDateKey(bounds.min)} y el ${formatDateKey(bounds.max)}.`
+    : "";
 
-    // Etapa 15L.3A §15/§26: esta llamada siempre pide preview=true — nunca
-    // exige cierre mensual aprobado y nunca queda auditada como una
-    // exportación. El click en "Exportar"/"Reexportar" vuelve a pedirle al
-    // backend el resultado definitivo, sin reutilizar estas filas.
+  useEffect(() => {
+    // FN4 §20: con el período incompleto o la fecha fuera de rango no se consulta;
+    // la limpieza del efecto anterior descarta cualquier respuesta pendiente.
+    if (dateError) {
+      // FN4 §22: una fecha inválida (aun durante una recarga interrumpida) descarta la
+      // vista previa, que ya no corresponde a período + fecha, y cierra la recarga.
+      setPreview(undefined);
+      setStatus("success");
+      setRefreshing(false);
+      setConfirmedFingerprint(null);
+      setDescriptionsRevealedFor(null);
+      return undefined;
+    }
+    let mounted = true;
+    // Etapa 9G: el loading grande sólo cuando todavía no hay filas en pantalla.
+    if (!preview?.import?.rows.length) setStatus("loading");
+    setRefreshing(true);
+
+    // Etapa 15L.3A §15/§26: la preview nunca exige cierre ni queda auditada;
+    // exportar vuelve a pedirle al backend el resultado definitivo.
     finnegansExportApiService
-      .getPreview(period)
+      .getPreview(period, { format: "XLS", ...(applicationDate ? { applicationDate } : {}) })
       .then((result) => {
         if (!mounted) return;
         setPreview(result);
@@ -209,14 +235,18 @@ export function FinnegansExportPage() {
         if (!mounted) return;
         setPreview(undefined);
         setStatus("error");
+      })
+      .finally(() => {
+        if (mounted) setRefreshing(false);
       });
 
     return () => {
       mounted = false;
     };
-  }, [period, retry]);
+  }, [period, applicationDate, retry, dateError]);
 
   useEffect(() => {
+    if (!bounds) return undefined;
     let mounted = true;
     setHistoryStatus("loading");
     finnegansExportApiService
@@ -234,52 +264,96 @@ export function FinnegansExportPage() {
     return () => {
       mounted = false;
     };
-  }, [period, retry]);
+  }, [period, retry, !bounds]);
 
-  const rows = preview?.rows ?? [];
+  const importResult = preview?.import;
+  const rows = importResult?.rows ?? [];
+  const warnings = importResult?.warnings;
+  const fingerprint = importResult?.confirmationFingerprint ?? null;
+  const warningsConfirmed = !warnings?.total || (!!fingerprint && confirmedFingerprint === fingerprint);
   const normalizedSearch = search.toLowerCase();
   const filtered = rows.filter((row) =>
-    `${row.legajo} ${row.employeeName} ${row.novedad} ${row.detail}`
-      .toLowerCase()
-      .includes(normalizedSearch),
+    `${row.LEGAJO} ${row.employeeName ?? ""} ${row.NOVEDAD} ${row.detail ?? ""}`.toLowerCase().includes(normalizedSearch),
   );
-  const exportableNovelties = filtered.filter((row) => row.source === "Novedad").length;
-  const canExport = status === "success" && !!preview?.readiness.ready && rows.length > 0;
+  const hasDescriptions = rows.some((row) => row.DESCRIPCION);
   const lastExport = preview?.lastExport ?? null;
+  // FN4 §20: un XLS no puede superar el límite de BIFF8 (el backend también lo rechaza).
+  const overRowLimit = rows.length > FINNEGANS_XLS_MAX_DATA_ROWS;
+  // FN4 §21: una celda que no entra en el XLS también bloquea antes del POST.
+  const cellTooLong = findXlsCellTooLong(rows);
+  const showDescriptions = !!preview && descriptionsRevealedFor === preview && !refreshing;
+  const canExport = status === "success" && !refreshing && !dateError && !overRowLimit && !cellTooLong && !!preview?.readiness.ready && rows.length > 0 && !!fingerprint && warningsConfirmed;
 
-  // Etapa 15L.4 §18/§23/§26/§31: el botón deshabilitado es sólo una ayuda
-  // visual — la autoridad real es el backend. Siempre vuelve a pedir el
-  // endpoint definitivo (POST, nunca la preview) con una idempotencyKey
-  // nueva por intento; un 409 nunca genera archivo. useAsyncAction además
-  // bloquea sincrónicamente un segundo click mientras el primero sigue en
-  // vuelo (test de doble click).
+  const changePeriod = (value: string) => {
+    setPeriod(value);
+    setApplicationDate("");
+    setExportNotice("");
+    setExportError("");
+    // FN4 §20 (privacidad): otro período exige volver a pedir las descripciones.
+    setDescriptionsRevealedFor(null);
+    setConfirmedFingerprint(null);
+    if (!applicationDateBounds(value)) {
+      // Período borrado o incompleto: nada del período anterior queda en pantalla.
+      setPreview(undefined);
+      setStatus("success");
+      setRefreshing(false);
+      setHistoryBatches([]);
+      setHistoryStatus("success");
+    }
+  };
+
+  // Etapa 15L.4 §18/§23: una idempotencyKey nueva por intento; el backend es la
+  // autoridad y un error nunca genera archivo. FN4: el archivo sale de las filas
+  // persistidas que devuelve el POST (D12: sólo XLS desde la interfaz).
   const { isRunning: exporting, run: runExport } = useAsyncAction(async (reexportReasonInput?: string) => {
     setExportError("");
+    setExportNotice("");
     try {
-      const idempotencyKey = crypto.randomUUID();
       const result = await finnegansExportApiService.exportDefinitive({
         period,
-        format: "XLSX",
+        format: "XLS",
+        applicationDate: importResult?.applicationDate,
+        confirmationFingerprint: fingerprint ?? undefined,
         reexportReason: reexportReasonInput,
-        idempotencyKey,
+        idempotencyKey: crypto.randomUUID(),
       });
-      await exportFinnegansExcel(result.rows, period);
+      // FN4 §22: el lote ya quedó creado y auditado. El estado se actualiza antes de
+      // generar el archivo, para que un fallo de descarga no invite a crear otra versión.
+      // Cada exportación exige su propia confirmación de advertencias.
+      setConfirmedFingerprint(null);
       setReexportModalOpen(false);
       setReexportReason("");
       setRetry((value) => value + 1);
+      const version = result.batch.version;
+      try {
+        if (!result.import) throw new Error("La exportación no devolvió el formato de importación.");
+        await downloadFinnegansImportXls(result.import.rows, period);
+        setExportNotice(`Se generó la versión ${version} (${result.import.rows.length} novedades).`);
+      } catch (downloadError) {
+        const detail = downloadError instanceof FinnegansXlsRowLimitError || downloadError instanceof FinnegansXlsCellTooLongError ? ` ${downloadError.message}` : "";
+        setExportError(`La versión ${version} quedó registrada, pero no se pudo descargar el archivo.${detail} Descargala desde el historial; no hace falta exportar de nuevo.`);
+      }
     } catch (error) {
-      if (error instanceof ApiError && error.code === "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED") {
-        setExportError("El período tiene cierres pendientes para personas incluidas en la exportación.");
-      } else if (error instanceof ApiError && error.code === "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING") {
-        // El backend arma el mensaje con la cantidad de días.
+      const code = error instanceof ApiError ? error.code : "";
+      if (error instanceof FinnegansXlsRowLimitError || error instanceof FinnegansXlsCellTooLongError) {
         setExportError(error.message);
-      } else if (error instanceof ApiError && error.code === "FINNEGANS_EXPORT_NOT_READY") {
+      } else if (code === "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED") {
+        setExportError("El período tiene cierres pendientes para personas incluidas en la exportación.");
+      } else if (code === "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING" || code === "FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE" || code === "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED" || code === "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG") {
+        // El backend arma el mensaje con el detalle.
+        setExportError((error as ApiError).message);
+      } else if (code === "FINNEGANS_EXPORT_NOT_READY") {
         setExportError("Hay novedades que necesitan completar su configuración antes de exportar.");
-      } else if (error instanceof ApiError && error.code === "FINNEGANS_EXPORT_REASON_REQUIRED") {
-        // Backend es la autoridad final: si el período ya tenía un batch que
-        // la preview todavía no reflejaba (carrera con otra exportación),
-        // este código puede llegar aunque el modal no estuviera abierto —
-        // se abre igual para que RRHH pueda completar el motivo.
+      } else if (code === "FINNEGANS_EXPORT_CONTENT_CHANGED") {
+        // La confirmación anterior deja de valer: la tabla se actualiza con lo vigente.
+        setExportError("Las novedades o los cierres cambiaron desde la vista previa. Revisá la tabla actualizada y volvé a exportar.");
+        setReexportModalOpen(false);
+        setRetry((value) => value + 1);
+      } else if (code === "FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED") {
+        setExportError("Confirmá las advertencias antes de exportar.");
+        setReexportModalOpen(false);
+      } else if (code === "FINNEGANS_EXPORT_REASON_REQUIRED") {
+        // Otra exportación pudo crearse después de la preview: se pide el motivo igual.
         setExportError("Indicá un motivo para reexportar este período.");
         setReexportModalOpen(true);
       } else {
@@ -288,9 +362,7 @@ export function FinnegansExportPage() {
     }
   });
 
-  // Etapa 15L.4 §30/§31: primera exportación no pide confirmación; si ya
-  // existe historial, exportar pasa a ser una reexportación explícita, con
-  // motivo obligatorio pedido en un modal aparte.
+  // Etapa 15L.4 §30/§31: si ya hay historial, exportar es una reexportación con motivo.
   const handleExportClick = () => {
     setExportError("");
     if (lastExport) {
@@ -310,40 +382,81 @@ export function FinnegansExportPage() {
       <PageHeader
         eyebrow="FINNEGANS"
         title="Exportacion Finnegans"
-        description="Vista mensual de novedades exportables. La app no calcula sueldos ni exporta horas especiales."
+        description="Archivo de novedades para importar en Finnegans (XLS, hoja Sheet0). La app no calcula sueldos ni exporta horas especiales."
         action={
           <Button variant="subtle" icon={Download} loading={exporting} disabled={!canExport || exporting} onClick={handleExportClick}>
-            {exporting ? "Generando..." : lastExport ? "Reexportar Excel Finnegans" : "Exportar Excel Finnegans"}
+            {exporting ? "Generando..." : lastExport ? "Reexportar XLS Finnegans" : "Exportar XLS Finnegans"}
           </Button>
         }
       />
 
-      {exportError && !reexportModalOpen ? <div className="form-error">{exportError}</div> : null}
+      {exportError && !reexportModalOpen ? <div className="form-error" role="alert">{exportError}</div> : null}
+      {exportNotice ? <div className="info-note readiness-ready" role="status">{exportNotice}</div> : null}
 
       {status === "success" && preview ? <PeriodStatusBanner preview={preview} /> : null}
 
+      {overRowLimit ? <div className="form-error" role="alert">{xlsRowLimitMessage(rows.length)}</div> : null}
+      {cellTooLong ? <div className="form-error" role="alert">{cellTooLong.message}</div> : null}
+
+      {status === "success" && warnings?.total ? (
+        <div className="info-note readiness-blocked">
+          <b>⚠ {warnings.total} fila{warnings.total === 1 ? "" : "s"} con advertencia: {warningsSentence(warnings)}</b>
+          <p>Son filas del mismo legajo y novedad que Finnegans podría tomar como repetidas. No se elimina ni se combina ninguna: revisalas en la columna «Aviso» antes de exportar.</p>
+          <label className="mini-check">
+            <input
+              type="checkbox"
+              checked={warningsConfirmed}
+              disabled={!fingerprint || refreshing}
+              onChange={(event) => setConfirmedFingerprint(event.target.checked ? fingerprint : null)}
+            />
+            <span>Revisé las advertencias y quiero exportar estas filas</span>
+          </label>
+        </div>
+      ) : null}
+
       <div className="stat-grid novelty-type-summary">
-        <StatCard label="Registros exportables" value={filtered.length} detail="Periodo seleccionado" />
-        <StatCard label="Novedades" value={exportableNovelties} detail="Con codigo Finnegans" />
-        <StatCard label="Horas especiales" value={0} detail="No exportan a Finnegans" />
-        <StatCard label="Legajos" value={new Set(filtered.map((row) => row.legajo)).size} detail="Formato texto" />
+        <StatCard label="Registros exportables" value={rows.length} detail="Periodo seleccionado" />
+        <StatCard label="Legajos" value={new Set(rows.map((row) => row.LEGAJO)).size} detail="Formato texto" />
+        <StatCard label="Con advertencia" value={warnings?.total ?? 0} detail="Requieren confirmación" />
+        <StatCard label="Pendientes" value={preview?.readiness.blockedRows ?? 0} detail="Bloquean la exportación" />
       </div>
 
-      <Section title="Registros preparados para importar" subtitle="El archivo respeta el formato Finnegans. Centro de costo se incluye como columna vacia." action={<FileBarChart size={22} />}>
-        <FilterPanel search={{ value: search, onChange: setSearch, placeholder: "Buscar por legajo, persona, codigo o detalle" }}>
+      <Section
+        title="Registros preparados para importar"
+        subtitle="Columnas oficiales de Finnegans, en su orden. Centro de costo y dato adicional se envían vacíos."
+        action={<FileBarChart size={22} />}
+      >
+        <FilterPanel search={{ value: search, onChange: setSearch, placeholder: "Buscar por legajo, persona, código o detalle" }}>
           <label>
             Periodo
+            {/* FN4 §22: con una exportación en curso, período y fecha quedan fijos en los del intento. */}
+            <input type="month" value={period} disabled={exporting} onChange={(event) => changePeriod(event.target.value)} />
+          </label>
+          <label>
+            Fecha de aplicación
             <input
-              type="month"
-              value={period}
-              onChange={(event) => setPeriod(event.target.value)}
+              type="date"
+              min={bounds?.min}
+              max={bounds?.max}
+              value={applicationDate || importResult?.applicationDate || ""}
+              aria-invalid={dateError ? true : undefined}
+              disabled={exporting}
+              onChange={(event) => setApplicationDate(event.target.value)}
             />
           </label>
         </FilterPanel>
+        {dateError ? <small className="field-error" role="alert">{dateError}</small> : null}
+        {hasDescriptions ? (
+          <div className="form-actions">
+            <Button variant="ghost" icon={showDescriptions ? EyeOff : Eye} disabled={refreshing} onClick={() => setDescriptionsRevealedFor(showDescriptions ? null : preview ?? null)}>
+              {showDescriptions ? "Ocultar descripciones" : "Mostrar descripciones"}
+            </Button>
+          </div>
+        ) : null}
 
         <DataTable
           status={status === "loading" ? "loading" : status === "error" ? "error" : filtered.length === 0 ? "empty" : "ready"}
-          minWidth={1220}
+          minWidth={1400}
           emptyText="No hay registros para exportar en este periodo."
           errorMessage="No pudimos preparar la exportación. Intentá nuevamente."
           onRetry={() => setRetry((value) => value + 1)}
@@ -351,40 +464,34 @@ export function FinnegansExportPage() {
           <table>
             <thead>
               <tr>
-                <th>Origen</th>
-                <th>Legajo</th>
                 <th>Persona</th>
-                <th>Novedad</th>
-                <th>Centro de costo</th>
-                <th>Valor 1</th>
-                <th>Fecha Aplicacion</th>
-                <th>Fecha desde</th>
-                <th>Fecha hasta</th>
+                {FINNEGANS_IMPORT_COLUMNS.map((column) => <th key={column}>{column}</th>)}
                 <th>Estado</th>
+                <th>Aviso</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((row) => (
-                <tr key={row.id}>
+              {filtered.map((row, index) => (
+                <tr key={`${row.sourceId ?? "fila"}-${index}`}>
                   <td>
-                    <Badge tone="neutral">{row.source}</Badge>
+                    <OverflowCell value={row.employeeName || "-"} />
                     <span className="table-sub">{row.detail}</span>
                   </td>
+                  <td><b>{row.LEGAJO}</b></td>
+                  <td>{row.NOVEDAD || "-"}</td>
+                  <td>{row.CENTROCOSTO || "-"}</td>
+                  <td>{row.VALOR1 || "-"}</td>
+                  <td>{row.DATOADICIONAL || "-"}</td>
+                  <td>{row.FECHAAPLICACION}</td>
+                  <td>{row.FECHADESDE || "-"}</td>
+                  <td>{row.FECHAHASTA || "-"}</td>
                   <td>
-                    <b>{row.legajo}</b>
+                    {!row.DESCRIPCION ? "-" : showDescriptions ? <OverflowCell value={row.DESCRIPCION} /> : <span className="table-sub">Oculta</span>}
                   </td>
                   <td>
-                    <OverflowCell value={row.employeeName} />
+                    <Badge tone={rowStatusBadge[row.estado ?? "LISTO"].tone}>{rowStatusBadge[row.estado ?? "LISTO"].label}</Badge>
                   </td>
-                  <td>{row.novedad || "-"}</td>
-                  <td>{row.centroCosto || "-"}</td>
-                  <td>{row.valor1 || "-"}</td>
-                  <td>{row.fechaAplicacion}</td>
-                  <td>{row.fechaDesde || "-"}</td>
-                  <td>{row.fechaHasta || "-"}</td>
-                  <td>
-                    <Badge tone={rowStatusBadge[row.estado].tone}>{rowStatusBadge[row.estado].label}</Badge>
-                  </td>
+                  <td>{row.aviso ? <Badge tone="warning">{warningLabels[row.aviso]}</Badge> : "-"}</td>
                 </tr>
               ))}
             </tbody>
@@ -392,8 +499,8 @@ export function FinnegansExportPage() {
         </DataTable>
       </Section>
 
-      <Section title="Historial de exportaciones" subtitle="Versiones definitivas ya generadas para el período seleccionado." action={<History size={22} />}>
-        <ExportHistoryTimeline status={historyStatus} batches={historyBatches} />
+      <Section title="Historial de exportaciones" subtitle="Versiones definitivas ya generadas para el período seleccionado. Cada una se descarga en su formato original." action={<History size={22} />}>
+        {bounds ? <ExportHistoryTimeline status={historyStatus} batches={historyBatches} period={period} /> : <div className="empty"><span>Elegí un período para ver el historial.</span></div>}
       </Section>
 
       {reexportModalOpen ? (
@@ -419,7 +526,7 @@ export function FinnegansExportPage() {
             {exportError ? <div className="form-error">{exportError}</div> : null}
             <div className="form-actions">
               <Button variant="subtle" onClick={() => setReexportModalOpen(false)} disabled={exporting}>Cancelar</Button>
-              <Button loading={exporting} disabled={!canConfirmReexport} onClick={() => void runExport(reexportReason.trim())}>
+              <Button loading={exporting} disabled={!canConfirmReexport || !canExport} onClick={() => void runExport(reexportReason.trim())}>
                 Confirmar reexportación
               </Button>
             </div>

@@ -76,6 +76,8 @@ Resultado: Horas normales 5 + Sereno 3 + Colectivo 1 = **9 h trabajadas** (no 8,
 > Reconfirmado el 2026-10-02 (`docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md` §11): `finnegans-export` lee sólo `Novelty`, el cierre mensual y su historial de lotes — no consume `TimeEntry` ni `HourConceptBreakdown`, así que el modelo de tiempo trabajado no lo modificó. El export de horas para liquidación es `GET /api/time-entries/export`.
 >
 > Confirmado en el diagnóstico de la Etapa 15E.2 (`docs/decisions/TIME_EXPORT_CLOSURE_GATE_15E2.md`): el módulo `finnegans-export` (`GET /api/finnegans-export/novelties[.csv]`) exporta exclusivamente novedades, tal como ya documentaba esta sección — nunca horas/liquidación. Por eso el requisito de cierre mensual `APROBADO` de 15E.2 se aplicó a `GET /api/time-entries/export(.csv)`; este módulo tiene, desde la Etapa 15L.3A (`docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md`), su **propio** gate de cierre mensual, independiente del de horas (ver más abajo).
+>
+> Desde la simplificación operativa (2026-11-27) el cierre mensual sólo tiene los estados `ABIERTO` y `CERRADO`: donde esta sección o las decisiones 15E.2/15L.3A dicen "cierre `APROBADO`", el estado exigido hoy es `CERRADO` (`backend/src/shared/monthlyClosure/closureLock.ts`). El código de error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` conserva su nombre por compatibilidad.
 
 Exportación Finnegans reemplaza el enfoque de liquidación dentro de la app.
 
@@ -88,7 +90,7 @@ No se exportan:
 
 - Novedades internas sin código Finnegans.
 - Horas especiales.
-- Observaciones internas.
+- Observaciones internas (salvo como DESCRIPCION en el formato de importación, sólo si el tipo lo tiene activado; ver abajo).
 - Alertas.
 - Información sin código exportable.
 
@@ -129,18 +131,18 @@ con ese mismo valor completo — nunca `2` (los días de julio solamente).
 actualizado en la Etapa 15L.4): `GET .../novelties?period=YYYY-MM&preview=true`
 sólo informa — muestra todas las novedades candidatas del período,
 incluidas las que todavía no están completamente configuradas (marcadas
-con un estado de "readiness"), y nunca exige cierre mensual aprobado ni
+con un estado de "readiness"), y nunca exige cierre mensual cerrado ni
 queda registrada como una exportación realizada. `POST .../novelties/export`
 (`{ period, format: "XLSX"|"CSV", reexportReason?, idempotencyKey }`) es la
 exportación **definitiva**: revalida todo, bloquea con `409` si alguna
 novedad no está lista (código Finnegans configurado, unidad de Valor 1,
 cantidad, vigencia) o si el cierre mensual de algún empleado incluido no
-está `APROBADO`, y sólo entonces genera el archivo — nunca una exportación
+está `CERRADO`, y sólo entonces genera el archivo — nunca una exportación
 parcial. El GET sin `preview` y `.novelties.csv` se retiraron (sin ningún
 caller real) a favor de este único endpoint POST.
 
 **Gate de cierre mensual propio de este módulo**: sólo se exige el cierre
-`APROBADO` de los empleados que tienen alguna novedad candidata en el
+`CERRADO` de los empleados que tienen alguna novedad candidata en el
 período — un legajo sin ninguna novedad exportable nunca bloquea la
 exportación de los demás.
 
@@ -171,6 +173,36 @@ julio, con el rango real completo (`Fecha desde=30/07/2026`,
 repetirse en los meses siguientes. `toDate` no decide en qué mes se exporta
 — sólo sigue siendo la vigencia real exportada y lo que usa la grilla
 horaria para mostrar la novedad en pantalla.
+
+**Formato de importación Finnegans (FN3,
+`docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §13):** con
+`format: "XLS"` la exportación genera las nueve columnas oficiales, en este
+orden: LEGAJO (texto, con ceros), NOVEDAD, CENTROCOSTO (vacío), VALOR1,
+DATOADICIONAL (vacío), FECHAAPLICACION, FECHADESDE, FECHAHASTA y DESCRIPCION.
+CSV y XLSX conservan el formato histórico de arriba sin cambios.
+
+- **Fecha de aplicación:** una para todo el lote; por defecto el último día del
+  período, editable por RRHH entre el día 1 del período y el último día del mes
+  siguiente. Queda guardada en el lote.
+- **Valor 1 = 0 (`FIXED_ZERO`):** el tipo exporta `0` sin dejar de registrar
+  horas, días ni unidades en el sistema.
+- **Estrategia de período por tipo** (`finnegansPeriodStrategy`): `START_MONTH`
+  (una fila, en el mes de inicio, con el rango completo) o `MONTHLY_SPLIT` (una
+  fila por mes, con la porción del mes). Sin configurar, el comportamiento
+  histórico (sin cobertura, mes de inicio; con cobertura, por mes). Las
+  combinaciones sin cantidad posible para Valor 1 se rechazan al configurar el
+  tipo (D9).
+- **Descripción:** sólo si el tipo tiene `finnegansIncludeDescription`; es la
+  observación de la novedad en una línea. Si no, vacía.
+- **Advertencias:** filas del mismo legajo y código con rangos superpuestos,
+  mismas fechas o idénticas se marcan (sólo la categoría más fuerte) y exigen
+  que RRHH confirme el contenido exacto que vio; si cambió entre la vista previa
+  y la exportación, hay que volver a confirmar. Nunca se elimina ni se fusiona
+  una fila. La confirmación queda en la auditoría.
+- **Períodos cerrados:** la estrategia, la unidad y la descripción son las
+  congeladas en el cierre; un cierre anterior a esta configuración usa el
+  comportamiento histórico. Los lotes ya generados no cambian.
+- Ningún tipo de novedad queda habilitado ni modificado por esta etapa.
 
 ## Criterios de aceptación
 

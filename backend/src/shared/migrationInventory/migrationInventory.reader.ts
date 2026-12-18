@@ -4,7 +4,7 @@
  * TimeZone UTC, y sólo pide agregados: nunca lee valores de filas.
  */
 import type { PrismaClient } from "@prisma/client";
-import { INVENTORY_VERSION, preservedColumns, quoteIdent, tableInventorySql, type InventoryConfig, type InventorySnapshot, type TableInventory } from "./migrationInventory";
+import { INVENTORY_VERSION, newColumnValueCondition, preservedColumns, quoteIdent, tableInventorySql, type InventoryConfig, type InventorySnapshot, type TableInventory } from "./migrationInventory";
 
 type Tx = Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0];
 
@@ -54,7 +54,7 @@ export async function takeInventory(prisma: PrismaClient, config: InventoryConfi
     for (const [table, columns] of Object.entries(config.newColumns)) {
       const present = (await columnsOf(tx, table)) ?? [];
       for (const column of columns) {
-        newColumnValues[`${table}.${column}`] = present.includes(column) ? await countRows(tx, table, `${quoteIdent(column)} IS NOT NULL`) : "ABSENT";
+        newColumnValues[`${table}.${column}`] = present.includes(column) ? await countRows(tx, table, newColumnValueCondition(table, column, config)) : "ABSENT";
       }
     }
 

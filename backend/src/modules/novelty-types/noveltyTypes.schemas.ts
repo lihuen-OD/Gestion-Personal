@@ -8,7 +8,10 @@ export const recordStatusSchema = z.enum(["ACTIVO", "INACTIVO"]);
 // (docs/decisions/NOVELTY_TYPE_LEGACY_REMOVAL_15L6.md) retiró los campos
 // legacy que reemplazaba (timeImpact/blocksTimeEntry/setsWorkedHoursToZero).
 export const noveltyTimeEntryBehaviorSchema = z.enum(["NO_BLOQUEA", "BLOQUEA_NUEVA_CARGA"]);
-export const finnegansValueUnitSchema = z.enum(["HOURS", "DAYS", "UNIT"]);
+// FN3: FIXED_ZERO = Valor 1 siempre "0" (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §4.2).
+export const finnegansValueUnitSchema = z.enum(["HOURS", "DAYS", "UNIT", "FIXED_ZERO"]);
+// FN3, D4: null = comportamiento histórico del tipo.
+export const finnegansPeriodStrategySchema = z.enum(["START_MONTH", "MONTHLY_SPLIT"]);
 // Motor de cobertura (docs/decisions/NOVELTY_COVERAGE_ENGINE.md). Mismos
 // valores que los enums de schema.prisma; la coherencia entre campos la
 // valida noveltyTypes.service.ts::assertCoverageConfigCoherent (y el CHECK
@@ -102,6 +105,10 @@ export const createNoveltyTypeSchema = z.object({
   // que finnegansValueUnit/finnegansRequiresValidity.
   finnegansCode: z.string().trim().min(1).max(40).optional().nullable(),
   finnegansName: z.string().trim().min(2).max(160).optional().nullable(),
+  // FN3, D4/D6: estrategia entre períodos (null = histórica) y descripción
+  // opcional (deshabilitada por defecto). Ninguna se asigna automáticamente.
+  finnegansPeriodStrategy: finnegansPeriodStrategySchema.optional().nullable(),
+  finnegansIncludeDescription: z.boolean().default(false),
   allowedLoadRoles: z.array(roleSchema).default([
     "Nivel 1 - RRHH",
     "Nivel 2 - Supervisión / Gestión",

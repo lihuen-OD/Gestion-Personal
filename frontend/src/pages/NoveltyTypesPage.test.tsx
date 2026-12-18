@@ -48,7 +48,7 @@ function buildNoveltyType(overrides: Partial<NoveltyType> = {}): NoveltyType {
     finnegansName: null,
     coverage: defaultNoveltyTypeCoverage(),
     allowedLoadRoles: [],
-    rules: { exportsToFinnegans: false, requiresDocumentation: false, allowsHours: false, timeEntryBehavior: "NO_BLOQUEA", allowsDateRange: false, finnegansValueUnit: null, finnegansRequiresValidity: false, requiresObservation: false },
+    rules: { exportsToFinnegans: false, requiresDocumentation: false, allowsHours: false, timeEntryBehavior: "NO_BLOQUEA", allowsDateRange: false, finnegansValueUnit: null, finnegansRequiresValidity: false, finnegansPeriodStrategy: null, finnegansIncludeDescription: false, requiresObservation: false },
     createdAt: "",
     updatedAt: "",
     createdBy: "",

@@ -123,7 +123,7 @@ function buildNoveltyType(overrides: Partial<NoveltyType> = {}): NoveltyType {
       timeEntryBehavior: "NO_BLOQUEA",
       allowsDateRange: true,
       finnegansValueUnit: null,
-      finnegansRequiresValidity: false,
+      finnegansRequiresValidity: false, finnegansPeriodStrategy: null, finnegansIncludeDescription: false,
       requiresObservation: false,
     },
     coverage: defaultNoveltyTypeCoverage(),

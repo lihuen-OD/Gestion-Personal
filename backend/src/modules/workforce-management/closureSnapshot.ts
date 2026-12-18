@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import type { FinnegansPeriodStrategy, FinnegansValueUnit, Prisma } from "@prisma/client";
 import { loadNoveltyCoverageForAccounting } from "../novelties/noveltyCoverageAccounting";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import {
@@ -91,6 +91,11 @@ export const CLOSURE_ACCOUNTING_MODEL = "WORKED_TIME_ACCOUNTING_V2";
  * (NOVELTY_COVERAGE_ENGINE.md §16.2): por cada tipo con novedades del legajo
  * en el período, sólo los campos que consume la exportación. Un snapshot
  * anterior no la tiene y la exportación usa el tipo vigente.
+ *
+ * FN2 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.4): mismo modelo
+ * V1 con dos campos opcionales. Un snapshot que no los tiene (cerrado antes de
+ * FN2) se lee con el comportamiento histórico (`frozenFinnegansExtrasOf`), nunca
+ * con la configuración vigente del tipo.
  */
 export const CLOSURE_FINNEGANS_CONFIG_MODEL = "FINNEGANS_CONFIG_V1";
 
@@ -100,10 +105,19 @@ export type FrozenFinnegansNoveltyType = {
   status: "ACTIVO" | "INACTIVO";
   exportsToFinnegans: boolean;
   finnegansCode: string | null;
-  finnegansValueUnit: "HOURS" | "DAYS" | "UNIT" | null;
+  finnegansValueUnit: FinnegansValueUnit | null;
   finnegansRequiresValidity: boolean;
   coverageMode: "NONE" | "FIXED_MINUTES" | "MANUAL_MINUTES" | "EXPECTED_SCHEDULE";
+  /** FN2: ausente en snapshots anteriores. */
+  finnegansPeriodStrategy?: FinnegansPeriodStrategy | null;
+  /** FN2: ausente en snapshots anteriores. */
+  finnegansIncludeDescription?: boolean;
 };
+
+/** Campos FN2 de un tipo congelado; ausentes = comportamiento histórico (estrategia null, sin descripción). */
+export function frozenFinnegansExtrasOf(frozen: FrozenFinnegansNoveltyType): { finnegansPeriodStrategy: FinnegansPeriodStrategy | null; finnegansIncludeDescription: boolean } {
+  return { finnegansPeriodStrategy: frozen.finnegansPeriodStrategy ?? null, finnegansIncludeDescription: frozen.finnegansIncludeDescription === true };
+}
 
 /**
  * Conceptos horarios asignados al legajo (EmployeeHourConcept) al momento de
@@ -253,7 +267,7 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
     },
     select: {
       employeeId: true,
-      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true } },
+      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true, finnegansPeriodStrategy: true, finnegansIncludeDescription: true } },
     },
   });
   const byEmployee = new Map<string, Map<string, FrozenFinnegansNoveltyType>>();
@@ -269,6 +283,8 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
       finnegansValueUnit: type.finnegansValueUnit,
       finnegansRequiresValidity: type.finnegansRequiresValidity,
       coverageMode: type.coverageMode,
+      finnegansPeriodStrategy: type.finnegansPeriodStrategy,
+      finnegansIncludeDescription: type.finnegansIncludeDescription,
     });
   }
   return new Map([...byEmployee].map(([employeeId, types]) => [employeeId, [...types.values()].sort((left, right) => left.noveltyTypeId.localeCompare(right.noveltyTypeId))]));

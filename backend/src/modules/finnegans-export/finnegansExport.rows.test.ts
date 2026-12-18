@@ -178,3 +178,67 @@ describe("minutesToHoursValue", () => {
     expect([240, 90, 20, 480 * 4].map(minutesToHoursValue)).toEqual(["4", "1.5", "0.33", "32"]);
   });
 });
+
+// FN3 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §11.3/§13): FIXED_ZERO,
+// estrategias explícitas (D4/D9) y descripción (D6).
+describe("buildFinnegansNoveltyExportRows — FN3", () => {
+  const withType = (item: FinnegansExportNovelty, type: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    ({ ...item, ...extra, noveltyType: { ...item.noveltyType, ...type } }) as unknown as FinnegansExportNovelty;
+
+  it("FIXED_ZERO sin cobertura (histórica = mes de inicio): una fila con 0 y el rango completo, sin exigir cantidad", () => {
+    const item = withType(novelty({ coverageMode: "NONE", unit: null, fromDate: "2026-11-28", toDate: "2026-12-03", requiresValidity: true }), { finnegansValueUnit: "FIXED_ZERO" });
+    expect(build("2026-11", [item])).toEqual([expect.objectContaining({ ready: true, rangeFromKey: "2026-11-28", rangeToKey: "2026-12-03", row: expect.objectContaining({ "Valor 1": "0", "Fecha desde": "28/11/2026", "Fecha hasta": "03/12/2026", estado: "LISTO" }) })]);
+    expect(build("2026-12", [item])).toEqual([]);
+  });
+
+  it("FIXED_ZERO con cobertura (histórica = por mes): una fila por mes con la porción, aunque no haya minutos", () => {
+    const item = withType(novelty({ fromDate: "2026-11-28", toDate: "2026-12-03", requiresValidity: true }), { finnegansValueUnit: "FIXED_ZERO" });
+    const [december] = build("2026-12", [item], { "nov-1": [day("2026-12-01", 0, "NOT_COUNTED" as never)] });
+    expect(december).toMatchObject({ ready: true, rangeFromKey: "2026-12-01", rangeToKey: "2026-12-03", row: { "Valor 1": "0", "Fecha desde": "01/12/2026", "Fecha hasta": "03/12/2026" } });
+    // Sin cobertura calculada no hace falta: el valor no depende de ella.
+    expect(build("2026-11", [item])[0]).toMatchObject({ ready: true, row: { "Valor 1": "0", "Fecha hasta": "30/11/2026" } });
+  });
+
+  it("FIXED_ZERO: un día en revisión igual bloquea", () => {
+    const item = withType(novelty({ coverageMode: "NONE" }), { finnegansValueUnit: "FIXED_ZERO" });
+    expect(build("2026-11", [item], { "nov-1": [day("2026-11-16", 0, "REVIEW_REQUIRED")] })[0]).toMatchObject({ ready: false, reviewDays: 1, row: { estado: "REVISION_PENDIENTE" } });
+  });
+
+  it("START_MONTH explícita con cobertura y UNIT: sólo en el mes de inicio, con el rango completo", () => {
+    const item = withType(novelty({ unit: "UNIT", fromDate: "2026-11-28", toDate: "2026-12-03", requiresValidity: true }), { finnegansPeriodStrategy: "START_MONTH" });
+    expect(build("2026-11", [item])[0]).toMatchObject({ ready: true, row: { "Valor 1": "1", "Fecha desde": "28/11/2026", "Fecha hasta": "03/12/2026", "Fecha Aplicación": "28/11/2026" } });
+    expect(build("2026-12", [item])).toEqual([]);
+  });
+
+  it("MONTHLY_SPLIT explícita sin cobertura y DAYS: días corridos de cada porción", () => {
+    const item = withType(novelty({ coverageMode: "NONE", unit: "DAYS", quantityDays: "6", fromDate: "2026-11-28", toDate: "2026-12-03" }), { finnegansPeriodStrategy: "MONTHLY_SPLIT" });
+    expect(build("2026-11", [item])[0]).toMatchObject({ ready: true, row: { "Valor 1": "3" } });
+    expect(build("2026-12", [item])[0]).toMatchObject({ ready: true, row: { "Valor 1": "3", "Fecha Aplicación": "01/12/2026" } });
+  });
+
+  it("combinación inválida por D9 (datos inconsistentes): queda bloqueada por falta de cantidad, nunca exporta un valor inventado", () => {
+    const item = withType(novelty({ coverageMode: "NONE", unit: "HOURS", quantityHours: "4" }), { finnegansPeriodStrategy: "MONTHLY_SPLIT" });
+    expect(build("2026-11", [item])[0]).toMatchObject({ ready: false, row: { "Valor 1": "", estado: "FALTA_CANTIDAD" } });
+  });
+
+  it("estrategia explícita igual a la histórica: mismas filas que sin configurar", () => {
+    const base = novelty({ quantityHours: "9" });
+    const coverage = { "nov-1": [day("2026-11-16", 240)] };
+    expect(build("2026-11", [withType(base, { finnegansPeriodStrategy: "MONTHLY_SPLIT" })], coverage)).toEqual(build("2026-11", [base], coverage));
+  });
+
+  it("descripción: sólo con el tipo habilitado, en una línea; vacía por defecto", () => {
+    const item = withType(novelty({ coverageMode: "NONE", unit: "UNIT" }), {}, { observation: "  Reposo\n indicado  " });
+    expect(build("2026-11", [item])[0]!.description).toBe("");
+    expect(build("2026-11", [withType(item, { finnegansIncludeDescription: true })])[0]!.description).toBe("Reposo indicado");
+  });
+
+  it("HOURS, DAYS y UNIT históricos: sin cambios de valor ni de fechas (regresión)", () => {
+    const rows = build("2026-11", [
+      novelty({ id: "h", coverageMode: "NONE", unit: "HOURS", quantityHours: "2.5" }),
+      novelty({ id: "d", coverageMode: "NONE", unit: "DAYS", quantityDays: "3" }),
+      novelty({ id: "u", coverageMode: "NONE", unit: "UNIT" }),
+    ]);
+    expect(rows.map((entry) => [entry.row["Valor 1"], entry.row["Fecha Aplicación"]])).toEqual([["2.5", "16/11/2026"], ["3", "16/11/2026"], ["1", "16/11/2026"]]);
+  });
+});

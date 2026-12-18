@@ -28,7 +28,38 @@ export type FinnegansExportRow = {
   estado: FinnegansRowStatus;
 };
 
-export type FinnegansExportFormat = "XLSX" | "CSV";
+// FN4, D12: la interfaz sólo genera XLS; XLSX/CSV quedan para el historial.
+export type FinnegansExportFormat = "XLSX" | "CSV" | "XLS";
+export type FinnegansExportLayout = "LEGACY_V1" | "FINNEGANS_IMPORT_V1";
+
+// FN3/FN4 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): fila del
+// formato de importación (nueve columnas oficiales) + datos sólo de pantalla.
+export type FinnegansDuplicateWarning = "RANGO_SUPERPUESTO" | "MISMAS_FECHAS" | "FILA_IDENTICA";
+export type FinnegansImportRow = {
+  LEGAJO: string;
+  NOVEDAD: string;
+  CENTROCOSTO: string;
+  VALOR1: string;
+  DATOADICIONAL: string;
+  FECHAAPLICACION: string;
+  FECHADESDE: string;
+  FECHAHASTA: string;
+  DESCRIPCION: string;
+  sourceId?: string;
+  employeeName?: string;
+  detail?: string;
+  estado?: FinnegansRowStatus;
+  aviso: FinnegansDuplicateWarning | null;
+};
+export type FinnegansDuplicateWarnings = { total: number; overlappingRanges: number; sameDates: number; identicalRows: number };
+export type FinnegansImportResult = {
+  /** "YYYY-MM-DD". */
+  applicationDate: string;
+  rows: FinnegansImportRow[];
+  warnings: FinnegansDuplicateWarnings;
+  /** Ausente en lotes guardados. */
+  confirmationFingerprint?: string;
+};
 
 export type FinnegansExportDiffSummary = {
   added: number;
@@ -43,6 +74,9 @@ export type FinnegansExportBatchSummary = {
   id: string;
   version: number;
   format: FinnegansExportFormat;
+  layout: FinnegansExportLayout;
+  /** "YYYY-MM-DD"; null en LEGACY_V1. */
+  applicationDate: string | null;
   createdAt: string;
   createdByName: string | null;
   rowCount: number;
@@ -56,12 +90,14 @@ export type FinnegansExportPreview = {
   rows: FinnegansExportRow[];
   readiness: FinnegansReadinessSummary;
   hash: string;
+  import?: FinnegansImportResult;
   lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null;
 };
 
 export type FinnegansExportResult = {
   period: string;
   rows: FinnegansExportRow[];
+  import?: FinnegansImportResult;
   readiness: FinnegansReadinessSummary;
   batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null };
 };
@@ -78,6 +114,7 @@ export type FinnegansExportHistory = {
 export type FinnegansExportHistoryDetail = {
   batch: FinnegansExportBatchSummary;
   rows: FinnegansExportRow[];
+  import?: FinnegansImportResult;
   diff: FinnegansExportDiffSummary | null;
 };
 
@@ -96,16 +133,16 @@ type ApiFinnegansRow = {
 };
 
 type ApiPreviewResponse = {
-  data: { period: string; rows: ApiFinnegansRow[]; readiness: FinnegansReadinessSummary; hash: string; lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null };
+  data: { period: string; rows: ApiFinnegansRow[]; import?: FinnegansImportResult; readiness: FinnegansReadinessSummary; hash: string; lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null };
 };
 
 type ApiExportResponse = {
-  data: { period: string; rows: ApiFinnegansRow[]; readiness: FinnegansReadinessSummary; batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null } };
+  data: { period: string; rows: ApiFinnegansRow[]; import?: FinnegansImportResult; readiness: FinnegansReadinessSummary; batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null } };
 };
 
 type ApiHistoryResponse = { data: FinnegansExportHistory };
 
-type ApiHistoryDetailResponse = { data: { batch: FinnegansExportBatchSummary; rows: ApiFinnegansRow[]; diff: FinnegansExportDiffSummary | null } };
+type ApiHistoryDetailResponse = { data: { batch: FinnegansExportBatchSummary; rows: ApiFinnegansRow[]; import?: FinnegansImportResult; diff: FinnegansExportDiffSummary | null } };
 
 function mapFromApi(row: ApiFinnegansRow, index: number): FinnegansExportRow {
   return {
@@ -130,14 +167,19 @@ export const finnegansExportApiService = {
   // dataset y el readiness, trae `hash` (para comparar sin exportar) y
   // `lastExport` (resumen de la última exportación definitiva del período,
   // si existe).
-  async getPreview(period: string): Promise<FinnegansExportPreview> {
+  // FN4: con `format: "XLS"` trae además `import` (nueve columnas, advertencias
+  // y huella de confirmación) para la fecha de aplicación pedida (o la default).
+  async getPreview(period: string, options: { format?: "XLS"; applicationDate?: string } = {}): Promise<FinnegansExportPreview> {
     const params = new URLSearchParams({ period, preview: "true" });
+    if (options.format) params.set("format", options.format);
+    if (options.applicationDate) params.set("applicationDate", options.applicationDate);
     const response = await apiRequest<ApiPreviewResponse>(`/finnegans-export/novelties?${params.toString()}`);
     return {
       period: response.data.period,
       rows: response.data.rows.map(mapFromApi),
       readiness: response.data.readiness,
       hash: response.data.hash,
+      ...(response.data.import ? { import: response.data.import } : {}),
       lastExport: response.data.lastExport,
     };
   },
@@ -146,11 +188,14 @@ export const finnegansExportApiService = {
   // backend y, si autoriza, deja un batch persistente. `idempotencyKey` se
   // genera una vez por intento de exportación (crypto.randomUUID()); un
   // reintento con la misma key nunca crea una versión nueva.
-  async exportDefinitive(input: { period: string; format: FinnegansExportFormat; reexportReason?: string; idempotencyKey: string }): Promise<FinnegansExportResult> {
+  // FN4: XLS manda la fecha de aplicación y la huella de la preview que RRHH vio
+  // (y confirmó, si hay advertencias); si el contenido cambió, el backend responde 409.
+  async exportDefinitive(input: { period: string; format: FinnegansExportFormat; reexportReason?: string; idempotencyKey: string; applicationDate?: string; confirmationFingerprint?: string }): Promise<FinnegansExportResult> {
     const response = await apiRequest<ApiExportResponse>("/finnegans-export/novelties/export", { method: "POST", body: input });
     return {
       period: response.data.period,
       rows: response.data.rows.map(mapFromApi),
+      ...(response.data.import ? { import: response.data.import } : {}),
       readiness: response.data.readiness,
       batch: response.data.batch,
     };
@@ -171,6 +216,7 @@ export const finnegansExportApiService = {
     return {
       batch: response.data.batch,
       rows: response.data.rows.map(mapFromApi),
+      ...(response.data.import ? { import: response.data.import } : {}),
       diff: response.data.diff,
     };
   },

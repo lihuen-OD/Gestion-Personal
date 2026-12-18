@@ -17,9 +17,9 @@ export function isMonthlyClosureApproved(closure: MonthlyClosureLockInfo | null 
 
 /**
  * De un conjunto de `employeeId` con (o sin) cierre para un mismo período,
- * devuelve los que NO tienen un cierre `APROBADO` — sea porque no tienen
+ * devuelve los que NO tienen un cierre `CERRADO` — sea porque no tienen
  * ningún `MonthlyTimeClosure` para ese período, o porque lo tienen en otro
- * estado. Lista vacía = todos aprobados = la exportación definitiva puede
+ * estado. Lista vacía = todos cerrados = la exportación definitiva puede
  * seguir. Un export multi-empleado nunca se genera parcialmente: si esta
  * lista no está vacía, el caller debe rechazar el export completo.
  */

@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { FinnegansExportPage } from "./FinnegansExportPage";
@@ -11,9 +11,12 @@ import {
   type FinnegansExportPreview,
   type FinnegansExportResult,
   type FinnegansExportRow,
+  type FinnegansImportResult,
+  type FinnegansImportRow,
   type FinnegansReadinessSummary,
 } from "../services/api/finnegansExportApiService";
 import { currentMonthPeriod } from "../utils/period";
+import { downloadFinnegansImportXls, FinnegansXlsRowLimitError } from "../utils/finnegansExportFile";
 
 const initialPeriod = currentMonthPeriod();
 // Etapa 15L.3A: distinto del período inicial sin importar cuándo corra el
@@ -50,6 +53,18 @@ vi.mock("../services/api/finnegansExportApiService", async (importOriginal) => {
   };
 });
 
+// FN4 §20: el límite de filas se baja en las pruebas de la página para no
+// renderizar 65.536 filas; la frontera real está en finnegansExportFile.test.ts.
+const fileLimits = vi.hoisted(() => ({ maxRows: 65_535 }));
+vi.mock("../utils/finnegansExportFile", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/finnegansExportFile")>();
+  return {
+    ...actual,
+    get FINNEGANS_XLS_MAX_DATA_ROWS() { return fileLimits.maxRows; },
+    downloadFinnegansImportXls: vi.fn(actual.downloadFinnegansImportXls),
+  };
+});
+
 const XLSX_WRITE = vi.fn();
 vi.mock("xlsx", () => ({
   utils: { aoa_to_sheet: vi.fn(() => ({})), book_new: vi.fn(() => ({})), book_append_sheet: vi.fn() },
@@ -82,7 +97,9 @@ function buildBatchSummary(overrides: Partial<FinnegansExportBatchSummary> = {})
   return {
     id: "batch-1",
     version: 1,
-    format: "XLSX",
+    format: "XLS",
+    layout: "FINNEGANS_IMPORT_V1",
+    applicationDate: "2026-09-30",
     createdAt: "2026-09-16T14:20:00.000Z",
     createdByName: "RRHH",
     rowCount: 1,
@@ -93,10 +110,42 @@ function buildBatchSummary(overrides: Partial<FinnegansExportBatchSummary> = {})
   };
 }
 
-function buildPreview(rows: FinnegansExportRow[], overrides: Partial<{ readiness: Partial<FinnegansReadinessSummary>; hash: string; lastExport: FinnegansExportPreview["lastExport"] }> = {}): FinnegansExportPreview {
+// FN4: la página muestra y exporta el formato de importación (nueve columnas).
+function toImportRow(row: FinnegansExportRow, overrides: Partial<FinnegansImportRow> = {}): FinnegansImportRow {
+  return {
+    LEGAJO: row.legajo,
+    NOVEDAD: row.novedad,
+    CENTROCOSTO: row.centroCosto,
+    VALOR1: row.valor1,
+    DATOADICIONAL: "",
+    FECHAAPLICACION: row.fechaAplicacion,
+    FECHADESDE: row.fechaDesde,
+    FECHAHASTA: row.fechaHasta,
+    DESCRIPCION: "",
+    sourceId: row.id,
+    employeeName: row.employeeName,
+    detail: row.detail,
+    estado: row.estado,
+    aviso: null,
+    ...overrides,
+  };
+}
+
+function buildImport(rows: FinnegansExportRow[], overrides: Partial<FinnegansImportResult> = {}): FinnegansImportResult {
+  return {
+    applicationDate: `${initialPeriod}-28`,
+    rows: rows.map((row) => toImportRow(row)),
+    warnings: { total: 0, overlappingRanges: 0, sameDates: 0, identicalRows: 0 },
+    confirmationFingerprint: "fp-preview",
+    ...overrides,
+  };
+}
+
+function buildPreview(rows: FinnegansExportRow[], overrides: Partial<{ readiness: Partial<FinnegansReadinessSummary>; hash: string; lastExport: FinnegansExportPreview["lastExport"]; import: Partial<FinnegansImportResult> }> = {}): FinnegansExportPreview {
   return {
     period: initialPeriod,
     rows,
+    import: buildImport(rows, overrides.import),
     readiness: buildReadiness({ totalRows: rows.length, readyRows: rows.filter((row) => row.estado === "LISTO").length, ...overrides.readiness }),
     hash: overrides.hash ?? "hash-preview",
     lastExport: overrides.lastExport === undefined ? null : overrides.lastExport,
@@ -107,6 +156,7 @@ function buildExportResult(rows: FinnegansExportRow[], batchOverrides: Partial<F
   return {
     period: initialPeriod,
     rows,
+    import: { ...buildImport(rows), confirmationFingerprint: undefined },
     readiness: buildReadiness({ totalRows: rows.length, readyRows: rows.length }),
     batch: { ...buildBatchSummary(), diff: null, ...batchOverrides },
   };
@@ -148,7 +198,7 @@ describe("FinnegansExportPage — preview (Etapa 15L.3A/15L.4)", () => {
     vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
     renderPage();
     await screen.findByText("Gomez, Ana");
-    expect(finnegansExportApiService.getPreview).toHaveBeenCalledWith(initialPeriod);
+    expect(finnegansExportApiService.getPreview).toHaveBeenCalledWith(initialPeriod, { format: "XLS" });
     expect(finnegansExportApiService.exportDefinitive).not.toHaveBeenCalled();
     expect(XLSX_WRITE).not.toHaveBeenCalled();
   });
@@ -162,14 +212,14 @@ describe("FinnegansExportPage — preview (Etapa 15L.3A/15L.4)", () => {
     let resolveNextPeriod!: (value: FinnegansExportPreview) => void;
     vi.mocked(finnegansExportApiService.getPreview).mockReturnValue(new Promise((resolve) => { resolveNextPeriod = resolve; }));
 
-    await user.clear(screen.getByLabelText("Periodo"));
-    await user.type(screen.getByLabelText("Periodo"), changedPeriod);
+    // Cambio directo entre períodos válidos (FN4 §20: borrar el período sí limpia la vista).
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
 
     expect(screen.getByText("Gomez, Ana")).toBeInTheDocument();
     expect(document.querySelector(".skeleton-bar")).toBeNull();
 
     resolveNextPeriod(buildPreview([buildRow({ id: "row-2", employeeName: "Perez, Luis" })]));
-    await waitFor(() => expect(vi.mocked(finnegansExportApiService.getPreview)).toHaveBeenLastCalledWith(changedPeriod));
+    await waitFor(() => expect(vi.mocked(finnegansExportApiService.getPreview)).toHaveBeenLastCalledWith(changedPeriod, { format: "XLS" }));
     await screen.findByText("Perez, Luis");
   });
 
@@ -216,14 +266,14 @@ describe("FinnegansExportPage — preview (Etapa 15L.3A/15L.4)", () => {
     );
     renderPage();
     await screen.findByText("Gomez, Ana");
-    expect(screen.getByRole("button", { name: /exportar excel finnegans/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
   });
 
   it("readiness.ready=true habilita el botón de exportar", async () => {
     vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
     renderPage();
     await screen.findByText("Gomez, Ana");
-    expect(screen.getByRole("button", { name: /exportar excel finnegans/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeEnabled();
   });
 });
 
@@ -313,19 +363,19 @@ describe("FinnegansExportPage — historial (Etapa 15L.4 §28/§38)", () => {
     await screen.findByText("Gomez, Ana");
     const callsBefore = vi.mocked(finnegansExportApiService.getHistory).mock.calls.length;
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await waitFor(() => expect(vi.mocked(finnegansExportApiService.getHistory).mock.calls.length).toBeGreaterThan(callsBefore));
   });
 });
 
 describe("FinnegansExportPage — primera exportación (Etapa 15L.4 §31)", () => {
-  it("sin historial: el botón dice 'Exportar Excel Finnegans' y no pide confirmación", async () => {
+  it("sin historial: el botón dice 'Exportar XLS Finnegans' y no pide confirmación", async () => {
     vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()], { lastExport: null }));
     renderPage();
     await screen.findByText("Gomez, Ana");
-    expect(screen.getByRole("button", { name: /exportar excel finnegans/i })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /reexportar excel finnegans/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /reexportar xls finnegans/i })).not.toBeInTheDocument();
   });
 
   it("click exporta directo (sin abrir modal) y vuelve a pedir el endpoint definitivo con idempotencyKey", async () => {
@@ -335,13 +385,20 @@ describe("FinnegansExportPage — primera exportación (Etapa 15L.4 §31)", () =
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await waitFor(() => expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledWith(
-      expect.objectContaining({ period: initialPeriod, format: "XLSX", reexportReason: undefined, idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/) }),
+      expect.objectContaining({
+        period: initialPeriod,
+        format: "XLS",
+        applicationDate: `${initialPeriod}-28`,
+        confirmationFingerprint: "fp-preview",
+        reexportReason: undefined,
+        idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      }),
     ));
     expect(screen.queryByText("Reexportar período")).not.toBeInTheDocument();
-    await waitFor(() => expect(XLSX_WRITE).toHaveBeenCalled());
+    await waitFor(() => expect(XLSX_WRITE).toHaveBeenCalledWith(expect.anything(), `finnegans_novedades_${initialPeriod}.xls`, { bookType: "biff8", bookSST: true }));
   });
 });
 
@@ -350,11 +407,11 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     return buildPreview([buildRow()], { lastExport: { ...buildBatchSummary({ version: 2 }), sameAsCurrent } });
   }
 
-  it("con historial: el botón dice 'Reexportar Excel Finnegans'", async () => {
+  it("con historial: el botón dice 'Reexportar XLS Finnegans'", async () => {
     vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(previewWithHistory(false));
     renderPage();
     await screen.findByText("Gomez, Ana");
-    expect(screen.getByRole("button", { name: /reexportar excel finnegans/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /reexportar xls finnegans/i })).toBeInTheDocument();
   });
 
   it("click abre el modal de confirmación con motivo obligatorio, sin exportar todavía", async () => {
@@ -363,7 +420,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
 
     await screen.findByText("Reexportar período");
     expect(screen.getByLabelText(/motivo de reexportación/i)).toBeInTheDocument();
@@ -375,7 +432,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Gomez, Ana");
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
     await screen.findByText("Reexportar período");
 
     const confirmButton = screen.getByRole("button", { name: /confirmar reexportación/i });
@@ -393,7 +450,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Gomez, Ana");
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
 
     await screen.findByText(/no se detectaron cambios respecto de la última exportación/i);
     expect(screen.getByRole("button", { name: /confirmar reexportación/i })).toBeInTheDocument();
@@ -404,7 +461,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Gomez, Ana");
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
 
     await screen.findByText(/hay cambios respecto de la última exportación/i);
   });
@@ -415,7 +472,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Gomez, Ana");
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
     await user.type(screen.getByLabelText(/motivo de reexportación/i), "Corrección de licencia");
     await user.click(screen.getByRole("button", { name: /confirmar reexportación/i }));
 
@@ -431,7 +488,7 @@ describe("FinnegansExportPage — reexportación (Etapa 15L.4 §30/§32)", () =>
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Gomez, Ana");
-    await user.click(screen.getByRole("button", { name: /reexportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /reexportar xls finnegans/i }));
     await screen.findByText("Reexportar período");
 
     await user.click(screen.getByRole("button", { name: /cancelar/i }));
@@ -451,7 +508,7 @@ describe("FinnegansExportPage — errores de exportación definitiva", () => {
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await screen.findByText("El período tiene cierres pendientes para personas incluidas en la exportación.");
     expect(XLSX_WRITE).not.toHaveBeenCalled();
@@ -467,7 +524,7 @@ describe("FinnegansExportPage — errores de exportación definitiva", () => {
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await screen.findByText("No se puede generar la exportación porque hay 2 días de novedades pendientes de revisión.");
     expect(XLSX_WRITE).not.toHaveBeenCalled();
@@ -482,7 +539,7 @@ describe("FinnegansExportPage — errores de exportación definitiva", () => {
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await screen.findByText("Hay novedades que necesitan completar su configuración antes de exportar.");
     expect(XLSX_WRITE).not.toHaveBeenCalled();
@@ -498,7 +555,7 @@ describe("FinnegansExportPage — errores de exportación definitiva", () => {
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     await screen.findByText(/indicá un motivo para reexportar este período/i);
     expect(screen.getByText("Reexportar período")).toBeInTheDocument();
@@ -513,7 +570,7 @@ describe("FinnegansExportPage — errores de exportación definitiva", () => {
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
 
     expect(await screen.findByRole("button", { name: /generando/i })).toBeDisabled();
     resolveDefinitive(buildExportResult([buildRow()]));
@@ -530,7 +587,7 @@ describe("FinnegansExportPage — doble click e idempotencia (Etapa 15L.4 §23/�
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    const button = screen.getByRole("button", { name: /exportar excel finnegans/i });
+    const button = screen.getByRole("button", { name: /exportar xls finnegans/i });
     await user.click(button);
     await user.click(button);
 
@@ -546,10 +603,10 @@ describe("FinnegansExportPage — doble click e idempotencia (Etapa 15L.4 §23/�
     renderPage();
     await screen.findByText("Gomez, Ana");
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
     await waitFor(() => expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledTimes(1));
 
-    await user.click(screen.getByRole("button", { name: /exportar excel finnegans/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
     await waitFor(() => expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledTimes(2));
 
     const calls = vi.mocked(finnegansExportApiService.exportDefinitive).mock.calls;
@@ -566,6 +623,322 @@ describe("FinnegansExportPage — Etapa 9G (refresh silencioso al cambiar de per
 
     await screen.findByText("Gomez, Ana");
     expect(finnegansExportApiService.exportDefinitive).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: /exportar excel finnegans/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeEnabled();
+  });
+});
+
+// FN4 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §19).
+describe("FinnegansExportPage — FN4 formato de importación", () => {
+  const warned = (fingerprint: string) => buildPreview([buildRow(), buildRow({ id: "row-2" })], {
+    import: {
+      confirmationFingerprint: fingerprint,
+      warnings: { total: 2, overlappingRanges: 0, sameDates: 0, identicalRows: 2 },
+      rows: [toImportRow(buildRow(), { aviso: "FILA_IDENTICA" }), toImportRow(buildRow({ id: "row-2" }), { aviso: "FILA_IDENTICA" })],
+    },
+  });
+
+  it("muestra las nueve columnas oficiales en orden y pide la preview en XLS", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    const headers = screen.getAllByRole("columnheader").map((cell) => cell.textContent);
+    expect(headers).toEqual(["Persona", "LEGAJO", "NOVEDAD", "CENTROCOSTO", "VALOR1", "DATOADICIONAL", "FECHAAPLICACION", "FECHADESDE", "FECHAHASTA", "DESCRIPCION", "Estado", "Aviso"]);
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeEnabled();
+  });
+
+  it("con advertencias: exportar exige confirmar; la confirmación se invalida si cambia la huella", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(warned("fp-1"));
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockResolvedValue(buildExportResult([buildRow()]));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findAllByText("Fila idéntica");
+    const exportButton = screen.getByRole("button", { name: /exportar xls finnegans/i });
+    expect(exportButton).toBeDisabled();
+
+    await user.click(screen.getByRole("checkbox", { name: /revisé las advertencias/i }));
+    expect(exportButton).toBeEnabled();
+
+    // Otra fecha → otra preview con otra huella: hay que volver a confirmar.
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(warned("fp-2"));
+    fireEvent.change(screen.getByLabelText("Fecha de aplicación"), { target: { value: `${initialPeriod}-15` } });
+    await waitFor(() => expect(finnegansExportApiService.getPreview).toHaveBeenLastCalledWith(initialPeriod, { format: "XLS", applicationDate: `${initialPeriod}-15` }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /revisé las advertencias/i })).not.toBeChecked());
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
+
+    await user.click(screen.getByRole("checkbox", { name: /revisé las advertencias/i }));
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+    await waitFor(() => expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledWith(expect.objectContaining({ confirmationFingerprint: "fp-2" })));
+  });
+
+  it("fecha de aplicación fuera de rango: avisa y no consulta ni permite exportar", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    const calls = vi.mocked(finnegansExportApiService.getPreview).mock.calls.length;
+    fireEvent.change(screen.getByLabelText("Fecha de aplicación"), { target: { value: "2001-01-01" } });
+    expect(await screen.findByText(/la fecha de aplicación tiene que estar entre/i)).toBeInTheDocument();
+    expect(vi.mocked(finnegansExportApiService.getPreview).mock.calls.length).toBe(calls);
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
+  });
+
+  it("409 FINNEGANS_EXPORT_CONTENT_CHANGED: no genera archivo, avisa y recarga la preview", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockRejectedValue(new ApiError("cambió", "FINNEGANS_EXPORT_CONTENT_CHANGED", 409));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    const calls = vi.mocked(finnegansExportApiService.getPreview).mock.calls.length;
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+    expect(await screen.findByText(/cambiaron desde la vista previa/i)).toBeInTheDocument();
+    await waitFor(() => expect(vi.mocked(finnegansExportApiService.getPreview).mock.calls.length).toBeGreaterThan(calls));
+    expect(XLSX_WRITE).not.toHaveBeenCalled();
+  });
+
+  it("la descripción (observación) queda oculta hasta pedir verla", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()], { import: { rows: [toImportRow(buildRow(), { DESCRIPCION: "Reposo médico" })] } }));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Oculta");
+    expect(screen.queryByText("Reposo médico")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /mostrar descripciones/i }));
+    expect(screen.getByText("Reposo médico")).toBeInTheDocument();
+  });
+
+  it("historial: cada versión se descarga en su formato original desde el lote guardado", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    vi.mocked(finnegansExportApiService.getHistory).mockResolvedValue({
+      period: initialPeriod,
+      batches: [
+        { ...buildBatchSummary({ id: "b-2", version: 2, isReexport: true }), diff: null },
+        { ...buildBatchSummary({ id: "b-1", version: 1, format: "XLSX", layout: "LEGACY_V1", applicationDate: null }), diff: null },
+      ],
+    });
+    vi.mocked(finnegansExportApiService.getHistoryDetail).mockImplementation(async (id) => id === "b-2"
+      ? { batch: buildBatchSummary({ id: "b-2", version: 2 }), rows: [buildRow()], import: { ...buildImport([buildRow()]), confirmationFingerprint: undefined }, diff: null }
+      : { batch: buildBatchSummary({ id: "b-1", format: "XLSX", layout: "LEGACY_V1", applicationDate: null }), rows: [buildRow()], diff: null });
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText(/XLSX \(formato anterior\)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Descargar versión 2" }));
+    await waitFor(() => expect(XLSX_WRITE).toHaveBeenLastCalledWith(expect.anything(), `finnegans_novedades_${initialPeriod}.xls`, { bookType: "biff8", bookSST: true }));
+    await user.click(screen.getByRole("button", { name: "Descargar versión 1" }));
+    await waitFor(() => expect(XLSX_WRITE).toHaveBeenLastCalledWith(expect.anything(), `finnegans_novedades_${initialPeriod}.xlsx`, { compression: true }));
+    expect(finnegansExportApiService.exportDefinitive).not.toHaveBeenCalled();
+  });
+});
+
+// FN4 §20 (Codex Review 1/3 de FN4).
+describe("FinnegansExportPage — FN4 §20 límite, privacidad y período", () => {
+  afterEach(() => { fileLimits.maxRows = 65_535; });
+
+  it("P1: más filas que el límite del XLS: avisa y no permite exportar", async () => {
+    fileLimits.maxRows = 1;
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow(), buildRow({ id: "row-2" })]));
+    renderPage();
+    expect(await screen.findByText(/el archivo xls admite hasta/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
+  });
+
+  it("P1: el 422 del backend por el límite se muestra tal cual, sin archivo", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockRejectedValue(new ApiError("El archivo XLS admite hasta 65.535 novedades y este período tiene 70.000. No se generó la exportación.", "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED", 422));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+    expect(await screen.findByText(/este período tiene 70\.000/)).toBeInTheDocument();
+    expect(XLSX_WRITE).not.toHaveBeenCalled();
+  });
+
+  it("P1: una versión histórica que no entra en un XLS muestra el error explícito", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    vi.mocked(finnegansExportApiService.getHistory).mockResolvedValue({ period: initialPeriod, batches: [{ ...buildBatchSummary(), diff: null }] });
+    vi.mocked(finnegansExportApiService.getHistoryDetail).mockResolvedValue({ batch: buildBatchSummary(), rows: [buildRow()], import: buildImport([buildRow()]), diff: null });
+    vi.mocked(downloadFinnegansImportXls).mockRejectedValueOnce(new FinnegansXlsRowLimitError(70_000));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Descargar versión 1" }));
+    expect(await screen.findByText(/este período tiene 70\.000/)).toBeInTheDocument();
+  });
+
+  it("P2: al cambiar de período las descripciones vuelven a ocultarse", async () => {
+    const withDescription = (period: string) => ({ ...buildPreview([buildRow()], { import: { rows: [toImportRow(buildRow(), { DESCRIPCION: `Reposo ${period}` })] } }), period });
+    vi.mocked(finnegansExportApiService.getPreview).mockImplementation(async (period) => withDescription(period));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /mostrar descripciones/i }));
+    expect(screen.getByText(`Reposo ${initialPeriod}`)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
+    await waitFor(() => expect(finnegansExportApiService.getPreview).toHaveBeenLastCalledWith(changedPeriod, { format: "XLS" }));
+    expect(await screen.findByText("Oculta")).toBeInTheDocument();
+    expect(screen.queryByText(`Reposo ${changedPeriod}`)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /mostrar descripciones/i })).toBeInTheDocument();
+  });
+
+  it("P2: período borrado: limpia la vista, no consulta, no exporta y descarta la respuesta pendiente", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValueOnce(buildPreview([buildRow()], {
+      import: { warnings: { total: 1, overlappingRanges: 0, sameDates: 0, identicalRows: 1 }, rows: [toImportRow(buildRow(), { aviso: "FILA_IDENTICA" })] },
+    }));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(screen.getByRole("checkbox", { name: /revisé las advertencias/i }));
+
+    // Pedido del período siguiente que queda pendiente…
+    let resolvePending!: (value: FinnegansExportPreview) => void;
+    vi.mocked(finnegansExportApiService.getPreview).mockReturnValueOnce(new Promise((resolve) => { resolvePending = resolve; }));
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
+    await waitFor(() => expect(finnegansExportApiService.getPreview).toHaveBeenLastCalledWith(changedPeriod, { format: "XLS" }));
+
+    // …y el período se borra antes de que llegue.
+    const previewCalls = vi.mocked(finnegansExportApiService.getPreview).mock.calls.length;
+    const historyCalls = vi.mocked(finnegansExportApiService.getHistory).mock.calls.length;
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: "" } });
+    expect(await screen.findByText("Elegí un período válido.")).toBeInTheDocument();
+    expect(screen.queryByText("Gomez, Ana")).not.toBeInTheDocument();
+    expect(screen.queryByText(/revisé las advertencias/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Elegí un período para ver el historial.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
+
+    resolvePending(buildPreview([buildRow({ employeeName: "Respuesta vieja" })]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Respuesta vieja")).not.toBeInTheDocument();
+    expect(vi.mocked(finnegansExportApiService.getPreview).mock.calls.length).toBe(previewCalls);
+    expect(vi.mocked(finnegansExportApiService.getHistory).mock.calls.length).toBe(historyCalls);
+  });
+});
+
+// FN4 §21 (Codex Review 2/3 de FN4).
+describe("FinnegansExportPage — FN4 §21", () => {
+  it("P2: con una respuesta demorada, mostrar descripciones no se aplica a la preview nueva", async () => {
+    const withDescription = (label: string) => buildPreview([buildRow()], { import: { rows: [toImportRow(buildRow(), { DESCRIPCION: label })] } });
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValueOnce(withDescription("Reposo anterior"));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /mostrar descripciones/i }));
+    expect(screen.getByText("Reposo anterior")).toBeInTheDocument();
+
+    let resolveLate!: (value: FinnegansExportPreview) => void;
+    vi.mocked(finnegansExportApiService.getPreview).mockReturnValueOnce(new Promise((resolve) => { resolveLate = resolve; }));
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
+
+    // Mientras llega la preview nueva: descripciones ocultas y el control deshabilitado.
+    const toggle = await screen.findByRole("button", { name: /mostrar descripciones/i });
+    expect(toggle).toBeDisabled();
+    await user.click(toggle);
+    expect(screen.queryByText("Reposo anterior")).not.toBeInTheDocument();
+
+    resolveLate(withDescription("Reposo nuevo"));
+    expect(await screen.findByText("Oculta")).toBeInTheDocument();
+    expect(screen.queryByText("Reposo nuevo")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /mostrar descripciones/i }));
+    expect(screen.getByText("Reposo nuevo")).toBeInTheDocument();
+  });
+
+  it("P1: una descripción que no entra en una celda XLS avisa y bloquea la exportación", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()], { import: { rows: [toImportRow(buildRow(), { DESCRIPCION: "x".repeat(4_111) })] } }));
+    renderPage();
+    expect(await screen.findByText(/la columna descripcion de la fila 1 tiene 4\.111 caracteres/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /exportar xls finnegans/i })).toBeDisabled();
+  });
+});
+
+// FN4 §22 (Codex Review 3/3 de FN4).
+describe("FinnegansExportPage — FN4 §22", () => {
+  it("P2: POST exitoso con descarga fallida informa que la versión quedó registrada y no crea otra", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockResolvedValue(buildExportResult([buildRow()], { version: 3 }));
+    vi.mocked(downloadFinnegansImportXls).mockRejectedValueOnce(new Error("chunk xlsx no disponible"));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    const historyCalls = vi.mocked(finnegansExportApiService.getHistory).mock.calls.length;
+    const previewCalls = vi.mocked(finnegansExportApiService.getPreview).mock.calls.length;
+
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+
+    expect(await screen.findByText(/la versión 3 quedó registrada, pero no se pudo descargar el archivo/i)).toHaveTextContent(/descargala desde el historial/i);
+    expect(screen.queryByText(/no pudimos generar la exportación/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/se generó la versión/i)).not.toBeInTheDocument();
+    // Historial y estado del lote se actualizan igual; no hay un segundo POST.
+    await waitFor(() => expect(vi.mocked(finnegansExportApiService.getHistory).mock.calls.length).toBeGreaterThan(historyCalls));
+    await waitFor(() => expect(vi.mocked(finnegansExportApiService.getPreview).mock.calls.length).toBeGreaterThan(previewCalls));
+    expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledTimes(1);
+  });
+
+  it("P2: durante una exportación demorada período y fecha quedan fijos y se restauran al terminar (éxito)", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    let resolveExport!: (value: FinnegansExportResult) => void;
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockReturnValueOnce(new Promise((resolve) => { resolveExport = resolve; }));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+
+    const periodInput = screen.getByLabelText("Periodo");
+    const dateInput = screen.getByLabelText("Fecha de aplicación");
+    await waitFor(() => expect(periodInput).toBeDisabled());
+    expect(dateInput).toBeDisabled();
+    await user.type(periodInput, "1");
+    expect(periodInput).toHaveValue(initialPeriod);
+
+    resolveExport(buildExportResult([buildRow()], { version: 2 }));
+    expect(await screen.findByText(/se generó la versión 2/i)).toBeInTheDocument();
+    expect(periodInput).toHaveValue(initialPeriod);
+    expect(finnegansExportApiService.exportDefinitive).toHaveBeenCalledWith(expect.objectContaining({ period: initialPeriod }));
+    await waitFor(() => expect(periodInput).toBeEnabled());
+    expect(dateInput).toBeEnabled();
+  });
+
+  it("P2: un error demorado (motivo requerido) abre el modal sobre el período del intento y restaura los controles", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValue(buildPreview([buildRow()]));
+    let rejectExport!: (error: unknown) => void;
+    vi.mocked(finnegansExportApiService.exportDefinitive).mockReturnValueOnce(new Promise((_, reject) => { rejectExport = reject; }));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(screen.getByRole("button", { name: /exportar xls finnegans/i }));
+    const periodInput = screen.getByLabelText("Periodo");
+    await waitFor(() => expect(periodInput).toBeDisabled());
+
+    rejectExport(new ApiError("Reexportar este período requiere indicar un motivo.", "FINNEGANS_EXPORT_REASON_REQUIRED", 400));
+    expect(await screen.findByText("Reexportar período")).toBeInTheDocument();
+    expect(periodInput).toHaveValue(initialPeriod);
+    await waitFor(() => expect(periodInput).toBeEnabled());
+    expect(screen.getByLabelText("Fecha de aplicación")).toBeEnabled();
+  });
+
+  it("P2: fecha fuera de rango mientras carga otro período descarta la vista anterior y cierra la recarga", async () => {
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValueOnce(buildPreview([buildRow({ employeeName: "Periodo, Anterior" })]));
+    renderPage();
+    await screen.findByText("Periodo, Anterior");
+
+    // B queda cargando…
+    let resolveB!: (value: FinnegansExportPreview) => void;
+    vi.mocked(finnegansExportApiService.getPreview).mockReturnValueOnce(new Promise((resolve) => { resolveB = resolve; }));
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
+    await waitFor(() => expect(finnegansExportApiService.getPreview).toHaveBeenLastCalledWith(changedPeriod, { format: "XLS" }));
+    // …y se elige una fecha fuera de B (un día del período anterior).
+    fireEvent.change(screen.getByLabelText("Fecha de aplicación"), { target: { value: `${initialPeriod}-15` } });
+
+    expect(await screen.findByText(/la fecha de aplicación tiene que estar entre/i)).toBeInTheDocument();
+    expect(screen.queryByText("Periodo, Anterior")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /revisé las advertencias/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /xls finnegans/i })).toBeDisabled();
+
+    // La respuesta tardía de B no se aplica: corresponde a otra fecha.
+    resolveB(buildPreview([buildRow({ employeeName: "Periodo, Nuevo" })]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("Periodo, Nuevo")).not.toBeInTheDocument();
+
+    // Con una fecha válida la recarga vuelve a funcionar (refreshing no quedó colgado).
+    vi.mocked(finnegansExportApiService.getPreview).mockResolvedValueOnce(buildPreview([buildRow({ employeeName: "Periodo, Valido" })]));
+    fireEvent.change(screen.getByLabelText("Fecha de aplicación"), { target: { value: `${changedPeriod}-10` } });
+    expect(await screen.findByText("Periodo, Valido")).toBeInTheDocument();
+    expect(finnegansExportApiService.getPreview).toHaveBeenLastCalledWith(changedPeriod, { format: "XLS", applicationDate: `${changedPeriod}-10` });
+    await waitFor(() => expect(screen.getByRole("button", { name: /xls finnegans/i })).toBeEnabled());
   });
 });
