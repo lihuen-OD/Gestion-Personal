@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calendarRangeQuerySchema, doubleRuleSchema, listNotificationsQuerySchema, updateDoubleRuleSchema } from "./workforce.schemas";
+import { calendarRangeQuerySchema, doubleRuleSchema, listNotificationsQuerySchema, shiftTemplateSchema, updateDoubleRuleSchema, updateShiftTemplateSchema } from "./workforce.schemas";
 
 describe("listNotificationsQuerySchema — Etapa 9I", () => {
   it("sin parámetros: aplica los defaults (page=1, take=20, sin filtro de status)", () => {
@@ -165,5 +165,24 @@ describe("updateDoubleRuleSchema — Etapa 8C (cierre de hueco)", () => {
   it("cambia recurrenceType a FECHA con dates: pasa", () => {
     const result = updateDoubleRuleSchema.safeParse({ recurrenceType: "FECHA", dates: [{ date: "2026-12-25" }] });
     expect(result.success).toBe(true);
+  });
+});
+
+describe("shiftTemplateSchema — turno sin horario fijo", () => {
+  const tolerances = { entryToleranceBeforeMinutes: 10, entryToleranceAfterMinutes: 10, exitToleranceBeforeMinutes: 10, exitToleranceAfterMinutes: 10 };
+
+  it("sin horas ni tolerancias es válido; con horas se rechaza", () => {
+    expect(shiftTemplateSchema.parse({ code: "GRANJA-L", name: "Granja libre", scheduleType: "SIN_HORARIO_FIJO" })).toMatchObject({ controlsDailyAbsence: false, entryToleranceAfterMinutes: 0 });
+    expect(shiftTemplateSchema.safeParse({ code: "GRANJA-L", name: "Granja libre", scheduleType: "SIN_HORARIO_FIJO", startTime: "00:00", endTime: "23:59" }).success).toBe(false);
+  });
+
+  it("el tipo por defecto es programado y sigue exigiendo entrada y salida", () => {
+    expect(shiftTemplateSchema.parse({ code: "T1", name: "Turno", startTime: "08:00", endTime: "16:00", ...tolerances }).scheduleType).toBe("PROGRAMADO");
+    expect(shiftTemplateSchema.safeParse({ code: "T1", name: "Turno", startTime: "08:00", ...tolerances }).success).toBe(false);
+    expect(shiftTemplateSchema.safeParse({ code: "T1", name: "Turno", startTime: "08:00", endTime: "16:00" }).success).toBe(false);
+  });
+
+  it("una edición parcial no agrega el tipo por su cuenta", () => {
+    expect(updateShiftTemplateSchema.parse({ name: "Otro nombre" })).toEqual({ name: "Otro nombre" });
   });
 });

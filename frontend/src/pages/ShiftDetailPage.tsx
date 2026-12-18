@@ -18,6 +18,7 @@ import { useShiftGroupAccess } from "../utils/shiftGroupAccess";
 import { useAsyncAction } from "../utils/useAsyncAction";
 import { useShiftGroupsCatalog } from "../components/shifts/useShiftGroupsCatalog";
 import { shiftGroupLabel, shiftGroupSelectOptions } from "../utils/shiftGroups";
+import { shiftScheduleLabel } from "../utils/shiftSchedule";
 
 const tabItems = [
   { key: "0", label: "1. Datos del turno" },
@@ -113,7 +114,7 @@ export function ShiftDetailPage() {
           <div>
             <p className="eyebrow">{source.code}</p>
             <h1>{source.name}</h1>
-            <p>{source.startTime}–{source.endTime}{source.crossesMidnight ? " (cruza medianoche)" : ""}</p>
+            <p>{shiftScheduleLabel(source)}{source.crossesMidnight ? " (cruza medianoche)" : ""}</p>
             <p className="shift-detail-classification">
               <span>Grupo: <b>{shiftGroupLabel(source.shiftGroup)}</b>{source.shiftGroup && source.shiftGroup.status !== "ACTIVO" ? " (inactivo)" : ""}</span>
               {source.categoryName ? <span>Categoría: <b>{source.categoryName}</b></span> : null}
@@ -136,7 +137,7 @@ export function ShiftDetailPage() {
         subtitle={tab === 0 ? "Horario, tolerancias y reglas de control del turno." : "Empleados con este turno habilitado o deshabilitado."}
         action={tab === 0 && canEdit ? <Button variant="primary" onClick={save} disabled={isSaving}>{isSaving ? "Guardando..." : "Guardar cambios"}</Button> : undefined}
       >
-        {tab === 0 ? <ShiftTemplateFormFields value={value} onChange={setValue} disabled={!canEdit} groupField={groupField} /> : <ShiftEmployeesPanel shiftTemplateId={source.id} canEdit={canEdit} />}
+        {tab === 0 ? <ShiftTemplateFormFields value={value} onChange={setValue} disabled={!canEdit} groupField={groupField} scheduleTypeLocked /> : <ShiftEmployeesPanel shiftTemplateId={source.id} canEdit={canEdit} />}
       </Section>
     </>
   );

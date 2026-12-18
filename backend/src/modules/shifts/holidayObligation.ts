@@ -7,7 +7,7 @@
  */
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
 import { loadEmployeeWorkdayContext, resolveEmployeeExpectedShift, type WorkdayContextReader } from "./expectedWorkday";
-import { pickEarliestFixedCandidate } from "./expectedShiftResolver";
+import { controlsDailyAbsence, pickEarliestFixedCandidate } from "./expectedShiftResolver";
 
 /** Notas de las resoluciones automáticas por perder la obligación: si vuelve a existir, el incidente se restituye. */
 export const HOLIDAY_RELEASED_NOTE = "Resuelto automáticamente: la persona no debía trabajar ese feriado.";
@@ -25,6 +25,8 @@ export async function loadHolidayObligations(db: WorkdayContextReader, employeeI
       // Los turnos fijos no traen bloques: mismo inicio que elige workObligation.service.ts.
       const starts = resolution.blocks.length ? resolution.blocks : [pickEarliestFixedCandidate(dateKey, resolution.fixedCandidates)];
       result.set(employeeId, starts.flatMap((item) => (item ? [item.scheduledStartAt] : [])));
+    } else if (resolution.obligation === "DAY" && resolution.unscheduledTemplate && controlsDailyAbsence(resolution.unscheduledTemplate)) {
+      result.set(employeeId, []);
     } else if (resolution.convocation !== null && !context.dayOffDates.has(dateKey) && resolution.dayPlan?.kind !== "CONTINUATION") {
       // Convocado expresamente sin turno ese día: obligación de día (§20.1).
       result.set(employeeId, []);

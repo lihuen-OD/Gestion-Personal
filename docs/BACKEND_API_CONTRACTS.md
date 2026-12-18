@@ -1084,6 +1084,42 @@ La migración limpia todas las filas `deletedAt IS NOT NULL` de la política ant
 
 `countsAsWorked` queda deprecado como criterio para calcular el total trabajado. Mientras continúe en el contrato por compatibilidad, no debe interpretarse como autorización para sumar un concepto adicional a Horas normales.
 
+### Responsables de carga de un concepto (`HourConceptResponsible`)
+
+Sólo Nivel 1 (`docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md`). Sin caché.
+
+```txt
+GET /api/hour-concepts/:id/responsibles?page&take
+GET /api/hour-concepts/:id/responsibles/:userId
+GET /api/hour-concepts/:id/responsible-candidates?search&page&take
+PUT /api/hour-concepts/:id/responsibles/:userId
+DELETE /api/hour-concepts/:id/responsibles/:userId
+```
+
+- `GET .../responsibles` → `{ data: [{ user: { id, name, email, role, status }, coversAllEmployees, employeeCount, updatedAt }], meta: { total, page, pageSize, hasMore } }`, por nombre. `take`: 20 por defecto, 50 como máximo. Sólo resume el alcance.
+- `GET .../responsibles/:userId` → la misma fila más `employees: [{ id, legajo, firstName, lastName, status }]`. Es lo que se lee al editar; su `updatedAt` es la versión que se envía al guardar.
+- `GET .../responsible-candidates` → `{ data: [{ id, name, email, role }], meta }`: usuarios activos de Nivel 2 o 3 que todavía no son responsables del concepto. `search` busca cada palabra en nombre o email.
+- `PUT` (alta o modificación) `{ coversAllEmployees, employeeIds?, expectedUpdatedAt }`. `employeeIds` (1 a 500) sólo con `coversAllEmployees: false`. `expectedUpdatedAt` es obligatorio: `null` para un alta, o el `updatedAt` leído. Guardar lo mismo no escribe ni audita. Responde la fila del listado.
+- `DELETE` → `{ data: { revoked: true } }`.
+- Errores: `404 USER_NOT_FOUND`, `404 HOUR_CONCEPT_NOT_FOUND`, `404 HOUR_CONCEPT_RESPONSIBLE_NOT_FOUND`; `409 HOUR_CONCEPT_RESPONSIBLE_ROLE_NOT_ALLOWED`, `_USER_INACTIVE`, `_NOT_ALLOWED` (concepto base, inactivo o sin carga manual) y `_STALE` (cambió desde que se leyó: no se guarda nada y hay que volver a leer el detalle); `409 HOUR_CONCEPT_NOT_ENABLED`; `409 EMPLOYEE_INACTIVE`.
+- Al eliminar un concepto, la respuesta suma `deletedResponsibles`.
+
+### Carga de conceptos asignados (`/assigned-hour-concepts`)
+
+Sólo Nivel 2 y 3, para los conceptos y empleados que tienen asignados como responsables. No usa ni amplía el alcance habitual. Sin caché.
+
+```txt
+GET /api/assigned-hour-concepts
+GET /api/assigned-hour-concepts/:conceptId/grid
+PUT /api/assigned-hour-concepts/:conceptId/employees/:employeeId/hours
+POST /api/assigned-hour-concepts/:conceptId/employees/:employeeId/hours/revoke
+```
+
+- `GET /` → `{ data: [{ id, name, loadMode, workTreatment }] }`. Lista vacía si no tiene asignaciones.
+- `GET .../grid`: `period` (obligatorio), `search` (legajo, apellido o nombre), `page`, `take` (máx. 50), `sortBy` (`legajo` | `employee`), `sortOrder`. → `{ data: { concept, period, items: [{ employee: { id, legajo, firstName, lastName }, periodClosed, minutesByDay, totalMinutes, manualMinutesByDay, automaticMinutesByDay, accumulatedMinutesByDay, editRevisionByDay }] }, meta: { total, page, pageSize, hasMore } }`. Nunca incluye horas base, otros conceptos, novedades ni francos. `editRevisionByDay` es propio de este canal: cada celda (empleado, concepto y fecha) tiene una revisión firmada con un secreto del servidor, distinta de la de la grilla habitual, así que dos celdas nunca coinciden. Cambia cuando cambia la de la grilla habitual.
+- `PUT .../hours` `{ date, minutes, observation?, expectedRevision }` → `{ data: { saved: true } }`. `POST .../hours/revoke` `{ date, observation?, expectedRevision }` → `{ data: { revoked } }`. `expectedRevision` es obligatorio, es la de `editRevisionByDay` para esa misma celda y no se aceptan otros campos. La de otra celda, otro concepto o la grilla habitual responde `409 MANUAL_BREAKDOWN_STALE`. Escriben la misma fila `MANUAL` que la carga habitual, con sus mismas validaciones.
+- Errores: `404 ASSIGNED_HOURS_NOT_FOUND` (concepto o empleado no asignado, inexistente o revocado: siempre el mismo); `409 ASSIGNED_HOURS_NOT_ALLOWED` (rechazo contable, sin cifras ni causa); `409 PERIOD_CLOSED`, `MANUAL_BREAKDOWN_STALE`, `MANUAL_BREAKDOWN_AUTOMATIC_PENDING`, `MANUAL_BREAKDOWN_CONCURRENT_CONFLICT`; `429 ASSIGNED_HOURS_RATE_LIMITED` (150 escrituras cada 5 minutos por usuario).
+
 ### Reglas de conceptos horarios (`HourConceptRule`)
 
 > Contrato actual/deuda conocida: la clasificación exclusiva documentada debajo todavía existe en la implementación, pero contradice el modelo aditivo objetivo. `priority`, el concepto “ganador” y la exclusión global por solapamiento quedan deprecados y pendientes de rediseño. En el modelo oficial, reglas activas pueden derivar desgloses independientes y superpuestos a partir de la misma fichada.
@@ -2002,7 +2038,7 @@ Todas las rutas requieren `requireAuth`.
 **Escrituras de Nivel 2/3 (R8.3).** Abiertas a los 3 roles operativos: asignaciones fijas (`POST/PATCH/DELETE /assignments`), rotaciones con sus equipos, versiones, membresías, activación y finalización (`/rotations…`), y plantillas con su reemplazo de horario (`/api/workforce/shift-templates…`). Cada servicio verifica el alcance (`shifts/shiftWriteAccess.ts`). La administración de grupos (`/groups`) sigue siendo sólo de RRHH. Las convocatorias (`PUT /holiday-work/assignments`) se abren a Nivel 1, 2 y 3 por **legajo**, no por grupo (`WORKED_TIME_ACCOUNTING_MODEL.md` §20): todo el lote dentro de `employeeAccessWhere` o `403 EMPLOYEE_SCOPE_FORBIDDEN`; período enviado/aprobado: Nivel 2/3 → `409 PERIOD_CLOSED`, RRHH con `correctionReason` (sin él, `400 HOLIDAY_WORK_CORRECTION_REASON_REQUIRED`). La convocatoria sólo define la obligación de asistir: no reinterpreta horas y recalcula la cobertura de novedades sólo de los legajos cambiados. Validación del horario (§20.1): `422 HOLIDAY_WORK_DATE_NOT_HOLIDAY`, `HOLIDAY_WORK_ROTATION_CONFLICT`, `HOLIDAY_WORK_TEMPLATE_INVALID`; un conflicto de rotación resuelto con plantilla devuelve `scheduleWarning` en la fila. `GET /holiday-work/candidates?date=` agrega `dayOff`, `periodLocked`, `expectedSchedule` y `worksByDefault`. `shiftWriteRoutes.test.ts` inventaría qué rutas están abiertas.
 - Recurso de otro grupo identificado en la ruta (rotación, plantilla, asignación, membresía de un legajo fuera de alcance): `404` igual que inexistente (`ROTATION_NOT_FOUND`, `SHIFT_TEMPLATE_NOT_FOUND`, `SHIFT_ASSIGNMENT_NOT_FOUND`). Plantilla ajena o sin grupo en `POST /assignments`: `404 SHIFT_TEMPLATE_NOT_FOUND`.
 - Grupo en el body (alta o cambio de grupo de una rotación o plantilla, incluido `null`): `403 SHIFT_GROUP_FORBIDDEN`.
-- Efectos indirectos (R8.3.1, ADR §26.4): también exigen todos los legajos realmente afectados activar o desactivar una rotación, crear, editar o borrar versiones y activar o inactivar equipos de una rotación ACTIVA, y editar horario, tolerancias, límites o estado de una plantilla, o borrarla (fijos vigentes, convocatorias futuras y miembros de rotaciones ACTIVAS que la usan). Los cambios descriptivos sólo exigen el grupo.
+- Efectos indirectos (R8.3.1, ADR §26.4): también exigen todos los legajos realmente afectados activar o desactivar una rotación, crear, editar o borrar versiones y activar o inactivar equipos de una rotación ACTIVA, y editar horario, tolerancias, límites o estado de una plantilla, o borrarla (fijos vigentes —habilitados o no—, convocatorias futuras y miembros de rotaciones ACTIVAS que la usan). Los cambios descriptivos sólo exigen el grupo.
 - Legajos: toda escritura sobre personas exige que todos estén en el alcance. Si falta uno, `403 EMPLOYEE_SCOPE_FORBIDDEN` sin escribir nada. Aplica a altas fijas masivas, altas de miembros, finalización (con todas las membresías que cierra o cancela) y vista previa o reemplazo de horario (fijos y convocatorias pendientes afectadas).
 - Efectos laterales: `closeFixedAssignments` con un fijo de otro grupo (o sin grupo) responde `409 ROTATION_FIXED_ASSIGNMENT_OUT_OF_SCOPE` sin cerrar nada. `ROTATION_FIXED_ASSIGNMENT_OVERLAP` muestra `template: null` en lugar del código ajeno.
 - Mensajes para Nivel 2/3 (R8.7): si todo lo que menciona el conflicto (grupos y legajos) está en su alcance, el mensaje es el completo. Si no, o si no se puede comprobar: `SHIFT_ASSIGNMENT_OVERLAPS_ROTATION` y `ROTATION_MEMBERSHIP_OVERLAP` sin rotación ajena; `ROTATION_TRANSITION_OVERLAP` y `ROTATION_FINALIZE_STALE` sin `details`; `ROTATION_TEMPLATE_OTHER_GROUP` sin códigos; `ROTATION_ACTIVATION_RETROACTIVE` sin nombres; `issues` y conflictos de asistencia con texto genérico para personas fuera del alcance. `ROTATION_ATTENDANCE_HISTORY_CONFLICT.details.conflicts[]` agrega `employeeId` para Nivel 1. Las respuestas de escritura (rotación, `restsAtTransition`, `transitionOverlaps`) aplican la misma visibilidad que las lecturas.
@@ -2011,8 +2047,8 @@ Todas las rutas requieren `requireAuth`.
 |---|---|---|---|
 | GET | `/assignments` | RRHH/Supervisión/Carga Horaria | Listar asignaciones de turno |
 | GET | `/assignments/summary` | RRHH/Supervisión/Carga Horaria | Conteos agregados por turno (`total`, `enabled`, `disabled`, `other`), respetando alcance por empleado |
-| POST | `/assignments` | RRHH | Asignar turno a un empleado. R4.6: `409 SHIFT_ASSIGNMENT_OVERLAPS_ROTATION` si la vigencia coincide con una membresía; `409 ROTATION_TRANSITION_OVERLAP` si el primer turno fijo invade un bloque nocturno del último día de la rotación |
-| PATCH | `/assignments/:id` | RRHH | Editar una asignación, con las mismas protecciones contra rotaciones cuando queda `HABILITADO` |
+| POST | `/assignments` | RRHH | Asignar turno a un empleado. R4.6: `409 SHIFT_ASSIGNMENT_OVERLAPS_ROTATION` si la vigencia coincide con una membresía; `409 ROTATION_TRANSITION_OVERLAP` si el primer turno fijo invade un bloque nocturno del último día de la rotación. `409 SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP` si el turno no tiene horario fijo y la persona ya tiene otro sin horario fijo `HABILITADO` con vigencia superpuesta (aunque los días de semana no coincidan); todo o nada en altas masivas. El mensaje nombra el turno existente sólo si su grupo es administrable |
+| PATCH | `/assignments/:id` | RRHH | Editar una asignación, con las mismas protecciones contra rotaciones y contra dos turnos sin horario fijo cuando queda `HABILITADO` |
 | DELETE | `/assignments/:id` | RRHH | Quitar una asignación |
 | GET | `/alerts` | RRHH/Supervisión/Carga Horaria | Listar alertas de jornada abierta/vencida |
 | POST | `/alerts/:id/resolve` | RRHH/Supervisión/Carga horaria (alcance por legajo) | Resolver una alerta |
@@ -2024,6 +2060,13 @@ Todas las rutas requieren `requireAuth`.
 | POST | `/groups` | RRHH | Crear grupo de turnos |
 | PATCH | `/groups/:id` | RRHH | Editar código, nombre, orden o estado |
 | DELETE | `/groups/:id` | RRHH | Eliminar un grupo sin plantillas ni rotaciones |
+
+#### Filtros del listado de alertas (`GET /alerts`)
+
+Query: `employeeId`, `workShiftId`, `type`, `severity`, `status` (`PENDIENTE` por defecto, `ALL` = todos), `search` (nombre, apellido, legajo o DNI), `dateFrom`, `dateTo`, `before` (cursor) y `take` (1–50, 20 por defecto). Todo se resuelve en el `where` antes de paginar, combinado siempre con `employeeAccessWhere(user)` (niveles y grupos de turnos); `meta.total` cuenta el mismo `where` sin el cursor.
+
+- `dateFrom` / `dateTo` (opcionales, `AAAA-MM-DD`): días calendario Argentina, inclusive en ambos extremos, sobre `ShiftAlert.actualAt` (la fecha del hecho, la misma del `eventAt` de su notificación), nunca sobre `createdAt`. Un solo día: `dateFrom = dateTo`. `dateFrom` posterior a `dateTo` → `400` "La fecha «Desde» no puede ser posterior a «Hasta»". Sin fechas el listado no cambia.
+- Orden y cursor siguen siendo `createdAt DESC, id DESC` / `before`. La caché backend de 15 s (`shiftAlertListCache`) usa la URL completa como clave, así que cada rango es una entrada distinta.
 
 #### Trabajo no programado en alertas (`/alerts`) — R4.5
 
@@ -2089,7 +2132,7 @@ Respuesta: `{ data, context, meta }`. `meta` usa `{ total, page, pageSize, hasMo
 
 Para una rotación `ACTIVO`, `previewMode` es `CURRENT_CONFIGURATION`. Para una `INACTIVO`, el servidor cambia a `ACTIVO` **sólo una copia en memoria de la rotación solicitada durante ese request**: no escribe, no audita, no recalcula, no cambia obligaciones reales ni modifica el estado de otras rotaciones.
 
-Cada elemento de `data` contiene el empleado y una celda por cada fecha solicitada, nunca por los días vecinos internos. La celda informa membresía/equipo/versión/semana A–B, plan (`SHIFTS | REST | MISSING | CONFLICT | FIXED_ASSIGNMENT | NONE`), resolución operativa, jornada esperada de Novedades, franco/feriado/convocatoria/régimen, transición y advertencias estructuradas. Los problemas `MISSING`/`CONFLICT` no se ocultan aunque otra precedencia suprima la obligación.
+Cada elemento de `data` contiene el empleado y una celda por cada fecha solicitada, nunca por los días vecinos internos. La celda informa membresía/equipo/versión/semana A–B, plan (`SHIFTS | REST | MISSING | CONFLICT | FIXED_ASSIGNMENT | UNSCHEDULED | NONE`), resolución operativa, jornada esperada de Novedades, franco/feriado/convocatoria/régimen, transición y advertencias estructuradas. Los problemas `MISSING`/`CONFLICT` no se ocultan aunque otra precedencia suprima la obligación.
 
 Cada bloque devuelve `operationalDate`, `scheduledStartAt`, `scheduledEndAt` y `durationMinutes`. Un bloque nocturno pertenece exclusivamente a su fecha de inicio: el de viernes 19:00–sábado 07:00 se devuelve en la celda del viernes con timestamps reales y **no** se duplica el sábado. El servicio resuelve D−1/D+1 sólo para calcular transiciones de borde. `restMinutes` es un dato factual; R4.7 no declara descanso insuficiente porque no existe un umbral de negocio vigente.
 
@@ -2140,9 +2183,10 @@ Todas las rutas requieren `requireAuth`.
 
 | Método | Ruta | Rol | Descripción |
 |---|---|---|---|
-| GET | `/closures` | todos los operativos | Cierres mensuales por período |
+| GET | `/closures` | todos los operativos | Cierres mensuales por período. Responde `{ data, meta: { closedEmployeesFingerprint } }`: SHA-256 (hex, 64) de los `employeeId` con estado `CERRADO` de esa misma respuesta, sin repetir y ordenados (también desde el cache de 15 s). Es la huella que reenvía `POST /closures/hours-export` con `ALL_CLOSED`. |
 | GET | `/closures/blockers` | todos los operativos, según alcance | Vista previa `?period=YYYY-MM` de lo que impide cerrar, con el mismo criterio que `/closures/close`. Responde `{ period, employees: [{ employee: { id, legajo, firstName, lastName }, blockers: [{ id, type: OPEN_SHIFT\|INCOMPLETE_SHIFT\|MANUAL_CLOCK_CONFLICT\|NOVELTY_REVIEW, date, title, reason, action, resolution: { module, label, path } }] }], totals }`, sólo de legajos del alcance aún no `CERRADO`. Una jornada sin fin que empezó el último día del mes anterior también figura si su máximo permitido cruza al período. Sin cache. El 409 `CLOSURE_HAS_OPERATIONAL_BLOCKERS` de `/closures/close` trae el mismo detalle en `details.employees` (oculto en producción): la UI vuelve a consultar este endpoint. |
 | POST | `/closures/close` | todos los operativos, según alcance | Cierra definitivamente `{ period, employeeIds }`. Procesa y verifica postprocesos. Bloquea (`409 CLOSURE_HAS_OPERATIONAL_BLOCKERS`, mensaje con persona, fecha y causa) sólo lo que puede cambiar horas: jornada `ABIERTO`, jornada `FALTA_SALIDA`/`FALTA_INGRESO`/`INVALIDO` sin revisar que empezó en el período, y fichada sobre horas manuales sin decidir; además `409 CLOSURE_HAS_PENDING_NOVELTY_REVIEW`. Observaciones de jornadas completas o fichadas, faltas sin registro (inactividad) y demás alertas de turno son informativas y no bloquean. |
+| POST | `/closures/hours-export` | sólo RRHH | Exportación mensual de horas para liquidación (`docs/decisions/MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md`). Cuerpo `{ period, scope: "SELECTED", employeeIds }` (1–500; 501 o más → `400 VALIDATION_ERROR`) o `{ period, scope: "ALL_CLOSED", expectedEmployeeCount, closedEmployeesFingerprint }` (cantidad: entero positivo seguro, sin máximo; huella: la de `GET /closures` del mismo período, obligatoria). Responde el archivo `.xlsx` (`Content-Disposition: attachment; filename="horas_liquidacion_YYYY-MM.xlsx"`, `Cache-Control: no-store`) armado sólo desde los snapshots de cierres `CERRADO`, sin recalcular. Todo o nada: `409 CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES` (selección con legajos abiertos o sin cierre), `409 CLOSURE_EXPORT_UNSUPPORTED_CLOSURE` (cierre sin composición para liquidación), `409 CLOSURE_EXPORT_SCOPE_CHANGED` (el conjunto de cerrados no es el de la huella del listado o cambió entre la lectura inicial y el lock, aunque la cantidad sea igual, o la cantidad no coincide con `expectedEmployeeCount`, incluido el paso a cero; `details.employeeCount` = cantidad actual), `409 CLOSURE_EXPORT_EMPTY` (defensa, no alcanzable con las validaciones actuales), `403 EMPLOYEE_SCOPE_FORBIDDEN`. Los mensajes nombran los legajos (los `details` se ocultan en producción). Lock compartido de cierre por legajo + período; `AuditLog` `EXPORT` / `MonthlyClosureHoursExport` en la misma transacción. Independiente de Finnegans. |
 | POST | `/closures/:id/reopen` | todos los operativos, según alcance | Reabre con `{ reason, acknowledgeExportedHistory }`. El motivo y actor quedan auditados. Si hubo exportación, exige confirmación explícita y preserva todas las versiones históricas. |
 | GET / POST | `/notifications`, `/notifications/:id/read`, `/notifications-unread-count` | todos | Notificaciones internas del sistema |
 | GET / POST / PATCH / DELETE | `/shift-templates*` | RRHH (escritura) | Plantillas de turno. Cada item del `GET` incluye grupo e `inUseFromTomorrow`. R4.6 protege historia y ofrece reemplazo fechado; ver abajo. |
@@ -2159,7 +2203,16 @@ Una plantilla **ya rigió** si existe una asignación fija (cualquier estado) co
 
 - cambiar `startTime`/`endTime` → `409 SHIFT_TEMPLATE_SCHEDULE_LOCKED`;
 - inactivar, cambiar de grupo o borrar → `409 SHIFT_TEMPLATE_HISTORY_LOCKED`;
-- tolerancias y límites sí pueden cambiar para el futuro, excepto si hay entradas fijas sin postprocesar (`PENDING`, `PROCESSING` o `FAILED`): `409 SHIFT_TEMPLATE_RULES_PENDING_PUNCHES`.
+- tolerancias y límites sí pueden cambiar para el futuro, excepto si hay entradas sin postprocesar de personas con el turno asignado, habilitado o no (`PENDING`, `PROCESSING` o `FAILED`): `409 SHIFT_TEMPLATE_RULES_PENDING_PUNCHES`.
+
+**Turnos sin horario fijo** (`docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md`). Cada plantilla informa `scheduleType: PROGRAMADO | SIN_HORARIO_FIJO` y `controlsDailyAbsence: boolean`. En `SIN_HORARIO_FIJO`, `startTime`, `endTime`, `expectedMinutes` y `minimumMinutesForCompliance` son siempre `null` y las tolerancias, 0; el alta puede omitirlos. Sin `scheduleType`, el alta es `PROGRAMADO`, igual que antes.
+
+- enviar horas en el alta sin horario → `400 VALIDATION_ERROR`; en la edición → `400 SHIFT_TEMPLATE_SCHEDULE_NOT_ALLOWED`;
+- cambiar `code` tiene efecto operativo (entre varios turnos sin horario de una persona rige el de menor código): con legajos asignados fuera del alcance → `403 EMPLOYEE_SCOPE_FORBIDDEN`; con entradas sin procesar → `409 SHIFT_TEMPLATE_RULES_PENDING_PUNCHES`;
+- cambiar `scheduleType` de una plantilla existente → `409 SHIFT_TEMPLATE_TYPE_IMMUTABLE`;
+- `replace-schedule` (y su vista previa) → `422 SHIFT_TEMPLATE_UNSCHEDULED`; usarla en una versión de rotación → `422 ROTATION_TEMPLATE_UNSCHEDULED`; en el horario de un franco quitado → `422 DAY_OFF_TEMPLATE_INVALID`.
+
+Los candidatos de una convocatoria pueden traer `expectedSchedule.kind = "UNSCHEDULED"` y la vista previa, `planning.kind = "UNSCHEDULED"` con obligación `DAY`; en ambos casos sin bloques.
 
 Una plantilla que aún no rigió se edita normalmente. Borrarla si aparece en cualquier bloque de rotación responde `409 SHIFT_TEMPLATE_IN_ROTATION`, aunque la versión sea futura. Las asignaciones y convocatorias siguen usando sus errores de referencia existentes.
 
@@ -2197,9 +2250,11 @@ El resto de `entityType` (cierres, correcciones, novedades pendientes) no trae `
 
 - **RRHH:** usuarios `ACTIVO` con rol `NIVEL_1_RRHH`.
 - **Responsables directos:** usuarios `NIVEL_2_SUPERVISION` `ACTIVO` con un `EmployeeAssignment` `TIME_RESPONSIBLE` vigente sobre el legajo. Vigente = mismo criterio que el alcance (`activeTimeResponsibleWhere` en `employeeAccess.ts`): `status` nulo/`ACTIVO`/`Activo`, `effectiveFrom` nulo o ≤ fecha, `effectiveTo` nulo o ≥ fecha (inclusivos).
-- **Nivel 3 heredados:** por cada responsable directo, los usuarios `NIVEL_3_CARGA_HORARIA` `ACTIVO` que ese Nivel 2 supervisa (`UserSupervisionAssignment`). Roles y estados de ambos lados se verifican al resolver: una relación desfasada no concede el aviso. `EmployeeAssignment.role` nunca se usa.
+- **Nivel 3 heredados:** por cada responsable directo, los usuarios `NIVEL_3_CARGA_HORARIA` `ACTIVO` que ese Nivel 2 supervisa (`UserSupervisionAssignment`). Roles y estados de ambos lados se verifican al resolver: una relación desfasada no concede el aviso. `EmployeeAssignment.role` nunca se usa. Un Nivel 3 **restringido por grupos de turnos** (R8) sólo recibe el aviso si el legajo está en su alcance en la fecha del hecho (`employeeAccessWhereOnDate`); nunca hereda todo el Nivel 2 (desde 2026-12-17, `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`).
 
 Cada usuario recibe una sola fila por evento aunque llegue por varias vías. La vigencia se evalúa en la fecha del hecho, no en la de procesamiento: `ShiftAlert.actualAt` (alertas), inicio de la jornada (`FALTA_SALIDA`) y fecha operativa del incidente (`FALTA_INGRESO` / `SIN_ACTIVIDAD_REGISTRADA`). El cambio aplica a eventos nuevos: no hay backfill de notificaciones anteriores. Fuente única: `backend/src/modules/workforce-management/employeeNotificationRecipients.ts` (resolución en batch, a lo sumo 3 consultas por lote). El resto de las notificaciones (`NOVEDAD_PENDIENTE`, `CIERRE_MENSUAL`, `CORRECCION_HORARIA`) siguen siendo sólo para RRHH.
+
+**Lectura para el Nivel 3 restringido (desde 2026-12-17).** `GET /notifications`, `GET /notifications-unread-count` y `POST /notifications/:id/read` sólo devuelven, cuentan o marcan avisos de legajos en su alcance **vigente**, más los avisos generales. Un aviso de legajo sin referencia válida se oculta. El alcance se evalúa dentro de cada sentencia SQL. Para estos usuarios el listado no usa la caché de backend. Las filas históricas no se borran. Mismo contrato y formato de respuesta; Nivel 1, Nivel 2 y Nivel 3 sin restricción no cambian. Detalle: `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`.
 
 #### Horas Especiales (`/double-hour-rules*`) — Etapa 8B (extendido en 12B)
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiRequest, formatApiErrorMessage } from "./apiClient";
+import { ApiError, apiDownload, apiRequest, formatApiErrorMessage } from "./apiClient";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -111,5 +111,30 @@ describe("formatApiErrorMessage — eliminación de estructura con dependencias"
   it("muestra tal cual el motivo de negocio del backend (no lo reemplaza por el genérico)", () => {
     const message = "No se puede eliminar la unidad de negocio “Producción” porque tiene elementos asociados: 2 establecimientos. Podés inactivarla si ya no debe utilizarse.";
     expect(formatApiErrorMessage({ error: { code: "ORG_STRUCTURE_HAS_DEPENDENCIES", message } })).toBe(message);
+  });
+});
+
+describe("apiDownload", () => {
+  it("envía método y cuerpo JSON y devuelve el archivo", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("PK", { status: 200, headers: { "content-disposition": 'attachment; filename="horas_liquidacion_2026-11.xlsx"' } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await apiDownload("/workforce/closures/hours-export", { method: "POST", body: { period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 3 } });
+
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(JSON.stringify({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 3 }));
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
+    expect(result.fileName).toBe("horas_liquidacion_2026-11.xlsx");
+    expect(await result.blob.text()).toBe("PK");
+  });
+
+  it("un rechazo conserva el código y el mensaje de negocio del backend", async () => {
+    const message = "Un legajo seleccionado no tiene noviembre de 2026 cerrado (0099 Abierta, Sofía). Cerralo o quitalo de la selección para exportar.";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES", message } }), { status: 409, headers: { "content-type": "application/json" } })));
+
+    const failure = await apiDownload("/workforce/closures/hours-export", { method: "POST", body: {} }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(failure).toMatchObject({ code: "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES", status: 409, message });
   });
 });

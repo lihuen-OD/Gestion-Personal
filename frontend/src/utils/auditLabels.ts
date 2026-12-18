@@ -36,6 +36,7 @@ const entityLabels: Record<string, string> = {
   HolidayWorkAssignment: "Asignación de feriado",
   HourConcept: "Concepto horario",
   HourConceptBreakdown: "Desglose de conceptos horarios",
+  HourConceptResponsible: "Responsable de concepto horario",
   HourConceptRule: "Regla de concepto horario",
   LaborMovement: "Movimiento laboral",
   MonthlyTimeClosure: "Cierre mensual",

@@ -58,10 +58,22 @@ export const R8_PENDING_MIGRATIONS_CONFIG: InventoryConfig = {
   createdTables: ["UserShiftGroupScope"],
 };
 
+/** Responsables de conceptos horarios (HOUR_CONCEPT_RESPONSIBLES.md): sólo crea dos tablas vacías. */
+export const HOUR_CONCEPT_RESPONSIBLES_CONFIG: InventoryConfig = {
+  preservedTables: [...new Set([
+    ...R8_PENDING_MIGRATIONS_CONFIG.preservedTables,
+    "UserShiftGroupScope", "HourConcept", "EmployeeHourConcept", "HourConceptRule", "HourConceptBreakdown",
+  ])],
+  newColumns: {},
+  droppedTables: [],
+  createdTables: ["HourConceptResponsible", "HourConceptResponsibleEmployee"],
+};
+
 /** Configuraciones por etapa para el CLI (`--config=`). `r49` sigue siendo el default. */
 export const INVENTORY_CONFIGS: Readonly<Record<string, InventoryConfig>> = {
   r49: R49_PENDING_MIGRATIONS_CONFIG,
   r8: R8_PENDING_MIGRATIONS_CONFIG,
+  hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG,
 };
 
 export type TableInventory = { rows: number; idsHash: string; rowsHash: string; columns: number } | "ABSENT";

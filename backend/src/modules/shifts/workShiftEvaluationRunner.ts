@@ -144,7 +144,7 @@ const messageByAlertType: Partial<Record<ShiftAlertTypeValue, string>> = {
  */
 export type ShiftEvaluationOptions = { db?: PrismaTransactionClient };
 
-export function toTemplateRef(template: ShiftTemplateLike): ShiftTemplateRef {
+export function toTemplateRef<T extends ShiftTemplateLike>(template: T): ShiftTemplateRef & Pick<T, "startTime" | "endTime"> {
   return {
     id: template.id,
     code: template.code,

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiRequest } from "./apiClient";
+import { ApiError, apiDownload, apiRequest } from "./apiClient";
 import { clearAllAppCaches, invalidateCacheFamily } from "../cache";
 import { workforceApiService, type DoubleHourRuleInput } from "./workforceApiService";
 
-vi.mock("./apiClient", () => ({ apiRequest: vi.fn() }));
+vi.mock("./apiClient", async (importOriginal) => ({ ...(await importOriginal<typeof import("./apiClient")>()), apiRequest: vi.fn(), apiDownload: vi.fn() }));
 // Etapa 14F.2: `cachedData`/`cachePolicies`/`clearAllAppCaches` quedan
 // reales (mismo módulo probado en services/cache/cachedData.test.ts) para
 // poder verificar dedupe/TTL de verdad en unreadNotificationCount — sólo
@@ -221,6 +221,7 @@ describe("workforceApiService.readNotification — invalidación del badge (Etap
 // Cierres mensuales": GET /workforce/closures x2, GET /workforce/corrections
 // x2). Mismo patrón exacto que unreadNotificationCount/notifications.
 describe("workforceApiService.closures — dedupe/cache frontend", () => {
+  const FP = "e".repeat(64);
   beforeEach(async () => {
     vi.mocked(apiRequest).mockReset();
     vi.mocked(invalidateCacheFamily).mockClear();
@@ -235,17 +236,17 @@ describe("workforceApiService.closures — dedupe/cache frontend", () => {
   });
 
   it("closures: dos llamadas concurrentes con el mismo período generan un solo request real (dedupe in-flight)", async () => {
-    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1" }] });
+    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1" }], meta: { closedEmployeesFingerprint: FP } });
 
     const [a, b] = await Promise.all([workforceApiService.closures("2026-08"), workforceApiService.closures("2026-08")]);
 
-    expect(a).toEqual([{ id: "closure-1" }]);
-    expect(b).toEqual([{ id: "closure-1" }]);
+    expect(a).toEqual({ items: [{ id: "closure-1" }], closedEmployeesFingerprint: FP });
+    expect(b).toEqual({ items: [{ id: "closure-1" }], closedEmployeesFingerprint: FP });
     expect(apiRequest).toHaveBeenCalledTimes(1);
   });
 
   it("closures: una segunda llamada idéntica dentro del TTL usa cache, no repite el request", async () => {
-    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1" }] });
+    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1" }], meta: { closedEmployeesFingerprint: FP } });
 
     await workforceApiService.closures("2026-08");
     await workforceApiService.closures("2026-08");
@@ -254,11 +255,19 @@ describe("workforceApiService.closures — dedupe/cache frontend", () => {
   });
 
   it("closures: cambiar de período es un cache miss nuevo (no sirve el período anterior)", async () => {
-    vi.mocked(apiRequest).mockResolvedValue({ data: [] });
+    vi.mocked(apiRequest).mockResolvedValue({ data: [], meta: { closedEmployeesFingerprint: FP } });
 
     await workforceApiService.closures("2026-08");
     await workforceApiService.closures("2026-07");
 
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it("closures: una respuesta sin huella válida se rechaza y no queda en cache", async () => {
+    vi.mocked(apiRequest).mockResolvedValueOnce({ data: [] }).mockResolvedValue({ data: [], meta: { closedEmployeesFingerprint: FP } });
+
+    await expect(workforceApiService.closures("2026-08")).rejects.toThrow("Respuesta inválida de cierres mensuales.");
+    await expect(workforceApiService.closures("2026-08")).resolves.toEqual({ items: [], closedEmployeesFingerprint: FP });
     expect(apiRequest).toHaveBeenCalledTimes(2);
   });
 
@@ -274,13 +283,13 @@ describe("workforceApiService.closures — dedupe/cache frontend", () => {
   });
 
   it("después de invalidar 'monthly-closures', closures vuelve a pedirse", async () => {
-    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1", status: "CERRADO" }] });
+    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1", status: "CERRADO" }], meta: { closedEmployeesFingerprint: FP } });
     await workforceApiService.closures("2026-08");
     expect(apiRequest).toHaveBeenCalledTimes(1);
 
     await invalidateCacheFamily("monthly-closures", "unit test");
 
-    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1", status: "CERRADO" }] });
+    vi.mocked(apiRequest).mockResolvedValue({ data: [{ id: "closure-1", status: "CERRADO" }], meta: { closedEmployeesFingerprint: FP } });
     await workforceApiService.closures("2026-08");
     expect(apiRequest).toHaveBeenCalledTimes(2);
   });
@@ -410,5 +419,23 @@ describe("workforceApiService — reglas de Hora Especial invalidan las pantalla
     await run();
 
     expect(invalidatedFamilies()).toEqual([...expectedFamilies].sort());
+  });
+});
+
+describe("workforceApiService.exportClosureHours — rechazos que desactualizan el listado", () => {
+  const input = { period: "2026-10", scope: "SELECTED" as const, employeeIds: ["emp-1"] };
+  beforeEach(() => { vi.mocked(invalidateCacheFamily).mockClear(); });
+
+  it.each(["CLOSURE_EXPORT_SCOPE_CHANGED", "CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES"])("%s invalida la familia 'monthly-closures' y propaga el error", async (code) => {
+    const error = new ApiError("rechazado", code, 409);
+    vi.mocked(apiDownload).mockRejectedValueOnce(error);
+    await expect(workforceApiService.exportClosureHours(input)).rejects.toBe(error);
+    expect(invalidateCacheFamily).toHaveBeenCalledWith("monthly-closures", expect.any(String));
+  });
+
+  it("otro rechazo (cierre no soportado) no invalida el listado", async () => {
+    vi.mocked(apiDownload).mockRejectedValueOnce(new ApiError("rechazado", "CLOSURE_EXPORT_UNSUPPORTED_CLOSURE", 409));
+    await expect(workforceApiService.exportClosureHours(input)).rejects.toBeInstanceOf(ApiError);
+    expect(invalidateCacheFamily).not.toHaveBeenCalled();
   });
 });

@@ -5,6 +5,16 @@
 // descuenta descansos y `crossesMidnight` (endTime <= startTime al guardar)
 // hace que un turno con la misma hora de inicio y fin dure 24 h.
 
+type TemplateTimes = { startTime: string | null; endTime: string | null };
+
+/** Plantilla con entrada y salida programadas. */
+export type Scheduled<T> = T & { startTime: string; endTime: string };
+
+/** false = turno sin horario fijo (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md). */
+export function hasFixedSchedule<T extends TemplateTimes>(template: T): template is Scheduled<T> {
+  return template.startTime !== null && template.endTime !== null;
+}
+
 export function minutesOfDay(time: string) {
   const [hours, minutes] = time.split(":").map(Number);
   return (hours || 0) * 60 + (minutes || 0);

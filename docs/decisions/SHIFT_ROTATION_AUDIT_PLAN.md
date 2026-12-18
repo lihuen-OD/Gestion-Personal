@@ -1818,6 +1818,8 @@ La revisión humana de un incidente diario toma `lockEmployeeDays` y luego `lock
 
 ## 26. R8 — Permisos de turnos por responsable (plan aprobado, 2026-11-26)
 
+> Corrección posterior (2026-12-17): las notificaciones operativas también respetan la restricción por grupos del Nivel 3 (generación y lectura). Ver `NOTIFICATION_SHIFT_GROUP_SCOPE.md`.
+
 **Objetivo.** Nivel 2 y Nivel 3 consultan y administran, sin aprobación de RRHH, los grupos de turnos que les corresponden (plantillas, asignaciones fijas, rotaciones, equipos, versiones y membresías). No acceden a grupos ajenos aunque conozcan el ID. Nivel 1 conserva el acceso total. Sin sistema de aprobación de cambios.
 
 **Decisiones (usuario, 2026-11-26).**
@@ -1881,7 +1883,7 @@ La revisión humana de un incidente diario toma `lockEmployeeDays` y luego `lock
 | Activar / desactivar rotación | Membresías vigentes o futuras (activar exige que ninguna haya empezado; desactivar, que no haya regido) | `openMemberIds` (filtro de `allMembers`) |
 | Crear, editar o borrar versión (grilla) | Sólo si la rotación está ACTIVA: miembros vigentes desde la fecha del cambio | `membersFrom` (el mismo conjunto del recálculo de cobertura) |
 | Activar o inactivar un equipo | Sólo en rotación ACTIVA: miembros vigentes o futuros del equipo | `openMemberIds(rotation, crewId)` |
-| Editar plantilla: horario, tolerancias, límites, umbrales o estado | Fijos HABILITADOS vigentes o futuros, convocatorias ACTIVAS futuras y miembros vigentes o futuros de rotaciones ACTIVAS que la usan | `templateAffectedEmployeeIds` (mismas fuentes que `recalculateTemplateCoverage`, sin historia ni inactivos; `rotationTemplateCoverageRanges` admite `activeRotationsOnly`) |
+| Editar plantilla: horario, tolerancias, límites, umbrales o estado | Fijos vigentes o futuros, también DESHABILITADOS (desde 2026-12-16: la fichada adopta su plantilla si no hay otro habilitado), convocatorias ACTIVAS futuras y miembros vigentes o futuros de rotaciones ACTIVAS que la usan | `templateAffectedEmployeeIds` (mismas fuentes que `recalculateTemplateCoverage`, sin historia ni inactivos; `rotationTemplateCoverageRanges` admite `activeRotationsOnly`) |
 | Borrar plantilla | Ídem (una convocatoria futura quedaría sin turno) | Ídem |
 
 Sólo grupo: alta de plantilla; nombre, código, descripción, categoría o grupo de una plantilla; alta, edición descriptiva o baja de rotación; alta de equipo y edición descriptiva; versiones de rotaciones INACTIVAS. Fijos, membresías, finalización y reemplazo de horario ya exigían legajos (§26.3). Nivel 1 no consulta nada extra. Las validaciones funcionales corren igual, después del alcance.

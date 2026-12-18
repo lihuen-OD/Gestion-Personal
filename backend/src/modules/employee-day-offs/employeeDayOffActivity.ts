@@ -19,7 +19,7 @@ export const DAY_OFF_CANCELED_ALERT_NOTE = "Resuelta automáticamente: se quitó
 export const INDIVIDUAL_DAY_OFF_ACTIVITY_MESSAGE = "La persona registró actividad en un día de franco asignado. Las horas trabajadas se contabilizan normalmente y no requieren aprobación.";
 
 type Db = PrismaTransactionClient;
-type ShiftTemplateTimes = { startTime: string; endTime: string; crossesMidnight: boolean } | null;
+type ShiftTemplateTimes = { startTime: string | null; endTime: string | null; crossesMidnight: boolean } | null;
 export type DayOffActivityShift = { id: string; employeeId: string; startAt: Date; shiftTemplate: ShiftTemplateTimes };
 
 const activityShiftSelect = { id: true, employeeId: true, startAt: true, scheduledStartAt: true, shiftTemplate: { select: { startTime: true, endTime: true, crossesMidnight: true } } } as const;

@@ -3,9 +3,11 @@ import type { Mock } from "vitest";
 import type { Request, Response } from "express";
 import { workforceController } from "./workforce.controller";
 import { workforceService } from "./workforce.service";
+import { closedEmployeesFingerprint } from "./closureHoursExport";
 import { clearTimeEntriesReadCaches } from "../time-entries/timeEntries.cache";
 import { clearEmployeeReadCaches, clearEmployeeTimeGridCache } from "../employees/employees.controller";
 import { closuresCache, doubleRulesCache, notificationsListCache, shiftTemplatesCache } from "./workforce.cache";
+import { resolveNotificationScope } from "./notificationVisibility";
 
 vi.mock("./workforce.service", () => ({
   workforceService: {
@@ -23,6 +25,10 @@ vi.mock("./workforce.service", () => ({
     closeClosures: vi.fn(),
     reopenClosure: vi.fn(),
   },
+}));
+
+vi.mock("./notificationVisibility", () => ({
+  resolveNotificationScope: vi.fn().mockReturnValue({ restricted: false }),
 }));
 
 vi.mock("../time-entries/timeEntries.cache", () => ({
@@ -248,7 +254,7 @@ describe("workforceController.notifications — Etapa 9I (paginación real)", ()
 
     await workforceController.notifications(req, fakeRes());
 
-    expect(mockedService.notifications).toHaveBeenCalledWith({ page: 2, take: 10, status: "NO_LEIDA" }, { id: "user-1", role: "NIVEL_1_RRHH" });
+    expect(mockedService.notifications).toHaveBeenCalledWith({ page: 2, take: 10, status: "NO_LEIDA" }, { id: "user-1", role: "NIVEL_1_RRHH" }, { restricted: false });
   });
 
   it("responde con {data, meta} — mismo formato de paginación que el resto de la app (novelties/positions)", async () => {
@@ -259,6 +265,49 @@ describe("workforceController.notifications — Etapa 9I (paginación real)", ()
     await workforceController.notifications(fakeReq({ originalUrl: "/workforce/notifications", query: {} }), res);
 
     expect(res.json).toHaveBeenCalledWith({ data: items, meta: { total: 1, page: 1, pageSize: 20, hasMore: false } });
+  });
+});
+
+// Nivel 3 restringido por grupos: la huella del alcance forma parte de la
+// clave, así una revocación nunca se sirve desde la caché del alcance anterior.
+// Nivel 3 restringido por grupos: sin caché de backend (su autorización vive
+// en cada sentencia SQL); el resto de los usuarios conserva la caché.
+describe("workforceController.notifications — Nivel 3 restringido sin caché de backend", () => {
+  const restricted = { restricted: true, userId: "granja", dateKey: "2026-12-17" };
+  const req = () => fakeReq({ originalUrl: "/workforce/notifications?page=1&take=20", user: { id: "granja", role: "NIVEL_3_CARGA_HORARIA" } as never });
+
+  it("resuelve el alcance una vez y se lo pasa al service", async () => {
+    vi.mocked(resolveNotificationScope).mockReturnValueOnce(restricted as never);
+    mockedService.notifications.mockResolvedValue({ items: [], meta: {} });
+    await workforceController.notifications(req(), fakeRes());
+    expect(resolveNotificationScope).toHaveBeenCalledTimes(1);
+    expect(mockedService.notifications.mock.calls[0]![2]).toEqual(restricted);
+  });
+
+  it("ni lee ni escribe la caché: cada request vuelve al service", async () => {
+    vi.mocked(resolveNotificationScope).mockReturnValue(restricted as never);
+    const get = vi.spyOn(notificationsListCache, "get");
+    const set = vi.spyOn(notificationsListCache, "set");
+    mockedService.notifications.mockResolvedValueOnce({ items: [{ id: "a" }], meta: {} }).mockResolvedValueOnce({ items: [], meta: {} });
+    await workforceController.notifications(req(), fakeRes());
+    const res = fakeRes();
+    await workforceController.notifications(req(), res);
+    expect(mockedService.notifications).toHaveBeenCalledTimes(2);
+    expect(res.json).toHaveBeenCalledWith({ data: [], meta: {} });
+    expect(get).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    get.mockRestore();
+    set.mockRestore();
+    vi.mocked(resolveNotificationScope).mockReturnValue({ restricted: false } as never);
+  });
+
+  it("una respuesta ya cacheada para la misma URL y usuario nunca se le sirve al restringido", async () => {
+    notificationsListCache.set("granja:NIVEL_3_CARGA_HORARIA:/workforce/notifications?page=1&take=20", { items: [{ id: "viejo" }], meta: {} } as never);
+    vi.mocked(resolveNotificationScope).mockReturnValueOnce(restricted as never);
+    mockedService.notifications.mockResolvedValue({ items: [], meta: {} });
+    const res = fakeRes();
+    await workforceController.notifications(req(), res);
+    expect(res.json).toHaveBeenCalledWith({ data: [], meta: {} });
   });
 });
 
@@ -360,7 +409,7 @@ describe("workforceController.closures — cache backend (Etapa 14G.8)", () => {
     await workforceController.closures(req, res);
 
     expect(mockedService.closures).toHaveBeenCalledTimes(1);
-    expect(res.json).toHaveBeenCalledWith({ data: closures });
+    expect(res.json).toHaveBeenCalledWith({ data: closures, meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1"]) } });
   });
 
   it("la segunda llamada idéntica (mismo período, mismo usuario) usa el cache, sin volver a golpear el service", async () => {
@@ -372,7 +421,7 @@ describe("workforceController.closures — cache backend (Etapa 14G.8)", () => {
     await workforceController.closures(req, res2);
 
     expect(mockedService.closures).toHaveBeenCalledTimes(1);
-    expect(res2.json).toHaveBeenCalledWith({ data: closures });
+    expect(res2.json).toHaveBeenCalledWith({ data: closures, meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1"]) } });
   });
 
   it("cambiar el período es un cache miss nuevo, aunque sea el mismo usuario", async () => {
@@ -397,8 +446,8 @@ describe("workforceController.closures — cache backend (Etapa 14G.8)", () => {
     await workforceController.closures(fakeReq({ originalUrl: "/workforce/closures?period=2026-08", user: { id: "user-b", role: "NIVEL_2_SUPERVISION" } } as Partial<Request>), resB);
 
     expect(mockedService.closures).toHaveBeenCalledTimes(2);
-    expect(resA.json).toHaveBeenCalledWith({ data: closures });
-    expect(resB.json).toHaveBeenCalledWith({ data: [{ ...closures[0], id: "closure-2" }] });
+    expect(resA.json).toHaveBeenCalledWith({ data: closures, meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1"]) } });
+    expect(resB.json).toHaveBeenCalledWith({ data: [{ ...closures[0], id: "closure-2" }], meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1"]) } });
   });
 
   it.each([
@@ -420,7 +469,25 @@ describe("workforceController.closures — cache backend (Etapa 14G.8)", () => {
     await workforceController.closures(req, res);
 
     expect(mockedService.closures).toHaveBeenCalledTimes(2);
-    expect(res.json).toHaveBeenCalledWith({ data: [{ ...closures[0], status: "CERRADO" }] });
+    expect(res.json).toHaveBeenCalledWith({ data: [{ ...closures[0], status: "CERRADO" }], meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1"]) } });
+  });
+
+  it("devuelve la huella sólo de los legajos CERRADO de la misma respuesta (también desde el cache)", async () => {
+    const rows = [
+      { id: "c2", employeeId: "emp-2", period: "2026-08", status: "CERRADO" },
+      { id: "c3", employeeId: "emp-3", period: "2026-08", status: "ABIERTO" },
+      { id: "c1", employeeId: "emp-1", period: "2026-08", status: "CERRADO" },
+    ];
+    mockedService.closures.mockResolvedValue(rows);
+    const req = fakeReq({ originalUrl: "/workforce/closures?period=2026-08", query: { period: "2026-08" } });
+    const first = fakeRes();
+    await workforceController.closures(req, first);
+    const second = fakeRes();
+    await workforceController.closures(req, second);
+
+    const expected = { data: rows, meta: { closedEmployeesFingerprint: closedEmployeesFingerprint(["emp-1", "emp-2"]) } };
+    expect(first.json).toHaveBeenCalledWith(expected);
+    expect(second.json).toHaveBeenCalledWith(expected);
   });
 });
 

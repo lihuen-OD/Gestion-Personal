@@ -572,12 +572,15 @@ describe.skipIf(!url)("R8 — turnos con alcance por grupo y por legajo (Postgre
       expect((await api(users.rrhh, "PATCH", `/workforce/shift-templates/${template.planta}`, { entryToleranceAfterMinutes: 12 })).status).toBe(200);
     });
 
-    it("plantilla: sólo cuentan los afectados reales (un fijo DESHABILITADO o vencido no bloquea)", async () => {
+    it("plantilla: sólo cuentan los afectados reales (un fijo vencido no bloquea; uno DESHABILITADO vigente sí, porque la fichada adopta su plantilla)", async () => {
       const created = await api(users.stefi, "POST", "/workforce/shift-templates", tpl("PLANTA-05"));
       const id = (created.json!.data as { id: string }).id;
-      await holder.shiftAssignment.create({ data: { employeeId: employee.hidden2, shiftTemplateId: id, status: "DESHABILITADO", effectiveFrom: day("2027-01-01") } });
       await holder.shiftAssignment.create({ data: { employeeId: employee.hidden, shiftTemplateId: id, effectiveFrom: day("2025-01-01"), effectiveTo: day("2025-12-31") } });
       expect((await api(users.stefi, "PATCH", `/workforce/shift-templates/${id}`, { entryToleranceAfterMinutes: 15 })).status).toBe(200);
+      await holder.shiftAssignment.create({ data: { employeeId: employee.hidden2, shiftTemplateId: id, status: "DESHABILITADO", effectiveFrom: day("2027-01-01") } });
+      const response = await api(users.stefi, "PATCH", `/workforce/shift-templates/${id}`, { entryToleranceAfterMinutes: 20 });
+      expect([response.status, response.json!.error!.code]).toEqual([403, "EMPLOYEE_SCOPE_FORBIDDEN"]);
+      expect((await holder.shiftTemplate.findUniqueOrThrow({ where: { id } })).entryToleranceAfterMinutes).toBe(15);
     });
 
     it("plantilla: borrarla dejaría sin turno una convocatoria futura de un legajo ajeno → 403", async () => {

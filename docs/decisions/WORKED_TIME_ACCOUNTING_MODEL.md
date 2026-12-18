@@ -96,6 +96,7 @@ Cada consumidor conserva exactamente el conjunto de estados que ya usaba y pasa 
 | `GET /time-entries/summary` ("Total trabajado") | NORMAL_BASE APROBADO/EN_REVISION | sólo ADDITIVE, ≠ RECHAZADO |
 | `GET /dashboard/metrics` (`loadedHours`, "Horas cargadas") | NORMAL_BASE APROBADO/EN_REVISION | sólo ADDITIVE, ≠ RECHAZADO |
 | `MonthlyTimeClosure.snapshot.accounting` | NORMAL_BASE APROBADO/EN_REVISION | ≠ RECHAZADO (igual que la grilla) |
+| `POST /workforce/closures/hours-export` (exportación para liquidación) | lee `snapshot.accounting.settlement.normalMinutes` y `concepts[].settlementMinutes` del cierre; no recalcula | ídem snapshot (`MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md`) |
 | `GET /pending` (desgloses manuales EN_REVISION) | — | sin cambios; el subtítulo indica si suma al total |
 
 Las vistas de resumen y el dashboard sólo necesitan totales: suman base + ADDITIVE con `totalWorkedHours()`, la misma regla de `accountDay`, en una agregación SQL (sin leer día por día).

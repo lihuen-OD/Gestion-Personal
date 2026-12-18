@@ -433,6 +433,12 @@ enum ShiftRotationCellKind {
   CONTINUATION
 }
 
+// Tipo de horario de un turno (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md).
+enum ShiftScheduleType {
+  PROGRAMADO
+  SIN_HORARIO_FIJO
+}
+
 // R4.1: de dónde salió el turno que adoptó una jornada (WorkShift). Null =
 // jornada anterior a R4 (lógica legacy).
 enum ShiftTemplateSource {
@@ -571,6 +577,12 @@ model User {
   // Alcance de administración de turnos (R8): grupos asignados a un Nivel 2.
   shiftGroupScopes                   UserShiftGroupScope[]          @relation("UserShiftGroupScopeUser")
   shiftGroupScopesCreated            UserShiftGroupScope[]          @relation("UserShiftGroupScopeCreatedBy")
+
+  // Responsables de carga por concepto (HOUR_CONCEPT_RESPONSIBLES.md).
+  hourConceptResponsibilities            HourConceptResponsible[]         @relation("HourConceptResponsibleUser")
+  hourConceptResponsiblesCreated         HourConceptResponsible[]         @relation("HourConceptResponsibleCreatedBy")
+  hourConceptResponsiblesUpdated         HourConceptResponsible[]         @relation("HourConceptResponsibleUpdatedBy")
+  hourConceptResponsibleEmployeesCreated HourConceptResponsibleEmployee[] @relation("HourConceptResponsibleEmployeeCreatedBy")
 
   @@index([role])
   @@index([status])
@@ -1045,9 +1057,9 @@ model Employee {
   createdAt         DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
 
-  position                  Position?                      @relation(fields: [positionId], references: [id])
-  costCenter                CostCenter?                    @relation(fields: [costCenterId], references: [id])
-  createdBy                 User?                          @relation("EmployeeCreatedBy", fields: [createdByUserId], references: [id])
+  position                  Position?                        @relation(fields: [positionId], references: [id])
+  costCenter                CostCenter?                      @relation(fields: [costCenterId], references: [id])
+  createdBy                 User?                            @relation("EmployeeCreatedBy", fields: [createdByUserId], references: [id])
   address                   EmployeeAddress?
   companies                 EmployeeCompany[]
   laborMovements            LaborMovement[]
@@ -1072,6 +1084,7 @@ model Employee {
   inactivityIncidents       AttendanceInactivityIncident[]
   doubleHourAssignments     DoubleHourRuleEmployee[]
   doubleHourExclusions      DoubleHourRuleExcludedEmployee[]
+  hourConceptResponsibles   HourConceptResponsibleEmployee[]
   shiftAssignments          ShiftAssignment[]
   shiftRotationMemberships  ShiftRotationCrewMember[]
   holidayWorkAssignments    HolidayWorkAssignment[]
@@ -1082,7 +1095,7 @@ model Employee {
   costCenterPeriods         EmployeeCostCenterPeriod[]
   legacySectorPeriods       EmployeeLegacySectorPeriod[]
   employerPeriods           EmployeeEmployerPeriod[]
-  userAccount               User?                          @relation("EmployeeUserAccount")
+  userAccount               User?                            @relation("EmployeeUserAccount")
   finnegansExportBatchItems FinnegansExportBatchItem[]
 
   @@index([lastName, firstName])
@@ -1465,6 +1478,7 @@ model HourConcept {
   workShifts   WorkShift[]
   rules        HourConceptRule[]
   breakdowns   HourConceptBreakdown[]
+  responsibles HourConceptResponsible[]
 
   @@index([status])
 }
@@ -1489,6 +1503,49 @@ model EmployeeHourConcept {
 // el segmento queda con conceptStatus = SIN_CONCEPTO_COMPATIBLE, nunca bloquea
 // la fichada. Los horarios reales del cliente son datos de instancia
 // (seed/demo/testing), nunca valores fijos en el backend.
+// Responsable de carga de UN concepto (docs/decisions/HOUR_CONCEPT_RESPONSIBLES.md):
+// permite a un Nivel 2/3 consultar y cargar sólo ese concepto a empleados que
+// pueden estar fuera de su alcance habitual. Nunca lo amplía: no participa de
+// employeeAccessWhere. Vigente mientras exista la fila; revocar la borra.
+model HourConceptResponsible {
+  id                 String   @id @default(uuid())
+  hourConceptId      String
+  userId             String
+  // true = todos los habilitados para el concepto, también los futuros;
+  // false = sólo las filas de `employees` (vacío = ninguno).
+  coversAllEmployees Boolean
+  createdByUserId    String?
+  updatedByUserId    String?
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @db.Timestamptz(3)
+
+  hourConcept HourConcept                      @relation(fields: [hourConceptId], references: [id], onDelete: Restrict)
+  user        User                             @relation("HourConceptResponsibleUser", fields: [userId], references: [id], onDelete: Restrict)
+  createdBy   User?                            @relation("HourConceptResponsibleCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  updatedBy   User?                            @relation("HourConceptResponsibleUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+  employees   HourConceptResponsibleEmployee[]
+
+  @@unique([hourConceptId, userId])
+  @@index([userId])
+}
+
+// Empleados de un responsable en modo «específicos». Sin FK a
+// EmployeeHourConcept a propósito: esa tabla se borra y recrea al guardar los
+// conceptos de un legajo. La habilitación vigente se exige en cada consulta.
+model HourConceptResponsibleEmployee {
+  responsibleId   String
+  employeeId      String
+  createdByUserId String?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  responsible HourConceptResponsible @relation(fields: [responsibleId], references: [id], onDelete: Cascade)
+  employee    Employee               @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  createdBy   User?                  @relation("HourConceptResponsibleEmployeeCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@id([responsibleId, employeeId])
+  @@index([employeeId])
+}
+
 model HourConceptRule {
   id              String       @id @default(uuid())
   hourConceptId   String
@@ -2024,8 +2081,14 @@ model ShiftTemplate {
   // (resolver, alertas, Novedades, horas, cierres) lo lee. RESTRICT: borrar un
   // grupo nunca desclasifica plantillas en silencio.
   shiftGroupId                  String?
-  startTime                     String
-  endTime                       String
+  // SIN_HORARIO_FIJO: startTime, endTime, expectedMinutes y
+  // minimumMinutesForCompliance son NULL (CHECK en la migración). Nunca un
+  // horario ficticio.
+  scheduleType                  ShiftScheduleType       @default(PROGRAMADO)
+  // Sólo SIN_HORARIO_FIJO: un día laboral sin actividad genera un incidente diario.
+  controlsDailyAbsence          Boolean                 @default(false)
+  startTime                     String?
+  endTime                       String?
   crossesMidnight               Boolean                 @default(false)
   expectedMinutes               Int?
   entryToleranceBeforeMinutes   Int                     @default(10)
@@ -2487,25 +2550,25 @@ model AttendanceInactivityIncident {
 }
 
 model DoubleHourRule {
-  id                          String                       @id @default(uuid())
+  id                          String                           @id @default(uuid())
   name                        String
   recurrenceType              RecurrenceType
   // SEMANAL/RANGO: define la vigencia junto con weekdays. FECHA: ya no se lee
   // fromDate/toDate para la condición — la o las fechas alcanzadas viven en
   // `dates` (Etapa 8B), porque una regla FECHA puede cubrir muchas fechas
   // (ej. "Feriados 2026") o una sola (ej. "Feriado Navidad").
-  fromDate                    DateTime                     @db.Date
-  toDate                      DateTime?                    @db.Date
-  weekdays                    Int[]                        @default([])
-  multiplier                  Decimal                      @default(2) @db.Decimal(4, 2)
+  fromDate                    DateTime                         @db.Date
+  toDate                      DateTime?                        @db.Date
+  weekdays                    Int[]                            @default([])
+  multiplier                  Decimal                          @default(2) @db.Decimal(4, 2)
   // Etapa 8B: desempata superposición cuando 2+ reglas matchean el mismo
   // tramo — gana la de mayor prioridad. Empate entre las de mayor prioridad
   // se resuelve igual que antes (mayor multiplicador) pero queda marcado
   // como conflicto en SpecialHourRuleApplication.wasConflicting.
-  priority                    Int                          @default(0)
+  priority                    Int                              @default(0)
   // Etapa 12B: clasificación estructurada, independiente del nombre libre —
   // ver DoubleHourRuleKind. Default OTRO, sin backfill por nombre.
-  kind                        DoubleHourRuleKind           @default(OTRO)
+  kind                        DoubleHourRuleKind               @default(OTRO)
   // Etapa 8B: alcance opcional — null = sin restricción en esa dimensión.
   // Todas las dimensiones configuradas (compañía/sector/centro de
   // costo/puesto/empleados específicos) combinan con AND. Sin ninguna
@@ -2515,22 +2578,22 @@ model DoubleHourRule {
   sectorId                    String?
   costCenterId                String?
   positionId                  String?
-  status                      RecordStatus                 @default(ACTIVO)
+  status                      RecordStatus                     @default(ACTIVO)
   reason                      String
   createdByUserId             String?
-  createdAt                   DateTime                     @default(now()) @db.Timestamptz(3)
-  updatedAt                   DateTime                     @updatedAt @db.Timestamptz(3)
+  createdAt                   DateTime                         @default(now()) @db.Timestamptz(3)
+  updatedAt                   DateTime                         @updatedAt @db.Timestamptz(3)
   employees                   DoubleHourRuleEmployee[]
   excludedEmployees           DoubleHourRuleExcludedEmployee[]
   dates                       SpecialHourRuleDate[]
   // ORG_LOCATION_REORGANIZATION.md §6: RESTRICT (antes SET NULL). Un NULL en
   // estas dimensiones significa "sin restricción": dejar que la base las
   // anule al borrar el destino ampliaba la regla en silencio.
-  company                     Company?                     @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  sector                      Sector?                      @relation(fields: [sectorId], references: [id], onDelete: Restrict)
-  costCenter                  CostCenter?                  @relation(fields: [costCenterId], references: [id], onDelete: Restrict)
-  position                    Position?                    @relation(fields: [positionId], references: [id], onDelete: Restrict)
-  createdBy                   User?                        @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
+  company                     Company?                         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  sector                      Sector?                          @relation(fields: [sectorId], references: [id], onDelete: Restrict)
+  costCenter                  CostCenter?                      @relation(fields: [costCenterId], references: [id], onDelete: Restrict)
+  position                    Position?                        @relation(fields: [positionId], references: [id], onDelete: Restrict)
+  createdBy                   User?                            @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
   specialHourRuleApplications SpecialHourRuleApplication[]
 
   @@index([status, fromDate, toDate])

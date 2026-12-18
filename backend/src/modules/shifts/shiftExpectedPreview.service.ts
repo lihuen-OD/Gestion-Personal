@@ -12,7 +12,7 @@ import {
   type WorkdayShiftTemplate,
 } from "./expectedWorkday";
 import { isMondayKey, cycleWeeksForCrew, isValidCycleLength, rotationWeekIndex, rotationWeekLabel, type ExpectedBlock, type RotationConfiguration } from "./rotationPlan";
-import { computeExpectedMinutes, parseShiftTime } from "./shiftTemplateTime";
+import { computeExpectedMinutes, hasFixedSchedule, parseShiftTime } from "./shiftTemplateTime";
 import { transitionCheck, type ScheduledInterval } from "./shiftRotationReadiness";
 import { shiftExpectedPreviewRepository, type PreviewEmployeeRow, type PreviewMembershipRow, type PreviewRotationRow } from "./shiftExpectedPreview.repository";
 import type { ExpectedShiftPreviewQuery } from "./shiftExpectedPreview.schemas";
@@ -47,6 +47,7 @@ function simulatedContext(context: EmployeeWorkdayContext, rotationId: string, i
 }
 
 function fixedBlock(dateKey: string, template: WorkdayShiftTemplate, blockIndex: number): InternalBlock | null {
+  if (!hasFixedSchedule(template)) return null;
   const startMinute = parseShiftTime(template.startTime);
   const endMinute = parseShiftTime(template.endTime);
   if (startMinute === null || endMinute === null) return null;
@@ -148,7 +149,7 @@ function buildCell(input: {
   const cycleWeekIndex = cycleWeeks !== null && anchorKey && isValidCycleLength(cycleWeeks) && isMondayKey(anchorKey)
     ? rotationWeekIndex(anchorKey, cycleWeeks, input.dateKey)
     : null;
-  const planningKind = dayPlan?.kind ?? (fixedCandidates.length ? "FIXED_ASSIGNMENT" : "NONE");
+  const planningKind = dayPlan?.kind ?? (fixedCandidates.length ? "FIXED_ASSIGNMENT" : expectedResolution.unscheduledTemplate ? "UNSCHEDULED" : "NONE");
 
   return {
     date: input.dateKey,

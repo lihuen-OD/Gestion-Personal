@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { AlertTriangle, Bell, CalendarDays, CheckCircle2, ClipboardList } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { employeeApiService } from "../services/api/employeeApiService";
-import { ApiError, getUserErrorMessage } from "../services/api/apiClient";
+import { getUserErrorMessage } from "../services/api/apiClient";
 import { noveltyApiService } from "../services/api/noveltyApiService";
 import { noveltyTypeApiService } from "../services/api/noveltyTypeApiService";
 import { timeEntryApiService } from "../services/api/timeEntryApiService";
@@ -20,8 +20,6 @@ import { formatTimeEntryObservation } from "../utils/userFacingText";
 import {
   applyBreakdownToRows,
   applyNormalEntryToRows,
-  breakdownEditorMinutes,
-  hourConceptLoadModeLabel,
   isManualBreakdownEditable,
   normalWorkedDays,
   revokeBreakdownInRows,
@@ -29,7 +27,7 @@ import {
   timeGridRowSubtitle,
   upsertTimeEntry,
 } from "../utils/employeeHoursGrid";
-import { conceptDayAmount, conceptPeriodAmount, emptyPeriodAccounting, normalDayAmount, workTreatmentDescriptions, workTreatmentLabels } from "../utils/workedTimeAccounting";
+import { conceptDayAmount, conceptPeriodAmount, emptyPeriodAccounting, normalDayAmount } from "../utils/workedTimeAccounting";
 import type { NoveltyCoverageItem, PeriodAccounting } from "../types/workedTimeAccounting.types";
 import { AccountingStatCards } from "../components/hours/AccountingStatCards";
 import { HoursAccountingSummary } from "../components/hours/HoursAccountingSummary";
@@ -48,10 +46,10 @@ import { NoveltyLoadFields, NoveltyTypeLoadSummary } from "../components/novelti
 import { useNoveltyCoveragePreview } from "../components/novelties/useNoveltyCoveragePreview";
 import { adaptNoveltyLoadValues, buildNoveltyCreateInput, buildNoveltyPreviewInput, initialNoveltyLoadValues, noveltyLoadIssues, noveltyLoadLayout, type NoveltyLoadValues } from "../utils/noveltyLoad";
 import { missingExitDayState, readHoursProblemContext, type MissingExitDayState } from "../utils/attendanceHoursLink";
-import { BASE_HOURS_LIMITS, baseHoursMinutes, baseHoursPayload, manualBreakdownSaveErrorMessage, timeEntrySaveErrorMessage } from "../utils/hoursSave";
-import { DAY_DURATION_MAX_MINUTES, formatDurationInput, parseDurationInput } from "../utils/duration";
+import { baseHoursMinutes, baseHoursPayload, timeEntrySaveErrorMessage } from "../utils/hoursSave";
+import { DAY_DURATION_MAX_MINUTES, formatDurationInput } from "../utils/duration";
 import { DurationInput } from "../components/ui/DurationInput";
-import { ManualBreakdownEvidence } from "../components/hours/ManualBreakdownEvidence";
+import { ManualConceptHoursDialog, type ConceptHoursRevoke, type ConceptHoursSave } from "../components/hours/ManualConceptHoursDialog";
 
 async function fetchPeriodNovelties(employeeId: string, forPeriod: string) {
   const [noveltiesResult, typesResult] = await Promise.allSettled([
@@ -88,10 +86,7 @@ export function EmployeeHoursPage() {
   const gridScrollRef = useRef<HTMLDivElement | null>(null);
   const focusDayHeaderRef = useRef<HTMLTableCellElement | null>(null);
   const [selected, setSelected] = useState<{ day: number; conceptId: string }>();
-  const [manualSelected, setManualSelected] = useState<{ day: number; conceptId: string; expectedMinutes: number; expectedRevision?: string }>();
-  const [manualHours, setManualHours] = useState("");
-  const [manualObservation, setManualObservation] = useState("");
-  const [manualError, setManualError] = useState("");
+  const [manualSelected, setManualSelected] = useState<{ day: number; conceptId: string }>();
   const [hours, setHours] = useState("08:00");
   // true mientras `hours` sea la sugerencia automática de una carga nueva
   // (openCell sin carga persistida) y el usuario no la haya editado.
@@ -321,67 +316,27 @@ export function EmployeeHoursPage() {
   const manualAmount = manualSelected && manualRow
     ? conceptDayAmount(accounting, manualSelected.day, manualRow.concept.id, manualRow.minutesByDay[String(manualSelected.day)] ?? 0)
     : undefined;
-  const [manualStale, setManualStale] = useState(false);
-  const manualRevisionChanged = manualSelected?.expectedRevision !== manualRow?.editRevisionByDay?.[String(manualSelected?.day)];
-  const manualRequiresReopen = manualStale || manualRevisionChanged;
-  function handleManualMutationError(error: unknown) {
-    setManualError(manualBreakdownSaveErrorMessage(error));
-    if (error instanceof ApiError && error.code === "MANUAL_BREAKDOWN_STALE") {
-      setManualStale(true);
-      setSyncing(true);
-      setRefresh((value) => value + 1);
-    }
+  async function saveManualBreakdown(input: ConceptHoursSave) {
+    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow)) return;
+    await employeeApiService.saveManualHourConceptBreakdown(id, { date: monthDate(period, manualSelected.day), hourConceptId: manualRow.concept.id, ...input });
+    // Etapa 6L.4: actualización local inmediata de la celda — los valores
+    // calculados (Horas normales, total, equivalencia) quedan atenuados
+    // hasta que el refetch trae la contabilidad del backend.
+    setRows((prevRows) => applyBreakdownToRows(prevRows, manualRow.concept.id, manualSelected.day, input.minutes));
+    setManualSelected(undefined);
+    resync();
   }
-  const { isRunning: isSavingManual, run: saveManualBreakdown } = useAsyncAction(async () => {
-    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow) || manualRequiresReopen) return;
-    const parsed = parseDurationInput(manualHours, BASE_HOURS_LIMITS);
-    if (parsed.kind === "empty") return setManualError("Ingresá la cantidad (HH:MM). Para registrar cero, escribí 00:00.");
-    if (parsed.kind === "invalid") return setManualError(parsed.message);
-    const minutes = parsed.minutes;
-    try {
-      const input = { date: monthDate(period, manualSelected.day), hourConceptId: manualRow.concept.id };
-      await employeeApiService.saveManualHourConceptBreakdown(id, {
-        ...input,
-        minutes,
-        observation: manualObservation || null,
-        expectedMinutes: manualSelected.expectedMinutes,
-        expectedRevision: manualSelected.expectedRevision,
-      });
-      // Etapa 6L.4: actualización local inmediata de la celda — los valores
-      // calculados (Horas normales, total, equivalencia) quedan atenuados
-      // hasta que el refetch trae la contabilidad del backend.
-      setRows((prevRows) => applyBreakdownToRows(prevRows, manualRow.concept.id, manualSelected.day, minutes));
-      setManualSelected(undefined);
-      setSyncing(true);
-      setRefresh((value) => value + 1);
-    } catch (saveError) {
-      handleManualMutationError(saveError);
-    }
-  });
-  // Volver al cálculo automático (acción separada y auditada en el backend):
-  // quita la corrección y el día vuelve a computar lo que calcula el sistema.
-  const { isRunning: isRevokingManual, run: revokeManualBreakdown } = useAsyncAction(async () => {
-    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow) || manualRequiresReopen) return;
-    try {
-      await employeeApiService.revokeManualHourConceptBreakdown(id, {
-        date: monthDate(period, manualSelected.day),
-        hourConceptId: manualRow.concept.id,
-        observation: manualObservation || null,
-        expectedRevision: manualSelected.expectedRevision,
-      });
-      setRows((prevRows) => revokeBreakdownInRows(prevRows, manualRow.concept.id, manualSelected.day));
-      setManualSelected(undefined);
-      setSyncing(true);
-      setRefresh((value) => value + 1);
-    } catch (revokeError) {
-      handleManualMutationError(revokeError);
-    }
-  });
-  const manualDayKey = manualSelected ? String(manualSelected.day) : "";
-  const manualHasCorrection = Boolean(manualRow && manualDayKey in manualRow.manualMinutesByDay);
-  const manualAutomaticMinutes = manualRow ? manualRow.automaticMinutesByDay[manualDayKey] ?? 0 : 0;
-  const manualCorrectionMinutes = manualRow && manualHasCorrection ? manualRow.manualMinutesByDay[manualDayKey]! : null;
-  const manualAccumulatedMinutes = manualRow ? manualRow.accumulatedMinutesByDay[manualDayKey] ?? 0 : 0;
+  async function revokeManualBreakdown(input: ConceptHoursRevoke) {
+    if (!id || !manualSelected || !manualRow || !isManualBreakdownEditable(manualRow)) return;
+    await employeeApiService.revokeManualHourConceptBreakdown(id, { date: monthDate(period, manualSelected.day), hourConceptId: manualRow.concept.id, ...input });
+    setRows((prevRows) => revokeBreakdownInRows(prevRows, manualRow.concept.id, manualSelected.day));
+    setManualSelected(undefined);
+    resync();
+  }
+  function resync() {
+    setSyncing(true);
+    setRefresh((value) => value + 1);
+  }
   const noveltyIssues = selectedType ? noveltyLoadIssues(selectedType, noveltyValues, 1) : [];
   const noveltyPreviewInput = useMemo(() => (selected && id ? buildNoveltyPreviewInput(selectedType, noveltyValues, [id]) : null), [selected, id, selectedType, noveltyValues]);
   const noveltyPreview = useNoveltyCoveragePreview(noveltyPreviewInput);
@@ -652,18 +607,7 @@ export function EmployeeHoursPage() {
                             className={cellClass}
                             title={`${breakdownMinutes || explicitZero ? `${fullDuration} · ` : ""}${timeGridRowSubtitle(row)} · editar`}
                             aria-label={`${label}, día ${day}: ${breakdownMinutes || explicitZero ? fullDuration : "agregar horas"}`}
-                            onClick={() => {
-                              setManualSelected({
-                                day,
-                                conceptId: row.concept.id,
-                                expectedMinutes: breakdownMinutes,
-                                expectedRevision: row.editRevisionByDay?.[String(day)],
-                              });
-                              setManualStale(false);
-                              setManualHours(formatDurationInput(breakdownEditorMinutes(row, day)));
-                              setManualObservation("");
-                              setManualError("");
-                            }}
+                            onClick={() => setManualSelected({ day, conceptId: row.concept.id })}
                           >
                             {breakdownMinutes || explicitZero ? compactDuration : "+"}
                             {specialHourDot}
@@ -693,70 +637,29 @@ export function EmployeeHoursPage() {
       </Section>
 
       {manualSelected && manualRow ? (
-        <Modal
-          title={`Cargar ${manualRow.concept.name} · ${formatPeriodDay(period, manualSelected.day)}`}
+        <ManualConceptHoursDialog
+          key={`${manualSelected.conceptId}:${manualSelected.day}`}
+          concept={manualRow.concept}
+          period={period}
+          day={manualSelected.day}
+          row={manualRow}
+          onSave={saveManualBreakdown}
+          onRevoke={revokeManualBreakdown}
+          onStale={resync}
           close={() => setManualSelected(undefined)}
         >
-          <div className="form-stack time-entry-modal-stack">
-            {manualRow.concept.workTreatment ? (
-              <div className="info-note compact">
-                <b>{workTreatmentLabels[manualRow.concept.workTreatment]} · {hourConceptLoadModeLabel(manualRow.concept.loadMode)}</b>
-                <p>
-                  {workTreatmentDescriptions[manualRow.concept.workTreatment]}
-                  {manualRow.concept.workTreatment === "WITHIN_BASE" ? " Reduce las horas normales de ese día y requiere horas base registradas." : ""}
-                </p>
-              </div>
-            ) : null}
-            {manualDaySpecialHour ? (
-              <div className="info-note compact special-hour">
-                <b>Hora especial aplicada · Multiplicador {formatMultiplier(manualDaySpecialHour.multiplier)}{manualDaySpecialHour.ruleNames.length ? `: ${manualDaySpecialHour.ruleNames.join(", ")}` : ""}</b>
-                <p>
-                  {manualAmount && manualAmount.realMinutes
-                    ? `${manualRow.concept.name} ese día: ${realLabel(manualAmount.realMinutes)} → ${formatDurationMinutes(manualAmount.settlementMinutes)} para liquidación.`
-                    : `Las horas de ${manualRow.concept.name} que cargues ese día se liquidan con este multiplicador.`}
-                  {manualDaySpecialHour.conflict ? " · Hay más de una regla en conflicto — se aplicó la de mayor prioridad." : ""}
-                </p>
-              </div>
-            ) : null}
-            <div className="form-grid">
-              <label>
-                Fecha
-                <input value={formatPeriodDay(period, manualSelected.day)} disabled />
-              </label>
-              <DurationInput
-                label="Cantidad de horas"
-                value={manualHours}
-                onChange={(next) => { setManualHours(next); setManualError(""); }}
-                maxMinutes={DAY_DURATION_MAX_MINUTES}
-                autoFocus
-              />
-              <label className="form-wide">
-                Observaciones
-                <textarea spellCheck lang="es-AR" value={manualObservation} onChange={(event) => setManualObservation(event.target.value)} />
-              </label>
+          {manualDaySpecialHour ? (
+            <div className="info-note compact special-hour">
+              <b>Hora especial aplicada · Multiplicador {formatMultiplier(manualDaySpecialHour.multiplier)}{manualDaySpecialHour.ruleNames.length ? `: ${manualDaySpecialHour.ruleNames.join(", ")}` : ""}</b>
+              <p>
+                {manualAmount && manualAmount.realMinutes
+                  ? `${manualRow.concept.name} ese día: ${realLabel(manualAmount.realMinutes)} → ${formatDurationMinutes(manualAmount.settlementMinutes)} para liquidación.`
+                  : `Las horas de ${manualRow.concept.name} que cargues ese día se liquidan con este multiplicador.`}
+                {manualDaySpecialHour.conflict ? " · Hay más de una regla en conflicto — se aplicó la de mayor prioridad." : ""}
+              </p>
             </div>
-            <ManualBreakdownEvidence
-              loadMode={manualRow.concept.loadMode}
-              correctionMinutes={manualCorrectionMinutes}
-              automaticMinutes={manualAutomaticMinutes}
-              accumulatedMinutes={manualAccumulatedMinutes}
-            />
-            {manualRequiresReopen || manualError ? (
-              <p className="error" role="alert">{manualRequiresReopen ? "Los datos del día cambiaron mientras editabas. Cerrá el editor y volvé a abrir la celda para revisar los valores vigentes." : manualError}</p>
-            ) : null}
-            <div className="form-actions">
-              {manualHasCorrection ? (
-                <Button variant="subtle" className="form-actions-start" onClick={revokeManualBreakdown} disabled={isSavingManual || isRevokingManual || manualRequiresReopen}>
-                  {isRevokingManual ? "Restaurando..." : manualRow.concept.loadMode === "MANUAL" ? "Quitar carga" : "Volver al cálculo automático"}
-                </Button>
-              ) : null}
-              <Button variant="subtle" onClick={() => setManualSelected(undefined)}>Cancelar</Button>
-              <Button variant="primary" onClick={saveManualBreakdown} disabled={isSavingManual || isRevokingManual || manualRequiresReopen}>
-                {isSavingManual ? "Guardando..." : "Guardar carga"}
-              </Button>
-            </div>
-          </div>
-        </Modal>
+          ) : null}
+        </ManualConceptHoursDialog>
       ) : null}
 
       {selected ? (

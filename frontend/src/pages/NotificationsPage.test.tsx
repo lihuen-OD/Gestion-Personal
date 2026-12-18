@@ -208,12 +208,18 @@ describe("NotificationsPage — Etapa 9I (paginación real, antes fetch-all take
   // campana del topbar se actualice) — ahora NotificationsPage también
   // escucha ese mismo evento y dispara un refresco silencioso propio, sin
   // esperar al próximo tick del polling.
-  it("marcar como leída dispara además un refresco silencioso propio (reacciona a su propio evento app:notifications-changed)", async () => {
+  // Mejora rápida de rendimiento: la página ya actualizó la fila en el acto,
+  // así que su propio aviso sólo sincroniza la campana; no vuelve a pedir la
+  // ventana visible. Un aviso de otro origen sí refresca (Caso F).
+  it("marcar como leída avisa a la campana pero no vuelve a pedir el listado", async () => {
     vi.mocked(workforceApiService.notifications).mockResolvedValue({
       items: [buildNotification({ status: "NO_LEIDA" })],
       meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: null },
     });
     vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    let bellNotified = 0;
+    const onBell = () => { bellNotified += 1; };
+    window.addEventListener("app:notifications-changed", onBell);
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Cierres mensuales recibidos");
@@ -222,11 +228,12 @@ describe("NotificationsPage — Etapa 9I (paginación real, antes fetch-all take
     await user.click(screen.getByRole("button", { name: /Marcar leída/ }));
     await screen.findByText("Leída");
 
-    await waitFor(() => expect(workforceApiService.notifications).toHaveBeenCalledTimes(2));
-    // El refresco silencioso no reemplaza la lista ni muestra loading: sigue
-    // exactamente la misma fila en pantalla, ahora "Leída".
+    expect(bellNotified).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(1);
     expect(screen.getByText("Cierres mensuales recibidos")).toBeInTheDocument();
     expect(document.querySelector(".skeleton-bar")).toBeNull();
+  window.removeEventListener("app:notifications-changed", onBell);
   });
 
   it("si marcar como leída falla, muestra un error local sin romper la lista visible", async () => {
@@ -867,7 +874,7 @@ describe("NotificationsPage — Etapa 15M.19C (refresco automático sin F5)", ()
       await userEvent.click(screen.getByRole("button", { name: /Marcar leída/ }));
       await screen.findByText("Leída");
       window.dispatchEvent(new Event("focus"));
-      await waitFor(() => expect(vi.mocked(workforceApiService.notifications).mock.calls.length).toBeGreaterThanOrEqual(3));
+      await waitFor(() => expect(vi.mocked(workforceApiService.notifications).mock.calls.length).toBeGreaterThanOrEqual(2));
 
       expect(screen.getByText("Leída")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Marcar leída/ })).not.toBeInTheDocument();
@@ -1081,8 +1088,9 @@ describe("NotificationsPage — filtros Desde/Hasta + Estado", () => {
     setDate("Desde", "2026-10-05");
 
     expect(await screen.findByRole("alert")).toHaveTextContent("La fecha «Desde» no puede ser posterior a «Hasta».");
+    // Los resultados viejos se retiran cuando el rango se asienta (debounce).
+    await waitFor(() => expect(screen.queryByText("Cierres mensuales recibidos")).not.toBeInTheDocument());
     expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText("Cierres mensuales recibidos")).not.toBeInTheDocument();
   });
 
   it("cambiar un filtro descarta el cursor y lo acumulado: vuelve a la página 1 y oculta 'Cargar más' hasta la respuesta nueva", async () => {
@@ -1103,7 +1111,7 @@ describe("NotificationsPage — filtros Desde/Hasta + Estado", () => {
     vi.mocked(workforceApiService.notifications).mockReturnValueOnce(new Promise((resolve) => { resolveFiltered = resolve; }));
     setDate("Desde", "2026-10-03");
 
-    expect(workforceApiService.notifications).toHaveBeenLastCalledWith({ page: 1, take: 20, status: undefined, dateFrom: "2026-10-03", dateTo: undefined });
+    await waitFor(() => expect(workforceApiService.notifications).toHaveBeenLastCalledWith({ page: 1, take: 20, status: undefined, dateFrom: "2026-10-03", dateTo: undefined }));
     expect(screen.queryByRole("button", { name: /Cargar/ })).not.toBeInTheDocument();
 
     resolveFiltered({ items: [buildNotification({ id: "f1", title: "Filtrada" })], meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: "cursor-f1" } });
@@ -1126,6 +1134,7 @@ describe("NotificationsPage — filtros Desde/Hasta + Estado", () => {
     setDate("Desde", "2026-10-01");
     setDate("Hasta", "2026-10-05");
     // Cada cambio de filtro relanza la consulta: esperar a que la ÚLTIMA haya respondido.
+    await vi.waitFor(() => expect(workforceApiService.notifications).toHaveBeenLastCalledWith(expect.objectContaining({ dateTo: "2026-10-05" })));
     await vi.waitFor(() => expect(screen.getByRole("button", { name: /Cargar/ })).toBeInTheDocument());
     const filters = { status: "NO_LEIDA", dateFrom: "2026-10-01", dateTo: "2026-10-05" };
 
@@ -1327,5 +1336,54 @@ describe("NotificationsPage — vista agrupada por empleado y día", () => {
 
     await waitFor(() => expect(screen.queryByText("Pérez, Ana")).not.toBeInTheDocument());
     expect(screen.getByText("Gómez, Juan")).toBeInTheDocument();
+  });
+});
+
+// Mejora rápida de rendimiento: debounce de Desde/Hasta y polling pausado
+// con la pestaña oculta.
+describe("NotificationsPage — debounce de fechas y pestaña oculta", () => {
+  const setDate = (label: "Desde" | "Hasta", value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  let visibility: DocumentVisibilityState = "visible";
+  beforeEach(() => {
+    visibility = "visible";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+  });
+  const setVisibility = (next: DocumentVisibilityState) => {
+    visibility = next;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+
+  it("los valores intermedios al tipear el año no generan consultas; sólo el valor final", async () => {
+    vi.mocked(workforceApiService.notifications).mockResolvedValue({ items: [buildNotification()], meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: "cursor-notif-1" } });
+    renderPage();
+    await screen.findByText("Cierres mensuales recibidos");
+
+    for (const year of ["0002", "0020", "0202", "2026"]) setDate("Hasta", `${year}-10-05`);
+
+    await waitFor(() => expect(workforceApiService.notifications).toHaveBeenLastCalledWith(expect.objectContaining({ dateTo: "2026-10-05" })));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
+  });
+
+  it("con la pestaña oculta el polling no consulta; al volver refresca una sola vez aunque también llegue el foco", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(workforceApiService.notifications).mockResolvedValue({ items: [buildNotification()], meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: "cursor-notif-1" } });
+    renderPage();
+    await vi.waitFor(() => expect(screen.getByText("Cierres mensuales recibidos")).toBeInTheDocument());
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(1);
+
+    setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(NOTIFICATIONS_POLL_INTERVAL_MS * 3);
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(1);
+
+    setVisibility("visible");
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(workforceApiService.notifications).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(NOTIFICATIONS_POLL_INTERVAL_MS - 1000);
+    expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
   });
 });

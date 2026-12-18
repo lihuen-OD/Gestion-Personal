@@ -28,6 +28,7 @@
  */
 import type { WorkRegimeKind } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDayRange, scheduledInstantForShiftTime } from "../../shared/datetime/argentinaTime";
+import type { Scheduled } from "./shiftTemplateTime";
 import { buildExpectedBlock, isTemplateUsable, type ExpectedBlock, type ExpectedDayPlan, type RotationTemplateRef } from "./rotationPlan";
 
 // ── 1. Asignaciones fijas ───────────────────────────────────────────────────
@@ -89,6 +90,30 @@ export function applicableFixedAssignments<T extends object>(assignments: FixedA
   return fixedAssignmentsInVigency(assignments, referenceDate).filter((assignment) => isShiftAssignmentApplicableOnWeekday(assignment, referenceDate));
 }
 
+/** ¿La plantilla tiene horario? `startTime` ausente = la consulta no lo cargó (siempre programado). */
+function isScheduled<T extends object>(template: T): template is Scheduled<T> {
+  return !("startTime" in template) || template.startTime !== null;
+}
+
+function codeOf(template: object): string {
+  return "code" in template && typeof template.code === "string" ? template.code : "";
+}
+
+/**
+ * Plantilla efectiva entre turnos sin horario fijo: la de menor código. La
+ * escritura impide que convivan dos (`assertNoUnscheduledOverlap`); esto
+ * protege ante datos inconsistentes. Único criterio: fichadas, obligación,
+ * feriados y novedades tienen que mirar siempre la misma.
+ */
+export function effectiveUnscheduledTemplate<T extends object>(templates: readonly T[]): T | null {
+  return templates.reduce<T | null>((winner, template) => (!winner || codeOf(template) < codeOf(winner) ? template : winner), null);
+}
+
+/** Turno sin horario fijo con control de ausencia diaria activado. */
+export function controlsDailyAbsence(template: object): boolean {
+  return "controlsDailyAbsence" in template && template.controlsDailyAbsence === true;
+}
+
 // ── 2. Régimen ──────────────────────────────────────────────────────────────
 
 export type RegimePeriod = { effectiveFrom: Date; effectiveTo: Date | null; kind: WorkRegimeKind };
@@ -129,7 +154,8 @@ export type HolidayScopeStatus = "IN_SCOPE" | "OUT_OF_SCOPE" | "SCOPE_HISTORY_MI
  */
 export type ExpectedShiftPolicy = "WORK_OBLIGATION" | "EXPECTED_WORKDAY";
 
-export type ExpectedShiftObligation = "SHIFT" | "NO_OBLIGATION" | "UNRESOLVED";
+/** DAY: trabaja ese día con un turno sin horario fijo (nunca una hora ni minutos esperados). */
+export type ExpectedShiftObligation = "SHIFT" | "DAY" | "NO_OBLIGATION" | "UNRESOLVED";
 
 /** Evidencia que decidió el resultado. ROTATION se agregó en R4.2; OVERRIDE llega en R7. */
 export type ExpectedShiftSource = "DAY_OFF" | "HOLIDAY_NOT_CONVOKED" | "HOLIDAY_SCOPE" | "HOLIDAY_CONVOCATION" | "REGIME" | "FIXED_ASSIGNMENT" | "ROTATION" | "OVERRIDE" | "NONE";
@@ -143,6 +169,8 @@ export type ExpectedShiftReason =
   | "NO_APPLICABLE_ASSIGNMENT"
   | "SCHEDULE_MISSING"
   | "PLAN_EXCLUDES_DAY"
+  // Turno sin horario fijo (UNSCHEDULED_SHIFT_TEMPLATES.md):
+  | "UNSCHEDULED_SHIFT"
   // R4.2 — camino de rotación:
   | "ROTATION_REST_DAY"
   // Continuación de jornada: termina el nocturno del día anterior; no es franco.
@@ -211,9 +239,11 @@ export type ExpectedShiftResolution<T, C> = {
    * Plantillas de las asignaciones fijas aplicables ese día, en orden de
    * lectura. LEGACY: puede haber más de una; el resolver no elige — cada
    * consumidor aplica su regla actual (más temprana, suma, más cercana).
-   * Vacío en el camino de rotación.
+   * Vacío en el camino de rotación. Sólo turnos con horario.
    */
-  fixedCandidates: T[];
+  fixedCandidates: Scheduled<T>[];
+  /** Turno sin horario fijo que rige el día; null si no hay o si aplica uno programado. */
+  unscheduledTemplate: T | null;
   /**
    * R4.2: plan de rotación recibido, tal cual (incluido CONFLICT con su motivo
    * y detalle: el diagnóstico nunca se oculta, aunque una convocatoria decida
@@ -239,7 +269,7 @@ export type ExpectedShiftResolution<T, C> = {
  *   4. régimen SIN_TURNO → sin obligación (TURNO_FLEXIBLE con asignación sí obliga)
  *   5. franco → sin obligación
  *   6. asignaciones aplicables → obligación (convocado sin plantilla: con su
- *      turno habitual)
+ *      turno habitual); si ninguna tiene horario, obligación de día (DAY)
  *   (El empleado ACTIVO y la plantilla ACTIVO los filtra la consulta.)
  *
  * EXPECTED_WORKDAY (expectedWorkday.ts):
@@ -248,8 +278,9 @@ export type ExpectedShiftResolution<T, C> = {
  *      convocatoria (con el bloque de su plantilla, si la tiene)
  *   3. feriado IN_SCOPE → sin obligación; SCOPE_HISTORY_MISSING → no resuelto
  *   4. régimen SIN_TURNO → no resuelto
- *   5. asignaciones aplicables → obligación
- *   6. TURNO_FLEXIBLE sin asignación aplicable → no resuelto
+ *   5. asignaciones aplicables → obligación; si ninguna tiene horario, no resuelto
+ *   6. TURNO_FLEXIBLE sin asignación aplicable → no resuelto, salvo que sólo
+ *      haya turnos sin horario fijo vigentes (sigue en 8)
  *   7. sin planificación vigente → no resuelto
  *   8. planificación vigente que excluye el día → sin obligación
  *
@@ -278,11 +309,13 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
     const ordinaryInput = { ...input, holiday: null, convokedByDefault: false, convocationTemplate: null };
     const attendance = resolveExpectedShift(ordinaryInput, "WORK_OBLIGATION");
     const ordinary = policy === "WORK_OBLIGATION" ? attendance : resolveExpectedShift(ordinaryInput, policy);
-    return { ...ordinary, isHoliday: true, convoked: attendance.obligation === "SHIFT" };
+    return { ...ordinary, isHoliday: true, convoked: attendance.obligation === "SHIFT" || attendance.obligation === "DAY" };
   }
   if (input.rotationPlan) return resolveRotationShift(input, input.rotationPlan, policy);
   const date = argentinaCalendarDate(input.dateKey);
   const applicable = applicableFixedAssignments(input.assignments, date).map((assignment) => assignment.template);
+  const scheduled = applicable.filter(isScheduled);
+  const unscheduledTemplate = scheduled.length ? null : effectiveUnscheduledTemplate(applicable);
   const convoked = Boolean(input.holiday && input.convocation);
   const isHoliday = policy === "WORK_OBLIGATION" ? input.holiday !== null : input.holiday === "IN_SCOPE" || convoked;
   // P8 (§20): la convocatoria con plantilla reemplaza al turno habitual.
@@ -296,7 +329,8 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
     isHoliday,
     convoked,
     convocation: convoked ? input.convocation : null,
-    fixedCandidates: applicable,
+    fixedCandidates: scheduled,
+    unscheduledTemplate,
     dayPlan: null,
     blocks,
   });
@@ -307,7 +341,8 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
     if (!applicable.length) return resolution("NO_OBLIGATION", "NONE", "NO_APPLICABLE_ASSIGNMENT");
     if (input.regimeKind === "SIN_TURNO") return resolution("NO_OBLIGATION", "REGIME", "REGIME_SIN_TURNO");
     if (input.dayOff) return resolution("NO_OBLIGATION", "DAY_OFF", "DAY_OFF");
-    return resolution("SHIFT", convoked ? "HOLIDAY_CONVOCATION" : "FIXED_ASSIGNMENT", null);
+    const source = convoked ? "HOLIDAY_CONVOCATION" : "FIXED_ASSIGNMENT";
+    return scheduled.length ? resolution("SHIFT", source, null) : resolution("DAY", source, "UNSCHEDULED_SHIFT");
   }
 
   if (input.dayOff) return resolution("NO_OBLIGATION", "DAY_OFF", "DAY_OFF");
@@ -315,9 +350,16 @@ export function resolveExpectedShift<T extends object, C>(input: ExpectedShiftIn
   if (input.holiday === "IN_SCOPE") return resolution("NO_OBLIGATION", "HOLIDAY_NOT_CONVOKED", "HOLIDAY_NOT_CONVOKED");
   if (input.holiday === "SCOPE_HISTORY_MISSING") return resolution("UNRESOLVED", "HOLIDAY_SCOPE", "HOLIDAY_SCOPE_HISTORY_MISSING");
   if (input.regimeKind === "SIN_TURNO") return resolution("UNRESOLVED", "REGIME", "REGIME_SIN_TURNO");
-  if (applicable.length) return resolution("SHIFT", "FIXED_ASSIGNMENT", null);
-  if (input.regimeKind === "TURNO_FLEXIBLE") return resolution("UNRESOLVED", "REGIME", "FLEXIBLE_REGIME_NO_ASSIGNMENT");
-  if (!fixedAssignmentsInVigency(input.assignments, date).length) return resolution("UNRESOLVED", "NONE", "SCHEDULE_MISSING");
+  if (scheduled.length) return resolution("SHIFT", "FIXED_ASSIGNMENT", null);
+  // Trabaja ese día, pero nadie definió cuántos minutos: no se inventan.
+  if (unscheduledTemplate) return resolution("UNRESOLVED", "FIXED_ASSIGNMENT", "UNSCHEDULED_SHIFT");
+  const inVigency = fixedAssignmentsInVigency(input.assignments, date);
+  // Con sólo turnos sin horario fijo vigentes, sus días laborales definen el
+  // plan también en régimen flexible: el día excluido es no laboral. Con algún
+  // turno programado vigente, el día sigue sin resolverse, como siempre.
+  const onlyUnscheduled = inVigency.length > 0 && !inVigency.some((assignment) => isScheduled(assignment.template));
+  if (input.regimeKind === "TURNO_FLEXIBLE" && !onlyUnscheduled) return resolution("UNRESOLVED", "REGIME", "FLEXIBLE_REGIME_NO_ASSIGNMENT");
+  if (!inVigency.length) return resolution("UNRESOLVED", "NONE", "SCHEDULE_MISSING");
   return resolution("NO_OBLIGATION", "FIXED_ASSIGNMENT", "PLAN_EXCLUDES_DAY");
 }
 
@@ -369,6 +411,7 @@ function resolveRotationShift<T extends object, C>(input: ExpectedShiftInput<T, 
     convoked,
     convocation: convoked ? input.convocation : null,
     fixedCandidates: [],
+    unscheduledTemplate: null,
     dayPlan: plan,
     blocks,
   });

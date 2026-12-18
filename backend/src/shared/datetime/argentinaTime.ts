@@ -80,6 +80,20 @@ export function argentinaDayRange(dateKey: string): { startAt: Date; endAt: Date
   return { startAt, endAt };
 }
 
+/**
+ * Filtro Desde/Hasta por días calendario Argentina, inclusive en ambos
+ * extremos: desde las 00:00 de `dateFrom` hasta antes de las 00:00 del día
+ * siguiente a `dateTo`. Sin fechas devuelve `undefined` (no filtra). Se usa
+ * como condición Prisma sobre un instante real (`{ eventAt: bounds }`).
+ */
+export function argentinaDateRangeBounds(dateFrom?: string, dateTo?: string): { gte?: Date; lt?: Date } | undefined {
+  if (!dateFrom && !dateTo) return undefined;
+  return {
+    ...(dateFrom ? { gte: argentinaDayRange(dateFrom).startAt } : {}),
+    ...(dateTo ? { lt: argentinaDayRange(dateTo).endAt } : {}),
+  };
+}
+
 export function isSameArgentinaDay(a: Date, b: Date): boolean {
   return argentinaDateKey(a) === argentinaDateKey(b);
 }

@@ -105,6 +105,20 @@ export type FrozenFinnegansNoveltyType = {
   coverageMode: "NONE" | "FIXED_MINUTES" | "MANUAL_MINUTES" | "EXPECTED_SCHEDULE";
 };
 
+/**
+ * Conceptos horarios asignados al legajo (EmployeeHourConcept) al momento de
+ * cerrar: la asignación no tiene historia, así que se congela en el cierre.
+ * Los recálculos posteriores la conservan (rebuildClosureSnapshots).
+ */
+export const CLOSURE_ASSIGNED_CONCEPTS_MODEL = "ASSIGNED_HOUR_CONCEPTS_V1";
+
+/** Ids de conceptos asignados al cerrar, o null si el snapshot es anterior y no tiene el dato. */
+export function assignedHourConceptIdsOf(snapshot: Prisma.JsonValue | Prisma.InputJsonObject | null | undefined): ReadonlySet<string> | null {
+  const assigned = (snapshot as { assignedConcepts?: { model?: string; hourConceptIds?: unknown } } | null)?.assignedConcepts;
+  if (assigned?.model !== CLOSURE_ASSIGNED_CONCEPTS_MODEL || !Array.isArray(assigned.hourConceptIds) || !assigned.hourConceptIds.every((id) => typeof id === "string")) return null;
+  return new Set(assigned.hourConceptIds as string[]);
+}
+
 /** Configuración congelada de un snapshot, o null si es un snapshot anterior a §16.2. */
 export function frozenFinnegansConfigOf(snapshot: Prisma.JsonValue | Prisma.InputJsonObject | null | undefined): Map<string, FrozenFinnegansNoveltyType> | null {
   const finnegans = (snapshot as { finnegans?: { model?: string; types?: FrozenFinnegansNoveltyType[] } } | null)?.finnegans;
@@ -117,9 +131,57 @@ export function pendingNoveltyReviewOf(snapshot: Prisma.JsonValue | Prisma.Input
   const novelty = (snapshot as { accounting?: { novelty?: { reviewDays?: number; reviewDates?: string[] } } } | null)?.accounting?.novelty;
   return { reviewDays: novelty?.reviewDays ?? 0, reviewDates: novelty?.reviewDates ?? [] };
 }
+/** Modelos de snapshot que guardan la composición para liquidación por concepto (V1 desde 2026-10-02). */
+const SETTLEMENT_SNAPSHOT_MODELS: ReadonlySet<string> = new Set(["WORKED_TIME_ACCOUNTING_V1", CLOSURE_ACCOUNTING_MODEL]);
+
+export type SnapshotSettlementConcept = {
+  hourConceptId: string;
+  treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL";
+  settlementMinutes: number;
+  code: string | null;
+  name: string | null;
+};
+
+export type SnapshotSettlementComposition = { normalMinutes: number; concepts: SnapshotSettlementConcept[] };
+
+const isMinutes = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+/**
+ * Composición para liquidación congelada en un snapshot de cierre: Horas
+ * normales y cada concepto, en minutos para liquidación (multiplicadores de
+ * Hora Especial ya aplicados por `accountDay`). Sólo lee: nunca recalcula.
+ * Devuelve null si el snapshot no la tiene (cierre anterior al modelo único)
+ * o si no es coherente: cada concepto con id, tratamiento y minutos enteros,
+ * y la suma por tratamiento igual al total que el mismo snapshot guardó.
+ */
+export function settlementCompositionOf(snapshot: Prisma.JsonValue | null | undefined): SnapshotSettlementComposition | null {
+  const accounting = (snapshot as { accounting?: Record<string, unknown> } | null)?.accounting;
+  if (!accounting || typeof accounting.model !== "string" || !SETTLEMENT_SNAPSHOT_MODELS.has(accounting.model)) return null;
+  const settlement = accounting.settlement as Record<string, unknown> | undefined;
+  if (!settlement || !isMinutes(settlement.normalMinutes) || !isMinutes(settlement.withinBaseMinutes) || !isMinutes(settlement.additiveMinutes)) return null;
+  if (!Array.isArray(accounting.concepts)) return null;
+  const concepts: SnapshotSettlementConcept[] = [];
+  for (const raw of accounting.concepts as Array<Record<string, unknown> | null>) {
+    if (!raw || typeof raw.hourConceptId !== "string" || !raw.hourConceptId) return null;
+    if (raw.treatment !== "WITHIN_BASE" && raw.treatment !== "ADDITIVE_TO_WORKED_TOTAL") return null;
+    if (!isMinutes(raw.settlementMinutes)) return null;
+    concepts.push({
+      hourConceptId: raw.hourConceptId,
+      treatment: raw.treatment,
+      settlementMinutes: raw.settlementMinutes,
+      code: typeof raw.code === "string" ? raw.code : null,
+      name: typeof raw.name === "string" ? raw.name : null,
+    });
+  }
+  if (new Set(concepts.map((concept) => concept.hourConceptId)).size !== concepts.length) return null;
+  const sumOf = (treatment: SnapshotSettlementConcept["treatment"]) => concepts.filter((concept) => concept.treatment === treatment).reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+  if (sumOf("WITHIN_BASE") !== settlement.withinBaseMinutes || sumOf("ADDITIVE_TO_WORKED_TOTAL") !== settlement.additiveMinutes) return null;
+  return { normalMinutes: settlement.normalMinutes, concepts };
+}
+
 export async function buildClosureSnapshots(db: Db, employeeIds: string[], period: string): Promise<Map<string, Prisma.InputJsonObject>> {
   const range = periodRange(period);
-  const [rows, baseEntries, breakdowns, dayOffs, coverage] = await Promise.all([
+  const [rows, baseEntries, breakdowns, dayOffs, coverage, assignments] = await Promise.all([
     db.timeEntry.groupBy({
       by: ["employeeId", "status"],
       where: { employeeId: { in: employeeIds }, period, hourConcept: { systemRole: "NORMAL_BASE" } },
@@ -138,6 +200,7 @@ export async function buildClosureSnapshots(db: Db, employeeIds: string[], perio
     loadDayOffAccounting({ employeeIds, from: range.start, to: range.end }, db),
     // Cobertura de novedades: mismo criterio que la grilla (1 consulta).
     loadNoveltyCoverageForAccounting({ period, employeeIds }, db),
+    db.employeeHourConcept.findMany({ where: { employeeId: { in: employeeIds } }, select: { employeeId: true, hourConceptId: true } }),
   ]);
   const finnegansTypes = await loadFinnegansConfigForClosures(db, employeeIds, range);
   const accountingByEmployee = accountEmployeePeriods(baseEntries.map(toAccountingBaseEntry), breakdowns.map(toAccountingBreakdown), dayOffs, coverage.coverages);
@@ -165,6 +228,10 @@ export async function buildClosureSnapshots(db: Db, employeeIds: string[], perio
       // lo que efectivamente computó.
       dayOffs: dayOffDatesByEmployee.get(employeeId) ?? [],
       finnegans: { model: CLOSURE_FINNEGANS_CONFIG_MODEL, types: finnegansTypes.get(employeeId) ?? [] },
+      assignedConcepts: {
+        model: CLOSURE_ASSIGNED_CONCEPTS_MODEL,
+        hourConceptIds: assignments.filter((row) => row.employeeId === employeeId).map((row) => row.hourConceptId).sort(),
+      },
     };
     return [employeeId, snapshot as unknown as Prisma.InputJsonObject];
   }));
@@ -263,12 +330,17 @@ export async function rebuildClosureSnapshots(db: Db, closures: ClosureSnapshotT
   for (const [period, items] of byPeriod) {
     const snapshots = await buildClosureSnapshots(db, items.map((item) => item.employeeId), period);
     for (const closure of items) {
-      // La configuración de Finnegans queda la que se congeló al generar el
-      // snapshot original: una reconstrucción no la vuelve a leer del tipo, y
-      // a un snapshot anterior a §16.2 no se le inventa una retroactiva.
-      const { finnegans: _current, ...rebuiltSnapshot } = snapshots.get(closure.employeeId)! as Prisma.InputJsonObject & { finnegans?: unknown };
-      const frozen = (closure.snapshot as { finnegans?: Prisma.InputJsonValue } | null)?.finnegans;
-      const after = { ...rebuiltSnapshot, ...(frozen !== undefined ? { finnegans: frozen } : {}), recalculation: { ...recalculation, at: recalculatedAt } };
+      // La configuración de Finnegans y los conceptos asignados quedan los que
+      // se congelaron al cerrar: una reconstrucción no los vuelve a leer, y a
+      // un snapshot anterior que no los tiene no se le inventan retroactivos.
+      const { finnegans: _finnegans, assignedConcepts: _assigned, ...rebuiltSnapshot } = snapshots.get(closure.employeeId)! as Prisma.InputJsonObject & { finnegans?: unknown; assignedConcepts?: unknown };
+      const frozen = closure.snapshot as { finnegans?: Prisma.InputJsonValue; assignedConcepts?: Prisma.InputJsonValue } | null;
+      const after = {
+        ...rebuiltSnapshot,
+        ...(frozen?.finnegans !== undefined ? { finnegans: frozen.finnegans } : {}),
+        ...(frozen?.assignedConcepts !== undefined ? { assignedConcepts: frozen.assignedConcepts } : {}),
+        recalculation: { ...recalculation, at: recalculatedAt },
+      };
       await db.monthlyTimeClosure.update({ where: { id: closure.id }, data: { snapshot: after } });
       rebuilt.push({ id: closure.id, employeeId: closure.employeeId, period, before: closure.snapshot, after });
     }

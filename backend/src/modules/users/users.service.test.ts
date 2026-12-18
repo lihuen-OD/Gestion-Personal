@@ -3,6 +3,7 @@ import type { Mock } from "vitest";
 import { Prisma } from "@prisma/client";
 import { auditService } from "../audit/audit.service";
 import { usersRepository } from "./users.repository";
+import { hourConceptResponsiblesService } from "../hour-concepts/hourConceptResponsibles.service";
 import { usersService } from "./users.service";
 import type { CreateUserInput, UpdateUserInput } from "./users.schemas";
 
@@ -35,6 +36,7 @@ vi.mock("../audit/audit.service", () => ({
   auditService: { register: vi.fn().mockResolvedValue(null), registerWithin: vi.fn().mockResolvedValue(null) },
   clearAuditDerivedCaches: vi.fn(),
 }));
+vi.mock("../hour-concepts/hourConceptResponsibles.service", () => ({ hourConceptResponsiblesService: { removeUserWithin: vi.fn() } }));
 vi.mock("../auth/auth.service", () => ({ invalidateCurrentUserCache: vi.fn() }));
 
 type RepoMethod = "findById" | "findByEmail" | "findCompany" | "create" | "update" | "findEmployeeLink" | "findUsersByIds" | "transaction" | "lockForUpdate" | "addSupervisions" | "removeSupervisions" | "removeAllAsSupervised" | "updatePassword" | "findShiftGroupsByIds" | "addShiftGroupScopes" | "removeShiftGroupScopes";
@@ -495,6 +497,16 @@ describe("Nivel 3 restringido por grupos de turnos", () => {
     repo.update.mockResolvedValue(stored());
     await usersService.update("n3-joaquin", { role: "NIVEL_1_RRHH" } as UpdateUserInput);
     expect(repo.update).toHaveBeenCalledWith("n3-joaquin", expect.objectContaining({ shiftGroupScopeRestricted: false }), TX);
+  });
+
+  it("pasar a Nivel 1 revoca las responsabilidades de conceptos; cambiar entre Nivel 2 y 3 o inactivar las conserva", async () => {
+    repo.findById.mockResolvedValue(n3());
+    repo.update.mockResolvedValue(n3());
+    await usersService.update("n3-joaquin", { role: "NIVEL_2_SUPERVISION" } as UpdateUserInput);
+    await usersService.update("n3-joaquin", { status: "INACTIVO" } as UpdateUserInput);
+    expect(hourConceptResponsiblesService.removeUserWithin).not.toHaveBeenCalled();
+    await usersService.update("n3-joaquin", { role: "NIVEL_1_RRHH" } as UpdateUserInput);
+    expect(hourConceptResponsiblesService.removeUserWithin).toHaveBeenCalledWith(TX, "n3-joaquin", undefined);
   });
 
   it("el rol efectivo sale de la lectura bloqueada: un PATCH sin rol no pisa una conversión concurrente a Nivel 3 restringido", async () => {

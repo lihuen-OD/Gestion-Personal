@@ -54,6 +54,9 @@ export type ShiftAlertFilters = {
   severity?: ShiftAlertSeverity;
   status?: ShiftAlertStatus | "ALL";
   search?: string;
+  // Días Argentina "AAAA-MM-DD", inclusive, sobre la fecha del hecho (`actualAt`).
+  dateFrom?: string;
+  dateTo?: string;
   before?: string;
   take?: number;
 };
@@ -68,6 +71,10 @@ function toQuery(filters?: ShiftAlertFilters) {
   if (filters?.severity) params.set("severity", filters.severity);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.search?.trim()) params.set("search", filters.search.trim());
+  // Viajan en la URL, que es la clave de `cachedData` y de la caché backend:
+  // cada rango es una entrada distinta, nunca se sirve otro rango cacheado.
+  if (filters?.dateFrom) params.set("dateFrom", filters.dateFrom);
+  if (filters?.dateTo) params.set("dateTo", filters.dateTo);
   if (filters?.before) params.set("before", filters.before);
   params.set("take", String(filters?.take || 20));
   return params.toString();

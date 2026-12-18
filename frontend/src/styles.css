@@ -3116,6 +3116,7 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .rotation-preview-cell.has-errors .rotation-cell-button{box-shadow:inset 0 0 0 2px var(--ds-red-500)}
 .rotation-preview-blocks{display:grid;gap:3px}
 .rotation-preview-blocks.is-suppressed .rotation-block{border-style:dashed;opacity:.6}
+.rotation-unscheduled.is-suppressed{border-style:dashed;opacity:.6}
 .rotation-block.is-fixed{border-color:var(--ds-slate-300);background:#fff}
 .rotation-conflict{display:flex;align-items:center;justify-content:center;gap:4px;min-height:38px;padding:4px 6px;border:1px solid var(--ds-red-200);border-radius:6px;background:var(--ds-red-50);color:var(--ds-red-700);font-size:12px;font-weight:600;white-space:nowrap}
 .rotation-preview-none{display:flex;align-items:center;justify-content:center;min-height:38px;color:var(--ds-slate-400);font-size:14px}
@@ -3188,6 +3189,16 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
 .closure-badge-row{display:flex;flex-wrap:wrap;gap:6px}
 .closure-badge-row .badge{margin-left:0}
 .closure-muted{color:#8594a3;font-size:12px}
+/* Exportación para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md). */
+.bulk-toolbar-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}
+/* Una columna explícita: .form-actions (span 2) crearía columnas implícitas, igual que en .missing-exit-hours. */
+.modal-body .form-stack.closure-export{grid-template-columns:minmax(0,1fr)}
+.modal-body .form-stack.closure-export>*{grid-column:1/-1;min-width:0}
+.closure-export-open{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--ds-amber-200);border-radius:10px;background:var(--ds-amber-50);color:var(--ds-amber-700);font-size:12px;line-height:1.45}
+.closure-export-open ul{display:grid;gap:4px;max-height:160px;margin:4px 0 0;padding:0;overflow:auto;list-style:none}
+.closure-export-open li{padding-top:4px;border-top:1px solid var(--ds-amber-200);overflow-wrap:anywhere}
+.closure-export-empty{margin:0;color:var(--ds-slate-600);font-size:12px}
+@media(max-width:760px){.bulk-toolbar-actions{justify-content:stretch}.bulk-toolbar-actions .button{flex:1 1 auto;justify-content:center}}
 .closure-pending-trigger{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid #f3d9ad;border-radius:20px;background:#fff7ea;color:#9a5f1c;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap}
 .closure-pending-trigger:hover{border-color:#e6b765;background:#fff1d9}
 .closure-pending-trigger:focus-visible{outline:2px solid #2563eb;outline-offset:2px}
@@ -3292,3 +3303,9 @@ input[aria-invalid="true"],textarea[aria-invalid="true"],select[aria-invalid="tr
   .modal-body .time-entry-modal-stack>*{grid-column:1/-1;min-width:0}
 }
 @media(max-width:720px){.form-actions .form-actions-start{margin-right:0;flex-basis:100%}}
+/* Responsables de conceptos horarios: formulario en una columna y nombre recortado sin invadir el primer día. */
+.modal-body .form-stack.responsible-form{grid-template-columns:minmax(0,1fr)}
+.modal-body .form-stack.responsible-form>*{grid-column:1/-1;min-width:0}
+.monthly-concept-table .assigned-person-name{display:block}
+.responsible-user-field{display:grid;gap:7px}
+.responsible-user-field>span{font-size:12px;font-weight:500;color:var(--ds-slate-600)}

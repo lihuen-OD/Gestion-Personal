@@ -123,3 +123,64 @@ describe("shiftAlertRepository.findMany — Etapa 14G.5, sin $transaction", () =
     expect(countWhere.createdAt).toBeUndefined();
   });
 });
+
+describe("shiftAlertRepository.findMany — filtro Desde/Hasta por fecha del hecho", () => {
+  it("sin fechas no agrega ninguna condición de fecha (comportamiento anterior)", async () => {
+    await shiftAlertRepository.findMany(query(), employeeAccessWhere);
+
+    const findManyWhere = mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].where;
+    const countWhere = mockedPrisma.shiftAlert.count.mock.calls[0]![0].where;
+    expect(findManyWhere).not.toHaveProperty("actualAt");
+    expect(countWhere).not.toHaveProperty("actualAt");
+  });
+
+  it("filtra por actualAt (días Argentina, inclusive), nunca por createdAt, en la página y en el total", async () => {
+    await shiftAlertRepository.findMany(query({ dateFrom: "2026-12-01", dateTo: "2026-12-15" }), employeeAccessWhere);
+
+    const expected = { gte: new Date("2026-12-01T03:00:00.000Z"), lt: new Date("2026-12-16T03:00:00.000Z") };
+    const findManyWhere = mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].where;
+    const countWhere = mockedPrisma.shiftAlert.count.mock.calls[0]![0].where;
+    expect(findManyWhere.actualAt).toEqual(expected);
+    expect(countWhere.actualAt).toEqual(expected);
+    expect(findManyWhere.createdAt).toBeUndefined();
+    expect(countWhere.createdAt).toBeUndefined();
+  });
+
+  it("un día específico usa [00:00, 24:00) Argentina", async () => {
+    await shiftAlertRepository.findMany(query({ dateFrom: "2026-12-10", dateTo: "2026-12-10" }), employeeAccessWhere);
+
+    expect(mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].where.actualAt).toEqual({
+      gte: new Date("2026-12-10T03:00:00.000Z"),
+      lt: new Date("2026-12-11T03:00:00.000Z"),
+    });
+  });
+
+  it("sólo Desde o sólo Hasta dejan abierto el otro extremo", async () => {
+    await shiftAlertRepository.findMany(query({ dateFrom: "2026-12-10" }), employeeAccessWhere);
+    await shiftAlertRepository.findMany(query({ dateTo: "2026-12-10" }), employeeAccessWhere);
+
+    expect(mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].where.actualAt).toEqual({ gte: new Date("2026-12-10T03:00:00.000Z") });
+    expect(mockedPrisma.shiftAlert.findMany.mock.calls[1]![0].where.actualAt).toEqual({ lt: new Date("2026-12-11T03:00:00.000Z") });
+  });
+
+  it("se combina con alcance, búsqueda, tipo, severidad, estado y cursor sin perder ninguno", async () => {
+    const before = new Date("2026-12-12T00:00:00.000Z");
+    await shiftAlertRepository.findMany(
+      query({ dateFrom: "2026-12-01", dateTo: "2026-12-15", type: "INGRESO_TARDE", severity: "ADVERTENCIA", status: "RESUELTA", search: "ana", before }),
+      employeeAccessWhere,
+    );
+
+    const findManyWhere = mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].where;
+    const countWhere = mockedPrisma.shiftAlert.count.mock.calls[0]![0].where;
+    for (const where of [findManyWhere, countWhere]) {
+      expect(where.employee.AND).toContain(employeeAccessWhere);
+      expect(where.employee.AND.some((clause: Record<string, unknown>) => "OR" in clause)).toBe(true);
+      expect(where).toMatchObject({ type: "INGRESO_TARDE", severity: "ADVERTENCIA", status: "RESUELTA" });
+      expect(where.actualAt).toEqual({ gte: new Date("2026-12-01T03:00:00.000Z"), lt: new Date("2026-12-16T03:00:00.000Z") });
+    }
+    // El cursor sólo recorta la página; el total cuenta todo el rango filtrado.
+    expect(findManyWhere.createdAt).toEqual({ lt: before });
+    expect(countWhere.createdAt).toBeUndefined();
+    expect(mockedPrisma.shiftAlert.findMany.mock.calls[0]![0].orderBy).toEqual([{ createdAt: "desc" }, { id: "desc" }]);
+  });
+});

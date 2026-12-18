@@ -48,18 +48,19 @@ export async function contemplatedShiftIds(
   input: { employeeId: string; dateKey: string; now: Date },
 ): Promise<string[]> {
   const date = argentinaCalendarDate(input.dateKey);
-  const [withSegments, open] = await Promise.all([
-    db.workShift.findMany({ where: { employeeId: input.employeeId, timeSegments: { some: { date } } }, select: { id: true } }),
-    db.workShift.findMany({
-      where: {
-        employeeId: input.employeeId,
-        endAt: null,
-        startAt: { gte: argentinaDayRange(previousCalendarDateKey(input.dateKey)).startAt, lt: argentinaDayRange(input.dateKey).endAt, lte: input.now },
-      },
-      select: { id: true },
-    }),
-  ]);
-  return [...new Set([...withSegments, ...open].map((shift) => shift.id))].sort();
+  // Una sola consulta (corre dentro de transacciones: cada consulta es un
+  // viaje secuencial a la base): jornadas con tramos ese día u abiertas.
+  const shifts = await db.workShift.findMany({
+    where: {
+      employeeId: input.employeeId,
+      OR: [
+        { timeSegments: { some: { date } } },
+        { endAt: null, startAt: { gte: argentinaDayRange(previousCalendarDateKey(input.dateKey)).startAt, lt: argentinaDayRange(input.dateKey).endAt, lte: input.now } },
+      ],
+    },
+    select: { id: true },
+  });
+  return shifts.map((shift) => shift.id).sort();
 }
 
 export async function contemplatedShiftIdsByDate(
@@ -69,11 +70,23 @@ export async function contemplatedShiftIdsByDate(
   until: string,
   now = new Date(),
 ): Promise<Map<string, string[]>> {
+  return (await contemplatedShiftIdsByEmployee(db, [employeeId], from, until, now)).get(employeeId) ?? new Map();
+}
+
+/** Igual que `contemplatedShiftIdsByDate`, para varios legajos en las mismas dos consultas. */
+export async function contemplatedShiftIdsByEmployee(
+  db: Pick<PrismaTransactionClient, "timeSegment" | "workShift">,
+  employeeIds: string[],
+  from: string,
+  until: string,
+  now = new Date(),
+): Promise<Map<string, Map<string, string[]>>> {
+  const employeeId = { in: employeeIds };
   const [segments, open] = await Promise.all([
     db.timeSegment.findMany({
       where: { employeeId, date: { gte: argentinaCalendarDate(from), lt: argentinaCalendarDate(until) } },
-      select: { date: true, workShiftId: true },
-      distinct: ["date", "workShiftId"],
+      select: { employeeId: true, date: true, workShiftId: true },
+      distinct: ["employeeId", "date", "workShiftId"],
     }),
     db.workShift.findMany({
       where: {
@@ -81,23 +94,25 @@ export async function contemplatedShiftIdsByDate(
         endAt: null,
         startAt: { gte: argentinaDayRange(previousCalendarDateKey(from)).startAt, lt: argentinaDayRange(until).startAt, lte: now },
       },
-      select: { id: true, startAt: true },
+      select: { id: true, employeeId: true, startAt: true },
     }),
   ]);
-  const byDate = new Map<string, Set<string>>();
-  function add(dateKey: string, shiftId: string) {
+  const byEmployee = new Map<string, Map<string, Set<string>>>();
+  function add(employeeId: string, dateKey: string, shiftId: string) {
     if (dateKey < from || dateKey >= until) return;
+    const byDate = byEmployee.get(employeeId) ?? new Map<string, Set<string>>();
     const ids = byDate.get(dateKey) ?? new Set<string>();
     ids.add(shiftId);
     byDate.set(dateKey, ids);
+    byEmployee.set(employeeId, byDate);
   }
-  for (const segment of segments) add(calendarDateKey(segment.date), segment.workShiftId);
+  for (const segment of segments) add(segment.employeeId, calendarDateKey(segment.date), segment.workShiftId);
   for (const shift of open) {
     const dateKey = argentinaDateKey(shift.startAt);
-    add(dateKey, shift.id);
-    add(nextCalendarDateKey(dateKey), shift.id);
+    add(shift.employeeId, dateKey, shift.id);
+    add(shift.employeeId, nextCalendarDateKey(dateKey), shift.id);
   }
-  return new Map([...byDate].map(([dateKey, ids]) => [dateKey, [...ids].sort()]));
+  return new Map([...byEmployee].map(([employeeId, byDate]) => [employeeId, new Map([...byDate].map(([dateKey, ids]) => [dateKey, [...ids].sort()]))]));
 }
 
 /**

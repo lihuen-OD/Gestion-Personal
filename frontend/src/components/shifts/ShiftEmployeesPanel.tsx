@@ -55,8 +55,11 @@ export function ShiftEmployeesPanel({ shiftTemplateId, canEdit }: { shiftTemplat
     };
   }, [shiftTemplateId, loadRetry]);
 
+  const [assignError, setAssignError] = useState("");
+
   const { isRunning: isAssigning, run: assignSelected } = useAsyncAction(async () => {
     if (!selected.length || !effectiveFrom) return;
+    setAssignError("");
     try {
       await shiftAssignmentApiService.assign({
         employeeIds: selected.map((employee) => employee.id),
@@ -74,13 +77,15 @@ export function ShiftEmployeesPanel({ shiftTemplateId, canEdit }: { shiftTemplat
       setLoadRetry((value) => value + 1);
       setTimeout(() => setNotice(""), 2200);
     } catch (reason) {
-      setNotice(getUserErrorMessage(reason, "No pudimos asignar el turno."));
+      // Dentro del modal: el aviso flotante queda detrás mientras está abierto.
+      setAssignError(getUserErrorMessage(reason, "No pudimos asignar el turno."));
     }
   });
 
   const closeAddModal = () => {
     setAddOpen(false);
     setSelected([]);
+    setAssignError("");
   };
 
   const toggle = async (assignment: ShiftAssignment) => {
@@ -210,6 +215,7 @@ export function ShiftEmployeesPanel({ shiftTemplateId, canEdit }: { shiftTemplat
               />
             </div>
             <label className="field"><span>Observación (opcional)</span><input spellCheck lang="es-AR" value={observation} onChange={(e) => setObservation(e.target.value)} placeholder="Ej: rota semana por medio con turno tarde" /></label>
+            {assignError ? <p className="error" role="alert">{assignError}</p> : null}
             <div className="form-actions">
               <Button variant="subtle" onClick={closeAddModal}>Cancelar</Button>
               <Button variant="primary" disabled={isAssigning || !selected.length || !effectiveFrom} onClick={assignSelected}>{isAssigning ? "Asignando..." : "Asignar seleccionados"}</Button>

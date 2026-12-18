@@ -46,6 +46,7 @@ vi.mock("./shiftAssignment.repository", () => ({
     countByTemplateAndStatus: vi.fn(),
     findExisting: vi.fn(),
     findExistingMany: vi.fn(),
+    findUnscheduledOverlaps: vi.fn(),
     create: vi.fn(),
     reEnable: vi.fn(),
     findById: vi.fn(),
@@ -69,7 +70,7 @@ vi.mock("../audit/audit.service", () => ({
   auditService: { register: vi.fn().mockResolvedValue(null) },
 }));
 
-const repo = shiftAssignmentRepository as unknown as { countByTemplateAndStatus: Mock; findExisting: Mock; findExistingMany: Mock; create: Mock; reEnable: Mock; findById: Mock; update: Mock; remove: Mock };
+const repo = shiftAssignmentRepository as unknown as { countByTemplateAndStatus: Mock; findExisting: Mock; findExistingMany: Mock; findUnscheduledOverlaps: Mock; create: Mock; reEnable: Mock; findById: Mock; update: Mock; remove: Mock };
 const mockedPrisma = prisma as unknown as { shiftTemplate: { findUnique: Mock }; employee: { findMany: Mock } };
 const mockedAudit = auditService.register as unknown as Mock;
 const mockedRotationProtection = assertFixedAssignmentsCompatibleWithRotations as unknown as Mock;
@@ -80,7 +81,7 @@ function prismaKnownError(code: string) {
 
 const user = { id: "user-1", role: roles.rrhh } as unknown as Express.AuthUser;
 const supervisor = { id: "supervisor-1", role: roles.supervision } as unknown as Express.AuthUser;
-const template = { id: "template-1", code: "T-1", name: "Turno mañana" };
+const template = { id: "template-1", code: "T-1", name: "Turno mañana", startTime: "08:00" };
 const baseAssignInput = { shiftTemplateId: template.id, effectiveFrom: new Date("2026-01-01"), weekdays: [] as number[] };
 
 beforeEach(() => {
@@ -88,6 +89,7 @@ beforeEach(() => {
   mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(template);
   mockedPrisma.employee.findMany.mockResolvedValue([{ id: "emp-1", legajo: "100", firstName: "Ana", lastName: "Pérez" }]);
   repo.findExistingMany.mockResolvedValue([]);
+  repo.findUnscheduledOverlaps.mockResolvedValue([]);
 });
 
 describe("shiftAssignmentService.summary", () => {
@@ -321,5 +323,43 @@ describe("shiftAssignmentService.update — vigencia (Etapa 8I)", () => {
       code: "SHIFT_ASSIGNMENT_INVALID_RANGE",
     });
     expect(repo.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("shiftAssignmentService — un solo turno sin horario fijo a la vez", () => {
+  const unscheduled = { ...template, startTime: null };
+  const overlap = (id: string) => ({ employee: { id, legajo: id, firstName: "Ana", lastName: "Pérez" }, shiftTemplate: { code: "GR-L", name: "Libre", shiftGroupId: "g-otro" } });
+  const before = { id: "assign-1", employeeId: "emp-1", status: "HABILITADO", effectiveFrom: new Date("2026-01-01"), effectiveTo: new Date("2026-06-30"), weekdays: [], employee: { legajo: "100" }, shiftTemplate: unscheduled };
+
+  it("alta superpuesta: 409 que nombra a la persona y el turno, sin escribir", async () => {
+    mockedPrisma.shiftTemplate.findUnique.mockResolvedValue(unscheduled);
+    repo.findUnscheduledOverlaps.mockResolvedValue([overlap("100"), overlap("101")]);
+    await expect(shiftAssignmentService.assign({ employeeIds: ["emp-1"], ...baseAssignInput }, globalShiftActor(user))).rejects.toMatchObject({
+      statusCode: 409,
+      code: "SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP",
+      message: expect.stringMatching(/^Pérez, Ana · Legajo 100 ya tiene el turno sin horario fijo GR-L - Libre en esas fechas \(y 1 persona más/),
+    });
+    expect(repo.create).not.toHaveBeenCalled();
+  });
+
+  it("un turno programado no consulta superposiciones", async () => {
+    repo.create.mockResolvedValue({ id: "assign-1", employee: { legajo: "100" } });
+    await shiftAssignmentService.assign({ employeeIds: ["emp-1"], ...baseAssignInput }, globalShiftActor(user));
+    expect(repo.findUnscheduledOverlaps).not.toHaveBeenCalled();
+  });
+
+  it("edición: valida con el estado y la vigencia releídos bajo el lock", async () => {
+    repo.findById.mockResolvedValueOnce({ ...before, status: "DESHABILITADO" }).mockResolvedValueOnce({ ...before, effectiveTo: null });
+    repo.findUnscheduledOverlaps.mockResolvedValue([overlap("100")]);
+    await expect(shiftAssignmentService.update("assign-1", { effectiveFrom: new Date("2026-02-01") }, globalShiftActor(user))).rejects.toMatchObject({ code: "SHIFT_ASSIGNMENT_UNSCHEDULED_OVERLAP" });
+    expect(repo.findUnscheduledOverlaps).toHaveBeenCalledWith(["emp-1"], "template-1", new Date("2026-02-01"), null, { tx: true });
+    expect(repo.update).not.toHaveBeenCalled();
+  });
+
+  it("deshabilitar nunca se bloquea", async () => {
+    repo.findById.mockResolvedValue(before);
+    repo.update.mockResolvedValue({ ...before, status: "DESHABILITADO" });
+    await shiftAssignmentService.update("assign-1", { status: "DESHABILITADO" }, globalShiftActor(user));
+    expect(repo.findUnscheduledOverlaps).not.toHaveBeenCalled();
   });
 });
