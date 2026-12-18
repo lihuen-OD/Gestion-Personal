@@ -1130,3 +1130,54 @@ Una respuesta tardía del período anterior se descarta.
 - Las migraciones de FN2 (`20261218120000_finnegans_import_format`) y FN3 (`20261218150000_finnegans_export_batch_scope`) siguen intactas.
 
 Commit local sobre a9da3b8, sin push. Siguiente fase: FN5, pendiente de autorización.
+
+## 23. FN5 — Neon Development y pruebas funcionales
+
+El alcance se simplificó por decisión del usuario (2026-12-18). Neon Development es un entorno de pruebas y está autorizado modificar sus datos para validar. Se omiten el respaldo doble y el ensayo previo en una copia local. Production está fuera de alcance.
+
+| Etapa | Contenido | Estado |
+|---|---|---|
+| FN5-A | Identidad, estado y checksums, inventarios previos, `migrate deploy` en Development, verificación posterior | Hecha (2026-12-18) |
+| FN5-B | Pruebas funcionales locales (4012/5184) contra Development: configuración manual de algunos tipos, vista previa, exportación XLS, historial | Hecha (2026-12-18) |
+| FN5-C | Verificación con RRHH: códigos, unidades y estrategias por tipo, uso de la descripción, fecha de aplicación | Pendiente |
+| FN5-D | Importación de prueba en Finnegans: tipos de celda, fechas y decimales, largo de DESCRIPCION, duplicados | Primera importación exitosa (2026-12-18); variantes pendientes en §23.2 |
+| FN5-E | Production: `checksums` y explicación de diferencias (B1), respaldo, inventarios, deploy y PR | Pendiente, con autorización aparte |
+
+### 23.1 FN5-A — Resultados
+
+- **Identidad.** Proyecto `solitary-scene-44555429`, rama `development` (`br-dark-resonance-aib3a9t0`), endpoint `ep-gentle-resonance-aiftcbel`, base `neondb`. No es la rama por defecto, que es `production`. Cada comando fija el host exacto, el pooler para lecturas y el directo para `migrate`; con otro host no se ejecuta nada.
+- **Antes de migrar:**
+  - 93 de las 95 migraciones aplicadas;
+  - pendientes solo `20261218120000_finnegans_import_format` y `20261218150000_finnegans_export_batch_scope`;
+  - `checksums`: dos diferencias, que son el caso conocido B1 (`20260826120000…`, `20261002120000…`; ver `DATABASE_STANDARDS.md`); ninguna aplicada sin archivo;
+  - verificación de lotes históricos: 0 lotes Finnegans, ningún `REVISAR`;
+  - 23 tipos de novedad, ninguno exporta.
+- **`migrate deploy`:** aplicó las dos migraciones; `migrate status` informa «up to date».
+- **Conservación:**
+  - inventarios fn2 y fn3 antes y después;
+  - `compare` con la unión fn2 + fn3: 0 tablas preexistentes con datos cambiados;
+  - las columnas nuevas no tienen valores (sin backfill);
+  - integridad en 0 y ninguna migración previa alterada;
+  - `checksums` posterior: sin pendientes y solo B1.
+- **Hallazgo de herramienta.** Cada configuración de inventario modela una sola migración. Al aplicar las dos en un mismo deploy, `compare --config=fn2` marca la columna de FN3 y `--config=fn3` las de FN2. La comparación correcta usa la unión de ambas. El único resto es el conteo de columnas de `FinnegansExportBatch` (+1 por `scopeEmployeeId`), en una tabla con 0 filas y hashes idénticos. `compare` sin `--config` usa `r49`.
+- **Evidencia.** Los archivos están fuera del repositorio, en `backups/fn5/`, con permisos 600 y solo agregados: checksums, inventarios, comparaciones y log del deploy.
+- **Rollback.** Los scripts de `prisma/rollbacks/` se aplican en orden inverso: primero FN3, después FN2. Hoy no hay datos que los bloqueen.
+
+### 23.2 FN5-B y FN5-D — Primera importación real
+
+- **Resultado.** La primera importación real en Finnegans fue exitosa (2026-12-18). Se usó un XLS generado por la pantalla de exportación contra Neon Development, con un empleado cuyo legajo está asociado a la empresa de prueba de Finnegans.
+- **Problema inicial del legajo.** El primer intento rechazó el legajo. La causa no estaba en el archivo ni en el sistema: el empleado no tenía relación laboral en la empresa de prueba de Finnegans. Al usar un legajo con esa relación, la importación pasó sin cambios en el código. Antes de producción, cada legajo exportado debe tener relación laboral vigente en la empresa destino.
+- **Empleados sin legajo Finnegans (verificado).** Si `legajoFinnegans` está vacío, la columna LEGAJO usa `Employee.legajo`, el legajo interno, sin aviso ni bloqueo (`finnegansExport.rows.ts`; test `finnegansExport.service.test.ts`). Es el comportamiento previsto en el plan (`legajoFinnegans ?? legajo`), pero si el legajo interno no coincide con el de Finnegans, la fila falla al importar o se asigna a otra persona. RRHH debe completar `legajoFinnegans` donde difiera (FN5-C).
+- **Filas vacías (verificado).** Al releer el XLS BIFF8, el rango es exactamente encabezado + filas (`A1:I4` para 3 filas) y las filas leídas coinciden con las escritas, sin filas vacías adicionales (`finnegansExportFile.test.ts`, 11/11).
+- **Variantes de importación pendientes de validar en Finnegans:**
+  - unidades `DAYS`, `UNIT` y `FIXED_ZERO` (VALOR1 = 0), además de la probada;
+  - valores decimales en VALOR1;
+  - estrategia `MONTHLY_SPLIT` con una novedad que cruza meses, frente a `START_MONTH`;
+  - tipos con vigencia (FECHADESDE y FECHAHASTA completas);
+  - DESCRIPCION activada: textos largos, acentos, ñ y saltos de línea;
+  - legajos con ceros iniciales y `legajoFinnegans` distinto del interno;
+  - varias filas del mismo legajo y código en un período;
+  - reexportación (nueva versión) del mismo período: comportamiento de Finnegans ante duplicados o reemplazo;
+  - exportación filtrada por empleado (D14);
+  - un archivo con varios empleados y tipos.
+
