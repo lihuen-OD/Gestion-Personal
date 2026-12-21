@@ -31,6 +31,9 @@ export function createApp() {
     cors({
       origin: parseCorsOrigins(env.CORS_ORIGIN),
       credentials: true,
+      // NT5: el frontend (otro origen) lee el ETag de la foto de una fichada
+      // para revalidar su copia en memoria (If-None-Match).
+      exposedHeaders: ["ETag"],
     }),
   );
   app.use(

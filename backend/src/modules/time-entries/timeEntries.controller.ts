@@ -91,9 +91,17 @@ export const timeEntriesController = {
   }) satisfies RequestHandler,
 
   attendancePunchPhoto: (async (req, res) => {
-    const result = await timeEntriesService.attendancePunchPhoto(requireParam(req, "id"), req.user!);
+    const result = await timeEntriesService.attendancePunchPhoto(requireParam(req, "id"), req.user!, req.get("if-none-match"));
     if (result.kind === "redirect") {
       res.redirect(result.url);
+      return;
+    }
+    // NT5: Cache-Control sigue en no-store (app.ts): ni el navegador ni un
+    // intermediario guardan la foto; el ETag sólo habilita la revalidación
+    // contra la copia en memoria del frontend.
+    if (result.etag) res.setHeader("ETag", result.etag);
+    if (result.kind === "not_modified") {
+      res.status(304).end();
       return;
     }
     if (result.kind === "buffer") {
@@ -104,7 +112,7 @@ export const timeEntriesController = {
     }
     res.setHeader("Content-Type", result.mimeType);
     res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(result.fileName)}`);
-    res.sendFile(result.path);
+    res.sendFile(result.path, { etag: false, lastModified: false });
   }) satisfies RequestHandler,
 
   // Etapa 6L.4: create/update/submit/approve/reject/return mutan TimeEntry,

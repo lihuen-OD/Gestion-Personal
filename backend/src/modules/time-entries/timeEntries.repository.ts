@@ -1693,20 +1693,15 @@ export const timeEntriesRepository = {
   findAttendancePunchEvidence(id: string, employeeAccessWhere: Prisma.EmployeeWhereInput) {
     return prisma.attendancePunch.findFirst({
       where: { id, employee: employeeAccessWhere },
+      // NT5: sólo lo que usa attendancePunchPhoto (+ checksum para el ETag).
       select: {
-        id: true,
-        employeeId: true,
         type: true,
-        timestamp: true,
-        source: true,
         photoUrl: true,
         photoStoragePath: true,
-        photoFileId: true,
-        thumbnailFileId: true,
         photoFile: {
-          select: { id: true, storageProvider: true, storageKey: true, mimeType: true, driveWebViewLink: true, metadata: true },
+          select: { id: true, storageProvider: true, storageKey: true, mimeType: true, driveWebViewLink: true, metadata: true, checksum: true },
         },
-        employee: { select: { legajo: true, firstName: true, lastName: true } },
+        employee: { select: { legajo: true } },
       },
     });
   },
