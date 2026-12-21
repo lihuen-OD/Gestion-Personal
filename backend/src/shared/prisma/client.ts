@@ -2,6 +2,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import { isProduction, shouldRecordQueryMetrics } from "../../config/env";
 import { recordPrismaQuery } from "../observability/requestMetrics";
 import { countClockPunchQuery } from "../observability/clockPunchQueryBudget";
+import { isNetworkTransferMetricsEnabled, recordTransferQuery } from "../observability/networkTransferMetrics";
 import { BLOCKED_TEST_DATABASE_URL, evaluateTestDatabaseGuard } from "./testDatabaseGuard";
 
 declare global {
@@ -34,24 +35,30 @@ if (process.env.NODE_ENV !== "production") {
 
 export const prisma = prismaClient.$extends({
   query: {
-    $allModels: {
-      async $allOperations({ model, operation, args, query }) {
-        if (testDatabaseGuard.blocked) throw new Error(testDatabaseGuard.message);
-        const startedAt = performance.now();
-        // PERF-5A: no-op fuera de un request de fichada (sin store en el ALS).
-        countClockPunchQuery();
-        try {
-          return await query(args);
-        } finally {
-          // Etapa 14B.2: antes hardcodeado a `!isProduction` (nunca corría en
-          // production). Ahora sigue a PERFORMANCE_LOGGING_ENABLED +
-          // PERFORMANCE_LOG_INCLUDE_QUERY_METRICS — apagado por defecto en
-          // production, activable de forma explícita y controlada.
-          if (shouldRecordQueryMetrics()) {
-            recordPrismaQuery(`${model}.${operation}`, performance.now() - startedAt);
-          }
+    // NT1: nivel superior (no `$allModels`) para ver también `$queryRaw` y
+    // `$executeRaw`. Guarda de tests, presupuesto de la fichada (PERF-5A) y
+    // métricas 14B.2 siguen aplicando sólo a operaciones de modelo, como antes.
+    async $allOperations({ model, operation, args, query }) {
+      if (model && testDatabaseGuard.blocked) throw new Error(testDatabaseGuard.message);
+      const startedAt = performance.now();
+      // PERF-5A: no-op fuera de un request de fichada (sin store en el ALS).
+      if (model) countClockPunchQuery();
+      const measureTransfer = isNetworkTransferMetricsEnabled();
+      let result: unknown;
+      try {
+        result = await query(args);
+        return result;
+      } finally {
+        const durationMs = performance.now() - startedAt;
+        // Etapa 14B.2: antes hardcodeado a `!isProduction` (nunca corría en
+        // production). Ahora sigue a PERFORMANCE_LOGGING_ENABLED +
+        // PERFORMANCE_LOG_INCLUDE_QUERY_METRICS — apagado por defecto en
+        // production, activable de forma explícita y controlada.
+        if (model && shouldRecordQueryMetrics()) {
+          recordPrismaQuery(`${model}.${operation}`, durationMs);
         }
-      },
+        if (measureTransfer) recordTransferQuery(model ? `${model}.${operation}` : operation, durationMs, result);
+      }
     },
   },
 });

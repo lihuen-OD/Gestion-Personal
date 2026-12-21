@@ -1,3 +1,4 @@
+import { shiftTemplateLikeSelect } from "./shiftTemplateRef.types";
 import { WorkShiftStatus } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
 import { evaluateOpenShiftRisk, type OpenShiftRiskResult } from "./workShiftEvaluation.service";
@@ -27,22 +28,30 @@ export function compareOpenShiftRisk(a: OpenShiftRiskResult, b: OpenShiftRiskRes
 }
 
 export async function checkMissingOutRisk(now: Date) {
+  // NT2: sólo los campos que leen el riesgo y la alerta (antes, la jornada y
+  // la plantilla completas).
   const openShifts = await prisma.workShift.findMany({
     where: { status: WorkShiftStatus.ABIERTO, endAt: null },
-    include: { shiftTemplate: true },
+    select: { id: true, employeeId: true, startAt: true, scheduledStartAt: true, shiftTemplateId: true, templateRulesSnapshot: true, shiftTemplate: { select: shiftTemplateLikeSelect } },
   });
 
-  let created = 0;
-  for (const shift of openShifts) {
-    // Etapa 15M.7C: controla una jornada abierta, no la obligación de turno;
-    // por eso el riesgo se evalúa para todos los regímenes.
-    const risk = computeOpenShiftRisk(shift.startAt, shift.shiftTemplate, now, shift.scheduledStartAt, shift);
-    if (risk.level !== "MISSING_OUT") continue;
+  // Etapa 15M.7C: controla una jornada abierta, no la obligación de turno;
+  // por eso el riesgo se evalúa para todos los regímenes.
+  const missingOut = openShifts
+    .map((shift) => ({ shift, risk: computeOpenShiftRisk(shift.startAt, shift.shiftTemplate, now, shift.scheduledStartAt, shift) }))
+    .filter((item) => item.risk.level === "MISSING_OUT");
+  // NT2: una consulta para todas las alertas ya existentes (antes, una por
+  // jornada en riesgo). La creación sigue siendo atómica por jornada.
+  const alerted = missingOut.length
+    ? new Set((await prisma.shiftAlert.findMany({
+        where: { type: "POSIBLE_OLVIDO_SALIDA", workShiftId: { in: missingOut.map((item) => item.shift.id) } },
+        select: { workShiftId: true },
+      })).map((alert) => alert.workShiftId))
+    : new Set<string | null>();
 
-    const existingAlert = await prisma.shiftAlert.findUnique({
-      where: { workShiftId_type: { workShiftId: shift.id, type: "POSIBLE_OLVIDO_SALIDA" } },
-    });
-    if (existingAlert) continue;
+  let created = 0;
+  for (const { shift, risk } of missingOut) {
+    if (alerted.has(shift.id)) continue;
 
     // R4.9C.2: inserción atómica; si otro tick paralelo ya la creó, no se avisa de nuevo.
     const alert = await createShiftAlertIfAbsent({

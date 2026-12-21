@@ -414,6 +414,23 @@ function fileNameFromContentDisposition(value: string | null) {
  * mismo mensaje de negocio que el resto de la API.
  */
 export async function apiDownload(path: string, options: RequestOptions = {}) {
+  return downloadedFile(await downloadResponse(path, options));
+}
+
+/**
+ * NT5: descarga revalidable. Con `etag` (de una descarga anterior guardada en
+ * memoria por el llamador) envía If-None-Match y un 304 devuelve
+ * `notModified` sin cuerpo; el servidor igual vuelve a autorizar la request.
+ * `cache: "no-store"`: el navegador no guarda ni reutiliza nada por su cuenta.
+ */
+export async function apiDownloadRevalidated(path: string, etag?: string, signal?: AbortSignal) {
+  const response = await downloadResponse(path, { cache: "no-store", signal, headers: etag ? { "If-None-Match": etag } : undefined });
+  if (etag && response.status === 304) return { notModified: true as const };
+  const file = await downloadedFile(response);
+  return { ...file, notModified: false as const, etag: response.headers.get("etag") ?? undefined };
+}
+
+async function downloadResponse(path: string, options: RequestOptions) {
   await ensureFreshAccessToken(options);
   let response = await requestRaw(path, options);
 
@@ -421,7 +438,10 @@ export async function apiDownload(path: string, options: RequestOptions = {}) {
     const refreshed = await refreshAccessToken();
     if (refreshed) response = await requestRaw(path, options);
   }
+  return response;
+}
 
+async function downloadedFile(response: Response) {
   if (!response.ok) {
     const payload = await parseResponse(response);
     const parsed = typeof payload === "object" && payload ? payload as ApiErrorPayload : {};

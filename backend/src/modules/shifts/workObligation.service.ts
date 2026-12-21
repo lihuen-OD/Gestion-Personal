@@ -9,7 +9,8 @@ import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
 import type { Scheduled } from "./shiftTemplateTime";
 import { toTemplateRef } from "./workShiftEvaluationRunner";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
-import { resolveRotationObligations } from "./rotationObligation.service";
+import { resolveRotationObligations, type RotationObligationMap } from "./rotationObligation.service";
+import { shiftTemplateLikeSelect } from "./shiftTemplateRef.types";
 import type { LoadedRotationTemplate } from "./rotationPlan.loader";
 import type { ExpectedBlock } from "./rotationPlan";
 
@@ -86,7 +87,14 @@ export interface WorkObligationResolution {
  */
 type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
 
-export async function resolveWorkObligationCandidates(dateKey: string): Promise<WorkObligationResolution> {
+/**
+ * NT2: `rotationPrefetch` = obligaciones de rotación ya resueltas (empleados
+ * activos, sin filtro de legajos) para un rango que incluye `dateKey`, dentro
+ * del mismo ciclo de mantenimiento. Sólo se usa cuando la carga propia iría
+ * sin filtro de legajos (no en un feriado con convocatoria expresa); si no,
+ * se carga como siempre. Nunca persiste entre ciclos.
+ */
+export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap } = {}): Promise<WorkObligationResolution> {
   const referenceDate = argentinaCalendarDate(dateKey);
 
   // Feriado por calendario, sin alcance de la regla (P7 resuelto, §20): para la
@@ -128,7 +136,7 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
   // Por defecto el universo es el de un día común menos los excluidos.
   const defaultConvocation = convokedByDefault ? { defaultConvocation: true as const } : {};
   const onlyEmployeeIds = convokedByDefault ? null : convokedEmployeeIds;
-  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined);
+  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds ? undefined : options.rotationPrefetch);
   // Una continuación nocturna nunca exige un ingreso nuevo: sin turno propio no
   // agrega la obligación de día (sólo en el modelo por defecto).
   const dayConvokedIds = convokedByDefault
@@ -142,7 +150,15 @@ export async function resolveWorkObligationCandidates(dateKey: string): Promise<
       shiftTemplate: { status: "ACTIVO" },
       ...(onlyEmployeeIds ? { employeeId: { in: onlyEmployeeIds } } : excludedEmployeeIds.length ? { employeeId: { notIn: excludedEmployeeIds } } : {}),
     },
-    include: { shiftTemplate: true },
+    // NT2: sólo lo que leen el resolver y toTemplateRef (antes, la plantilla completa).
+    select: {
+      employeeId: true,
+      status: true,
+      effectiveFrom: true,
+      effectiveTo: true,
+      weekdays: true,
+      shiftTemplate: { select: { ...shiftTemplateLikeSelect, controlsDailyAbsence: true } },
+    },
   });
 
   // Etapa R2: vigencia, día de semana y estado los decide el resolver central
@@ -233,8 +249,12 @@ async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeI
  * el mapa de obligaciones: un miembro con plan de rotación (aun REST,
  * MISSING o CONFLICT, sin bloques) NO usa sus asignaciones fijas ese día.
  */
-export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[]) {
-  const rotation = await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}) });
+export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[], prefetch?: RotationObligationMap) {
+  // NT2: con `prefetch` (sólo sin filtro de legajos) se proyecta la fecha en
+  // vez de volver a cargar la configuración.
+  const rotation = prefetch && !employeeIds
+    ? projectRotationObligations(prefetch, dateKey)
+    : await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}) });
   const candidates: WorkObligationCandidate[] = [];
   for (const byDate of rotation.values()) {
     const obligation = byDate.get(dateKey);
@@ -244,4 +264,20 @@ export async function resolveRotationBlockCandidates(dateKey: string, employeeId
     }
   }
   return { rotation, candidates };
+}
+
+/**
+ * NT2: el mapa de una sola fecha que habría devuelto
+ * `resolveRotationObligations({ dateKeys: [dateKey] })`: la resolución es por
+ * (empleado, fecha) y cada fecha decide su membresía y su versión
+ * (`resolveRotationDayPlan`), así que proyectar un rango es equivalente. Sólo
+ * entran los empleados con plan ESE día.
+ */
+export function projectRotationObligations(source: RotationObligationMap, dateKey: string): RotationObligationMap {
+  const projected: RotationObligationMap = new Map();
+  for (const [employeeId, byDate] of source) {
+    const obligation = byDate.get(dateKey);
+    if (obligation) projected.set(employeeId, new Map([[dateKey, obligation]]));
+  }
+  return projected;
 }

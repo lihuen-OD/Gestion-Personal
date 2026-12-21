@@ -3,7 +3,8 @@ import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { workforceService } from "../workforce-management/workforce.service";
 import { resolveActiveWorkRegimesForDate } from "../work-regimes/workRegimes.service";
-import { resolveWorkObligationCandidates } from "./workObligation.service";
+import type { RotationObligation, RotationObligationMap } from "./rotationObligation.service";
+import { projectRotationObligations, resolveWorkObligationCandidates } from "./workObligation.service";
 
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
@@ -324,5 +325,22 @@ describe("resolveWorkObligationCandidates — turno sin horario fijo", () => {
     mockedPrisma.shiftAssignment.findMany.mockResolvedValue([unscheduled(true)]);
     mockedPrisma.employeeDayOff.findMany.mockResolvedValue([{ employeeId: "employee-1" }]);
     expect(await resolveWorkObligationCandidates(dateKey)).not.toHaveProperty("unscheduledWithDailyControl");
+  });
+});
+
+describe("projectRotationObligations — carga compartida ayer/hoy (NT2)", () => {
+  const obligation = (tag: string) => ({ tag }) as unknown as RotationObligation;
+
+  it("conserva sólo la fecha pedida y omite a quien no tiene obligación ese día, sin mutar la fuente", () => {
+    const source: RotationObligationMap = new Map([
+      ["ana", new Map([["2026-12-15", obligation("ana-ayer")], ["2026-12-16", obligation("ana-hoy")]])],
+      ["beto", new Map([["2026-12-15", obligation("beto-ayer")]])],
+      ["caro", new Map([["2026-12-16", obligation("caro-hoy")]])],
+    ]);
+    const today = projectRotationObligations(source, "2026-12-16");
+    expect([...today.keys()]).toEqual(["ana", "caro"]);
+    expect([...today.get("ana")!.entries()]).toEqual([["2026-12-16", obligation("ana-hoy")]]);
+    expect(projectRotationObligations(source, "2026-12-15").get("beto")!.get("2026-12-15")).toBe(source.get("beto")!.get("2026-12-15"));
+    expect(source.get("ana")!.size).toBe(2);
   });
 });

@@ -15,7 +15,7 @@ import { createShiftAlertIfAbsent } from "./workShiftEvaluationRunner";
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     workShift: { findMany: vi.fn() },
-    shiftAlert: { findUnique: vi.fn() },
+    shiftAlert: { findMany: vi.fn() },
     employeeWorkRegime: { findFirst: vi.fn() },
   },
 }));
@@ -27,7 +27,7 @@ vi.mock("./workShiftEvaluationRunner", () => ({
 
 const mockedPrisma = prisma as unknown as {
   workShift: { findMany: Mock };
-  shiftAlert: { findUnique: Mock };
+  shiftAlert: { findMany: Mock };
   employeeWorkRegime: { findFirst: Mock };
 };
 const mockedCreateShiftAlert = createShiftAlertIfAbsent as unknown as Mock;
@@ -77,7 +77,7 @@ describe("checkMissingOutRisk", () => {
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-risk", employeeId: "emp-1", startAt: at(7, 0), shiftTemplate: dayTemplate },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
 
     // 15:30 (salida esperada) + 20 (tolerancia) + 60 (aviso) = 620 min desde las 07:00 -> 17:40
     const result = await checkMissingOutRisk(at(17, 50));
@@ -93,7 +93,7 @@ describe("checkMissingOutRisk", () => {
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-race", employeeId: "emp-1", startAt: at(7, 0), shiftTemplate: dayTemplate },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
     mockedCreateShiftAlert.mockResolvedValueOnce(null);
 
     const result = await checkMissingOutRisk(at(17, 50));
@@ -120,12 +120,42 @@ describe("checkMissingOutRisk", () => {
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-risk", employeeId: "emp-1", startAt: at(7, 0), shiftTemplate: dayTemplate },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue({ id: "alert-existing" });
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([{ workShiftId: "shift-risk" }]);
 
     const result = await checkMissingOutRisk(at(17, 50));
 
     expect(result.created).toBe(0);
     expect(mockedCreateShiftAlert).not.toHaveBeenCalled();
+  });
+
+  it("NT2: una sola consulta de alertas existentes para todas las jornadas en riesgo, sólo con los campos necesarios", async () => {
+    const dayTemplate = { ...nightTemplate, id: "dia", startTime: "07:00", endTime: "15:30", crossesMidnight: false, missingOutAlertAfterMinutes: 60, exitToleranceAfterMinutes: 20 };
+    mockedPrisma.workShift.findMany.mockResolvedValue([
+      { id: "shift-a", employeeId: "emp-1", startAt: at(7, 0), shiftTemplate: dayTemplate },
+      { id: "shift-b", employeeId: "emp-2", startAt: at(7, 0), shiftTemplate: dayTemplate },
+      { id: "shift-c", employeeId: "emp-3", startAt: at(7, 0), shiftTemplate: dayTemplate },
+    ]);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([{ workShiftId: "shift-b" }]);
+    mockedCreateShiftAlert.mockImplementation(async (input: { workShiftId: string }) => ({ id: `alert-${input.workShiftId}` }));
+
+    const result = await checkMissingOutRisk(at(17, 50));
+
+    expect(mockedPrisma.shiftAlert.findMany).toHaveBeenCalledTimes(1);
+    expect(mockedPrisma.shiftAlert.findMany.mock.calls[0]![0]).toEqual({
+      where: { type: "POSIBLE_OLVIDO_SALIDA", workShiftId: { in: ["shift-a", "shift-b", "shift-c"] } },
+      select: { workShiftId: true },
+    });
+    expect(mockedCreateShiftAlert.mock.calls.map(([input]) => input.workShiftId)).toEqual(["shift-a", "shift-c"]);
+    expect(result).toEqual({ checked: 3, created: 2 });
+    const query = mockedPrisma.workShift.findMany.mock.calls[0]![0];
+    expect(query.include).toBeUndefined();
+    expect(Object.keys(query.select.shiftTemplate.select).sort()).toEqual(["absoluteOpenShiftLimitMinutes", "code", "crossesMidnight", "endTime", "entryToleranceAfterMinutes", "entryToleranceBeforeMinutes", "exitToleranceAfterMinutes", "exitToleranceBeforeMinutes", "id", "maximumInformativeMinutes", "minimumMinutesForCompliance", "missingOutAlertAfterMinutes", "startTime"]);
+  });
+
+  it("NT2: sin jornadas en riesgo no consulta alertas", async () => {
+    mockedPrisma.workShift.findMany.mockResolvedValue([]);
+    await checkMissingOutRisk(at(17, 50));
+    expect(mockedPrisma.shiftAlert.findMany).not.toHaveBeenCalled();
   });
 
   it("turno nocturno (cruza medianoche) sin llegar todavía a la salida esperada no genera ninguna alerta (sin falso positivo)", async () => {
@@ -144,7 +174,7 @@ describe("checkMissingOutRisk", () => {
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-sereno", employeeId: "emp-1", startAt: at(23, 5), shiftTemplate: nightTemplate },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
 
     // Salida esperada 04:00 (martes) + 15 tolerancia + 60 aviso = 04:15 + 60min = 05:15 martes.
     const result = await checkMissingOutRisk(at(5, 30, 11));
@@ -161,7 +191,7 @@ describe("checkMissingOutRisk — Etapa 10E (hallazgo central: empleado sin turn
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-sin-turno", employeeId: "emp-1", startAt: at(0, 0, 10), shiftTemplate: null },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
     mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue(null);
 
     const result = await checkMissingOutRisk(at(10, 30, 10)); // 10h30 abierto
@@ -179,7 +209,7 @@ describe("checkMissingOutRisk — Etapa 10E (hallazgo central: empleado sin turn
     mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue({
       workRegime: { kind: "TURNO_FLEXIBLE", alertOnOutOfShift: false, openShiftOverflowAction: "ROLLOVER", extendedShiftAlertMinutes: null },
     });
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
 
     const result = await checkMissingOutRisk(at(10, 30, 10)); // 10h30 abierto, hubiera generado MISSING_OUT sin régimen
 
@@ -194,7 +224,7 @@ describe("checkMissingOutRisk — Etapa 10E (hallazgo central: empleado sin turn
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-sin-turno-2", employeeId: "emp-3", startAt: at(0, 0, 10), shiftTemplate: null },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
     mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue({
       workRegime: { kind: "TURNO_OBLIGATORIO", alertOnOutOfShift: true, openShiftOverflowAction: "ROLLOVER", extendedShiftAlertMinutes: null },
     });
@@ -209,7 +239,7 @@ describe("checkMissingOutRisk — Etapa 10E (hallazgo central: empleado sin turn
     mockedPrisma.workShift.findMany.mockResolvedValue([
       { id: "shift-turno-sin-alerta", employeeId: "emp-4", startAt: at(0, 0, 10), shiftTemplate: templateSinAlerta },
     ]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
     mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue(null);
 
     const result = await checkMissingOutRisk(at(10, 30, 10));
@@ -251,7 +281,7 @@ describe("R1.1-C — olvido de salida del bloque 19:00–07:00", () => {
 
   beforeEach(() => {
     mockedPrisma.workShift.findMany.mockResolvedValue([{ id: "shift-19", employeeId: "emp-jose", startAt, shiftTemplate: block19to07 }]);
-    mockedPrisma.shiftAlert.findUnique.mockResolvedValue(null);
+    mockedPrisma.shiftAlert.findMany.mockResolvedValue([]);
   });
 
   it("sábado 07:00 (720 min, salida esperada) y hasta 799 min: sin alerta", async () => {

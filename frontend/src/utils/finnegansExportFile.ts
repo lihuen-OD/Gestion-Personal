@@ -1,4 +1,4 @@
-import type { WorkBook } from "xlsx";
+import type { CellObject, WorkBook } from "xlsx";
 import type { FinnegansExportRow, FinnegansImportRow } from "../services/api/finnegansExportApiService";
 
 // FN4 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §4): encabezados y
@@ -65,17 +65,34 @@ const LEGACY_HEADERS = ["Legajo", "Novedad", "Centro de costo", "Valor 1", "Fech
 
 type Xlsx = typeof import("xlsx");
 
-/**
- * Libro del formato de importación. Todas las celdas son texto, como el
- * archivo anterior: así LEGAJO conserva sus ceros iniciales y las fechas
- * quedan dd/mm/aaaa. Tipos de celda, fechas y decimales definitivos: FN5,
- * con una importación real en Finnegans.
- */
+function finnegansDateCell(value: string): CellObject {
+  const [day, month, year] = value.split("/");
+  const date = Date.UTC(Number(year), Number(month) - 1, Number(day));
+  const days = (date - Date.UTC(1899, 11, 31)) / 86_400_000;
+  // Excel reserva el serial 60 para el 29/02/1900, que no existió.
+  return { t: "n", v: days >= 60 ? days + 1 : days, z: "dd/mm/yyyy" };
+}
+
 export function buildFinnegansImportWorkbook(XLSX: Xlsx, rows: FinnegansImportRow[]): WorkBook {
   if (rows.length > FINNEGANS_XLS_MAX_DATA_ROWS) throw new FinnegansXlsRowLimitError(rows.length);
   const tooLong = findXlsCellTooLong(rows);
   if (tooLong) throw tooLong;
-  const sheetRows = [[...FINNEGANS_IMPORT_COLUMNS], ...rows.map((row) => FINNEGANS_IMPORT_COLUMNS.map((column) => row[column] ?? ""))];
+  const sheetRows = [
+    [...FINNEGANS_IMPORT_COLUMNS],
+    ...rows.map((row) => FINNEGANS_IMPORT_COLUMNS.map((column) => {
+      const value = row[column] ?? "";
+      switch (column) {
+        case "VALOR1":
+          return value === "" ? null : Number(value);
+        case "FECHAAPLICACION":
+        case "FECHADESDE":
+        case "FECHAHASTA":
+          return value === "" ? null : finnegansDateCell(value);
+        default:
+          return value;
+      }
+    })),
+  ];
   const worksheet = XLSX.utils.aoa_to_sheet(sheetRows, { cellDates: false });
   worksheet["!cols"] = [{ wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 8 }, { wch: 14 }, { wch: 16 }, { wch: 12 }, { wch: 12 }, { wch: 40 }];
   const workbook = XLSX.utils.book_new();

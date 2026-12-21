@@ -7,6 +7,7 @@ import { env } from "./config/env";
 import { requestBodyLimits } from "./shared/http/bodyLimits";
 import { trustProxySetting } from "./shared/http/clientIp";
 import { requestLogger } from "./middlewares/requestLogger";
+import { networkTransferScope } from "./middlewares/networkTransferScope";
 import { isExemptFromGlobalRateLimit } from "./modules/clock/clockRateLimits";
 import { apiRouter } from "./routes";
 import { errorHandler } from "./shared/errors/errorHandler";
@@ -30,6 +31,9 @@ export function createApp() {
     cors({
       origin: parseCorsOrigins(env.CORS_ORIGIN),
       credentials: true,
+      // NT5: el frontend (otro origen) lee el ETag de la foto de una fichada
+      // para revalidar su copia en memoria (If-None-Match).
+      exposedHeaders: ["ETag"],
     }),
   );
   app.use(
@@ -51,6 +55,7 @@ export function createApp() {
   // (shared/http/bodyLimits.ts).
   app.use(...requestBodyLimits(env.API_PREFIX));
   app.use(requestLogger);
+  app.use(networkTransferScope);
   app.use((_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     next();

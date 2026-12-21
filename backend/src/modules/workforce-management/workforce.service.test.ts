@@ -1999,4 +1999,59 @@ describe("workforceService.closureHoursExport", () => {
     mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([]);
     await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh)).rejects.toMatchObject({ statusCode: 403, code: "EMPLOYEE_SCOPE_FORBIDDEN" });
   });
+
+  // Niveles 1, 2 y 3 exportan, cada uno dentro de su alcance (employeeAccessWhere):
+  // N1 todo, N2 sus legajos a cargo, N3 los de su N2 y, si está restringido, sólo sus grupos de turnos.
+  describe("alcance por nivel", () => {
+    const n2 = { id: "user-n2", name: "Sofía Supervisión", role: roles.supervision } as unknown as Express.AuthUser;
+    const n3 = { id: "user-n3", name: "Carlos Carga", role: roles.cargaHoraria } as unknown as Express.AuthUser;
+    const n3Groups = { ...n3, shiftGroupRestriction: { supervisorUserIds: ["user-n2"] } } as unknown as Express.AuthUser;
+
+    it("Nivel 1: alcance completo (sin filtro de legajos)", async () => {
+      mockedPrisma.monthlyTimeClosure.findMany
+        .mockResolvedValueOnce([{ employeeId: EMP_A }, { employeeId: EMP_B }])
+        .mockResolvedValueOnce([closedRow(EMP_A, settlementSnapshot(60, [])), closedRow(EMP_B, settlementSnapshot(60, []))]);
+      const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 2, closedEmployeesFingerprint: fp(EMP_A, EMP_B) }, rrhh);
+      expect(result.employeeCount).toBe(2);
+      expect(employeeAccessWhere(rrhh)).toEqual({});
+      expect(mockedPrisma.monthlyTimeClosure.findMany.mock.calls[0]![0]).toMatchObject({ where: { period: "2026-11", status: "CERRADO", employee: {} } });
+    });
+
+    it.each([["Nivel 2", n2], ["Nivel 3", n3], ["Nivel 3 restringido por grupos de turnos", n3Groups]])("%s — todos los cerrados: candidatos y relectura filtrados por su alcance", async (_label, actor) => {
+      mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+      mockedPrisma.monthlyTimeClosure.findMany
+        .mockResolvedValueOnce([{ employeeId: EMP_A }])
+        .mockResolvedValueOnce([closedRow(EMP_A, settlementSnapshot(60, []))]);
+      const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 1, closedEmployeesFingerprint: fp(EMP_A) }, actor, { userId: actor.id });
+
+      expect(result.employeeCount).toBe(1);
+      const scope = employeeAccessWhere(actor);
+      expect(scope).not.toEqual({});
+      for (const [args] of mockedPrisma.monthlyTimeClosure.findMany.mock.calls) expect(args).toMatchObject({ where: { period: "2026-11", status: "CERRADO", employee: scope } });
+      expect(mockedPrisma.employee.findMany.mock.calls[0]![0]).toMatchObject({ where: { AND: [{ id: { in: [EMP_A] } }, scope] } });
+      expect(auditService.registerWithin).toHaveBeenCalledWith(mockedPrisma, expect.objectContaining({ action: "EXPORT", entity: "MonthlyClosureHoursExport", after: expect.objectContaining({ scope: "ALL_CLOSED", employeeCount: 1 }) }));
+    });
+
+    it.each([["Nivel 2", n2], ["Nivel 3", n3], ["Nivel 3 restringido por grupos de turnos", n3Groups]])("%s — seleccionados con un legajo fuera de su alcance → 403 sin archivo ni auditoría", async (_label, actor) => {
+      // EMP_B cerrado pero fuera del alcance: la consulta filtrada sólo devuelve EMP_A.
+      mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+      mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([closedRow(EMP_A, settlementSnapshot(60, [])), closedRow(EMP_B, settlementSnapshot(60, []))]);
+      await expect(workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, actor)).rejects.toMatchObject({ statusCode: 403, code: "EMPLOYEE_SCOPE_FORBIDDEN" });
+      expect(mockedPrisma.employee.findMany.mock.calls[0]![0]).toMatchObject({ where: { AND: [{ id: { in: [EMP_A, EMP_B] } }, employeeAccessWhere(actor)] } });
+      expect(mockedPrisma.hourConcept.findMany).not.toHaveBeenCalled();
+      expect(auditService.registerWithin).not.toHaveBeenCalled();
+    });
+
+    it("Nivel 3 restringido: el filtro es el de sus grupos de turnos, distinto del Nivel 3 sin restricción", () => {
+      expect(employeeAccessWhere(n3Groups)).not.toEqual(employeeAccessWhere(n3));
+    });
+
+    it("Nivel 2 — seleccionados dentro de su alcance: exporta", async () => {
+      mockedPrisma.employee.findMany.mockResolvedValue([employees[0]]);
+      mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([closedRow(EMP_A, settlementSnapshot(60, []))]);
+      const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A] }, n2);
+      expect(result.employeeCount).toBe(1);
+      expect(mockedPrisma.employee.findMany.mock.calls[0]![0]).toMatchObject({ where: { AND: [{ id: { in: [EMP_A] } }, employeeAccessWhere(n2)] } });
+    });
+  });
 });

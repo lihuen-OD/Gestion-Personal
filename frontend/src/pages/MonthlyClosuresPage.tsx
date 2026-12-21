@@ -36,8 +36,9 @@ type BlockerDialog =
 
 export function MonthlyClosuresPage() {
   const { user } = useAuth();
-  // Exportación para liquidación: exclusiva de RRHH (el backend lo exige igual).
-  const canExport = Boolean(user && roleLevel(user.role) === 1);
+  // Exportación para liquidación: Niveles 1, 2 y 3, cada uno sobre sus legajos
+  // autorizados (el backend valida el alcance de nuevo en cada exportación).
+  const canExport = Boolean(user && [1, 2, 3].includes(roleLevel(user.role)));
   const [searchParams, setSearchParams] = useSearchParams();
   const period = searchParams.get("period") || currentMonthPeriod();
   const setPeriod = (value: string) => setSearchParams((current) => {
@@ -128,7 +129,7 @@ export function MonthlyClosuresPage() {
   } as MonthlyClosure));
   const openRows = rows.filter((row) => row.status === "ABIERTO");
   const selectedRows = rows.filter((row) => selected.includes(row.id));
-  // RRHH también selecciona cerrados (para exportar); cerrar actúa sólo sobre los abiertos.
+  // Quien exporta también selecciona cerrados; cerrar actúa sólo sobre los abiertos.
   const selectedOpenIds = selectedRows.filter((row) => row.status === "ABIERTO").map((row) => row.employeeId);
   // Desde los cierres, no desde la tabla: incluye legajos dados de baja con el mes cerrado.
   const closedCount = closures.filter((item) => item.status === "CERRADO").length;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { AlertTriangle, CalendarDays, CheckCircle2, DoorOpen, TimerReset } from "lucide-react";
+import { PunchPhotoSessionChangedError } from "../services/api/punchPhotoCache";
 import { attendanceApiService, type AttendanceObservation, type AttendanceShift } from "../services/api/attendanceApiService";
 import { getUserErrorMessage } from "../services/api/apiClient";
 import { WorkShiftSegmentsPanel } from "../components/attendance/WorkShiftSegmentsPanel";
@@ -116,6 +117,7 @@ export function AttendancePage() {
   const [photoPreview, setPhotoPreview] = useState<{ url: string; title: string }>();
   const [photoError, setPhotoError] = useState("");
   const [photoLoading, setPhotoLoading] = useState(false);
+  const photoRequest = useRef(0);
   const [segmentsShift, setSegmentsShift] = useState<AttendanceShift>();
 
   useEffect(() => {
@@ -309,19 +311,23 @@ export function AttendancePage() {
   };
 
   const openPunchPhoto = async (id: string) => {
+    // NT5: si se abre otra foto antes de que llegue ésta, la respuesta vieja no pisa a la nueva.
+    const request = ++photoRequest.current;
     setPhotoError("");
     setPhotoLoading(true);
     try {
       const result = await attendanceApiService.downloadPunchPhoto(id);
+      if (request !== photoRequest.current) return;
       closePhotoPreview();
       setPhotoPreview({
         url: URL.createObjectURL(result.blob),
         title: result.fileName || "Foto de fichada",
       });
     } catch (err) {
-      setPhotoError(getUserErrorMessage(err, "No se pudo abrir la foto de la fichada."));
+      // Una descarga de una sesión anterior (logout/cambio de cuenta) no muestra nada.
+      if (request === photoRequest.current && !(err instanceof PunchPhotoSessionChangedError)) setPhotoError(getUserErrorMessage(err, "No se pudo abrir la foto de la fichada."));
     } finally {
-      setPhotoLoading(false);
+      if (request === photoRequest.current) setPhotoLoading(false);
     }
   };
 
