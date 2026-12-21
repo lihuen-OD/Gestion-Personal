@@ -4,6 +4,7 @@ import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { resolveRotationBlockCandidates, resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
+import { resolveRotationObligations } from "../shifts/rotationObligation.service";
 import { isStillObligated, loadHolidayObligations } from "../shifts/holidayObligation";
 import { lateEntryThresholdMs } from "../shifts/workShiftEvaluation.service";
 import {
@@ -349,15 +350,28 @@ async function resolvePendingBlockIncidents(candidates: readonly BlockCandidate[
  * (checkpoint durable propio, mismo mecanismo que 15M.19A) — ver
  * docs/decisions/MISSING_EXPECTED_ENTRY_15M19B.md.
  */
+/**
+ * NT2: lo que evalúa el tick para `dateKey` — obligación de hoy y bloques de
+ * rotación de ayer — con UNA sola resolución de rotaciones para ambas fechas
+ * (antes, dos cargas completas de la configuración por tick). Vive sólo
+ * dentro de esta llamada: no hay caché entre ciclos.
+ */
+export async function resolveMissingEntryInputs(dateKey: string) {
+  const yesterdayKey = previousCalendarDateKey(dateKey);
+  const rotationPrefetch = await resolveRotationObligations({ dateKeys: [yesterdayKey, dateKey], activeEmployeesOnly: true });
+  const today = await resolveWorkObligationCandidates(dateKey, { rotationPrefetch });
+  const { candidates: yesterdayCandidates } = await resolveRotationBlockCandidates(yesterdayKey, undefined, rotationPrefetch);
+  return { today, yesterdayCandidates };
+}
+
 export async function checkMissingExpectedEntries(now: Date = new Date()): Promise<MissingEntryCheckResult> {
   const dateKey = todayArgentinaDateKey(now);
-  const { candidates } = await resolveWorkObligationCandidates(dateKey);
   // R4.3b: bloques de AYER cuya tolerancia vence HOY (empiezan cerca de la
   // medianoche): ningún otro tick los vería vencidos y el catch-up sólo crea
   // faltas de bloques ya vencidos. Con las tablas de rotación vacías es una
   // consulta vacía.
+  const { today: { candidates }, yesterdayCandidates } = await resolveMissingEntryInputs(dateKey);
   const todayStart = argentinaDayRange(dateKey).startAt.getTime();
-  const { candidates: yesterdayCandidates } = await resolveRotationBlockCandidates(previousCalendarDateKey(dateKey));
   const yesterdayTail = yesterdayCandidates.filter(isBlockCandidate).filter((candidate) => entryDeadline(candidate) >= todayStart);
   if (!candidates.length && !yesterdayTail.length) return { candidates: 0, due: 0, created: 0, resolved: 0 };
 

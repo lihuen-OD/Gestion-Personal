@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
 import { buildExpectedBlock } from "../shifts/rotationPlan";
 import type { LoadedRotationTemplate } from "../shifts/rotationPlan.loader";
-import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
+import { resolveRotationObligations } from "../shifts/rotationObligation.service";
+import { resolveRotationBlockCandidates, resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
 import * as inactivity from "./attendanceInactivity.service";
 import { checkMissingEntriesForElapsedDate, checkMissingExpectedEntries } from "./missingEntry.service";
 
@@ -28,6 +29,10 @@ vi.mock("../../shared/prisma/client", () => ({
 vi.mock("../shifts/workObligation.service", () => ({
   resolveWorkObligationCandidates: vi.fn(),
   resolveRotationBlockCandidates: vi.fn(async () => ({ rotation: new Map(), candidates: [] })),
+}));
+
+vi.mock("../shifts/rotationObligation.service", () => ({
+  resolveRotationObligations: vi.fn(async () => new Map()),
 }));
 
 vi.mock("./attendanceInactivity.service", async (importOriginal) => ({
@@ -81,6 +86,18 @@ beforeEach(() => {
   tx.attendanceInactivityIncident.findFirst.mockResolvedValue(null);
   tx.attendanceInactivityIncident.count.mockImplementation(async (args: { where: { scheduledStartAt: { in: Date[] } } }) => args.where.scheduledStartAt.in.length);
   db.attendanceInactivityIncident.findMany.mockResolvedValue([]);
+});
+
+describe("checkMissingExpectedEntries — carga compartida de rotaciones (NT2)", () => {
+  it("una sola carga de rotaciones para ayer y hoy, reutilizada por ambas resoluciones", async () => {
+    const prefetch = new Map([["jose", new Map()]]);
+    (resolveRotationObligations as Mock).mockResolvedValueOnce(prefetch);
+    await checkMissingExpectedEntries(at("07:10:30"));
+    expect(resolveRotationObligations).toHaveBeenCalledTimes(1);
+    expect(resolveRotationObligations).toHaveBeenCalledWith({ dateKeys: ["2026-11-05", FRI], activeEmployeesOnly: true });
+    expect(resolveWorkObligationCandidates).toHaveBeenCalledWith(FRI, { rotationPrefetch: prefetch });
+    expect(resolveRotationBlockCandidates).toHaveBeenCalledWith("2026-11-05", undefined, prefetch);
+  });
 });
 
 describe("checkMissingExpectedEntries — camino por bloque (R4.3b)", () => {
