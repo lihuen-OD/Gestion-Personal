@@ -17,6 +17,7 @@ import { argentinaCalendarDate, calendarDateKey } from "../../shared/datetime/ar
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import type { RotationConfiguration, RotationTemplateRef } from "./rotationPlan";
 import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
+import { withTransferScope } from "../../shared/observability/networkTransferMetrics";
 
 /** Plantilla cargada: lo que necesita el núcleo (RotationTemplateRef) + tolerancias/umbrales de la jornada. */
 export type LoadedRotationTemplate = ShiftTemplateRef & RotationTemplateRef;
@@ -44,7 +45,15 @@ const rotationTemplateSelect = {
 
 const toKey = (date: Date | null) => (date ? calendarDateKey(date) : null);
 
-export async function loadRotationConfiguration(
+export function loadRotationConfiguration(
+  db: RotationLoaderReader,
+  input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean },
+): Promise<RotationConfiguration<LoadedRotationTemplate>> {
+  // NT1: alcance de medición propio (prioridad de NT2/NT3); no-op apagada.
+  return withTransferScope("rotation.loadConfiguration", () => loadRotationConfigurationUnscoped(db, input));
+}
+
+async function loadRotationConfigurationUnscoped(
   db: RotationLoaderReader,
   input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean },
 ): Promise<RotationConfiguration<LoadedRotationTemplate>> {

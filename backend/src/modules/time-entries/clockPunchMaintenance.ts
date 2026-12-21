@@ -8,6 +8,7 @@ import { runMissingEntryCatchUp } from "./missingEntryScheduler";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
 import { clockDevicesService } from "../clock-devices/clockDevices.service";
 import { processStorageArchiveBatch } from "../../shared/storage/storageArchive.worker";
+import { withRootTransferScope, withTransferScope } from "../../shared/observability/networkTransferMetrics";
 
 let running = false;
 let lastOrphanCount: number | undefined;
@@ -15,9 +16,14 @@ let lastOrphanCount: number | undefined;
 export async function maintainClockPunchAttempts() {
   if (running) return;
   running = true;
+  // NT1: alcance de medición del tick (no-op con la medición apagada).
+  await withRootTransferScope("maintenance", runMaintenanceTick);
+}
+
+async function runMaintenanceTick() {
   try {
     const now = Date.now();
-    const expiredShifts = await timeEntriesRepository.expireOpenWorkShifts(new Date(now));
+    const expiredShifts = await withTransferScope("expireOpenWorkShifts", () => timeEntriesRepository.expireOpenWorkShifts(new Date(now)));
     if (expiredShifts.count > 0) {
       console.warn("CLOCK_WORK_SHIFTS_MISSING_EXIT", {
         severity: "warning",
@@ -26,7 +32,7 @@ export async function maintainClockPunchAttempts() {
       });
       for (const item of expiredShifts.items) {
         try {
-          await notifyMissingExit(item.employeeId, item.workShiftId, item.startAt);
+          await withTransferScope("notifyMissingExit", () => notifyMissingExit(item.employeeId, item.workShiftId, item.startAt));
         } catch (error) {
           console.error("CLOCK_WORK_SHIFT_NOTIFY_FAILED", {
             severity: "critical",
@@ -37,7 +43,7 @@ export async function maintainClockPunchAttempts() {
       }
     }
     try {
-      await checkMissingOutRisk(new Date(now));
+      await withTransferScope("checkMissingOutRisk", () => checkMissingOutRisk(new Date(now)));
     } catch (error) {
       console.error("CLOCK_MISSING_OUT_RISK_CHECK_FAILED", {
         severity: "critical",
@@ -51,7 +57,7 @@ export async function maintainClockPunchAttempts() {
     // solos si hay algo que hacer, y la idempotencia de
     // AttendanceInactivityIncident hace seguro reevaluar cada tick.
     try {
-      const missingEntry = await checkMissingExpectedEntries(new Date(now));
+      const missingEntry = await withTransferScope("checkMissingExpectedEntries", () => checkMissingExpectedEntries(new Date(now)));
       if (missingEntry.created > 0 || missingEntry.resolved > 0) {
         console.info("MISSING_EXPECTED_ENTRY_CHECKED", missingEntry);
       }
@@ -62,9 +68,9 @@ export async function maintainClockPunchAttempts() {
       });
     }
 
-    const expired = await timeEntriesRepository.expireClockPunchAttempts(
+    const expired = await withTransferScope("expireClockPunchAttempts", () => timeEntriesRepository.expireClockPunchAttempts(
       new Date(now - env.CLOCK_ATTEMPT_PROCESSING_TTL_MS),
-    );
+    ));
     if (expired.count > 0) {
       console.error("CLOCK_ATTEMPTS_PROCESSING_EXPIRED", {
         severity: "critical",
@@ -73,9 +79,9 @@ export async function maintainClockPunchAttempts() {
       });
     }
 
-    const removed = await timeEntriesRepository.deleteClockPunchAttempts(
+    const removed = await withTransferScope("deleteClockPunchAttempts", () => timeEntriesRepository.deleteClockPunchAttempts(
       new Date(now - env.CLOCK_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60 * 1000),
-    );
+    ));
     if (removed.count > 0) {
       console.info("CLOCK_ATTEMPTS_RETENTION_APPLIED", {
         count: removed.count,
@@ -86,7 +92,7 @@ export async function maintainClockPunchAttempts() {
     // F9: solicitudes PENDING de dispositivos abandonadas (criterios en
     // clockDevicesService.cleanupStalePending). Un error acá no corta el tick.
     try {
-      const pendingCleanup = await clockDevicesService.cleanupStalePending(new Date(now));
+      const pendingCleanup = await withTransferScope("cleanupStalePendingDevices", () => clockDevicesService.cleanupStalePending(new Date(now)));
       if (pendingCleanup.deleted > 0) console.info("CLOCK_DEVICE_STALE_PENDING_DELETED", pendingCleanup);
     } catch (error) {
       console.error("CLOCK_DEVICE_STALE_PENDING_CLEANUP_FAILED", {
@@ -95,9 +101,9 @@ export async function maintainClockPunchAttempts() {
       });
     }
 
-    const orphanCount = await storageFilesRepository.countUnlinkedPunchEvidence(
+    const orphanCount = await withTransferScope("countUnlinkedPunchEvidence", () => storageFilesRepository.countUnlinkedPunchEvidence(
       new Date(now - Math.max(env.CLOCK_ATTEMPT_PROCESSING_TTL_MS, 10 * 60 * 1000)),
-    );
+    ));
     if (orphanCount > 0 && orphanCount !== lastOrphanCount) {
       console.error("CLOCK_STORAGE_ORPHAN_EVIDENCE_DETECTED", {
         severity: "critical",
@@ -107,7 +113,7 @@ export async function maintainClockPunchAttempts() {
     lastOrphanCount = orphanCount;
 
     try {
-      const catchUp = await runAttendanceInactivityCatchUp(new Date());
+      const catchUp = await withTransferScope("attendanceInactivityCatchUp", () => runAttendanceInactivityCatchUp(new Date()));
       if (catchUp.detectedTotal > 0 || catchUp.ranDates.length > 0) {
         console.info("ATTENDANCE_INACTIVITY_DETECTED", catchUp);
       }
@@ -122,7 +128,7 @@ export async function maintainClockPunchAttempts() {
     // elapsados — checkpoint propio, independiente del de inactividad diaria
     // de arriba (ver missingEntryScheduler.ts).
     try {
-      const missingEntryCatchUp = await runMissingEntryCatchUp(new Date());
+      const missingEntryCatchUp = await withTransferScope("missingEntryCatchUp", () => runMissingEntryCatchUp(new Date()));
       if (missingEntryCatchUp.detectedTotal > 0 || missingEntryCatchUp.ranDates.length > 0 || missingEntryCatchUp.bootstrapped) {
         console.info("MISSING_ENTRY_CATCHUP_CHECKED", missingEntryCatchUp);
       }
@@ -136,7 +142,7 @@ export async function maintainClockPunchAttempts() {
     // F12-PERF-4: archivo a Google Drive al final del tick — sus uploads
     // (segundos cada uno) nunca demoran los chequeos de asistencia de arriba.
     try {
-      await processStorageArchiveBatch();
+      await withTransferScope("storageArchiveBatch", () => processStorageArchiveBatch());
     } catch (error) {
       console.error("STORAGE_ARCHIVE_BATCH_FAILED", {
         severity: "critical",
