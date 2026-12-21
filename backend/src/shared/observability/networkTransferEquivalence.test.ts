@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EquivalencePathError, snapshotDateKeys, writeSnapshotAndLoadReference } from "../../../scripts/network-transfer/equivalenceIo";
+import { assertCompared, canonical, EmptyEquivalenceError, EquivalencePathError, snapshotDateKeys, writeSnapshotAndLoadReference } from "../../../scripts/network-transfer/equivalenceIo";
 
 describe("verificador de equivalencia NT2 — recorrido de fechas", () => {
   it("usa el calendario compartido: inclusivo, cruza fin de mes y de año", () => {
@@ -40,5 +40,35 @@ describe("verificador de equivalencia NT2 — la referencia nunca se pisa", () =
   ])("rechaza --out igual a --compare por %s, sin escribir nada", (_case, outPath) => {
     expect(() => writeSnapshotAndLoadReference(snapshot, { out: outPath(dir), compare: join(dir, "ref.json") })).toThrow(EquivalencePathError);
     unchanged();
+  });
+});
+
+describe("verificador de equivalencia NT3 — comparación canónica", () => {
+  const entry = (today: unknown[], yesterday: unknown[], isHoliday = false) => ({ candidates: { isHoliday, candidates: today }, yesterdayCandidates: yesterday });
+
+  it("ignora sólo el orden de los candidatos (no determinista sin ORDER BY)", () => {
+    expect(canonical(entry([{ a: 1 }, { b: 2 }], [{ c: 3 }, { d: 4 }]))).toBe(canonical(entry([{ b: 2 }, { a: 1 }], [{ d: 4 }, { c: 3 }])));
+  });
+
+  it("detecta contenido distinto, candidatos de más o de menos, duplicados y otros campos", () => {
+    const base = canonical(entry([{ a: 1 }, { b: 2 }], [{ c: 3 }]));
+    expect(canonical(entry([{ a: 1 }, { b: 3 }], [{ c: 3 }]))).not.toBe(base);
+    expect(canonical(entry([{ a: 1 }], [{ c: 3 }]))).not.toBe(base);
+    expect(canonical(entry([{ a: 1 }, { b: 2 }, { b: 2 }], [{ c: 3 }]))).not.toBe(base);
+    expect(canonical(entry([{ a: 1 }, { b: 2 }], []))).not.toBe(base);
+    expect(canonical(entry([{ a: 1 }, { b: 2 }], [{ c: 3 }], true))).not.toBe(base);
+  });
+});
+
+describe("verificador diferencial NT3 — sin cobertura no hay éxito", () => {
+  it("rechaza cero comparaciones (base vacía o período sin membresías)", () => {
+    expect(() => assertCompared(0, "rangos=392")).toThrow(EmptyEquivalenceError);
+    expect(() => assertCompared(0, "rangos=392")).toThrow(/NT3_EQ_EMPTY/);
+    expect(() => assertCompared(Number.NaN, "x")).toThrow(EmptyEquivalenceError);
+  });
+
+  it("acepta una verificación que comparó al menos un plan", () => {
+    expect(() => assertCompared(1, "x")).not.toThrow();
+    expect(() => assertCompared(150_200, "x")).not.toThrow();
   });
 });

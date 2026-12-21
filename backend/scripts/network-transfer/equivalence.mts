@@ -10,7 +10,7 @@
  * los candidatos por bloque de ayer. Sólo lee; no escribe incidentes.
  * Con `--compare`, falla (exit 1) ante la primera diferencia.
  */
-import { snapshotDateKeys, writeSnapshotAndLoadReference } from "./equivalenceIo.ts";
+import { canonical, snapshotDateKeys, writeSnapshotAndLoadReference } from "./equivalenceIo.ts";
 
 const args = new Map(process.argv.slice(2).map((arg) => arg.replace(/^--/, "").split("=") as [string, string]));
 const rawUrl = process.env.NT_BENCH_DATABASE_URL ?? "";
@@ -66,7 +66,7 @@ const dates = Object.keys(snapshot);
 const counts = dates.reduce((sum, key) => sum + ((snapshot[key] as { candidates: { candidates: unknown[] } }).candidates.candidates.length), 0);
 console.info(`NT_EQ_SNAPSHOT fechas=${dates.length} candidatosHoy=${counts}`);
 if (before) {
-  const differences = [...new Set([...Object.keys(before), ...dates])].filter((key) => JSON.stringify(before[key]) !== JSON.stringify(snapshot[key]));
+  const differences = [...new Set([...Object.keys(before), ...dates])].filter((key) => canonical(before[key]) !== canonical(snapshot[key]));
   if (differences.length) {
     console.error(`NT_EQ_DIFF ${differences.length} fechas distintas: ${differences.slice(0, 10).join(", ")}`);
     process.exitCode = 1;

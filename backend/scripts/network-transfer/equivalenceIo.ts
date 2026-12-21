@@ -42,3 +42,28 @@ export function writeSnapshotAndLoadReference(
   if (paths.out) writeFileSync(paths.out, JSON.stringify(snapshot, null, 1));
   return reference;
 }
+
+/**
+ * El ORDEN de los candidatos no es determinista ni antes ni después de NT2/NT3
+ * (membresías y asignaciones se consultan sin ORDER BY): dos corridas del mismo
+ * código sobre la misma base pueden diferir sólo en el orden. Se comparan como
+ * multiconjunto; el contenido de cada candidato se compara completo.
+ */
+export function canonical(value: unknown): string {
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  const entry = value as { candidates?: { candidates?: unknown[] } & Record<string, unknown>; yesterdayCandidates?: unknown[] };
+  const sorted = (items: unknown[] = []) => items.map((item) => JSON.stringify(item)).sort();
+  return JSON.stringify({
+    today: { ...entry.candidates, candidates: sorted(entry.candidates?.candidates) },
+    yesterday: sorted(entry.yesterdayCandidates),
+  });
+}
+
+export class EmptyEquivalenceError extends Error {}
+
+/** Una verificación sin comparaciones (base vacía, período sin membresías) nunca es un éxito. */
+export function assertCompared(comparisons: number, context: string): void {
+  if (!Number.isInteger(comparisons) || comparisons <= 0) {
+    throw new EmptyEquivalenceError(`NT3_EQ_EMPTY ${context}: 0 comparaciones; la verificación no cubrió ningún plan.`);
+  }
+}
