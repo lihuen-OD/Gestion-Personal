@@ -23,6 +23,7 @@ import { notifyUsers, workforceService } from "../workforce-management/workforce
 import { checkMissingExpectedEntries } from "../time-entries/missingEntry.service";
 import { findEmployeeIdsWithMatchingEntryEvidence } from "../time-entries/attendanceInactivity.service";
 import { resolveWorkObligationCandidates } from "./workObligation.service";
+import { shiftTemplateLikeSelect } from "./shiftTemplateRef.types";
 import { evaluateShiftEntry, evaluateShiftExit } from "./workShiftEvaluationRunner";
 import { evaluateEmployeeWorkday, type EmployeeWorkdayContext, type HolidayScopeStatus, type WorkdayConvocation, type WorkdayRegimePeriod } from "./expectedWorkday";
 import {
@@ -748,7 +749,14 @@ describe("A8 — estado de la asignación (HABILITADO vs DESHABILITADO)", () => 
     await resolveWorkObligationCandidates(MONDAY);
     expect(db.shiftAssignment.findMany.mock.calls[0]![0]).toEqual({
       where: { status: "HABILITADO", employee: { status: "ACTIVO" }, shiftTemplate: { status: "ACTIVO" } },
-      include: { shiftTemplate: true },
+      select: {
+        employeeId: true,
+        status: true,
+        effectiveFrom: true,
+        effectiveTo: true,
+        weekdays: true,
+        shiftTemplate: { select: { ...shiftTemplateLikeSelect, controlsDailyAbsence: true } },
+      },
     });
   });
 

@@ -64,15 +64,30 @@ vi.mock("../../shared/prisma/client", () => {
     manualHoursCorrection: { upsert: vi.fn().mockResolvedValue({ id: "correction-1" }), deleteMany: vi.fn() },
     manualHoursCorrectionShift: { createMany: vi.fn(), deleteMany: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
   };
+  // NT4: el cierre automático lee régimen y concepto de respaldo EN LOTE
+  // (findMany con employeeId IN). Los tests siguen fijando el resultado por
+  // persona con findFirst: el lote lo pregunta una vez por cada legajo pedido.
+  const byEmployee = (findFirst: Mock) =>
+    vi.fn(async (args: { where: { employeeId: { in: string[] } } & Record<string, unknown> }) => {
+      const rows = [];
+      for (const employeeId of args.where.employeeId.in) {
+        const row = await findFirst({ where: { ...args.where, employeeId } });
+        if (row) rows.push({ employeeId, ...row });
+      }
+      return rows;
+    });
+  const employeeHourConceptFindFirst = vi.fn();
+  const employeeWorkRegimeFindFirst = vi.fn();
   return {
     prisma: {
       ...historyFrom(prismaEmployee),
       // Fichador §32: búsqueda por DNI ignorando separadores (SQL parametrizado).
       $queryRaw: vi.fn(),
       workShift: { findMany: vi.fn(), count: vi.fn() },
-      employeeHourConcept: { findFirst: vi.fn() },
+      employeeHourConcept: { findFirst: employeeHourConceptFindFirst, findMany: byEmployee(employeeHourConceptFindFirst) },
       hourConcept: { findFirst: vi.fn(), findMany: vi.fn() },
-      employeeWorkRegime: { findFirst: vi.fn() },
+      employeeWorkRegime: { findFirst: employeeWorkRegimeFindFirst, findMany: byEmployee(employeeWorkRegimeFindFirst) },
+      shiftAlert: { findMany: vi.fn().mockResolvedValue([]) },
       attendancePunch: { findMany: vi.fn(), count: vi.fn(), findFirst: vi.fn() },
       // F7.1: persistencia del error público de un intento. F11.1: el paso a
       // FAILED es condicional (updateMany) y relee el intento.
@@ -4021,5 +4036,65 @@ describe("P2-1 — vencimiento y rollover con Horas base existentes en la fecha 
     await timeEntriesRepository.expireOpenWorkShifts(new Date("2026-08-15T04:00:00.000Z"));
 
     expect(mockedPrisma.__tx.timeEntry.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("expireOpenWorkShifts — consultas en lote (NT4)", () => {
+  const startAt = new Date("2026-08-14T04:00:00.000Z");
+  const now = new Date("2026-08-15T05:00:00.000Z");
+  const db = () => mockedPrisma as unknown as { employeeWorkRegime: { findMany: Mock }; employeeHourConcept: { findMany: Mock }; shiftAlert: { findMany: Mock } };
+  const shift = (id: string, employeeId: string, overrides: Record<string, unknown> = {}) => ({ id, employeeId, startAt, maxAllowedMinutes: 20 * 60, source: "PORTAL_DNI", hourConcept: { id: "concept-1", name: "Normal" }, ...overrides });
+  const alertOnly = { workRegime: { kind: "TURNO_FLEXIBLE", alertOnOutOfShift: false, openShiftOverflowAction: "ALERT_ONLY" } };
+
+  it("candidatas: sólo las columnas que usa el cierre, mismo filtro, orden y tope", async () => {
+    mockedPrisma.workShift.findMany.mockResolvedValue([]);
+    await timeEntriesRepository.expireOpenWorkShifts(now);
+    expect(mockedPrisma.workShift.findMany).toHaveBeenCalledWith({
+      where: { status: "ABIERTO", endAt: null, startAt: { lt: now } },
+      orderBy: { startAt: "asc" },
+      take: 100,
+      select: { id: true, employeeId: true, startAt: true, maxAllowedMinutes: true, source: true, hourConcept: { select: { id: true, name: true } } },
+    });
+  });
+
+  it("sin jornadas excedidas no consulta régimen, alertas ni conceptos", async () => {
+    mockedPrisma.workShift.findMany.mockResolvedValue([shift("s1", "e1", { startAt: new Date(now.getTime() - 60 * 60_000) })]);
+    await timeEntriesRepository.expireOpenWorkShifts(now);
+    expect(db().employeeWorkRegime.findMany).not.toHaveBeenCalled();
+    expect(db().shiftAlert.findMany).not.toHaveBeenCalled();
+    expect(db().employeeHourConcept.findMany).not.toHaveBeenCalled();
+  });
+
+  it("un régimen y un concepto de respaldo por lote (legajos sin repetir), no uno por jornada", async () => {
+    mockedPrisma.workShift.findMany.mockResolvedValue([shift("s1", "e1", { hourConcept: null }), shift("s2", "e2", { hourConcept: null }), shift("s3", "e1", { hourConcept: null })]);
+    mockedPrisma.employeeHourConcept.findFirst.mockResolvedValue({ hourConcept: { id: "concept-normal", name: "Hora normal" } });
+    mockedPrisma.__tx.workShift.updateMany.mockResolvedValue({ count: 1 });
+    mockedPrisma.__tx.timeEntry.create.mockResolvedValue({});
+
+    const result = await timeEntriesRepository.expireOpenWorkShifts(now);
+
+    expect(db().employeeWorkRegime.findMany).toHaveBeenCalledTimes(1);
+    expect(db().employeeWorkRegime.findMany.mock.calls[0]![0].where.employeeId).toEqual({ in: ["e1", "e2"] });
+    expect(db().employeeHourConcept.findMany).toHaveBeenCalledTimes(1);
+    expect(db().employeeHourConcept.findMany.mock.calls[0]![0]).toEqual({
+      where: { employeeId: { in: ["e1", "e2"] }, hourConcept: { kind: "NORMAL", status: "ACTIVO" } },
+      select: { employeeId: true, hourConcept: { select: { id: true, name: true } } },
+    });
+    expect(result.count).toBe(3);
+    for (const call of mockedPrisma.__tx.workShift.updateMany.mock.calls) expect(call[0].data).toMatchObject({ status: "FALTA_SALIDA", hourConceptId: "concept-normal", hourConceptName: "Hora normal" });
+  });
+
+  it("ALERT_ONLY: una lectura de alertas existentes; las ya marcadas no se vuelven a procesar", async () => {
+    mockedPrisma.workShift.findMany.mockResolvedValue([shift("s1", "e1"), shift("s2", "e2"), shift("s3", "e3")]);
+    mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue(alertOnly);
+    db().shiftAlert.findMany.mockResolvedValueOnce([{ workShiftId: "s2" }]);
+
+    const result = await timeEntriesRepository.expireOpenWorkShifts(now);
+
+    expect(db().shiftAlert.findMany).toHaveBeenCalledTimes(1);
+    expect(db().shiftAlert.findMany).toHaveBeenCalledWith({ where: { type: "POSIBLE_OLVIDO_SALIDA", workShiftId: { in: ["s1", "s2", "s3"] } }, select: { workShiftId: true } });
+    expect(mockedFlagOpenShiftOverflowForReview.mock.calls.map((call) => call[1])).toEqual(["s1", "s3"]);
+    expect(mockedPrisma.__tx.workShift.updateMany).not.toHaveBeenCalled();
+    expect(result.count).toBe(0);
   });
 });

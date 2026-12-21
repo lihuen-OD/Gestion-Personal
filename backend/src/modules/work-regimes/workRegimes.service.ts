@@ -74,8 +74,8 @@ export async function resolveActiveWorkRegime(employeeId: string, instant: Date)
 // muchos empleados candidatos por corrida). El orden `effectiveFrom desc` +
 // "el primero que aparece por empleado gana" reproduce el mismo desempate
 // que `findFirst` en la versión de un solo empleado.
-export async function resolveActiveWorkRegimesForDate(referenceDate: Date): Promise<Map<string, ActiveWorkRegime>> {
-  const rows = await findActiveEmployeeWorkRegimesForDate(referenceDate);
+export async function resolveActiveWorkRegimesForDate(referenceDate: Date, employeeIds?: string[]): Promise<Map<string, ActiveWorkRegime>> {
+  const rows = await findActiveEmployeeWorkRegimesForDate(referenceDate, employeeIds);
   const byEmployee = new Map<string, ActiveWorkRegime>();
   for (const row of rows) {
     if (byEmployee.has(row.employeeId)) continue;

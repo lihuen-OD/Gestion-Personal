@@ -1,4 +1,5 @@
-import { apiDownload, apiRequest } from "./apiClient";
+import { apiRequest } from "./apiClient";
+import { getPunchPhoto } from "./punchPhotoCache";
 import { cachePolicies, cachedData, invalidateCacheFamily } from "../cache";
 
 export type AttendanceEmployee = {
@@ -264,6 +265,6 @@ export const attendanceApiService = {
   },
 
   downloadPunchPhoto(id: string) {
-    return apiDownload(`/time-entries/attendance/punches/${id}/photo`);
+    return getPunchPhoto(id);
   },
 };

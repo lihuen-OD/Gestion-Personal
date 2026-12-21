@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
-import { timeEntriesService } from "./timeEntries.service";
+import { ifNoneMatchIncludes, punchPhotoEtag, timeEntriesService } from "./timeEntries.service";
 import { timeEntriesRepository } from "./timeEntries.repository";
 import { storageService } from "../../shared/storage/storage.service";
 import { roles } from "../../shared/security/roles";
@@ -59,6 +59,7 @@ const basePunch = {
     storageKey: "cloud-key-punch-1",
     mimeType: "image/jpeg",
     driveWebViewLink: null,
+    checksum: null as string | null,
   },
   employee: { legajo: "000123", firstName: "Ana", lastName: "Gomez" },
 };
@@ -109,5 +110,79 @@ describe("timeEntriesService.attendancePunchPhoto — provider persistido (Etapa
       statusCode: 404,
       code: "ATTENDANCE_PUNCH_NOT_FOUND",
     });
+  });
+});
+
+describe("timeEntriesService.attendancePunchPhoto — revalidación (NT5)", () => {
+  const checksum = "a".repeat(64);
+  const etag = `"sha256-${checksum}"`;
+  const neonPunch = { ...basePunch, photoFile: { ...basePunch.photoFile, storageProvider: "NEON_OBJECT_STORAGE", checksum } };
+
+  beforeEach(() => {
+    storage.getStoredFilePublicUrl.mockReturnValue(undefined);
+    storage.downloadStoredFile.mockResolvedValue({ buffer: Buffer.from("foto"), mimeType: "image/jpeg" });
+  });
+
+  it("la primera vista descarga la foto y devuelve el ETag del contenido", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue(neonPunch);
+
+    const result = await timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser);
+
+    expect(result).toMatchObject({ kind: "buffer", etag });
+    expect(storage.downloadStoredFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("con If-None-Match vigente responde not_modified SIN tocar Object Storage", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue(neonPunch);
+
+    const result = await timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser, `W/"otro", ${etag}`);
+
+    expect(result).toEqual({ kind: "not_modified", etag });
+    expect(storage.downloadStoredFile).not.toHaveBeenCalled();
+  });
+
+  it("el alcance se evalúa antes del 304: sin acceso responde 404 aunque el ETag coincida", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue(null);
+
+    await expect(timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser, etag)).rejects.toMatchObject({ statusCode: 404, code: "ATTENDANCE_PUNCH_NOT_FOUND" });
+    expect(repo.findAttendancePunchEvidence).toHaveBeenCalledWith("punch-1", expect.any(Object));
+    expect(storage.downloadStoredFile).not.toHaveBeenCalled();
+  });
+
+  it("un ETag distinto descarga la foto completa", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue(neonPunch);
+
+    const result = await timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser, `"sha256-${"b".repeat(64)}"`);
+
+    expect(result).toMatchObject({ kind: "buffer", etag });
+    expect(storage.downloadStoredFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("sin checksum (foto previa a StorageFile) no hay validador: siempre descarga completa", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue({ ...neonPunch, photoFile: { ...neonPunch.photoFile, checksum: null } });
+
+    const result = await timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser, "*");
+
+    expect(result).toMatchObject({ kind: "buffer", etag: undefined });
+    expect(storage.downloadStoredFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("una URL pública (legado) sigue redirigiendo sin ETag", async () => {
+    repo.findAttendancePunchEvidence.mockResolvedValue({ ...neonPunch, photoUrl: "https://example.invalid/legacy.jpg" });
+
+    const result = await timeEntriesService.attendancePunchPhoto("punch-1", rrhhUser, etag);
+
+    expect(result).toEqual({ kind: "redirect", url: "https://example.invalid/legacy.jpg" });
+  });
+
+  it("punchPhotoEtag sólo acepta un SHA-256 hexadecimal; ifNoneMatchIncludes compara exacto (débil o lista)", () => {
+    expect(punchPhotoEtag("zz")).toBeUndefined();
+    expect(punchPhotoEtag(null)).toBeUndefined();
+    expect(punchPhotoEtag("A".repeat(64))).toBe(`"sha256-${"a".repeat(64)}"`);
+    expect(ifNoneMatchIncludes(undefined, etag)).toBe(false);
+    expect(ifNoneMatchIncludes("*", etag)).toBe(false);
+    expect(ifNoneMatchIncludes(`W/${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchIncludes(`"x", ${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchIncludes(etag.slice(0, -2) + '"', etag)).toBe(false);
   });
 });

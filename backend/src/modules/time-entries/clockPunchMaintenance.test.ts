@@ -4,6 +4,8 @@ import { maintainClockPunchAttempts } from "./clockPunchMaintenance";
 import { timeEntriesRepository } from "./timeEntries.repository";
 import { notifyMissingExit } from "./timeEntries.service";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
+import { checkMissingExpectedEntries } from "./missingEntry.service";
+import { assertNoMaintenanceFailures, InvalidBenchmarkRunError, runCapturingMaintenanceFailures } from "../../../scripts/network-transfer/maintenanceFailures";
 
 // R1.1 (docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §25.1): el tick de
 // mantenimiento de 60 s es quien avisa FALTA_SALIDA después del cierre técnico
@@ -84,5 +86,30 @@ describe("R1.1-C — mantenimiento: aviso FALTA_SALIDA tras el cierre técnico",
     await maintainClockPunchAttempts();
 
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe("NT1 — la prueba reproducible invalida un tick con un paso fallido (hallazgo Codex P2)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    expireOpenWorkShifts.mockResolvedValue({ count: 0, items: [] });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("el tick resuelve igual, pero la captura detecta el fallo y la fase queda inválida", async () => {
+    (checkMissingExpectedEntries as unknown as Mock).mockRejectedValueOnce(new Error("timeout"));
+
+    const { failures } = await runCapturingMaintenanceFailures(() => maintainClockPunchAttempts());
+
+    expect(failures).toEqual(["MISSING_EXPECTED_ENTRY_CHECK_FAILED"]);
+    expect(() => assertNoMaintenanceFailures("tick:on@1", failures)).toThrow(InvalidBenchmarkRunError);
+  });
+
+  it("un tick completo no registra fallos", async () => {
+    const { failures } = await runCapturingMaintenanceFailures(() => maintainClockPunchAttempts());
+    expect(failures).toEqual([]);
+    expect(() => assertNoMaintenanceFailures("tick:off", failures)).not.toThrow();
   });
 });

@@ -16,6 +16,7 @@ import { notifyMissingExit } from "../time-entries/timeEntries.service";
 import { notifyManualHoursConflict } from "../time-entries/manualHoursConflict";
 import { clearNotificationsListCache } from "../workforce-management/workforce.cache";
 import { entryPayloadSchema, exitPayloadSchema, rolloverPayloadSchema } from "./clockPunchPostProcess.payload";
+import { withRootTransferScope, withTransferScope } from "../../shared/observability/networkTransferMetrics";
 import {
   ClockPunchPostProcessLeaseLost,
   clockPunchPostProcessRepository as repository,
@@ -95,12 +96,13 @@ const terminalCodes = new Set(["CLOCK_POSTPROCESS_PAYLOAD_INVALID", "CLOCK_POSTP
  */
 async function runStep(job: ClaimedClockPunchPostProcessJob, step: string, effect: (tx: PrismaTransactionClient) => Promise<unknown>) {
   if (job.stepsCompleted.includes(step)) return;
-  await prisma.$transaction(async (tx) => {
+  // NT1: alcance por paso; el período del paso de desgloses no entra en la etiqueta.
+  await withTransferScope(`step.${step.replace(/\d[\d-]*/g, ":n")}`, () => prisma.$transaction(async (tx) => {
     const done = await repository.lockForStep(tx, job.id, job.attemptCount);
     if (done.includes(step)) return;
     await effect(tx);
     await repository.markStep(tx, job.id, step, leaseUntil());
-  }, STEP_TRANSACTION_OPTIONS);
+  }, STEP_TRANSACTION_OPTIONS));
   job.stepsCompleted.push(step);
 }
 
@@ -288,7 +290,9 @@ function tick() {
     rerun = true;
     return;
   }
-  running = processClockPunchPostProcessBatch()
+  // NT1: alcance raíz; un kick desde una fichada (setImmediate) hereda el
+  // contexto del request y no debe atribuirle este lote.
+  running = withRootTransferScope("postprocess.worker", () => processClockPunchPostProcessBatch())
     .catch((error) => console.error("CLOCK_POSTPROCESS_TICK_FAILED", { severity: "warning", error: error instanceof Error ? error.message : String(error) }))
     .finally(() => {
       running = null;

@@ -656,6 +656,19 @@ function decodeClockPhoto(dataUrl: string, options?: { minBytes?: number; maxByt
  * request). La miniatura ya no se guarda (nadie la servía); el contrato la
  * sigue validando igual que antes.
  */
+// NT5: validador de la foto de una fichada. El checksum es el SHA-256 del
+// contenido guardado al subirla (el archivado lo verifica contra el objeto),
+// así que identifica el contenido sin depender del provider ni de la clave.
+// Sin checksum (fotos previas a StorageFile) no hay validador: descarga completa.
+export function punchPhotoEtag(checksum?: string | null) {
+  return checksum && /^[a-f0-9]{64}$/i.test(checksum) ? `"sha256-${checksum.toLowerCase()}"` : undefined;
+}
+
+export function ifNoneMatchIncludes(header: string | undefined, etag: string) {
+  if (!header) return false;
+  return header.split(",").some((candidate) => candidate.trim().replace(/^W\//, "") === etag);
+}
+
 async function storeClockPunchPhoto(input: ClockPhotoPunchInput, deviceId: string, timestamp: Date, audit?: AuditContext): Promise<ClockPhotoEvidence> {
   const storageStarted = performance.now();
   const { buffer, mimeType } = decodeClockPhoto(input.photo, { label: "foto de fichada" });
@@ -1226,7 +1239,11 @@ export const timeEntriesService = {
     };
   },
 
-  async attendancePunchPhoto(id: string, user: Express.AuthUser) {
+  // NT5: `ifNoneMatch` es el validador que el frontend guardó en memoria. El
+  // 304 se decide DESPUÉS del alcance por empleado (cada vista vuelve a
+  // autorizarse) y ANTES de bajar el objeto: una foto ya vista no vuelve a
+  // salir de Object Storage ni de Render. Ver docs/performance/NETWORK_TRANSFER_NT5.md.
+  async attendancePunchPhoto(id: string, user: Express.AuthUser, ifNoneMatch?: string) {
     const punch = await timeEntriesRepository.findAttendancePunchEvidence(id, employeeAccessWhere(user));
     if (!punch) throw new AppError("Fichada no encontrada", 404, "ATTENDANCE_PUNCH_NOT_FOUND");
     const storageKey = punch.photoFile?.storageKey || punch.photoStoragePath;
@@ -1247,11 +1264,15 @@ export const timeEntriesService = {
       };
     }
 
+    const etag = punchPhotoEtag(fileRef?.checksum);
+    if (etag && ifNoneMatchIncludes(ifNoneMatch, etag)) return { kind: "not_modified" as const, etag };
+
     const downloaded = fileRef ? await storageService.downloadStoredFile(fileRef) : await storageService.download(storageKey);
     if (downloaded) {
       return {
         kind: "buffer" as const,
         buffer: downloaded.buffer,
+        etag,
         fileName: `fichada-${punch.employee.legajo}-${punch.type.toLowerCase()}.jpg`,
         mimeType: downloaded.mimeType || punch.photoFile?.mimeType || "image/jpeg",
       };
@@ -1265,6 +1286,7 @@ export const timeEntriesService = {
 
     return {
       kind: "file" as const,
+      etag,
       path: filePath,
       fileName: `fichada-${punch.employee.legajo}-${punch.type.toLowerCase()}.jpg`,
       mimeType: "image/jpeg",

@@ -46,7 +46,7 @@ export type RotationObligation = {
 
 export type RotationObligationReader = Pick<
   PrismaTransactionClient,
-  "shiftRotationCrewMember" | "shiftRotation" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "holidayConvocationPolicy" | "doubleHourRule"
+  "shiftRotationCrewMember" | "shiftRotation" | "shiftRotationDay" | "shiftTemplate" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "holidayConvocationPolicy" | "doubleHourRule"
 >;
 
 const convocationTemplateSelect = {
