@@ -149,12 +149,26 @@ describe("MonthlyClosuresPage — exportación de horas para liquidación", () =
   const third = { id: "33333333-3333-4333-8333-333333333333", legajo: "300", firstName: "Carla", lastName: "Ruiz" };
   const closedClosure = (owner: typeof employee, id: string) => ({ id, employeeId: owner.id, period: PERIOD, status: "CERRADO" as const, employee: owner });
 
-  it("sólo RRHH ve Exportar Excel; otro nivel no puede seleccionar cerrados", async () => {
-    auth.role = "Nivel 2 - Supervisión / Gestión";
+  it.each(["Nivel 1 - RRHH", "Nivel 2 - Supervisión / Gestión", "Nivel 3 - Administrativo de Carga Horaria"])("%s ve Exportar Excel, selecciona cerrados y exporta los legajos de su listado", async (role) => {
+    auth.role = role;
     vi.mocked(workforceApiService.closures).mockResolvedValue(listOf([closedClosure(employee, "c1")]));
+    vi.mocked(workforceApiService.exportClosureHours).mockResolvedValue({ blob: new Blob(["xlsx"]), fileName: "horas_liquidacion_2026-10.xlsx" });
     renderPage();
-    expect(await screen.findByLabelText("Seleccionar 100")).toBeDisabled();
-    expect(screen.queryByRole("button", { name: "Exportar Excel" })).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByLabelText("Seleccionar 100"));
+    await userEvent.click(screen.getByRole("button", { name: "Exportar Excel" }));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Exportar 1 legajo" }));
+    expect(workforceApiService.exportClosureHours).toHaveBeenCalledWith({ period: PERIOD, scope: "SELECTED", employeeIds: [employee.id] });
+  });
+
+  it("legajos fuera del alcance: muestra el rechazo del servidor y no descarga nada", async () => {
+    auth.role = "Nivel 3 - Administrativo de Carga Horaria";
+    vi.mocked(workforceApiService.closures).mockResolvedValue(listOf([closedClosure(employee, "c1")]));
+    vi.mocked(workforceApiService.exportClosureHours).mockRejectedValue(new ApiError("Uno o más legajos están fuera de tu alcance", "EMPLOYEE_SCOPE_FORBIDDEN", 403));
+    renderPage();
+    await userEvent.click(await screen.findByRole("button", { name: "Exportar Excel" }));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Exportar 1 legajo" }));
+    expect(await within(screen.getByRole("dialog")).findByText("Uno o más legajos están fuera de tu alcance")).toBeInTheDocument();
+    expect(saveDownloadedFile).not.toHaveBeenCalled();
   });
 
   it("todos los cerrados: informa la cantidad (incluye cierres de legajos que no figuran en la tabla), envía esa cantidad y descarga el archivo", async () => {

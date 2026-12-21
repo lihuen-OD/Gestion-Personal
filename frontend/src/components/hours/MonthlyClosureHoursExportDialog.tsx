@@ -13,7 +13,7 @@ const legajos = (count: number) => `${count} ${count === 1 ? "legajo" : "legajos
 
 /**
  * Exportación de horas para liquidación (docs/decisions/MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md).
- * Sólo RRHH. Alcance explícito: todos los cerrados del período o los
+ * Niveles 1, 2 y 3, sobre los legajos de su alcance. Alcance explícito: todos los cerrados del período o los
  * seleccionados en la tabla; una selección con legajos abiertos no se exporta
  * parcialmente (el backend vuelve a validarlo todo).
  */
