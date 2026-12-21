@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { assertCompared, canonical, EmptyEquivalenceError, EquivalencePathError, snapshotDateKeys, writeSnapshotAndLoadReference } from "../../../scripts/network-transfer/equivalenceIo";
+import { assertCompared, assertExpireCoverage, canonical, canonicalRows, prepareSnapshotIo, EmptyEquivalenceError, EquivalencePathError, snapshotDateKeys, writeSnapshotAndLoadReference } from "../../../scripts/network-transfer/equivalenceIo";
 
 describe("verificador de equivalencia NT2 — recorrido de fechas", () => {
   it("usa el calendario compartido: inclusivo, cruza fin de mes y de año", () => {
@@ -70,5 +70,65 @@ describe("verificador diferencial NT3 — sin cobertura no hay éxito", () => {
   it("acepta una verificación que comparó al menos un plan", () => {
     expect(() => assertCompared(1, "x")).not.toThrow();
     expect(() => assertCompared(150_200, "x")).not.toThrow();
+  });
+});
+
+describe("verificador NT4 — filas canónicas", () => {
+  it("ordena por contenido completo sin perder ni fusionar filas", () => {
+    const rows = [{ a: 2 }, { a: 1 }, { a: 2 }];
+    expect(canonicalRows(rows)).toEqual([{ a: 1 }, { a: 2 }, { a: 2 }]);
+    expect(canonicalRows([{ a: 1 }, { a: 2 }])).toEqual(canonicalRows([{ a: 2 }, { a: 1 }]));
+    expect(rows).toEqual([{ a: 2 }, { a: 1 }, { a: 2 }]);
+  });
+});
+
+describe("verificador NT4 — E/S validada antes de escribir en el clon", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "nt4-io-"));
+    writeFileSync(join(dir, "ref.json"), JSON.stringify({ ticks: [] }));
+    writeFileSync(join(dir, "bad.json"), "{no es json");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const files = () => readdirSync(dir).sort();
+
+  it.each([
+    ["sin --out", { compare: "ref.json" }, /--out es obligatorio/],
+    ["referencia inexistente", { out: "out.json", compare: "nope.json" }, /no existe/],
+    ["referencia con JSON inválido", { out: "out.json", compare: "bad.json" }, /no es JSON válido/],
+    ["carpeta de destino inexistente", { out: "falta/out.json", compare: "ref.json" }, /carpeta de --out no existe/],
+    ["--out igual a --compare", { out: "ref.json", compare: "ref.json" }, /mismo archivo/],
+  ])("rechaza %s sin escribir nada", (_case, paths, message) => {
+    const resolved = Object.fromEntries(Object.entries(paths).map(([key, value]) => [key, join(dir, value)]));
+    expect(() => prepareSnapshotIo(resolved, { requireOut: true })).toThrow(message);
+    expect(files()).toEqual(["bad.json", "ref.json"]);
+  });
+
+  it("válida: lee la referencia ya y escribe el snapshot sólo al llamar a write", () => {
+    const io = prepareSnapshotIo({ out: join(dir, "out.json"), compare: join(dir, "ref.json") }, { requireOut: true });
+    expect(io.reference).toEqual({ ticks: [] });
+    expect(existsSync(join(dir, "out.json"))).toBe(false);
+    io.write({ ticks: [1] });
+    expect(JSON.parse(readFileSync(join(dir, "out.json"), "utf8"))).toEqual({ ticks: [1] });
+  });
+});
+
+describe("verificador NT4 — cobertura efectiva de los caminos optimizados", () => {
+  const full = { overLimitAtStart: 20, autoClosed: 10, alertOnlyFlagged: 10, fallbackConceptClosed: 10, secondTickAlertsCreated: 0, secondTickClosed: 0 };
+
+  it("acepta una corrida que ejercitó todos los caminos", () => {
+    expect(() => assertExpireCoverage(full)).not.toThrow();
+  });
+
+  it.each([
+    ["sin jornadas excedidas", { overLimitAtStart: 0, autoClosed: 0, alertOnlyFlagged: 0, fallbackConceptClosed: 0 }, /jornadas excedidas al inicio/],
+    ["sin cierre automático", { autoClosed: 0 }, /cierre automático/],
+    ["sin régimen de solo alerta", { alertOnlyFlagged: 0 }, /régimen de solo alerta/],
+    ["sin concepto de respaldo", { fallbackConceptClosed: 0 }, /concepto de respaldo/],
+    ["con alertas duplicadas en el segundo tick", { secondTickAlertsCreated: 3 }, /prevención de duplicados/],
+    ["con cierres repetidos en el segundo tick", { secondTickClosed: 1 }, /prevención de duplicados/],
+  ])("rechaza %s", (_case, override, message) => {
+    expect(() => assertExpireCoverage({ ...full, ...override })).toThrow(EmptyEquivalenceError);
+    expect(() => assertExpireCoverage({ ...full, ...override })).toThrow(message);
   });
 });

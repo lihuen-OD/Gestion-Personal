@@ -111,12 +111,12 @@ function memoryReader(data: Dataset, fromKey: string, toKey: string) {
       findMany: async () =>
         data.memberships
           .filter((row) => inRange(row.effectiveFrom, row.effectiveTo, fromKey, toKey))
-          .map((row) => ({ employeeId: row.employeeId, crewId: row.crewId, effectiveFrom: day(row.effectiveFrom), effectiveTo: row.effectiveTo ? day(row.effectiveTo) : null, crew: { rotationId: row.rotationId } })),
+          .map((row) => ({ employeeId: row.employeeId, crewId: row.crewId, effectiveFrom: day(row.effectiveFrom), effectiveTo: row.effectiveTo ? day(row.effectiveTo) : null })),
     },
     shiftRotation: {
-      findMany: async (args: { where: { id: { in: string[] } } }) =>
+      findMany: async (args: { where: { crews: { some: { id: { in: string[] } } } } }) =>
         data.rotations
-          .filter((rotation) => args.where.id.in.includes(rotation.id))
+          .filter((rotation) => rotation.crews.some((crew) => args.where.crews.some.id.in.includes(crew.id)))
           .map((rotation) => ({
             ...rotation,
             versions: data.versions

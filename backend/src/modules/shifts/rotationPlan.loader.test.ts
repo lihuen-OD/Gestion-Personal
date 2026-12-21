@@ -59,7 +59,9 @@ describe("loadRotationConfiguration", () => {
     });
     const rotationArgs = db.shiftRotation.findMany.mock.calls[0]![0];
     expect(rotationArgs.relationLoadStrategy).toBe("join");
-    expect(rotationArgs.where).toEqual({ id: { in: ["r1"] } });
+    expect(rotationArgs.where).toEqual({ crews: { some: { id: { in: ["c1"] } } } });
+    // NT4: la membresía no trae la relación `crew`; la rotación sale de `crews`.
+    expect(memberArgs.select).toEqual({ employeeId: true, crewId: true, effectiveFrom: true, effectiveTo: true });
     expect(rotationArgs.select.versions.where).toEqual({ effectiveFrom: { lte: day("2026-11-07") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: day("2026-11-05") } }] });
     expect(rotationArgs.select.versions.select.days).toBeUndefined();
     expect(db.shiftRotationDay.findMany.mock.calls[0]![0].where).toEqual({ OR: [{ versionId: "v1", crewId: "c1", cycleWeekIndex: 0, weekday: { in: [4, 5, 6] } }] });

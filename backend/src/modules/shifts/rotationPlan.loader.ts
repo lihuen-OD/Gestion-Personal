@@ -15,7 +15,8 @@
  * Consultas constantes por lote, nunca por empleado ni por día:
  *   1. membresías vigentes en el rango (si no hay, termina: camino legacy
  *      sin más consultas — con las tablas vacías éste es el único costo);
- *   2. las rotaciones de esas membresías con equipos y versiones del rango (`join`);
+ *   2. las rotaciones de los equipos de esas membresías, con equipos y versiones
+ *      del rango (`join`); la rotación de cada membresía sale de esos equipos;
  *   3. sólo los días (con bloques) de las celdas (versión, equipo, semana del
  *      ciclo, día de semana) alcanzables desde el rango — ver `reachableDayCells`;
  *   4. las plantillas de esos bloques, UNA vez por id (compartidas entre bloques).
@@ -76,20 +77,16 @@ async function loadRotationConfigurationUnscoped(
       ...(employeeIds ? { employeeId: { in: employeeIds } } : {}),
       ...(input.activeEmployeesOnly ? { employee: { status: "ACTIVO" } } : {}),
     },
-    select: { employeeId: true, crewId: true, effectiveFrom: true, effectiveTo: true, crew: { select: { rotationId: true } } },
+    // NT4: sin la relación `crew` (un JSON por fila más el id implícito): la
+    // rotación de cada equipo sale de `crews` de la consulta siguiente.
+    select: { employeeId: true, crewId: true, effectiveFrom: true, effectiveTo: true },
   });
   if (!memberships.length) return EMPTY_ROTATION_CONFIGURATION;
 
-  const crewsByRotation = new Map<string, Set<string>>();
-  for (const membership of memberships) {
-    const crews = crewsByRotation.get(membership.crew.rotationId) ?? new Set<string>();
-    crews.add(membership.crewId);
-    crewsByRotation.set(membership.crew.rotationId, crews);
-  }
-
+  const memberCrewIds = [...new Set(memberships.map((membership) => membership.crewId))];
   const rotations = await db.shiftRotation.findMany({
     relationLoadStrategy: "join",
-    where: { id: { in: [...crewsByRotation.keys()] } },
+    where: { crews: { some: { id: { in: memberCrewIds } } } },
     select: {
       id: true,
       code: true,
@@ -101,6 +98,19 @@ async function loadRotationConfigurationUnscoped(
       },
     },
   });
+  // Cada equipo pertenece a una sola rotación (FK obligatoria `ShiftRotationCrew.rotationId`).
+  const rotationOfCrew = new Map(rotations.flatMap((rotation) => rotation.crews.map((crew) => [crew.id, rotation.id] as const)));
+  const rotationIdOf = (crewId: string) => {
+    const rotationId = rotationOfCrew.get(crewId);
+    if (!rotationId) throw new Error(`loadRotationConfiguration: equipo ${crewId} de una membresía sin rotación.`);
+    return rotationId;
+  };
+  const crewsByRotation = new Map<string, Set<string>>();
+  for (const membership of memberships) {
+    const rotationId = rotationIdOf(membership.crewId);
+    crewsByRotation.set(rotationId, (crewsByRotation.get(rotationId) ?? new Set<string>()).add(membership.crewId));
+  }
+
   const snapshots = rotations.map((rotation) => ({
     id: rotation.id,
     code: rotation.code,
@@ -140,7 +150,7 @@ async function loadRotationConfigurationUnscoped(
   return {
     memberships: memberships.map((membership) => ({
       employeeId: membership.employeeId,
-      rotationId: membership.crew.rotationId,
+      rotationId: rotationIdOf(membership.crewId),
       crewId: membership.crewId,
       effectiveFrom: calendarDateKey(membership.effectiveFrom),
       effectiveTo: toKey(membership.effectiveTo),
