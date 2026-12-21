@@ -5,7 +5,7 @@ import type { Mock } from "vitest";
 
 /**
  * Exportación para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md) por el
- * router real de workforce: permiso exclusivo de RRHH, validación del cuerpo
+ * router real de workforce: permiso para Niveles 1, 2 y 3, validación del cuerpo
  * y respuesta como archivo .xlsx. El servicio está mockeado (tiene sus propios
  * tests en workforce.service.test.ts).
  */
@@ -65,8 +65,26 @@ describe("POST /workforce/closures/hours-export", () => {
     expect(exportMock).toHaveBeenCalledWith({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP] }, expect.objectContaining({ role: "NIVEL_1_RRHH" }), expect.anything());
   });
 
-  it.each(["NIVEL_2_SUPERVISION", "NIVEL_3_CARGA_HORARIA"])("%s no puede exportar (403) y el servicio no se invoca", async (role) => {
-    const response = await post({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 3, closedEmployeesFingerprint: FINGERPRINT }, role);
+  // Niveles 1, 2 y 3 llegan al servicio, que acota los legajos al alcance de cada uno.
+  it.each(["NIVEL_1_RRHH", "NIVEL_2_SUPERVISION", "NIVEL_3_CARGA_HORARIA"])("%s puede exportar: el servicio recibe su usuario para validar el alcance", async (role) => {
+    const allClosed = { period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 3, closedEmployeesFingerprint: FINGERPRINT };
+    expect((await post(allClosed, role)).status).toBe(200);
+    expect((await post({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP] }, role)).status).toBe(200);
+    expect(exportMock).toHaveBeenNthCalledWith(1, allClosed, expect.objectContaining({ role }), expect.anything());
+    expect(exportMock).toHaveBeenNthCalledWith(2, { period: "2026-11", scope: "SELECTED", employeeIds: [EMP] }, expect.objectContaining({ role }), expect.anything());
+  });
+
+  it.each(["NIVEL_2_SUPERVISION", "NIVEL_3_CARGA_HORARIA"])("%s con legajos fuera de su alcance recibe 403 del servicio y ningún archivo", async (role) => {
+    const { AppError } = await import("../../shared/errors/AppError");
+    exportMock.mockRejectedValueOnce(new AppError("Uno o más legajos están fuera de tu alcance", 403, "EMPLOYEE_SCOPE_FORBIDDEN"));
+    const response = await post({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP] }, role);
+    expect(response.status).toBe(403);
+    expect(response.headers.get("content-type")).not.toContain("spreadsheetml");
+    expect(await response.json()).toMatchObject({ error: { code: "EMPLOYEE_SCOPE_FORBIDDEN" } });
+  });
+
+  it("un rol sin acceso a cierres no puede exportar (403) y el servicio no se invoca", async () => {
+    const response = await post({ period: "2026-11", scope: "ALL_CLOSED", expectedEmployeeCount: 3, closedEmployeesFingerprint: FINGERPRINT }, "EMPLEADO");
     expect(response.status).toBe(403);
     expect(exportMock).not.toHaveBeenCalled();
   });

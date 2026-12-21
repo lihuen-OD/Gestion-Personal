@@ -31,9 +31,9 @@ El snapshot ya aplica precedencia manual sobre automática, francos, Horas Espec
 
 ## 4. Alcance y reglas de la exportación
 
-- **Permiso:** sólo `NIVEL_1_RRHH` (`requireAnyRole([roles.rrhh])` en la ruta; el botón sólo se muestra a RRHH).
+- **Permiso:** Niveles 1, 2 y 3 (`requireAnyRole(all)` en la ruta; el botón se muestra a los tres). El servicio limita los legajos con `employeeAccessWhere`: Nivel 1 todos; Nivel 2 los que tiene como responsable de carga; Nivel 3 los de su Nivel 2 y, si tiene restricción por grupos de turnos, sólo los de esos grupos. Un `SELECTED` con algún legajo fuera del alcance responde `403 EMPLOYEE_SCOPE_FORBIDDEN` sin exportar nada; `ALL_CLOSED` sólo cuenta los cierres del alcance.
 - **Alcances:**
-  - `SELECTED`: los legajos elegidos en la tabla (RRHH puede tildar también cerrados). Hasta **500** por exportación (`CLOSURE_HOURS_EXPORT_MAX_SELECTED`, mismo valor en el schema y en la pantalla): la pantalla avisa y bloquea con 501 o más; el backend responde `400 VALIDATION_ERROR` si igual llegan.
+  - `SELECTED`: los legajos elegidos en la tabla (quien exporta puede tildar también cerrados). Hasta **500** por exportación (`CLOSURE_HOURS_EXPORT_MAX_SELECTED`, mismo valor en el schema y en la pantalla): la pantalla avisa y bloquea con 501 o más; el backend responde `400 VALIDATION_ERROR` si igual llegan.
   - `ALL_CLOSED`: todos los cierres `CERRADO` del período dentro del alcance del usuario, incluidos los legajos dados de baja. La pantalla cuenta desde los cierres, no desde la tabla de legajos activos. **Ignora la selección de la tabla** (abiertos tildados o tope de 500 no lo bloquean) y no tiene tope de cantidad.
 - **Todo o nada:**
   - Una selección con un legajo abierto o sin cierre → `409 CLOSURE_EXPORT_HAS_OPEN_EMPLOYEES`. Nunca se omite en silencio.

@@ -7,13 +7,11 @@ import {
   CalendarOff,
   Clock3,
   Eye,
-  FileBarChart,
   ShieldPlus,
   Calculator,
   Users,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { ApiError } from "../services/api/apiClient";
 import { orgStructureApiService } from "../services/api/orgStructureApiService";
 import { timeEntryApiService, type EmployeePeriodDay, type EmployeeRowSortKey } from "../services/api/timeEntryApiService";
 import type { DayAccounting, PeriodAccounting } from "../types/workedTimeAccounting.types";
@@ -422,8 +420,6 @@ function MyEmployeesHours({ tabs }: { tabs?: ReactNode }) {
   // catch a un default; sólo la grilla puede fallar "duro".
   const [gridLoading, setGridLoading] = useState(true);
   const [gridError, setGridError] = useState("");
-  const [exporting, setExporting] = useState(false);
-  const [exportError, setExportError] = useState("");
   const loadError = gridError;
 
   const costCenterId = costCenterOptions.find((item) => item.name === costCenter)?.id;
@@ -533,33 +529,6 @@ function MyEmployeesHours({ tabs }: { tabs?: ReactNode }) {
     setPage(1);
     setSearchParams(value ? { period: value } : {});
   };
-  // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md: el export sale sólo del
-  // backend (misma contabilidad que la grilla y el cierre). Ya no existe el
-  // "export con los datos visibles": sin conceptos ni equivalencias por día
-  // produciría un archivo para liquidación con totales incorrectos.
-  const exportHours = async () => {
-    setExportError("");
-    setExporting(true);
-    try {
-      const { columns, rows } = await timeEntryApiService.getPeriodExport(period);
-      if (!rows.length) {
-        setExportError("No hay horas aprobadas para exportar con los filtros actuales.");
-        return;
-      }
-      const { buildHoursExportWorkbook } = await import("../utils/hoursExport");
-      buildHoursExportWorkbook(columns, rows, period);
-    } catch (error) {
-      // Etapa 15E.2: el período todavía no tiene el cierre mensual aprobado —
-      // bloqueo de negocio explícito, nunca se genera el archivo igual.
-      if (error instanceof ApiError && error.code === "MONTHLY_CLOSURE_NOT_APPROVED") {
-        setExportError("El período debe estar aprobado antes de exportar para liquidación.");
-        return;
-      }
-      setExportError("No pudimos preparar la exportación. Intentá nuevamente.");
-    } finally {
-      setExporting(false);
-    }
-  };
   return (
     <>
       <PageHeader
@@ -574,21 +543,12 @@ function MyEmployeesHours({ tabs }: { tabs?: ReactNode }) {
             <Button variant="subtle" icon={CalendarCheck} onClick={() => setHolidayDialogOpen(true)}>
               Gestionar feriados
             </Button>
-            <Button
-              variant="subtle"
-              icon={FileBarChart}
-              disabled={exporting}
-              onClick={exportHours}
-            >
-              {exporting ? "Exportando..." : "Exportar horas"}
-            </Button>
           </>
         }
       />
       {tabs}
       <div {...(tabs ? tabPanelProps(HOURS_TABS_ID, "empleados") : {})}>
       {loadError ? <div className="form-error">{loadError}</div> : null}
-      {exportError ? <div className="form-error">{exportError}</div> : null}
 
       <div className="stat-grid">
         <StatCard label="Personas activas" value={hoursSummary.activeEmployees} icon={Users} />

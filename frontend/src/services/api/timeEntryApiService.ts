@@ -12,7 +12,6 @@ import { mapEmployeeFromApi } from "./employeeApiService";
 import { hourConceptApiService } from "./hourConceptApiService";
 import { cachePolicies, cachedData, invalidateCacheFamily } from "../cache";
 import type { Employee, TimeEntry, TimeStatus, User } from "../../types";
-import type { HoursExportColumn } from "../../utils/hoursExport";
 import type { NoveltyCoverageItem, PeriodAccounting, PeriodAccountingSummary } from "../../types/workedTimeAccounting.types";
 
 type ApiApprovalStatus =
@@ -157,16 +156,6 @@ type ApiSummaryResponse = {
     coveredHours: number;
     computableHours: number;
     coverage: number;
-  };
-};
-type ApiExportResponse = {
-  data: {
-    total: number;
-    // Columnas definidas por el backend (fijas + 2 por concepto del período:
-    // horas reales y para liquidación). El frontend no arma columnas propias.
-    columns: HoursExportColumn[];
-    rows: Array<Record<string, string>>;
-    definitive: boolean;
   };
 };
 
@@ -436,12 +425,6 @@ export const timeEntryApiService = {
           )?.id;
     const saved = existingId ? await this.update(existingId, entry) : await this.create(entry);
     return saved;
-  },
-
-  async getPeriodExport(period: string, includeInReview = false) {
-    const params = new URLSearchParams({ period, includeInReview: String(includeInReview) });
-    const response = await apiRequest<ApiExportResponse>(`/time-entries/export?${params.toString()}`);
-    return { columns: response.data.columns, rows: response.data.rows };
   },
 
   canEdit: (entry?: TimeEntry) => !entry || !lockedStatuses.has(entry.status),
