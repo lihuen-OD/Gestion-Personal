@@ -24,8 +24,8 @@ function writeXls(rows: FinnegansImportRow[]) {
 describe("archivo XLS de importación Finnegans", () => {
   const rows = [
     row({}),
-    row({ LEGAJO: "0042", NOVEDAD: "VAC", VALOR1: "1.5", FECHADESDE: "", FECHAHASTA: "", DESCRIPCION: "Reposo médico, con acentos" }),
-    row({ LEGAJO: "7", VALOR1: "12" }),
+    row({ LEGAJO: "0042", NOVEDAD: "VAC", VALOR1: "1.23456789012345", FECHADESDE: "", FECHAHASTA: "", DESCRIPCION: "Reposo médico, con acentos" }),
+    row({ LEGAJO: "7", VALOR1: "", FECHAAPLICACION: "" }),
   ];
   const bytes = writeXls(rows);
 
@@ -43,15 +43,20 @@ describe("archivo XLS de importación Finnegans", () => {
     expect(sheet["!ref"]).toBe("A1:I4");
   });
 
-  it("legajos, fechas y valores vuelven exactamente como se escribieron, como texto", () => {
-    const sheet = XLSX.read(bytes, { type: "array" }).Sheets[FINNEGANS_IMPORT_SHEET]!;
-    const matrix = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1, raw: true, defval: "" });
-    expect(matrix.slice(1)).toEqual(rows.map((item) => FINNEGANS_IMPORT_COLUMNS.map((column) => item[column])));
-    // Ceros iniciales: celdas de texto, nunca números.
+  it("relee fechas y valores numéricos, legajos de texto y celdas vacías", () => {
+    const sheet = XLSX.read(bytes, { type: "array", cellDates: false, cellNF: true }).Sheets[FINNEGANS_IMPORT_SHEET]!;
     expect(sheet.A2).toMatchObject({ t: "s", v: "00123" });
     expect(sheet.A3).toMatchObject({ t: "s", v: "0042" });
-    expect(sheet.F2).toMatchObject({ t: "s", v: "30/09/2026" });
-    expect(sheet.D3).toMatchObject({ t: "s", v: "1.5" });
+    expect(sheet.D2).toMatchObject({ t: "n", v: 0 });
+    expect(sheet.D3).toMatchObject({ t: "n", v: 1.23456789012345 });
+    expect(sheet.F2).toMatchObject({ t: "n", v: 46295, z: "dd/mm/yyyy", w: "30/09/2026" });
+    expect(sheet.G2).toMatchObject({ t: "n", v: 46272, z: "dd/mm/yyyy", w: "07/09/2026" });
+    expect(sheet.H2).toMatchObject({ t: "n", v: 46274, z: "dd/mm/yyyy", w: "09/09/2026" });
+    expect(sheet.G3).toBeUndefined();
+    expect(sheet.H3).toBeUndefined();
+    expect(sheet.D4).toBeUndefined();
+    expect(sheet.F4).toBeUndefined();
+    expect(sheet.I3).toMatchObject({ t: "s", v: "Reposo médico, con acentos" });
   });
 });
 
