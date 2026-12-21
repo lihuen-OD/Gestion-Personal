@@ -25,9 +25,11 @@ export function findActiveEmployeeWorkRegime(employeeId: string, referenceDate: 
 // consulta por empleado. Mismo criterio de vigencia; el desempate
 // (effectiveFrom más reciente gana) lo aplica el caller agrupando por
 // employeeId sobre este mismo orderBy.
-export function findActiveEmployeeWorkRegimesForDate(referenceDate: Date) {
+export function findActiveEmployeeWorkRegimesForDate(referenceDate: Date, employeeIds?: string[]) {
   return prisma.employeeWorkRegime.findMany({
     where: {
+      // NT4: filtro opcional por empleados (cierre automático de jornadas excedidas).
+      ...(employeeIds ? { employeeId: { in: employeeIds } } : {}),
       effectiveFrom: { lte: referenceDate },
       OR: [{ effectiveTo: null }, { effectiveTo: { gte: referenceDate } }],
     },

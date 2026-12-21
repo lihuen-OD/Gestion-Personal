@@ -415,7 +415,7 @@ export const MAX_WORKDAY_RANGE_DAYS = 400;
 
 export type WorkdayContextReader = Pick<
   PrismaTransactionClient,
-  "shiftAssignment" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "doubleHourRule" | "shiftRotationCrewMember" | "shiftRotation" | "holidayConvocationPolicy"
+  "shiftAssignment" | "employeeDayOff" | "holidayWorkAssignment" | "employeeWorkRegime" | "doubleHourRule" | "shiftRotationCrewMember" | "shiftRotation" | "shiftRotationDay" | "shiftTemplate" | "holidayConvocationPolicy"
 >;
 
 const templateSelect = { id: true, code: true, startTime: true, endTime: true, crossesMidnight: true, controlsDailyAbsence: true, expectedMinutes: true, status: true } as const;

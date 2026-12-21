@@ -16,8 +16,9 @@ workforceRouter.get("/closures",requireAnyRole(all),validateQuery(periodQuerySch
 // Vista previa estructurada de bloqueantes (sin cache: refleja cada resolución al instante).
 workforceRouter.get("/closures/blockers",requireAnyRole(all),validateQuery(periodQuerySchema),asyncHandler(c.closureBlockers));
 workforceRouter.post("/closures/close",requireAnyRole(all),validateBody(closureSubmitSchema),asyncHandler(c.close));
-// Exportación para liquidación: exclusiva de RRHH (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md).
-workforceRouter.post("/closures/hours-export",requireAnyRole([roles.rrhh]),validateBody(closureHoursExportSchema),asyncHandler(c.closureHoursExport));
+// Exportación para liquidación (MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md): Niveles 1, 2 y 3;
+// workforce.service.ts limita los legajos al alcance del usuario (employeeAccessWhere).
+workforceRouter.post("/closures/hours-export",requireAnyRole(all),validateBody(closureHoursExportSchema),asyncHandler(c.closureHoursExport));
 workforceRouter.post("/closures/:id/reopen",requireAnyRole(all),validateBody(reopenClosureSchema),asyncHandler(c.reopen));
 workforceRouter.get("/notifications",requireAnyRole(all),validateQuery(listNotificationsQuerySchema),asyncHandler(c.notifications));
 workforceRouter.post("/notifications/:id/read",requireAnyRole(all),asyncHandler(c.readNotification));

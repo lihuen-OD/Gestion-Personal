@@ -143,6 +143,14 @@ const envSchema = z.object({
   PERFORMANCE_SLOW_REQUEST_MS: z.coerce.number().int().positive().default(1000),
   PERFORMANCE_VERY_SLOW_REQUEST_MS: z.coerce.number().int().positive().default(3000),
   PERFORMANCE_LOG_INCLUDE_QUERY_METRICS: envBoolean.default(true),
+  // NT1 (docs/performance/NETWORK_TRANSFER_NT1.md): volumen traído de la base
+  // por endpoint/worker/proceso automático. Apagado por defecto en todo
+  // ambiente; sólo agrega en memoria y loguea (nunca persiste en la base).
+  NETWORK_TRANSFER_METRICS_ENABLED: envBoolean.default(false),
+  // Probabilidad de medir el tamaño de cada consulta (> 0: el estimador pondera por 1/p).
+  NETWORK_TRANSFER_METRICS_SAMPLE_RATE: z.coerce.number().gt(0).max(1).default(0.2),
+  // 0 = sin log periódico (la prueba reproducible lee el snapshot directo).
+  NETWORK_TRANSFER_METRICS_REPORT_INTERVAL_MS: z.coerce.number().int().min(0).default(15 * 60 * 1000),
 });
 
 const envSchemaWithRefinements = envSchema.refine(

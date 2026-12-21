@@ -11,7 +11,7 @@ import { noveltyCoversDay, noveltyOverlapsRangeWhere } from "../novelties/novelt
 import { loadNoveltyCoverageForAccounting, noveltyDayItemsView, periodNoveltyCoveredMinutes, type NoveltyDayItemView } from "../novelties/noveltyCoverageAccounting";
 import { dayOffMarksWithin, loadDayOffAccounting, periodDayOffUncountedMinutes } from "../employee-day-offs/employeeDayOffAccounting";
 import { loadRotationRestDayKeys } from "../shifts/rotationObligation.service";
-import { resolveActiveWorkRegime } from "../work-regimes/workRegimes.service";
+import { resolveActiveWorkRegimesForDate, type ActiveWorkRegime } from "../work-regimes/workRegimes.service";
 import { createShiftAlert, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
 import { compareEmployeeDays, lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import {
@@ -1693,20 +1693,15 @@ export const timeEntriesRepository = {
   findAttendancePunchEvidence(id: string, employeeAccessWhere: Prisma.EmployeeWhereInput) {
     return prisma.attendancePunch.findFirst({
       where: { id, employee: employeeAccessWhere },
+      // NT5: sólo lo que usa attendancePunchPhoto (+ checksum para el ETag).
       select: {
-        id: true,
-        employeeId: true,
         type: true,
-        timestamp: true,
-        source: true,
         photoUrl: true,
         photoStoragePath: true,
-        photoFileId: true,
-        thumbnailFileId: true,
         photoFile: {
-          select: { id: true, storageProvider: true, storageKey: true, mimeType: true, driveWebViewLink: true, metadata: true },
+          select: { id: true, storageProvider: true, storageKey: true, mimeType: true, driveWebViewLink: true, metadata: true, checksum: true },
         },
-        employee: { select: { legajo: true, firstName: true, lastName: true } },
+        employee: { select: { legajo: true } },
       },
     });
   },
@@ -1858,11 +1853,13 @@ export const timeEntriesRepository = {
   },
 
   async expireOpenWorkShifts(now: Date) {
+    // NT4: sólo las columnas que usa el cierre (antes, la fila completa de cada
+    // jornada abierta y el concepto completo en cada tick de 60 s).
     const candidates = await prisma.workShift.findMany({
       where: { status: WorkShiftStatus.ABIERTO, endAt: null, startAt: { lt: now } },
       orderBy: { startAt: "asc" },
       take: 100,
-      include: { hourConcept: true },
+      select: { id: true, employeeId: true, startAt: true, maxAllowedMinutes: true, source: true, hourConcept: { select: { id: true, name: true } } },
     });
     const overLimit = candidates.filter((shift) => now.getTime() - shift.startAt.getTime() > shift.maxAllowedMinutes * 60_000);
 
@@ -1871,10 +1868,21 @@ export const timeEntriesRepository = {
     // automáticamente acá — se marca para revisión de RRHH con una alerta
     // crítica. Sin régimen vigente o con ROLLOVER, sigue exactamente el
     // comportamiento histórico (cierre automático como FALTA_SALIDA, abajo).
-    const regimes = await Promise.all(overLimit.map((shift) => resolveActiveWorkRegime(shift.employeeId, now)));
+    // NT4: una consulta para todos (mismo `now` → misma fecha de referencia y
+    // mismo desempate que resolveActiveWorkRegime), no una por jornada.
+    const regimes = overLimit.length
+      ? await resolveActiveWorkRegimesForDate(argentinaCalendarDate(argentinaDateKey(now)), [...new Set(overLimit.map((shift) => shift.employeeId))])
+      : new Map<string, ActiveWorkRegime>();
+    const alertOnly = overLimit.filter((shift) => regimes.get(shift.employeeId)?.openShiftOverflowAction === "ALERT_ONLY");
+    // NT4: las ya marcadas se leen juntas; flagOpenShiftOverflowForReview
+    // sigue verificando y creando de a una para las demás.
+    const alreadyFlagged = alertOnly.length
+      ? new Set((await prisma.shiftAlert.findMany({ where: { type: "POSIBLE_OLVIDO_SALIDA", workShiftId: { in: alertOnly.map((shift) => shift.id) } }, select: { workShiftId: true } })).map((alert) => alert.workShiftId))
+      : new Set<string>();
     const expired: typeof overLimit = [];
-    for (const [index, shift] of overLimit.entries()) {
-      if (regimes[index]?.openShiftOverflowAction === "ALERT_ONLY") {
+    for (const shift of overLimit) {
+      if (regimes.get(shift.employeeId)?.openShiftOverflowAction === "ALERT_ONLY") {
+        if (alreadyFlagged.has(shift.id)) continue;
         const minutesOpen = Math.round((now.getTime() - shift.startAt.getTime()) / 60_000);
         await flagOpenShiftOverflowForReview(shift.employeeId, shift.id, minutesOpen, now);
       } else {
@@ -1882,18 +1890,18 @@ export const timeEntriesRepository = {
       }
     }
 
-    const resolvedConcepts = await Promise.all(
-      expired.map((shift) =>
-        shift.hourConcept
-          ? Promise.resolve(shift.hourConcept)
-          : prisma.employeeHourConcept
-              .findFirst({
-                where: { employeeId: shift.employeeId, hourConcept: { kind: "NORMAL", status: "ACTIVO" } },
-                include: { hourConcept: true },
-              })
-              .then((row) => row?.hourConcept ?? null),
-      ),
-    );
+    // NT4: concepto NORMAL de respaldo en una consulta para todas las jornadas
+    // sin concepto; el primero por empleado, como el findFirst anterior.
+    const withoutConcept = [...new Set(expired.filter((shift) => !shift.hourConcept).map((shift) => shift.employeeId))];
+    const fallbackConcepts = new Map<string, { id: string; name: string }>();
+    if (withoutConcept.length) {
+      const rows = await prisma.employeeHourConcept.findMany({
+        where: { employeeId: { in: withoutConcept }, hourConcept: { kind: "NORMAL", status: "ACTIVO" } },
+        select: { employeeId: true, hourConcept: { select: { id: true, name: true } } },
+      });
+      for (const row of rows) if (!fallbackConcepts.has(row.employeeId)) fallbackConcepts.set(row.employeeId, row.hourConcept);
+    }
+    const resolvedConcepts = expired.map((shift) => shift.hourConcept ?? fallbackConcepts.get(shift.employeeId) ?? null);
 
     const observation = "0 h — Falta registrar la salida. La jornada venció y requiere revisión del encargado.";
     let count = 0;

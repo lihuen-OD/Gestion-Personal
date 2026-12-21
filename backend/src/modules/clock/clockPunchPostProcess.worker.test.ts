@@ -383,3 +383,33 @@ describe("PERF-5D — arranque y kick", () => {
     await vi.waitFor(() => expect(repo.claimNext).toHaveBeenCalledTimes(2));
   });
 });
+
+describe("NT1 — alcance de medición del worker", () => {
+  it("un kick desde un request se mide bajo `postprocess.worker`, nunca bajo el request (hallazgo Codex P2)", async () => {
+    const { env } = await import("../../config/env");
+    const metrics = await import("../../shared/observability/networkTransferMetrics");
+    const previous = env.NETWORK_TRANSFER_METRICS_ENABLED;
+    env.NETWORK_TRANSFER_METRICS_ENABLED = true;
+    metrics.resetNetworkTransferMetrics();
+    try {
+      repo.claimNext.mockImplementation(async () => {
+        metrics.recordTransferQuery("ClockPunchPostProcessJob.$queryRaw", 1, []);
+        return null;
+      });
+      startClockPunchPostProcessWorker();
+      await vi.waitFor(() => expect(repo.claimNext).toHaveBeenCalledTimes(1));
+
+      const { finish } = metrics.enterRequestTransferScope(() => kickClockPunchPostProcess());
+      await vi.waitFor(() => expect(repo.claimNext).toHaveBeenCalledTimes(2));
+      finish("http POST /api/clock/photo-punch", 1);
+
+      const scopes = metrics.getNetworkTransferSnapshot().scopes;
+      expect(scopes.find((scope) => scope.scope === "postprocess.worker")).toMatchObject({ runs: 2, queries: 2 });
+      expect(scopes.filter((scope) => scope.scope.startsWith("http"))).toEqual([expect.objectContaining({ scope: "http POST /api/clock/photo-punch", queries: 0 })]);
+    } finally {
+      stopClockPunchPostProcessWorker();
+      env.NETWORK_TRANSFER_METRICS_ENABLED = previous;
+      metrics.resetNetworkTransferMetrics();
+    }
+  });
+});

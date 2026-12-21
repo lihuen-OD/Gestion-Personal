@@ -960,3 +960,43 @@ describe("AttendancePage — navegación a la misma ruta (M1) y tope de búsqued
     expect(new URL(href, "http://app.test").searchParams.get("returnTo")).toBe(`/asistencia?q=${"a".repeat(100)}&focus=SHIFT-shift-fs`);
   });
 });
+
+// NT5 (docs/performance/NETWORK_TRANSFER_NT5.md): dos fotos pedidas seguidas.
+describe("AttendancePage — foto de fichada (NT5)", () => {
+  it("si se abre otra foto antes de que llegue la primera, la respuesta vieja no reemplaza a la nueva y cada URL se libera", async () => {
+    const photo = (id: string) => ({ id, timestamp: "2026-08-27T12:00:00.000Z", source: "KIOSK", status: "VALIDA", faceDetected: true, photoFileId: `f-${id}` });
+    vi.mocked(attendanceApiService.getSummary).mockResolvedValue(buildSummary({
+      totals: { open: 2, closed: 0, observed: 0, workedHours: 0 },
+      openShifts: [
+        buildShift({ startPunch: photo("p-1") }),
+        buildShift({ id: "shift-2", employeeId: "employee-2", startPunch: photo("p-2"), employee: { id: "employee-2", legajo: "200", dni: "30222333", firstName: "Bruno", lastName: "Diaz", status: "ACTIVO" } }),
+      ],
+    }));
+    let resolveFirst: (value: { blob: Blob; fileName?: string }) => void = () => undefined;
+    const download = vi.spyOn(attendanceApiService, "downloadPunchPhoto")
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({ blob: new Blob(["salida"]), fileName: "salida.jpg" });
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const createObjectURL = vi.fn((blob: Blob) => { const url = `blob:${created.length}-${blob.size}`; created.push(url); return url; });
+    const revokeObjectURL = vi.fn((url: string) => { revoked.push(url); });
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    const view = renderPage();
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Jornadas abiertas (2)" }));
+    const buttons = await screen.findAllByRole("button", { name: "Ver foto" });
+    fireEvent.click(buttons[0]!);
+    fireEvent.click(buttons[1]!);
+    expect(await screen.findByRole("dialog", { name: "salida.jpg" })).toBeInTheDocument();
+    await act(async () => { resolveFirst({ blob: new Blob(["ingreso-tardio"]), fileName: "ingreso.jpg" }); });
+
+    expect(screen.getByRole("dialog", { name: "salida.jpg" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "ingreso.jpg" })).not.toBeInTheDocument();
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(created).toHaveLength(1);
+
+    view.unmount();
+    expect(revoked).toContain(created[0]);
+    download.mockRestore();
+  });
+});
