@@ -32,11 +32,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
-import { parseLocalBenchDatabaseUrl, proxiedBenchDatabaseUrl } from "./benchDatabaseUrl.ts";
+import { BENCH_DATABASES, parseLocalBenchDatabaseUrl, proxiedBenchDatabaseUrl } from "./benchDatabaseUrl.ts";
 
 const args = new Map(process.argv.slice(2).map((arg) => arg.replace(/^--/, "").split("=") as [string, string]));
 // Antes de importar Prisma o abrir conexiones (ver benchDatabaseUrl.ts).
-const target = parseLocalBenchDatabaseUrl(process.env.NT_BENCH_DATABASE_URL ?? "");
+const target = parseLocalBenchDatabaseUrl(process.env.NT_BENCH_DATABASE_URL ?? "", BENCH_DATABASES.photo);
 const workDir = process.env.NT_BENCH_WORKDIR ?? "";
 if (!workDir) throw new Error("NT_BENCH_WORKDIR es obligatoria (directorio fuera del repo).");
 const label = (args.get("label") || "run").replace(/[^a-z0-9_-]/gi, "_");

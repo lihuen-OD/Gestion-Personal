@@ -123,7 +123,7 @@ Las pruebas previas siguen cubriendo los dos límites del caché y la revocació
 - **Pruebas** (`networkTransferBenchUrl.test.ts`, 23): 19 URLs inválidas, entre ellas socket Unix por `host` o codificado, `hostaddr`, `port`, `service`, `options`, `sslmode`, otra base y un parámetro escondido en el nombre; 3 URLs válidas; y la reconstrucción hacia el proxy.
 - **Verificación de punta a punta.** El script aborta con exit 1 ante `?host=/tmp`, ante la base `nt_bench` y ante `sslmode`. No escribe resultados y `nt_bench` queda sin cambios.
 - **Resultados.** Los del benchmark se repitieron idénticos: 3 corridas con 10 fotos más la de 21.
-- **Fuera de alcance.** Los scripts de NT1–NT4 (`benchmark.mts` y las equivalencias) tienen la misma validación laxa; no se modificaron porque no estaba autorizado. Queda pendiente.
+- **Resuelto en la validación definitiva.** Los scripts de NT1–NT4 (`benchmark.mts` y las equivalencias) tenían la misma validación laxa. Ahora usan este validador, cada uno con sus bases autorizadas (ver `NETWORK_TRANSFER_VALIDATION.md`).
 
 ## Validación
 

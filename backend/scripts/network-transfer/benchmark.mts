@@ -6,7 +6,8 @@
  *   NT_BENCH_WORKDIR=<directorio fuera del repo> \
  *   npx tsx scripts/network-transfer/benchmark.mts [--seed] [--ticks=20] [--loads=20] [--at=2026-12-16T16:00:00.000Z] [--label=antes-nt2]
  *
- * - La base debe ser local, llamarse nt_bench* y tener las migraciones
+ * - La base debe ser local, autorizada (BENCH_DATABASES.maintenance en
+ *   benchDatabaseUrl.ts: nt_bench, nt_bench_open*, nt_bench_edge*; nunca *_tpl) y tener las migraciones
  *   aplicadas (scripts/ci/migrate-clean-database.ts). `--seed` siembra datos
  *   sintéticos (legajos NTB-*) con la misma FORMA que producción al
  *   2026-12-21: 142 empleados, 29 plantillas, 30 asignaciones fijas y 7
@@ -25,15 +26,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { BENCH_DATABASES, parseLocalBenchDatabaseUrl, proxiedBenchDatabaseUrl } from "./benchDatabaseUrl.ts";
 import { assertNoMaintenanceFailures, InvalidBenchmarkRunError, runCapturingMaintenanceFailures } from "./maintenanceFailures.ts";
 
 const args = new Map(process.argv.slice(2).map((arg) => arg.replace(/^--/, "").split("=") as [string, string]));
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
-const rawUrl = process.env.NT_BENCH_DATABASE_URL ?? "";
-if (!rawUrl) throw new Error("NT_BENCH_DATABASE_URL es obligatoria (PostgreSQL local, base nt_bench*).");
-const targetUrl = new URL(rawUrl);
-if (!LOCAL_HOSTS.has(targetUrl.hostname)) throw new Error(`Abortado: la base debe ser local (host ${targetUrl.hostname}).`);
-if (!/^nt_bench[a-z0-9_]*$/.test(targetUrl.pathname.slice(1))) throw new Error(`Abortado: la base debe llamarse nt_bench* (recibido "${targetUrl.pathname.slice(1)}").`);
+// Antes de importar Prisma o conectarse (ver benchDatabaseUrl.ts).
+const target = parseLocalBenchDatabaseUrl(process.env.NT_BENCH_DATABASE_URL ?? "", BENCH_DATABASES.maintenance);
 const workDir = process.env.NT_BENCH_WORKDIR ?? "";
 if (!workDir) throw new Error("NT_BENCH_WORKDIR es obligatoria (directorio fuera del repo).");
 const ticks = Number(args.get("ticks") || 20);
@@ -44,21 +42,18 @@ const simulatedStart = new Date(args.get("at") || "2026-12-16T16:00:00.000Z").ge
 // ------------------------------------------------------------ proxy de bytes
 const wire = { toClient: 0, toServer: 0 };
 const proxy = net.createServer((client) => {
-  const server = net.connect(Number(targetUrl.port || 5432), targetUrl.hostname);
+  const server = net.connect(target.port, target.host);
   client.on("data", (chunk) => { wire.toServer += chunk.length; server.write(chunk); });
   server.on("data", (chunk) => { wire.toClient += chunk.length; client.write(chunk); });
   const close = () => { client.destroy(); server.destroy(); };
   client.on("error", close); server.on("error", close); client.on("close", close); server.on("close", close);
 });
 await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-const proxiedUrl = new URL(rawUrl);
-proxiedUrl.hostname = "127.0.0.1";
-proxiedUrl.port = String((proxy.address() as net.AddressInfo).port);
 
 // ------------------------------------------------- entorno aislado y reloj fijo
 Object.assign(process.env, {
   NODE_ENV: "development",
-  DATABASE_URL: proxiedUrl.toString(),
+  DATABASE_URL: proxiedBenchDatabaseUrl(target, (proxy.address() as net.AddressInfo).port),
   JWT_ACCESS_SECRET: "nt-bench-access-secret-not-real-000000",
   JWT_REFRESH_SECRET: "nt-bench-refresh-secret-not-real-00000",
   AUTOMATIC_JOBS_ENABLED: "false",

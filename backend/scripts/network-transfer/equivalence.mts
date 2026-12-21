@@ -1,6 +1,6 @@
 /**
  * NT2 — equivalencia funcional de las entradas de falta de ingreso, antes y
- * después de optimizar la carga de rotaciones. SÓLO PostgreSQL local (nt_bench*).
+ * después de optimizar la carga de rotaciones. SÓLO PostgreSQL local (bases autorizadas en benchDatabaseUrl.ts).
  *
  *   NT_BENCH_DATABASE_URL=postgresql://<user>@localhost:5432/nt_bench \
  *   npx tsx scripts/network-transfer/equivalence.mts --from=2026-11-20 --to=2026-12-31 --out=<archivo.json> [--compare=<archivo.json>]
@@ -10,17 +10,15 @@
  * los candidatos por bloque de ayer. Sólo lee; no escribe incidentes.
  * Con `--compare`, falla (exit 1) ante la primera diferencia.
  */
+import { BENCH_DATABASES, directBenchDatabaseUrl, parseLocalBenchDatabaseUrl } from "./benchDatabaseUrl.ts";
 import { canonical, snapshotDateKeys, writeSnapshotAndLoadReference } from "./equivalenceIo.ts";
 
 const args = new Map(process.argv.slice(2).map((arg) => arg.replace(/^--/, "").split("=") as [string, string]));
-const rawUrl = process.env.NT_BENCH_DATABASE_URL ?? "";
-const url = new URL(rawUrl || "postgresql://invalid");
-if (!["localhost", "127.0.0.1", "::1"].includes(url.hostname) || !/^nt_bench[a-z0-9_]*$/.test(url.pathname.slice(1))) {
-  throw new Error("NT_BENCH_DATABASE_URL debe ser PostgreSQL local con base nt_bench*.");
-}
+// Antes de importar Prisma o conectarse (ver benchDatabaseUrl.ts).
+const databaseUrl = directBenchDatabaseUrl(parseLocalBenchDatabaseUrl(process.env.NT_BENCH_DATABASE_URL ?? "", BENCH_DATABASES.maintenance));
 Object.assign(process.env, {
   NODE_ENV: "development",
-  DATABASE_URL: rawUrl,
+  DATABASE_URL: databaseUrl,
   JWT_ACCESS_SECRET: "nt-bench-access-secret-not-real-000000",
   JWT_REFRESH_SECRET: "nt-bench-refresh-secret-not-real-00000",
   AUTOMATIC_JOBS_ENABLED: "false",

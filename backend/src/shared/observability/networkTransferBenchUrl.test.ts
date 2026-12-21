@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BenchDatabaseUrlError, parseLocalBenchDatabaseUrl, proxiedBenchDatabaseUrl } from "../../../scripts/network-transfer/benchDatabaseUrl";
+import { BENCH_DATABASES, BenchDatabaseUrlError, directBenchDatabaseUrl, parseLocalBenchDatabaseUrl, proxiedBenchDatabaseUrl } from "../../../scripts/network-transfer/benchDatabaseUrl";
 
 // NT5 (docs/performance/NETWORK_TRANSFER_NT5.md): el benchmark de fotos sólo
 // puede conectarse —siempre a través de su proxy— a la base local descartable.
@@ -46,5 +46,34 @@ describe("parseLocalBenchDatabaseUrl (NT5)", () => {
     expect([...proxied.searchParams.entries()]).toEqual([["schema", "public"]]);
     expect(decodeURIComponent(proxied.username)).toBe("me");
     expect(decodeURIComponent(proxied.password)).toBe("p@ss");
+  });
+});
+
+// Validación final: la misma validación en los scripts de NT1–NT4, cada uno con sus bases autorizadas.
+describe("bases autorizadas por script (NT1–NT5)", () => {
+  const url = (database: string, query = "") => `postgresql://me@localhost:5432/${database}${query}`;
+  const cases: Array<[keyof typeof BENCH_DATABASES, string[], string[]]> = [
+    ["maintenance", ["nt_bench", "nt_bench_edge", "nt_bench_open", "nt_bench_open_r1"], ["nt_bench_open_tpl", "nt_bench_photo", "nt_benchx", "nt_bench_other", "ci_migrations", "postgres", "neondb"]],
+    ["expire", ["nt_bench_open", "nt_bench_open_r2"], ["nt_bench", "nt_bench_edge", "nt_bench_open_tpl", "nt_bench_photo", "neondb"]],
+    ["photo", ["nt_bench_photo"], ["nt_bench", "nt_bench_open", "nt_bench_photo_tpl", "neondb"]],
+  ];
+
+  it.each(cases)("%s: acepta sólo sus bases y nunca una plantilla", (kind, accepted, rejected) => {
+    for (const database of accepted) expect(parseLocalBenchDatabaseUrl(url(database), BENCH_DATABASES[kind]).database).toBe(database);
+    for (const database of rejected) expect(() => parseLocalBenchDatabaseUrl(url(database), BENCH_DATABASES[kind]), database).toThrow(BenchDatabaseUrlError);
+  });
+
+  it.each(cases.map(([kind, accepted]) => [kind, accepted[0]!] as const))("%s: rechaza parámetros que cambian el destino aun con una base autorizada", (kind, database) => {
+    for (const query of ["?host=/tmp", "?hostaddr=10.0.0.5", "?port=6543", "?sslmode=require", "?schema=otro"]) {
+      expect(() => parseLocalBenchDatabaseUrl(url(database, query), BENCH_DATABASES[kind]), query).toThrow(BenchDatabaseUrlError);
+    }
+    expect(() => parseLocalBenchDatabaseUrl(`postgresql://me@db.example.invalid/${database}`, BENCH_DATABASES[kind])).toThrow(BenchDatabaseUrlError);
+  });
+
+  it("la URL directa conserva host, puerto y base validados y no hereda parámetros", () => {
+    const direct = new URL(directBenchDatabaseUrl(parseLocalBenchDatabaseUrl("postgresql://me:pw@127.0.0.1:5433/nt_bench?schema=public", BENCH_DATABASES.maintenance)));
+    expect([direct.hostname, direct.port, direct.pathname]).toEqual(["127.0.0.1", "5433", "/nt_bench"]);
+    expect([...direct.searchParams.entries()]).toEqual([["schema", "public"]]);
+    expect(new URL(directBenchDatabaseUrl(parseLocalBenchDatabaseUrl("postgresql://me@[::1]/nt_bench_open", BENCH_DATABASES.expire))).hostname).toBe("[::1]");
   });
 });

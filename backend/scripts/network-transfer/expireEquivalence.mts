@@ -1,5 +1,5 @@
 /**
- * NT4 — equivalencia del cierre automático de jornadas excedidas (SÓLO local, nt_bench*).
+ * NT4 — equivalencia del cierre automático de jornadas excedidas (SÓLO local; bases autorizadas en benchDatabaseUrl.ts).
  *
  *   NT_BENCH_DATABASE_URL=postgresql://<user>@localhost:5432/nt_bench_open \
  *   npx tsx scripts/network-transfer/expireEquivalence.mts --out=<archivo.json> [--compare=<archivo.json>]
@@ -13,20 +13,18 @@
  * resultante sin ids generados ni marcas de tiempo de escritura: jornadas,
  * filas de horas de 0 h y alertas. Con `--compare`, exit 1 ante cualquier diferencia.
  */
+import { BENCH_DATABASES, directBenchDatabaseUrl, parseLocalBenchDatabaseUrl } from "./benchDatabaseUrl.ts";
 import { assertExpireCoverage, canonicalRows, prepareSnapshotIo, type ExpireCoverage } from "./equivalenceIo.ts";
 
 const argument = (name: string) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 // 1. E/S validada ANTES de tocar la base (ni siquiera se conecta si falla).
 const io = prepareSnapshotIo({ out: argument("out"), compare: argument("compare") }, { requireOut: true });
 
-const rawUrl = process.env.NT_BENCH_DATABASE_URL ?? "";
-const url = new URL(rawUrl || "postgresql://invalid");
-if (!["localhost", "127.0.0.1", "::1"].includes(url.hostname) || !/^nt_bench[a-z0-9_]*$/.test(url.pathname.slice(1))) {
-  throw new Error("NT_BENCH_DATABASE_URL debe ser PostgreSQL local con base nt_bench*.");
-}
+// Antes de importar Prisma o conectarse (ver benchDatabaseUrl.ts).
+const databaseUrl = directBenchDatabaseUrl(parseLocalBenchDatabaseUrl(process.env.NT_BENCH_DATABASE_URL ?? "", BENCH_DATABASES.expire));
 Object.assign(process.env, {
   NODE_ENV: "development",
-  DATABASE_URL: rawUrl,
+  DATABASE_URL: databaseUrl,
   JWT_ACCESS_SECRET: "nt-bench-access-secret-not-real-000000",
   JWT_REFRESH_SECRET: "nt-bench-refresh-secret-not-real-00000",
   AUTOMATIC_JOBS_ENABLED: "false",
