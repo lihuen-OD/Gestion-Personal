@@ -126,6 +126,8 @@ function batchFixture(overrides: Partial<{
     layout: "LEGACY_V1" as const,
     applicationDate: null,
     scopeEmployeeId: overrides.scopeEmployeeId === undefined ? null : overrides.scopeEmployeeId,
+    // FN6-2 (D20): los lotes previos a FN6 no tienen selección.
+    selectionHash: null,
   };
 }
 

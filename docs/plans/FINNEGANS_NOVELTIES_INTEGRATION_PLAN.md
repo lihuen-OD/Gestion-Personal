@@ -1,6 +1,6 @@
 # Integración de novedades con Finnegans (FN): auditoría y plan (FN1)
 
-**Estado (actualizado 2026-12-23):** FN1–FN4 integradas en `pre-development` (PR #71, más el ajuste de tipos de celda del PR #75) y presentes en `main` desde el merge `078fed4` (PR #78, 2026-12-21). FN5: migraciones aplicadas en Neon Development y primera importación real (§23). Production: estado de las migraciones **no verificado** (§23.3). FN6 en curso (§24): FN6-0 y FN6-1 hechas, sin commit.
+**Estado (actualizado 2026-12-23):** FN1–FN4 integradas en `pre-development` (PR #71, más el ajuste de tipos de celda del PR #75) y presentes en `main` desde el merge `078fed4` (PR #78, 2026-12-21). FN5: migraciones aplicadas en Neon Development y primera importación real (§23). Production: estado de las migraciones **no verificado** (§23.3). FN6 en curso (§24): FN6-0 y FN6-1 en el commit local `64c6133`; FN6-2 (migración `selectionHash`) validada en PostgreSQL local, commit local; nada aplicado en Neon.
 **Rama:** FN1–FN5 en `feat/finnegans-novelties-integration` (worktree `~/worktrees/Gestion-Personal/finnegans-novelties`, desde `origin/pre-development` `696f61f`, PR #68). FN6 en `feat/finnegans-selective-export` (worktree `~/worktrees/Gestion-Personal/finnegans-selective-export`, desde `origin/pre-development` `0d6fa0a`).
 **Nivel de revisión de la fase:** FN1 es R0 (documentación). FN2–FN5 son **R2** (formato contractual con un sistema externo, esquema, snapshot histórico).
 
@@ -1229,8 +1229,8 @@ Requisitos adicionales del mismo día:
 | Etapa | Contenido | Estado |
 |---|---|---|
 | FN6-0 | Diagnóstico y decisiones (§24.1–§24.2); corrección de Production (§23.3) | Hecha (2026-12-23) |
-| FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), sin commit; §24.4 |
-| FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | No iniciada |
+| FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), commit local `64c6133`; §24.4 |
+| FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | Hecha (2026-12-23), solo PostgreSQL local; §24.6 |
 | FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | No iniciada |
 | FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | No iniciada |
 | FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Requiere autorización |
@@ -1274,5 +1274,44 @@ Requisitos adicionales del mismo día:
 ### 24.5 Migraciones
 
 - FN6-1 no necesita migración: el estado por novedad, la fecha, el usuario y la detección de cambios salen de `FinnegansExportBatchItem` (`noveltyId`, columnas) y `FinnegansExportBatch` (`period`, `createdAt`, `createdByUserId`), con los índices existentes (`item(noveltyId)`, `item(batchId)`, `batch(period, version)`).
-- FN6-2 (D20): `selectionHash TEXT NULL`, aditiva, sin backfill. Antes de aplicarla en Production hay que cumplir §23.3.
+- FN6-2 (D20): `selectionHash TEXT NULL`, aditiva, sin backfill (§24.6). Antes de aplicarla en Production hay que cumplir §23.3.
+
+### 24.6 FN6-2 — Migración `selectionHash` (D20)
+
+**Migración** `20261223120000_finnegans_export_batch_selection`:
+
+- `ALTER TABLE "FinnegansExportBatch" ADD COLUMN "selectionHash" TEXT`: nullable, sin default ni backfill. Los lotes existentes (todo el período o un legajo, D14) quedan en NULL y no cambian; sus filas, que regeneran cada archivo, tampoco.
+- `FinnegansExportBatch_selection_hash_format_check`: NULL o SHA-256 hex en minúsculas (`^[0-9a-f]{64}$`).
+- Sin índice: la idempotencia busca por `idempotencyKey` (único); nadie consulta por `selectionHash`.
+- **Decisión de diseño.** Se descartó un CHECK que impidiera guardar a la vez `scopeEmployeeId` y `selectionHash`: al revertir D14 (`DROP COLUMN "scopeEmployeeId"`), PostgreSQL lo borraría en silencio y la migración seguiría figurando como aplicada. Esa exclusividad la valida el servicio en FN6-3. Así, la restricción de FN6 mira sólo su propia columna y es independiente del orden en que se reviertan FN2 y D14.
+- `schema.prisma`: `FinnegansExportBatch.selectionHash String?`.
+
+**Rollback** `prisma/rollbacks/20261223120000_finnegans_export_batch_selection.down.sql`:
+
+- Corre en una sola transacción, con `LOCK TABLE … ACCESS EXCLUSIVE`.
+- Aborta sin cambios si algún lote guarda una selección: perderla convertiría ese lote en «todo el período» y rompería la idempotencia.
+- Si no hay selecciones, quita la columna (el CHECK cae con ella) y la fila de `_prisma_migrations`.
+- Orden recomendado: inverso al de aplicación.
+
+**Inventario de conservación:** `--config=fn6` (`FINNEGANS_EXPORT_SELECTION_CONFIG`). Preserva las mismas tablas que FN3 y declara sólo la columna nueva, que debe quedar sin valores.
+
+**Pruebas:**
+
+- Unitarias del inventario: la configuración `fn6` y su registro.
+- `finnegansExport.service.test.ts`: el lote de ejemplo incluye `selectionHash: null`.
+- Integración nueva `finnegansExportSelection.migration.integration.test.ts` (variable `FINNEGANS_EXPORT_SELECTION_IT_DATABASE_URL`, agregada a CI con su base clonada). Parte de lotes históricos ficticios: uno `LEGACY_V1`, uno en formato de importación con fecha y descripción, uno filtrado por legajo (D14) y uno vacío, con auditoría. Verifica:
+  - rollback, inventario previo, deploy e inventario posterior: `compare` ok, solo la migración nueva, 0 tablas cambiadas y la columna nueva sin valores;
+  - las filas de cada lote (las que leen el historial y la descarga del archivo original) idénticas antes y después;
+  - los lotes previos en NULL y el lote D14 con su alcance intacto;
+  - el CHECK rechaza mayúsculas, longitudes 63 y 65 y caracteres no hex, y acepta un hash válido;
+  - el rollback aborta mientras haya una selección y, sin selecciones, revierte conservando los lotes y quita la fila de migración y la restricción.
+
+**Validación (PostgreSQL 18 local descartable):**
+
+- `migrate-clean-database.ts`: historial completo (96 migraciones) sobre una base vacía, `migrate status` al día y `migrate diff` vacío contra `schema.prisma`.
+- Integraciones 61/61: selección (nueva), alcance D14, formato FN2, exportación FN3/FN6 y cobertura de novedades. Las suites de rollback de FN2 y D14 pasan con FN6 aplicada.
+- Después de la restauración, la base queda al día, con 96 migraciones y los dos CHECK de `FinnegansExportBatch`.
+- `tsc` limpio, suite completa del backend 5.212 OK, `build` OK. El clúster se eliminó al terminar.
+
+**Neon:** no se aplicó. Development y Production requieren autorización aparte, con inventario `--config=fn6` antes y después. En Production, además, hay que verificar antes su estado de migraciones (§23.3).
 
