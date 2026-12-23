@@ -50,7 +50,7 @@ describe("finnegansExportRepository.findExportableNovelties", () => {
   });
 
   it("agrega employeeId al WHERE cuando se pasa", async () => {
-    await finnegansExportRepository.findExportableNovelties("2026-09", "emp-1");
+    await finnegansExportRepository.findExportableNovelties("2026-09", { employeeId: "emp-1" });
     const call = vi.mocked(prisma.novelty.findMany).mock.calls[0]![0]!;
     expect(call.where).toMatchObject({ employeeId: "emp-1" });
   });
@@ -91,5 +91,43 @@ describe("finnegansExportRepository.findExportableNovelties — FN6 sin recorte 
   it("pide una candidata más que el límite para que el servicio pueda rechazar el exceso", async () => {
     await finnegansExportRepository.findExportableNovelties("2026-09");
     expect(vi.mocked(prisma.novelty.findMany).mock.calls[0]![0]).toMatchObject({ take: FINNEGANS_EXPORT_CANDIDATE_LIMIT + 1 });
+  });
+});
+
+describe("finnegansExportRepository — FN6 selección", () => {
+  it("findExportableNovelties limita a las novedades elegidas sin cambiar las reglas del período", async () => {
+    await finnegansExportRepository.findExportableNovelties("2026-09", { noveltyIds: ["n-1", "n-2"] });
+    const where = vi.mocked(prisma.novelty.findMany).mock.calls[0]![0]!.where as Prisma.NoveltyWhereInput;
+    expect(where).toMatchObject({ id: { in: ["n-1", "n-2"] }, status: "APROBADO" });
+    expect(where.OR).toHaveLength(2);
+  });
+
+  it("lockSelectedNovelties bloquea FOR SHARE las novedades en orden y después sus tipos", async () => {
+    const tx = { $queryRaw: vi.fn().mockResolvedValueOnce([{ noveltyTypeId: "t-2" }, { noveltyTypeId: "t-1" }, { noveltyTypeId: "t-2" }]).mockResolvedValueOnce([]) };
+    await finnegansExportRepository.lockSelectedNovelties(tx as never, ["n-2", "n-1", "n-2"]);
+    const [novelties, types] = tx.$queryRaw.mock.calls as Array<[TemplateStringsArray, ...unknown[]]>;
+    expect(novelties![0].join("?")).toMatch(/FROM "Novelty" WHERE id = ANY\(\?::text\[\]\) ORDER BY id FOR SHARE/);
+    expect(novelties![1]).toEqual(["n-1", "n-2"]);
+    expect(types![0].join("?")).toMatch(/FROM "NoveltyType" WHERE id = ANY\(\?::text\[\]\) ORDER BY id FOR SHARE/);
+    expect(types![1]).toEqual(["t-1", "t-2"]);
+  });
+
+  it("lockSelectedNovelties no consulta tipos si no quedó ninguna novedad", async () => {
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]) };
+    await finnegansExportRepository.lockSelectedNovelties(tx as never, ["n-1"]);
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [true, /FROM "User" WHERE id = \? FOR SHARE$/],
+    [false, /FROM "User" WHERE id = \?$/],
+  ])("FN6-3: findUserAccess con lock=%s lee rol y estado del usuario", async (lock, sql) => {
+    const db = { $queryRaw: vi.fn().mockResolvedValueOnce([{ role: "NIVEL_1_RRHH", status: "ACTIVO" }]).mockResolvedValueOnce([]) };
+    await expect(finnegansExportRepository.findUserAccess("u-1", { lock }, db as never)).resolves.toEqual({ role: "NIVEL_1_RRHH", status: "ACTIVO" });
+    const [strings, userId] = db.$queryRaw.mock.calls[0] as [TemplateStringsArray, string];
+    expect(strings.join("?")).toMatch(sql);
+    expect(userId).toBe("u-1");
+    // Usuario inexistente: null.
+    await expect(finnegansExportRepository.findUserAccess("u-2", { lock }, db as never)).resolves.toBeNull();
   });
 });

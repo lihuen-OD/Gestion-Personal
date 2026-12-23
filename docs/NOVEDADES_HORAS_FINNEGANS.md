@@ -129,6 +129,14 @@ sigue decidiendo sólo `fromDate`, Etapa 15L.3B.1): una novedad
 `30/07/2026 → 02/08/2026` tiene `quantityDays = 4`, y se exporta en julio
 con ese mismo valor completo — nunca `2` (los días de julio solamente).
 
+> **FN6 (2026-12-23, rama `feat/finnegans-selective-export`, sin integrar):** los tres
+> párrafos siguientes describen el comportamiento anterior a FN6. En FN6 el cierre mensual
+> ya no bloquea (D15) y se exporta una selección de novedades revisada antes
+> (`POST .../novelties/export/review`). La confirmación y el motivo se exigen sólo si la
+> selección incluye novedades ya incluidas en archivos del período. Vigente:
+> `docs/BACKEND_API_CONTRACTS.md` y `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md`
+> §24. La reescritura de esta sección queda para FN6-5.
+
 **Preview vs. exportación definitiva** (Etapa 15L.3A, contrato de endpoint
 actualizado en la Etapa 15L.4): `GET .../novelties?period=YYYY-MM&preview=true`
 sólo informa — muestra todas las novedades candidatas del período,

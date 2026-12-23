@@ -15,6 +15,7 @@ vi.mock("../../shared/prisma/client", () => {
   return {
     prisma: {
       finnegansExportBatch: { findFirst, findMany: vi.fn(), findUnique: vi.fn() },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       $transaction: vi.fn((arg: unknown) => (arg as (tx: unknown) => unknown)(tx)),
       __tx: tx,
     },
@@ -23,6 +24,7 @@ vi.mock("../../shared/prisma/client", () => {
 
 const mockedPrisma = prisma as unknown as {
   finnegansExportBatch: { findFirst: Mock; findMany: Mock; findUnique: Mock };
+  $queryRaw: Mock;
   $transaction: Mock;
   __tx: { finnegansExportBatch: { create: Mock }; finnegansExportBatchItem: { createMany: Mock } };
 };
@@ -41,6 +43,7 @@ function batchInput(overrides: Partial<CreateBatchInput> = {}): CreateBatchInput
     reason: null,
     idempotencyKey: "idem-1",
     scopeEmployeeId: null,
+    selectionHash: null,
     createdByUserId: "user-1",
     items: [
       {
@@ -179,20 +182,48 @@ describe("finnegansExportBatchRepository.createBatchWithItems — FN3 §14 (ganc
 });
 
 describe("finnegansExportBatchRepository — lecturas (Etapa 15L.4)", () => {
-  it("hasAnyBatch: true si existe algún batch para el período", async () => {
-    mockedPrisma.finnegansExportBatch.findFirst.mockResolvedValue({ id: "batch-1" });
-    expect(await finnegansExportBatchRepository.hasAnyBatch("2026-07")).toBe(true);
-  });
-
-  it("hasAnyBatch: false si no existe ninguno", async () => {
-    mockedPrisma.finnegansExportBatch.findFirst.mockResolvedValue(null);
-    expect(await finnegansExportBatchRepository.hasAnyBatch("2026-07")).toBe(false);
-  });
-
   it("findManyForPeriod: ordena por version desc", async () => {
     await finnegansExportBatchRepository.findManyForPeriod("2026-07");
     expect(mockedPrisma.finnegansExportBatch.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { period: "2026-07" }, orderBy: { version: "desc" } }),
     );
+  });
+});
+
+describe("finnegansExportBatchRepository — FN6", () => {
+  const sqlOf = (call: unknown[]) => (call[0] as TemplateStringsArray).join("?");
+  const lastQuery = () => mockedPrisma.$queryRaw.mock.calls.at(-1)!;
+
+  it("createBatchWithItems guarda selectionHash", async () => {
+    await finnegansExportBatchRepository.createBatchWithItems(batchInput({ selectionHash: "f".repeat(64) }));
+    expect(mockedPrisma.__tx.finnegansExportBatch.create.mock.calls[0]![0].data).toMatchObject({ selectionHash: "f".repeat(64), scopeEmployeeId: null });
+  });
+
+  it("findLatestExportsByNovelty: sin filtros, sólo el período", async () => {
+    await finnegansExportBatchRepository.findLatestExportsByNovelty("2026-07");
+    const [strings, ...values] = lastQuery() as [TemplateStringsArray, ...unknown[]];
+    expect(strings.join("?")).toContain("DISTINCT ON");
+    expect(JSON.stringify(values)).toContain("2026-07");
+    expect(JSON.stringify(values)).not.toContain("noveltyId");
+  });
+
+  it("findLatestExportsByNovelty: filtra por novedades, eliminadas y versión anterior", async () => {
+    await finnegansExportBatchRepository.findLatestExportsByNovelty("2026-07", { noveltyIds: ["n-1", "n-2"], includeUnlinked: true, beforeVersion: 3 });
+    const serialized = JSON.stringify(lastQuery().slice(1));
+    expect(serialized).toContain("n-1");
+    expect(serialized).toContain("IS NULL");
+    expect(serialized).toContain("b.version <");
+    expect(serialized).toContain("3");
+    await finnegansExportBatchRepository.findLatestExportsByNovelty("2026-07", { noveltyIds: ["n-1"] });
+    expect(JSON.stringify(lastQuery().slice(1))).not.toContain("IS NULL");
+    expect(sqlOf(lastQuery())).toContain("ORDER BY e.\"exportKey\", e.version DESC");
+  });
+
+  it("lockPeriodExports toma el advisory lock exclusivo del período", async () => {
+    const tx = { $executeRaw: vi.fn().mockResolvedValue(1) };
+    await finnegansExportBatchRepository.lockPeriodExports(tx as never, "2026-07");
+    const [strings, ...values] = tx.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    expect(strings.join("?")).toContain("pg_advisory_xact_lock(");
+    expect(values).toEqual(["finnegans-export:2026-07"]);
   });
 });

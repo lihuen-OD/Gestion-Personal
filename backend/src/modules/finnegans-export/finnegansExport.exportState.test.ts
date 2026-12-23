@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PeriodExportedItem } from "./finnegansExport.batch.repository";
-import { resolvePeriodExportState, retiredNoveltyIds, rowExportState } from "./finnegansExport.exportState";
+import { batchComposition, exportKeyOf, periodCompositions, priorExportsByKey, resolvePeriodExportState, retiredNoveltyIds, rowExportState, rowExportStates, sameExportedContent, type ComposableItem } from "./finnegansExport.exportState";
 import type { DatasetRow } from "./finnegansExport.rows";
 
 // FN6 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): nueva, exportada
@@ -87,5 +87,49 @@ describe("resolvePeriodExportState — FN6", () => {
   it("retiredNoveltyIds: sólo ids existentes que ya no son candidatos, sin repetir", () => {
     const items = [exported({ noveltyId: "nov-1" }), exported({ exportKey: "x", noveltyId: "x" }), exported({ exportKey: "x2", noveltyId: "x" }), exported({ exportKey: "d", noveltyId: null })];
     expect(retiredNoveltyIds([entry({ id: "nov-1" })], items)).toEqual(["x"]);
+  });
+});
+
+describe("composición de un archivo — FN6, D19", () => {
+  const item = (overrides: Partial<ComposableItem> = {}): ComposableItem => ({
+    noveltyId: "nov-1", employeeId: "emp-1", detail: "Vacaciones", legajo: "00123", noveltyCode: "VAC", costCenter: "", value1: "1", validFrom: "", validTo: "", additionalData: "", description: "",
+    ...overrides,
+  });
+
+  it("sameExportedContent compara DATOADICIONAL y DESCRIPCION sólo si los dos lados son del formato de importación", () => {
+    const withDescription = item({ description: "Nota" });
+    expect(sameExportedContent(withDescription, "FINNEGANS_IMPORT_V1", item(), "FINNEGANS_IMPORT_V1")).toBe(false);
+    expect(sameExportedContent(withDescription, "LEGACY_V1", item(), "FINNEGANS_IMPORT_V1")).toBe(true);
+    expect(sameExportedContent(withDescription, "FINNEGANS_IMPORT_V1", item(), "LEGACY_V1")).toBe(true);
+    expect(sameExportedContent(item({ value1: "2" }), "LEGACY_V1", item(), "LEGACY_V1")).toBe(false);
+  });
+
+  it("exportKeyOf usa la novedad o, si se eliminó, la misma clave que la consulta agregada", () => {
+    expect(exportKeyOf(item())).toBe("nov-1");
+    expect(exportKeyOf(item({ noveltyId: null }))).toBe("sin-novedad|emp-1|VAC|Vacaciones|||1");
+  });
+
+  it("batchComposition: nueva, reexportada sin cambios o con cambios frente a la última inclusión", () => {
+    const prior = priorExportsByKey([exported(), exported({ exportKey: "nov-2", noveltyId: "nov-2", value1: "1" })]);
+    const composition = batchComposition([item(), item({ noveltyId: "nov-2", value1: "3" }), item({ noveltyId: "nov-3" })], "FINNEGANS_IMPORT_V1", prior);
+    expect(composition).toEqual({ new: 1, reexportedUnchanged: 1, reexportedModified: 1 });
+  });
+
+  it("periodCompositions: cada lote frente a los anteriores, en orden de versión y sin importar el orden recibido", () => {
+    const compositions = periodCompositions([
+      { id: "b-3", version: 3, layout: "FINNEGANS_IMPORT_V1", items: [item({ value1: "2" }), item({ noveltyId: null, noveltyCode: "LIC" })] },
+      { id: "b-1", version: 1, layout: "LEGACY_V1", items: [item(), item({ noveltyId: null, noveltyCode: "LIC" })] },
+      { id: "b-2", version: 2, layout: "FINNEGANS_IMPORT_V1", items: [item({ noveltyId: "nov-2" })] },
+    ]);
+    expect(compositions.get("b-1")).toEqual({ new: 2, reexportedUnchanged: 0, reexportedModified: 0 });
+    // Un lote de novedades nuevas no es reexportación aunque haya lotes anteriores.
+    expect(compositions.get("b-2")).toEqual({ new: 1, reexportedUnchanged: 0, reexportedModified: 0 });
+    // nov-1 cambió de valor; la eliminada coincide por su clave de respaldo.
+    expect(compositions.get("b-3")).toEqual({ new: 0, reexportedUnchanged: 1, reexportedModified: 1 });
+  });
+
+  it("rowExportStates: misma semántica que rowExportState, por novedad", () => {
+    const rows = [entry(), entry({ id: "nov-2" })];
+    expect(rowExportStates(rows, [exported()])).toEqual([rowExportState(rows[0]!, exported()), { status: "NEW", fileCount: 0, lastBatchId: null }]);
   });
 });

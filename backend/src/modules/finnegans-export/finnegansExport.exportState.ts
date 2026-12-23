@@ -1,4 +1,4 @@
-import type { ApprovalStatus } from "@prisma/client";
+import type { ApprovalStatus, FinnegansExportLayout } from "@prisma/client";
 import type { PeriodExportedItem } from "./finnegansExport.batch.repository";
 import { toImportRow } from "./finnegansExport.import";
 import type { DatasetRow } from "./finnegansExport.rows";
@@ -48,27 +48,114 @@ export interface FinnegansExportBatchRef {
   createdByName: string | null;
 }
 
+/** Columnas exportadas que se comparan entre una novedad y su última inclusión. */
+export interface ExportedContent {
+  legajo: string;
+  noveltyCode: string;
+  costCenter: string;
+  value1: string;
+  validFrom: string;
+  validTo: string;
+  /** Sólo FINNEGANS_IMPORT_V1. */
+  additionalData?: string;
+  description?: string;
+}
+
 /**
  * Columnas que se comparan: las del formato de importación salvo FECHAAPLICACION,
  * que se elige para todo el archivo. DATOADICIONAL y DESCRIPCION sólo existen en
- * FINNEGANS_IMPORT_V1: contra un lote LEGACY_V1 se comparan las columnas en común.
+ * FINNEGANS_IMPORT_V1: si alguno de los dos lados es LEGACY_V1 se comparan las
+ * columnas en común.
  */
-function sameContent(entry: DatasetRow, last: PeriodExportedItem): boolean {
-  const current = toImportRow(entry, "");
+export function sameExportedContent(current: ExportedContent, currentLayout: FinnegansExportLayout, previous: ExportedContent, previousLayout: FinnegansExportLayout): boolean {
   const common =
-    current.LEGAJO === last.legajo &&
-    current.NOVEDAD === last.noveltyCode &&
-    current.CENTROCOSTO === last.costCenter &&
-    current.VALOR1 === last.value1 &&
-    current.FECHADESDE === last.validFrom &&
-    current.FECHAHASTA === last.validTo;
-  if (!common || last.layout !== "FINNEGANS_IMPORT_V1") return common;
-  return current.DATOADICIONAL === last.additionalData && current.DESCRIPCION === last.description;
+    current.legajo === previous.legajo &&
+    current.noveltyCode === previous.noveltyCode &&
+    current.costCenter === previous.costCenter &&
+    current.value1 === previous.value1 &&
+    current.validFrom === previous.validFrom &&
+    current.validTo === previous.validTo;
+  if (!common || currentLayout !== "FINNEGANS_IMPORT_V1" || previousLayout !== "FINNEGANS_IMPORT_V1") return common;
+  return (current.additionalData ?? "") === (previous.additionalData ?? "") && (current.description ?? "") === (previous.description ?? "");
+}
+
+/** Contenido de una fila candidata en el formato de importación (independiente del formato pedido). */
+function rowContent(entry: DatasetRow): ExportedContent {
+  const row = toImportRow(entry, "");
+  return { legajo: row.LEGAJO, noveltyCode: row.NOVEDAD, costCenter: row.CENTROCOSTO, value1: row.VALOR1, validFrom: row.FECHADESDE, validTo: row.FECHAHASTA, additionalData: row.DATOADICIONAL, description: row.DESCRIPCION };
 }
 
 export function rowExportState(entry: DatasetRow, last: PeriodExportedItem | undefined): FinnegansRowExportState {
   if (!last) return { status: "NEW", fileCount: 0, lastBatchId: null };
-  return { status: sameContent(entry, last) ? "EXPORTED" : "MODIFIED", fileCount: last.fileCount, lastBatchId: last.batchId };
+  const same = sameExportedContent(rowContent(entry), "FINNEGANS_IMPORT_V1", last, last.layout);
+  return { status: same ? "EXPORTED" : "MODIFIED", fileCount: last.fileCount, lastBatchId: last.batchId };
+}
+
+/** Estado de cada fila frente a la última inclusión de su novedad en el período (filas sin novedad: nuevas). */
+export function rowExportStates(rows: readonly DatasetRow[], exported: readonly PeriodExportedItem[]): FinnegansRowExportState[] {
+  const exportedByNovelty = new Map<string, PeriodExportedItem>();
+  for (const item of exported) if (item.noveltyId) exportedByNovelty.set(item.noveltyId, item);
+  return rows.map((entry) => rowExportState(entry, entry.row.sourceId ? exportedByNovelty.get(entry.row.sourceId) : undefined));
+}
+
+/**
+ * FN6, D19: composición de un archivo generado. Cada fila es nueva (ningún
+ * archivo anterior del período la incluyó), reexportada sin cambios o
+ * reexportada con cambios respecto de su última inclusión.
+ */
+export interface FinnegansBatchComposition {
+  new: number;
+  reexportedUnchanged: number;
+  reexportedModified: number;
+}
+
+/** Fila de lote con lo necesario para la composición. */
+export interface ComposableItem extends ExportedContent {
+  noveltyId: string | null;
+  employeeId: string;
+  detail: string;
+}
+
+/**
+ * Misma clave que `findLatestExportsByNovelty` (SQL): la novedad o, si se
+ * eliminó (`noveltyId` null por SetNull), legajo interno, código, detalle,
+ * vigencia y valor.
+ */
+export function exportKeyOf(item: ComposableItem): string {
+  return item.noveltyId ?? ["sin-novedad", item.employeeId, item.noveltyCode, item.detail, item.validFrom, item.validTo, item.value1].join("|");
+}
+
+type PriorExport = ExportedContent & { layout: FinnegansExportLayout };
+
+/** Composición de las filas de un archivo frente a la última inclusión anterior de cada una (`prior`, por `exportKeyOf`). */
+export function batchComposition(items: readonly ComposableItem[], layout: FinnegansExportLayout, prior: ReadonlyMap<string, PriorExport>): FinnegansBatchComposition {
+  const composition: FinnegansBatchComposition = { new: 0, reexportedUnchanged: 0, reexportedModified: 0 };
+  for (const item of items) {
+    const previous = prior.get(exportKeyOf(item));
+    if (!previous) composition.new += 1;
+    else if (sameExportedContent(item, layout, previous, previous.layout)) composition.reexportedUnchanged += 1;
+    else composition.reexportedModified += 1;
+  }
+  return composition;
+}
+
+/** Última inclusión por clave, desde la consulta agregada (`findLatestExportsByNovelty`). */
+export function priorExportsByKey(exported: readonly PeriodExportedItem[]): Map<string, PriorExport> {
+  return new Map(exported.map((item) => [item.exportKey, item]));
+}
+
+/**
+ * Composición de todos los lotes de un período, en memoria y en orden de
+ * versión: cada lote se compara con la última inclusión anterior de cada fila.
+ */
+export function periodCompositions(batches: ReadonlyArray<{ id: string; version: number; layout: FinnegansExportLayout; items: readonly ComposableItem[] }>): Map<string, FinnegansBatchComposition> {
+  const prior = new Map<string, PriorExport>();
+  const result = new Map<string, FinnegansBatchComposition>();
+  for (const batch of [...batches].sort((left, right) => left.version - right.version)) {
+    result.set(batch.id, batchComposition(batch.items, batch.layout, prior));
+    for (const item of batch.items) prior.set(exportKeyOf(item), { ...item, layout: batch.layout });
+  }
+  return result;
 }
 
 function retiredReason(item: PeriodExportedItem, statusById: ReadonlyMap<string, ApprovalStatus>): FinnegansRetiredReason {
@@ -84,9 +171,7 @@ function retiredReason(item: PeriodExportedItem, statusById: ReadonlyMap<string,
  * novedad nunca se empareja.
  */
 export function resolvePeriodExportState(rows: readonly DatasetRow[], exported: readonly PeriodExportedItem[], statusById: ReadonlyMap<string, ApprovalStatus>) {
-  const exportedByNovelty = new Map<string, PeriodExportedItem>();
-  for (const item of exported) if (item.noveltyId) exportedByNovelty.set(item.noveltyId, item);
-  const states = rows.map((entry) => rowExportState(entry, entry.row.sourceId ? exportedByNovelty.get(entry.row.sourceId) : undefined));
+  const states = rowExportStates(rows, exported);
 
   const candidateIds = new Set(rows.map((entry) => entry.row.sourceId).filter((id): id is string => !!id));
   const retired: FinnegansRetiredExport[] = exported

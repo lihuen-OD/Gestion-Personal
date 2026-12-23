@@ -30,6 +30,8 @@ export interface CreateBatchInput {
   idempotencyKey: string;
   /** FN3 D14: legajo interno del filtro; null = todo el período. */
   scopeEmployeeId: string | null;
+  /** FN6 (D20): `computeSelectionHash` de la selección; null en lotes anteriores. Nunca junto con `scopeEmployeeId` (lo valida el servicio). */
+  selectionHash: string | null;
   createdByUserId: string | null;
   items: CreateBatchItemInput[];
 }
@@ -95,6 +97,15 @@ export interface PeriodExportedItem {
   fileCount: number;
 }
 
+export interface PeriodExportedItemsFilter {
+  employeeId?: string;
+  noveltyIds?: readonly string[];
+  /** Con `noveltyIds`: suma las filas de novedades eliminadas (`noveltyId` null). */
+  includeUnlinked?: boolean;
+  /** Sólo lotes con versión menor. */
+  beforeVersion?: number;
+}
+
 export const finnegansExportBatchRepository = {
   findByIdempotencyKey(idempotencyKey: string) {
     return prisma.finnegansExportBatch.findUnique({
@@ -144,9 +155,18 @@ export const finnegansExportBatchRepository = {
    * FN6: una fila por novedad exportada en el período (la de la versión más
    * nueva) con la cantidad de archivos que la incluyeron. Una sola consulta; el
    * período sale del lote, así que las exportaciones de otros meses no cuentan.
+   * Filtros: legajo (vista previa), novedades (selección; con `includeUnlinked`,
+   * también las filas de novedades eliminadas) y versión (composición de un
+   * lote: sólo los anteriores).
    */
-  findLatestExportsByNovelty(period: string, employeeId?: string, db: Pick<PrismaTransactionClient, "$queryRaw"> = prisma) {
-    const employeeFilter = employeeId ? Prisma.sql`AND i."employeeId" = ${employeeId}` : Prisma.empty;
+  findLatestExportsByNovelty(period: string, filter: PeriodExportedItemsFilter = {}, db: Pick<PrismaTransactionClient, "$queryRaw"> = prisma) {
+    const conditions: Prisma.Sql[] = [Prisma.sql`b.period = ${period}`];
+    if (filter.employeeId) conditions.push(Prisma.sql`i."employeeId" = ${filter.employeeId}`);
+    if (filter.beforeVersion !== undefined) conditions.push(Prisma.sql`b.version < ${filter.beforeVersion}`);
+    if (filter.noveltyIds) {
+      const ids = [...filter.noveltyIds];
+      conditions.push(filter.includeUnlinked ? Prisma.sql`(i."noveltyId" = ANY(${ids}::text[]) OR i."noveltyId" IS NULL)` : Prisma.sql`i."noveltyId" = ANY(${ids}::text[])`);
+    }
     return db.$queryRaw<PeriodExportedItem[]>`
       WITH exported AS (
         SELECT i."noveltyId", i."employeeId", i.legajo, i."employeeName", i."noveltyCode", i.detail, i."costCenter", i.value1,
@@ -156,7 +176,7 @@ export const finnegansExportBatchRepository = {
         FROM "FinnegansExportBatchItem" i
         JOIN "FinnegansExportBatch" b ON b.id = i."batchId"
         LEFT JOIN "User" u ON u.id = b."createdByUserId"
-        WHERE b.period = ${period} ${employeeFilter}
+        WHERE ${Prisma.join(conditions, " AND ")}
       ), counts AS (
         SELECT "exportKey", COUNT(DISTINCT "batchId")::int AS "fileCount" FROM exported GROUP BY "exportKey"
       )
@@ -164,9 +184,17 @@ export const finnegansExportBatchRepository = {
       FROM exported e JOIN counts c ON c."exportKey" = e."exportKey"
       ORDER BY e."exportKey", e.version DESC`;
   },
-  async hasAnyBatch(period: string) {
-    const existing = await prisma.finnegansExportBatch.findFirst({ where: { period }, select: { id: true } });
-    return !!existing;
+
+  /**
+   * FN6: serializa las exportaciones de un mismo período (advisory lock
+   * EXCLUSIVO, dentro de la transacción). Sólo lo toman las exportaciones: el
+   * estado de exportación releído bajo este lock no cambia hasta el commit, así
+   * que dos selecciones con novedades en común nunca se generan a la vez sobre
+   * el mismo estado. Selecciones sin novedades en común se generan una detrás de
+   * la otra.
+   */
+  async lockPeriodExports(tx: Pick<PrismaTransactionClient, "$executeRaw">, period: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`finnegans-export:${period}`}::text, 0))`;
   },
 
   // Etapa 15L.4 §8/§18: crea el batch y sus items en una única transacción
@@ -205,6 +233,7 @@ export const finnegansExportBatchRepository = {
               reason: input.reason,
               idempotencyKey: input.idempotencyKey,
               scopeEmployeeId: input.scopeEmployeeId,
+              selectionHash: input.selectionHash,
               createdByUserId: input.createdByUserId,
               previousBatchId: last?.id ?? null,
             },

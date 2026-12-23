@@ -1841,7 +1841,7 @@ readiness.readyRows    number
 readiness.blockedRows  number
 readiness.reasons      string[]  (motivos humanos, sin ids técnicos)
 hash                    string   (SHA-256 del dataset actual, Etapa 15L.4 §7)
-lastExport              FinnegansExportBatchSummary & { sameAsCurrent: boolean } | null
+lastExport              FinnegansExportBatchSummary & { sameAsCurrent: boolean } | null  (FN6: heredado; compara con el último lote completo, sin sentido con selecciones parciales: usar exportState)
 exportBatches           { id, version, createdAt, createdByName }[]  (FN6: sólo los lotes que referencian las filas y `retired`)
 retired                 FinnegansRetiredExport[]  (FN6: incluidas en archivos del período que hoy ya no se exportarían)
 ```
@@ -1885,33 +1885,44 @@ POST /api/finnegans-export/novelties/export
 ```
 
 Reemplaza al GET sin `preview` y a `GET .../novelties.csv` de 15L.3A
-(ambos retirados — sin ningún caller real). Body:
+(ambos retirados — sin ningún caller real). FN6-3 (plan §24.7, D18): exporta una
+**selección** de novedades, revisada antes con `POST .../novelties/export/review`
+(abajo). Body:
 
 ```txt
 {
-  period: "YYYY-MM",       (obligatorio)
-  employeeId?: string,      (opcional)
-  format: "XLSX" | "CSV",   (obligatorio, sólo informativo — no cambia selección)
-  reexportReason?: string,  (obligatorio si el período ya tiene algún batch —
-                              exigido por el backend, mínimo 5 caracteres)
-  idempotencyKey: string,   (obligatorio, UUID — un reintento con la misma
-                              key nunca crea una versión nueva)
+  period: "YYYY-MM",                (obligatorio)
+  format: "XLSX" | "CSV" | "XLS",   (obligatorio)
+  noveltyIds: string[],             (obligatorio: UUID, de 1 a 10.000, sin repetidos)
+  confirmationFingerprint: string,  (obligatorio en todos los formatos: la huella
+                                      devuelta por la revisión de esta selección)
+  acknowledgePreviouslyExported?: boolean,  (true obligatorio si la selección incluye
+                                      novedades ya incluidas en archivos del período)
+  reexportReason?: string,          (5–500 caracteres; obligatorio en ese mismo caso;
+                                      si viene sin ser necesario, se guarda igual)
+  idempotencyKey: string,           (obligatorio, UUID — un reintento con la misma
+                                      key nunca crea una versión nueva)
+  employeeId?: string,              (FN6, D20: ya no se admite → 400
+                                      FINNEGANS_EXPORT_SCOPE_WITH_SELECTION)
 }
 ```
 
-Revalida todo desde cero: si hay días de cobertura en revisión responde
-`409 FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING` ("No se puede generar la
-exportación porque hay N días de novedades pendientes de revisión.", con
-precedencia sobre los demás); exige que cada fila esté completamente lista
-(si no, `409 FINNEGANS_EXPORT_NOT_READY`) y que venga motivo si corresponde
-(si no, `400 FINNEGANS_EXPORT_REASON_REQUIRED`). FN6, D15: el cierre mensual ya
-no se exige y `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` ya no se emite. Hasta
-FN6-3 la exportación sigue siendo de todo el período (o un legajo) y el motivo
-se exige por lote; FN6-3 la reemplaza por la exportación de una selección con
-motivo sólo si incluye novedades ya exportadas (plan §24). Si autoriza,
-crea un `FinnegansExportBatch` + snapshot de filas (`FinnegansExportBatchItem`)
-y audita (`AuditLog`, `action: EXPORT`, `entity: FinnegansExport`,
-`entityId: batch.id`).
+Revalida todo desde cero y sin efectos si algo falla, en este orden:
+
+1. Alguna novedad seleccionada ya no se exporta en el período (no aprobada, de otro período, de un tipo que no exporta o inexistente) → `409 FINNEGANS_EXPORT_SELECTION_NOT_EXPORTABLE` (`details.noveltyIds`).
+2. Días de cobertura en revisión en la selección → `409 FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING` ("No se puede generar la exportación porque hay N días de novedades pendientes de revisión.").
+3. Filas de la selección incompletas → `409 FINNEGANS_EXPORT_NOT_READY` (`details.noveltyIds`). Las filas no seleccionadas no bloquean (D15).
+4. Límites XLS (FN4, abajo).
+5. Huella distinta de la actual → `409 FINNEGANS_EXPORT_CONTENT_CHANGED`.
+6. Si la selección incluye novedades ya incluidas en archivos del período: sin `acknowledgePreviouslyExported: true` → `409 FINNEGANS_EXPORT_REEXPORT_CONFIRMATION_REQUIRED` (`details.composition`); sin motivo → `400 FINNEGANS_EXPORT_REASON_REQUIRED`.
+
+Una selección sólo de novedades nuevas no exige confirmación ni motivo, aunque el
+período ya tenga lotes. FN6, D15: el cierre mensual no se exige y
+`FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` ya no se emite. Si autoriza, crea un
+`FinnegansExportBatch` (con `selectionHash`, D20, y `scopeEmployeeId: null`) +
+snapshot de filas (`FinnegansExportBatchItem`) y audita (`AuditLog`,
+`action: EXPORT`, `entity: FinnegansExport`, `entityId: batch.id`; la descripción
+resume la composición y `after` suma `selectionHash` y `composition`).
 
 Respuesta JSON (`{ data: { period, rows, readiness, batch } }`):
 
@@ -1923,10 +1934,71 @@ batch.createdAt          string (ISO)
 batch.createdByName      string | null
 batch.rowCount           number
 batch.reason             string | null
-batch.isReexport         boolean  (version > 1)
+batch.isReexport         boolean  (version > 1: el período ya tenía archivos; no implica
+                                   que la selección repita novedades, ver composition)
 batch.sameAsPrevious     boolean  (hash igual al batch anterior)
-batch.diff               { added, removed, modified } | null  (null en v1)
+batch.diff               { added, removed, modified } | null  (null en v1; contra el lote
+                                   anterior completo, poco útil con selecciones parciales)
+batch.composition        { new, reexportedUnchanged, reexportedModified }  (FN6, D19)
 ```
+
+`composition` clasifica cada fila del archivo contra su última inclusión en un
+lote **anterior** del mismo período (misma comparación que `exportState`): nueva,
+reexportada sin cambios o reexportada con cambios. Las filas sin novedad
+(eliminada) se emparejan por legajo interno, código, detalle, vigencia y valor.
+
+### Finnegans novedades — revisión de la selección (FN6-3)
+
+```txt
+POST /api/finnegans-export/novelties/export/review
+```
+
+Solo lectura: no crea lote ni audita. Mismo rol que el resto del módulo (RRHH).
+Body: `{ period, format, applicationDate?, noveltyIds }`, con las mismas reglas que el
+POST (`applicationDate` sólo con `XLS`; fuera de rango, `400
+FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE` antes de consultar). Aplica las
+validaciones 1 a 4 del POST. Más de 10.000 ids → `400` de validación (el body admite
+hasta 1 MiB). Respuesta `{ data }`:
+
+```txt
+period, format, layout, applicationDate   ("YYYY-MM-DD" | null)
+selectionHash                 string   (SHA-256 de los ids únicos ordenados, D20)
+confirmationFingerprint       string   (se envía tal cual en el POST)
+selectedCount                 number   (filas de la selección)
+composition                   { new, reexportedUnchanged, reexportedModified }
+rangeInProgressCount          number   (filas con rango que termina hoy o después, D17)
+requiresReexportConfirmation  boolean  (el POST exigirá acknowledgePreviouslyExported y motivo)
+rows[]                        las filas exactas que se guardarán: columnas del POST (Legajo, Novedad,
+                              Centro de costo, Valor 1, Fecha Aplicación, Fecha desde, Fecha hasta)
+                              + sourceId, employeeId, employeeName, detail, estado ("LISTO")
+                              + exportState { status, fileCount, lastBatchId } + rangeInProgress
+import?                       sólo XLS: { applicationDate, rows (nueve columnas + aviso D11), warnings }
+```
+
+**Lo revisado es lo exportado.** `rows` e `import.rows` se arman con los mismos
+snapshots que cubre la huella y con las mismas funciones que la respuesta del POST,
+el reintento y el historial. La huella (`FINNEGANS_CONFIRMATION_V2`) cubre cada campo
+que se guarda por fila (identidad de la novedad, legajo interno, las nueve columnas,
+nombre y detalle), además del rango real, el `aviso`, la cantidad de archivos que ya
+la incluyeron y el último lote. Del lote cubre el `selectionHash`, el resumen de
+advertencias, el layout y la fecha de aplicación. Por eso, si el POST acepta la
+huella, guarda y responde exactamente esas filas (sin `exportState` ni
+`rangeInProgress`). Cualquier cambio posterior a la revisión, aunque sea en un dato
+visible que no se exporta (nombre), o que otra exportación incluya alguna de esas
+novedades, cambia la huella y el POST responde `409 FINNEGANS_EXPORT_CONTENT_CHANGED`.
+
+**Consumo previsto en el frontend (FN6-4):**
+
+1. La vista previa sólo sirve para elegir: no es lo que se confirma.
+2. Al pedir la exportación, se llama a `/review` con la selección, el formato y la fecha de aplicación.
+3. El modal de confirmación muestra `review.rows` (en XLS, `review.import.rows` con su `aviso`), la `composition` y `rangeInProgressCount`, nunca las filas de la vista previa. Puede marcar las filas que difieren de la vista previa, comparándolas por `sourceId`.
+4. Si `requiresReexportConfirmation`, pide la confirmación explícita y el motivo.
+5. Al confirmar, envía el POST con la misma selección, formato y fecha, la `confirmationFingerprint` de esa revisión y una `idempotencyKey` creada para esa confirmación. Los reintentos de red reutilizan esa key; una revisión nueva usa una key nueva.
+6. Errores:
+   - `409 CONTENT_CHANGED`: vuelve a llamar a `/review` y muestra el modal con las filas nuevas. Nunca reenvía una huella vieja.
+   - `409 SELECTION_NOT_EXPORTABLE` o `409 NOT_READY`: actualiza la vista previa y señala `details.noveltyIds`.
+   - `403`: sin permiso.
+7. El archivo descargado se arma con `rows` (o `import.rows`) de la respuesta del POST, que son las filas guardadas.
 
 ### Finnegans novedades — formato de importación (FN3)
 
@@ -1941,10 +2013,10 @@ applicationDate?: "YYYY-MM-DD"  (preview y POST; default: último día del perí
                                  admitida del día 1 del período al último del mes
                                  siguiente; si no, 400 FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE,
                                  antes de cualquier consulta o efecto)
-confirmationFingerprint?: string (sólo POST; SHA-256 hex en minúsculas: el
-                                 `import.confirmationFingerprint` de la preview XLS
-                                 que RRHH confirmó)
 ```
+
+FN6-3: `confirmationFingerprint` ya no es exclusivo de `XLS`: es obligatorio en
+todos los formatos y sale de la revisión de la selección (arriba).
 
 Con `XLS`, `hash` de la preview es el del contenido de nueve columnas (incluye
 la fecha de aplicación y la descripción) y `lastExport.sameAsCurrent` exige el
@@ -1960,40 +2032,52 @@ import.rows[]            LEGAJO, NOVEDAD, CENTROCOSTO, VALOR1, DATOADICIONAL,
                          + employeeName, detail, estado, aviso
                          (null | RANGO_SUPERPUESTO | MISMAS_FECHAS | FILA_IDENTICA)
 import.warnings          { total, overlappingRanges, sameDates, identicalRows }
-import.confirmationFingerprint  string (preview y POST; ausente en lotes guardados)
 ```
 
 `hash` es el del contenido exportable (el que se guarda en el lote; los hashes
-históricos no cambian). `import.confirmationFingerprint` (plan §15) es la huella de
-lo que RRHH ve y confirma: identidad de cada novedad, legajo interno, rango real
-(aunque FECHADESDE/FECHAHASTA estén vacías), columnas, `aviso`, resumen de
-advertencias, layout y fecha de aplicación.
+históricos no cambian). FN6-3: `import.confirmationFingerprint` se retiró de la
+preview y del POST; la huella de lo que RRHH confirma la da sólo la revisión de la
+selección.
 
 `aviso` (D11) compara filas del mismo LEGAJO y NOVEDAD y marca sólo la
 categoría más fuerte; nunca se elimina ni se fusiona una fila. En un lote
-guardado `aviso` es `null` (no se recalcula). En el POST, después de la
-readiness: si viene `confirmationFingerprint` distinta de la actual, `409
-FINNEGANS_EXPORT_CONTENT_CHANGED`; si hay advertencias y no viene, `409
-FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED` (`details.warnings`). El lote
+guardado `aviso` es `null` (no se recalcula). Como la huella es obligatoria y
+cubre las advertencias, confirmar la revisión equivale a confirmarlas: FN6-3
+retira `409 FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED`. El lote
 guarda `layout: "FINNEGANS_IMPORT_V1"`, `applicationDate` y por fila
 `additionalData`/`description`; el `AuditLog` agrega `layout`, `applicationDate`
 y `confirmedWarnings`. `batch` (POST e historial) suma `layout`
 (`LEGACY_V1` | `FINNEGANS_IMPORT_V1`) y `applicationDate` (`"YYYY-MM-DD"` | `null`);
 `batch.format` admite `"XLS"`.
 
-Concurrencia (plan §14, cualquier formato): la creación del lote revalida en una
-única transacción el rol del usuario (`403 FORBIDDEN`), los cierres bajo su lock
-compartido (FN6: el lock se conserva para que la fuente de configuración, D16, no
-cambie a mitad de la exportación; una reapertura que cambia la configuración da `409
-FINNEGANS_EXPORT_CONTENT_CHANGED`), el contenido (`409
-FINNEGANS_EXPORT_CONTENT_CHANGED`) y el motivo según la versión asignada (`400
-FINNEGANS_EXPORT_REASON_REQUIRED`). Lote, filas y `AuditLog` se escriben juntos;
-pedidos simultáneos con la misma `idempotencyKey` reciben el mismo lote y dejan un
-solo registro de auditoría. Plan §15: la relectura bajo bloqueo exige la misma huella
-(identidad de las novedades incluida, también en XLSX/CSV) y el lote guarda las filas
-releídas. El atajo de idempotencia se resuelve antes del motivo (un pedido simultáneo
-con la misma key y sin motivo recibe el lote ganador) y una key reutilizada con otro
-período, formato, fecha de aplicación, motivo o alcance (`employeeId`, D14) responde
+Concurrencia (plan §14 y §24.7, cualquier formato): la creación del lote revalida en
+una única transacción y en este orden:
+
+1. El rol del usuario (`403 FORBIDDEN`).
+2. Un lock por período de exportación (serializa a los exportadores del período).
+3. Los cierres de la selección, bajo su lock compartido (la fuente de configuración, D16, no cambia a mitad de la exportación).
+4. `Novelty` y `NoveltyType` de la selección `FOR SHARE`: hasta el commit, ninguna edición, aprobación, rechazo, eliminación ni cambio de tipo las altera.
+5. La selección releída: si falta una novedad, alguna fila dejó de estar lista o la huella difiere → `409 FINNEGANS_EXPORT_CONTENT_CHANGED`.
+6. Los límites XLS y la regla de reexportación (`REEXPORT_CONFIRMATION_REQUIRED` / `REASON_REQUIRED`), con la composición releída.
+
+Lote, filas (las releídas) y `AuditLog` se escriben juntos. Dos exportaciones simultáneas
+de la misma novedad: una gana y la otra responde `409 FINNEGANS_EXPORT_CONTENT_CHANGED`
+(su huella ya no incluye el archivo nuevo); selecciones disjuntas no se bloquean más
+allá del lock del período. Cambios que no pasan por esos locks (datos del legajo,
+cobertura diaria) se ven como `MODIFIED` en la próxima exportación.
+
+Idempotencia (D20): la identidad del pedido es período, formato, fecha de aplicación,
+motivo, `selectionHash` y alcance nulo. El atajo se resuelve antes de validar la
+selección. Un pedido que falla con `409 FINNEGANS_EXPORT_CONTENT_CHANGED` mientras
+otro con la misma key ganó recibe el lote ganador: pedidos simultáneos con la misma
+key reciben el mismo lote y dejan un solo registro de auditoría. Es el único rechazo
+que se recupera, porque es el único que puede causar el lote ganador (incluye las
+mismas novedades y cambia el estado de exportación que cubre la huella). Cualquier
+otro rechazo (permiso, selección, confirmación, motivo, límites) es del propio pedido
+y se propaga. FN6-3: antes de devolver un lote ya guardado (atajo, lote ganador o
+carrera por la key), se vuelve a leer el rol y el estado del usuario. Si ya no es
+RRHH activo, responde `403 FORBIDDEN`, nunca el lote. Una key reutilizada con otros datos, con otra selección o la de
+un lote anterior a FN6 (`selectionHash` nulo, o alcance por legajo D14) responde
 `409 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`. Plan §16: `rows` e `import.rows` de la creación salen de las filas
 persistidas, igual que en el reintento y el historial (en XLS, la fecha de aplicación
 elegida en ambos).
@@ -2005,7 +2089,10 @@ alcance del POST (`scopeEmployeeId`: el `employeeId` filtrado, o `null` = todo e
 período; los lotes anteriores quedan en `null`). Una `idempotencyKey` reutilizada con
 otro legajo, o pasando de un legajo a todo el período o al revés, responde `409
 FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT`, también entre pedidos simultáneos (uno crea
-el lote; los demás reciben 409). El alcance no se expone todavía en `batch`.
+el lote; los demás reciben 409). El alcance no se expone todavía en `batch`. FN6-3
+(D20): el POST ya no acepta `employeeId` (`400 FINNEGANS_EXPORT_SCOPE_WITH_SELECTION`);
+los lotes D14 existentes conservan su alcance y su descarga. La preview sigue
+admitiendo el filtro por legajo.
 
 FN4 §20: con `XLS`, más de 65.535 filas (límite de una hoja BIFF8) responde `422
 FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED` (`details: { rowCount, maxRows }`) antes de crear
@@ -2027,7 +2114,11 @@ más nueva primero, cada uno con la misma forma que `batch` de arriba más
 `diff` contra su versión anterior inmediata. El segundo devuelve
 `{ data: { batch, rows, diff } }` — metadata + snapshot completo de filas
 (mismo formato que las columnas de exportación) + diff contra el anterior.
-Ambos exigen el mismo rol que el resto del módulo (RRHH) — sin ids
+FN6-3 (D19): cada lote del listado suma `composition`, y el detalle la devuelve
+junto a `diff` (`{ data: { batch, rows, import, diff, composition } }`). Se calcula
+con los lotes anteriores del mismo período: el listado, en memoria con los lotes que
+ya lee; el detalle, con una consulta agregada. Los lotes y sus filas no cambian:
+la descarga del archivo original es la misma. Ambos exigen el mismo rol que el resto del módulo (RRHH) — sin ids
 técnicos expuestos en ningún texto de presentación.
 
 Columnas (CSV/XLSX, sin cambios de nombre ni de orden desde 15L.3A):

@@ -1230,8 +1230,8 @@ Requisitos adicionales del mismo día:
 |---|---|---|
 | FN6-0 | Diagnóstico y decisiones (§24.1–§24.2); corrección de Production (§23.3) | Hecha (2026-12-23) |
 | FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), commit local `64c6133`; §24.4 |
-| FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | Hecha (2026-12-23), solo PostgreSQL local; §24.6 |
-| FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | No iniciada |
+| FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | Hecha (2026-12-23), commit local `38024b9`, solo PostgreSQL local; §24.6 |
+| FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | Implementada (2026-12-23), sin commit, pendiente de `/codex:review`; §24.7 |
 | FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | No iniciada |
 | FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Requiere autorización |
 
@@ -1315,3 +1315,120 @@ Requisitos adicionales del mismo día:
 
 **Neon:** no se aplicó. Development y Production requieren autorización aparte, con inventario `--config=fn6` antes y después. En Production, además, hay que verificar antes su estado de migraciones (§23.3).
 
+
+### 24.7 FN6-3 — Exportación selectiva (backend)
+
+**Contrato** (detalle en `docs/BACKEND_API_CONTRACTS.md`, "Finnegans novedades"):
+
+- `POST /novelties/export/review` (nuevo, solo lectura, RRHH): recibe `{ period, format, applicationDate?, noveltyIds }` y devuelve `selectionHash`, `confirmationFingerprint`, `composition`, `rangeInProgressCount`, `requiresReexportConfirmation` y las filas exactas que se guardarán (`rows`; en XLS, `import` con avisos y advertencias).
+- `POST /novelties/export`:
+  - Exige `noveltyIds` (1 a 10.000 UUID, sin repetidos) y la huella de la revisión en todos los formatos.
+  - Suma `acknowledgePreviouslyExported`.
+  - Rechaza `employeeId` (`400 FINNEGANS_EXPORT_SCOPE_WITH_SELECTION`, D20).
+- Confirmación y motivo sólo cuando la selección incluye novedades ya incluidas en archivos del período: `409 FINNEGANS_EXPORT_REEXPORT_CONFIRMATION_REQUIRED` (`details.composition`) y `400 FINNEGANS_EXPORT_REASON_REQUIRED`. Que el período ya tenga lotes no basta (H3).
+- Errores nuevos:
+  - `409 FINNEGANS_EXPORT_SELECTION_NOT_EXPORTABLE` (`details.noveltyIds`);
+  - `details.noveltyIds` en `FINNEGANS_EXPORT_NOT_READY`.
+- Errores retirados: `FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED` (inalcanzable: la huella es obligatoria y cubre las advertencias).
+- La preview ya no devuelve `import.confirmationFingerprint`.
+- `composition` en el POST, el listado y el detalle del historial (D19). `isReexport` sigue siendo `version > 1`.
+
+**Huella V2** (`FINNEGANS_CONFIRMATION_V2`): suma `selectionHash` y, por fila, `fileCount`, `lastBatchId`, nombre y detalle. Una exportación concurrente que incluye la misma novedad cambia la huella de la otra.
+
+`computeSelectionHash`: SHA-256 de `FINNEGANS_SELECTION_V1` y los ids únicos ordenados.
+
+**Transacción de exportación**, en este orden:
+
+1. `User FOR SHARE`.
+2. Lock de asesoría por período (`finnegans-export:<período>`).
+3. Locks compartidos de los cierres de la selección.
+4. `Novelty` y luego `NoveltyType` de la selección, `FOR SHARE` y en orden por id.
+5. Relectura de la selección y comparación de la huella.
+6. Límites XLS y regla de reexportación.
+7. Escritura de las filas releídas.
+
+Por qué no hay interbloqueo con los escritores de novedades:
+
+- Los escritores (`guardNoveltyMutation`) toman cobertura, después cierre compartido y después `UPDATE Novelty`, y la exportación no pide nada que ellos tengan.
+- El cambio de tipo con recálculo bloquea `NoveltyType` y escribe sólo `NoveltyDayCoverage` y `MonthlyTimeClosure`, con locks de cierre compartidos.
+
+Se mantiene READ COMMITTED.
+
+**Consultas** (sin N+1, ninguna por fila):
+
+- Revisión y relectura: dataset filtrado por ids y última exportación por novedad, en paralelo (`= ANY(ids)`).
+- Historial: composición en memoria con los lotes que ya lee.
+- Detalle o reintento: una consulta agregada con `beforeVersion`.
+
+**Riesgos residuales:**
+
+- Los datos del legajo y la cobertura diaria no se bloquean: un cambio entre la relectura y el commit se ve como `MODIFIED` en la próxima exportación.
+- `lastExport.sameAsCurrent` de la preview queda heredado (compara lotes completos).
+- El frontend vigente deja de poder exportar (400 sin `noveltyIds` ni huella) hasta FN6-4: la rama no se integra antes.
+
+**Pruebas:**
+
+- Unitarias:
+  - hash (V2 y selección);
+  - estado y composición (`exportState`);
+  - repositorios (filtros SQL y locks);
+  - schemas;
+  - routing: revisión 200/400/403, 10.000 ids aceptados y 10.001 rechazados con el límite de 1 MiB, huella obligatoria;
+  - servicio: reglas de reexportación, orden de locks, cambios bajo lock, ganador idempotente, D20 y revisión.
+- Integración `finnegansExport.integration.test.ts`, reescrita al flujo de selección:
+  - misma selección con keys distintas;
+  - misma novedad en paralelo (una v1 y `CONTENT_CHANGED`);
+  - edición, rechazo, eliminación y cambio de tipo durante la exportación;
+  - prueba de que la exportación retiene `FOR SHARE` (escrituras con `lock_timeout` fallan hasta el rollback);
+  - identidad D20 (key heredada, lote D14, selecciones distintas con la misma key);
+  - selecciones disjuntas en paralelo (v1 y v2 sin motivo);
+  - composición en el historial.
+- `noveltyCoverage.integration.test.ts`: exporta con revisión previa; la revisión pendiente responde `COVERAGE_REVIEW_PENDING` en la revisión y en el POST.
+
+**Verificación (PostgreSQL 18 local descartable, historial completo de migraciones):**
+
+- `tsc` limpio y `build` OK.
+- Módulo: 342 unitarias.
+- Suite completa del backend: 5.259 OK, 615 omitidas por falta de base.
+- Integraciones 65/65:
+  - exportación 28/28, en tres corridas seguidas;
+  - cobertura 29/29;
+  - migraciones de selección, alcance D14 y formato FN2, 8/8.
+- Sin cambios de esquema ni migraciones. Neon no se tocó.
+
+**Correcciones de la primera `/codex:review` (1/3 de la fase):**
+
+- **P1. La confirmación no mostraba lo que se exporta.**
+  - Antes: `/review` devolvía sólo el desglose y las advertencias. Si una novedad cambiaba entre la vista previa y la revisión, el POST aceptaba la huella y exportaba valores que RRHH no había visto.
+  - Ahora: `/review` devuelve `rows` (y en XLS `import`), armadas con los mismos snapshots que cubre la huella y con las mismas funciones que la respuesta del POST, el reintento y el historial (`toExportRowFromSnapshot`, `importFromSnapshots`).
+  - La huella suma nombre y detalle, así que cubre cada campo que se guarda por fila. Si el POST acepta la huella, guarda y responde exactamente lo revisado. Un cambio después de la revisión, aunque sea sólo de un dato visible, da `409 CONTENT_CHANGED`.
+  - Se retiran `warnings` y `rowWarnings` de la revisión: quedan en `import`.
+  - El consumo previsto en FN6-4 está en `docs/BACKEND_API_CONTRACTS.md` (revisión de la selección).
+- **P2. La recuperación por key ocultaba un 403.**
+  - Antes: la recuperación del lote ganador se hacía ante cualquier `AppError`, incluido el 403 de la revalidación.
+  - Ahora: sólo se recupera ante `409 CONTENT_CHANGED`, el único rechazo que puede causar un pedido simultáneo con la misma key. Su lote incluye las mismas novedades y cambia `fileCount`/`lastBatchId` en la huella, en la validación previa o bajo el bloqueo.
+  - Toda respuesta con un lote ya guardado (atajo, ganador, carrera por la key) vuelve a leer rol y estado del usuario: `findUserAccess`, sin lock; dentro de la transacción, `FOR SHARE`. Así también se cubre el caso en que el `CONTENT_CHANGED` ocurre antes de la transacción y la revalidación de permiso nunca llega a correr.
+  - La consulta del usuario pasó al repositorio.
+- **Pruebas agregadas:**
+  - Huella: cada campo de la fila la cambia.
+  - Repositorio: `findUserAccess` con y sin lock.
+  - Servicio:
+    - la revisión devuelve las filas que se guardan y responden (XLS, XLSX y CSV);
+    - vista previa → cambio → revisión → exportación;
+    - revisión → cambio de columna o de nombre → 409, y la revisión nueva exporta exactamente lo revisado;
+    - 403 bajo el bloqueo con un lote ganador (sin buscarlo);
+    - `CONTENT_CHANGED` previo con ganador, con y sin permiso;
+    - atajo con usuario revocado, inactivo o inexistente;
+    - errores propios no recuperados.
+  - Integración (PostgreSQL):
+    - vista previa → cambio → revisión → exportación, con creación, respuesta e historial idénticos a la revisión;
+    - revisión → cambio → 409 y nueva revisión;
+    - cambio de nombre → 409;
+    - dos pedidos con la misma key: el permiso de uno se revoca, sin confirmar, mientras espera su fila; el otro crea el lote; al confirmarse la revocación, el primero recibe 403. Su reintento con la key recibe 403 y el usuario con permiso recibe el mismo lote. Se usan dos usuarios porque, con uno solo, el lock de la fila no separa los dos pedidos; ese camino lo cubren las unitarias.
+  - Mutaciones manuales: con la recuperación anterior, o sin nombre ni detalle en la huella, las pruebas nuevas de integración fallan.
+- **Verificación:**
+  - `tsc` limpio y `build` OK.
+  - Módulo: 366 unitarias.
+  - Suite completa del backend: 5.285 OK, 619 omitidas por falta de base.
+  - Integración en PostgreSQL 18 local descartable, con el historial completo: exportación 32/32 en tres corridas seguidas; cobertura 29/29.
+  - Las suites de migración no se repitieron: no hay cambios de esquema.
