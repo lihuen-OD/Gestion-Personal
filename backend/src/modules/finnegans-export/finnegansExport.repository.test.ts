@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../shared/prisma/client";
-import { finnegansExportRepository } from "./finnegansExport.repository";
+import { FINNEGANS_EXPORT_CANDIDATE_LIMIT, finnegansExportRepository } from "./finnegansExport.repository";
 
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     novelty: { findMany: vi.fn().mockResolvedValue([]) },
-    monthlyTimeClosure: { findMany: vi.fn().mockResolvedValue([]) },
+    $queryRaw: vi.fn().mockResolvedValue([]),
   },
 }));
 
@@ -74,14 +74,22 @@ describe("finnegansExportRepository.findClosuresForExport — Etapa 15L.3A", () 
   it("no consulta Prisma si la lista de empleados está vacía", async () => {
     const result = await finnegansExportRepository.findClosuresForExport([], "2026-09");
     expect(result).toEqual([]);
-    expect(prisma.monthlyTimeClosure.findMany).not.toHaveBeenCalled();
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 
-  it("filtra por employeeId in / period, con select mínimo", async () => {
+  it("FN6: filtra por período y legajos y sólo trae `snapshot.finnegans` de los cierres CERRADO (D16, Network Transfer)", async () => {
     await finnegansExportRepository.findClosuresForExport(["emp-1", "emp-2"], "2026-09");
-    expect(prisma.monthlyTimeClosure.findMany).toHaveBeenCalledWith({
-      where: { employeeId: { in: ["emp-1", "emp-2"] }, period: "2026-09" },
-      select: { employeeId: true, status: true, snapshot: true },
-    });
+    const [strings, ...values] = vi.mocked(prisma.$queryRaw).mock.calls[0]! as unknown as [TemplateStringsArray, ...unknown[]];
+    const sql = strings.join("?");
+    expect(sql).toContain(`CASE WHEN status = 'CERRADO' AND snapshot ? 'finnegans' THEN jsonb_build_object('finnegans', snapshot -> 'finnegans') END AS snapshot`);
+    expect(sql).not.toMatch(/SELECT \*|snapshot,/);
+    expect(values).toEqual(["2026-09", ["emp-1", "emp-2"]]);
+  });
+});
+
+describe("finnegansExportRepository.findExportableNovelties — FN6 sin recorte silencioso", () => {
+  it("pide una candidata más que el límite para que el servicio pueda rechazar el exceso", async () => {
+    await finnegansExportRepository.findExportableNovelties("2026-09");
+    expect(vi.mocked(prisma.novelty.findMany).mock.calls[0]![0]).toMatchObject({ take: FINNEGANS_EXPORT_CANDIDATE_LIMIT + 1 });
   });
 });

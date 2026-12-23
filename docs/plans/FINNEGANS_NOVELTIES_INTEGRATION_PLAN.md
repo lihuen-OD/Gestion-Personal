@@ -1,7 +1,7 @@
 # Integración de novedades con Finnegans (FN): auditoría y plan (FN1)
 
-**Estado:** FN1 aprobada con ajustes (2026-12-18, §7). FN2 implementada y validada en PostgreSQL local aislado, sin commit (§11). Sin cambios en Neon. FN3 no iniciada.
-**Rama:** `feat/finnegans-novelties-integration`, worktree `~/worktrees/Gestion-Personal/finnegans-novelties`, creada desde `origin/pre-development` (`696f61f`, PR #68).
+**Estado (actualizado 2026-12-23):** FN1–FN4 integradas en `pre-development` (PR #71, más el ajuste de tipos de celda del PR #75) y presentes en `main` desde el merge `078fed4` (PR #78, 2026-12-21). FN5: migraciones aplicadas en Neon Development y primera importación real (§23). Production: estado de las migraciones **no verificado** (§23.3). FN6 en curso (§24): FN6-0 y FN6-1 hechas, sin commit.
+**Rama:** FN1–FN5 en `feat/finnegans-novelties-integration` (worktree `~/worktrees/Gestion-Personal/finnegans-novelties`, desde `origin/pre-development` `696f61f`, PR #68). FN6 en `feat/finnegans-selective-export` (worktree `~/worktrees/Gestion-Personal/finnegans-selective-export`, desde `origin/pre-development` `0d6fa0a`).
 **Nivel de revisión de la fase:** FN1 es R0 (documentación). FN2–FN5 son **R2** (formato contractual con un sistema externo, esquema, snapshot histórico).
 
 ---
@@ -1141,7 +1141,7 @@ El alcance se simplificó por decisión del usuario (2026-12-18). Neon Developme
 | FN5-B | Pruebas funcionales locales (4012/5184) contra Development: configuración manual de algunos tipos, vista previa, exportación XLS, historial | Hecha (2026-12-18) |
 | FN5-C | Verificación con RRHH: códigos, unidades y estrategias por tipo, uso de la descripción, fecha de aplicación | Pendiente |
 | FN5-D | Importación de prueba en Finnegans: tipos de celda, fechas y decimales, largo de DESCRIPCION, duplicados | Primera importación exitosa (2026-12-18); variantes pendientes en §23.2 |
-| FN5-E | Production: `checksums` y explicación de diferencias (B1), respaldo, inventarios, deploy y PR | Pendiente, con autorización aparte |
+| FN5-E | Production: `checksums` y explicación de diferencias (B1), respaldo, inventarios, deploy y PR | Estado no verificado; ver §23.3 |
 
 ### 23.1 FN5-A — Resultados
 
@@ -1180,4 +1180,99 @@ El alcance se simplificó por decisión del usuario (2026-12-18). Neon Developme
   - reexportación (nueva versión) del mismo período: comportamiento de Finnegans ante duplicados o reemplazo;
   - exportación filtrada por empleado (D14);
   - un archivo con varios empleados y tipos.
+
+### 23.3 Estado de las migraciones en Production (corrección del 2026-12-23)
+
+- **Dato desactualizado.** La lectura de solo lectura del 2026-12-18 (93 de 95 migraciones aplicadas, pendientes solo las dos de FN, 0 lotes Finnegans) describía Production **antes** de que FN llegara a `main`. No debe usarse como estado actual, ni para planificar FN6-2.
+- **Qué cambió desde entonces (verificado en Git).** El código de FN (PR #71 y #75) está en `main` desde el merge `078fed4` (PR #78, 2026-12-21). Según `docs/GIT_WORKFLOW.md`, el deploy de Production es manual y su pre-deploy ejecuta `prisma migrate deploy`.
+- **Qué no está verificado.** Si ese deploy se hizo, si las migraciones `20261218120000_finnegans_import_format` y `20261218150000_finnegans_export_batch_scope` están aplicadas en Production, sus checksums y si ya existen lotes Finnegans allí.
+- **Pendiente.** Verificación efectiva de solo lectura (`_prisma_migrations`, checksums y conteo de lotes), con autorización aparte. Es requisito antes de aplicar en Production cualquier migración de FN6 (FN6-2).
+
+## 24. FN6 — Exportación independiente y selectiva de novedades (2026-12-23)
+
+**Rama:** `feat/finnegans-selective-export` (worktree aislado, desde `origin/pre-development` `0d6fa0a`). **Nivel:** R2 (contrato con un sistema externo, contrato de API, concurrencia, una migración aditiva en FN6-2). **Cupo Codex:** hasta 3 `/codex:review` en la fase; recomendados al cerrar FN6-3 y FN6-4.
+
+### 24.1 Diagnóstico (FN6-0)
+
+| # | Situación anterior | Dónde |
+|---|---|---|
+| H1 | El cierre `CERRADO` era un bloqueo por fila (`CLOSURE_NOT_APPROVED`) y la exportación era todo o nada (`FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`, o `FINNEGANS_EXPORT_NOT_READY` con una sola fila incompleta). | `finnegansExport.readiness.ts`, `finnegansExport.service.ts::assertDatasetReady` |
+| H2 | La unidad de exportación era el período completo (o un legajo, D14); hash, huella y diff, sobre el conjunto. | `exportDefinitive` |
+| H3 | Motivo por lote: cualquier lote previo del período lo exigía, aunque la selección fuera nueva. | `hasAnyBatch`, `afterCreate` |
+| H4 | Sin estado por novedad: `lastExport.sameAsCurrent` y el diff comparan lotes completos; con lotes parciales pierden sentido. | `getPreview`, `finnegansExport.diff.ts` |
+| H5 | La configuración congelada se usaba aunque el cierre estuviera `ABIERTO` (la reapertura conserva el snapshot). | `withPeriodFinnegansConfig` |
+| H6 | La concurrencia descansaba en que todo estuviera `CERRADO`: el lock compartido del exportador no excluye a otros escritores. | `exportDefinitive` (transacción) |
+| H7 | Se leía el `snapshot` completo del cierre para usar sólo `snapshot.finnegans`. | `findClosuresForExport` |
+| H8 | `take: 10000` recortaba en silencio las candidatas. | `findExportableNovelties` |
+
+### 24.2 Decisiones aprobadas (2026-12-23)
+
+| # | Decisión |
+|---|---|
+| D15 | El cierre mensual deja de ser un bloqueo. Los demás bloqueos (configuración, cantidad, revisión pendiente) aplican por fila: una fila bloqueada no impide exportar las demás. Se retiran `CLOSURE_NOT_APPROVED`, el estado `CIERRE_PENDIENTE` y el error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`. |
+| D16 | La configuración congelada vale sólo con cierre `CERRADO`; `ABIERTO` o sin cierre usan la vigente (la que congelará el próximo cierre). |
+| D17 | Las novedades con rango en curso o futuro se pueden exportar, con aviso (`rangeInProgress`: la fila termina hoy o después, fecha de Argentina). |
+| D18 | Exportación por selección: `noveltyIds` obligatorio y endpoint de revisión `POST /novelties/export/review` (solo lectura) que devuelve advertencias, desglose y huella de la selección (FN6-3). |
+| D19 | El historial reemplaza el diff entre lotes por la composición de cada lote: nuevas, reexportadas sin cambios, reexportadas con cambios (FN6-3). |
+| D20 | Columna nullable `FinnegansExportBatch.selectionHash` (migración aditiva, sin backfill) para la identidad idempotente de la selección (FN6-2). |
+
+Requisitos adicionales del mismo día:
+
+- **Terminología.** "Exportada" significa incluida en un archivo generado; nunca que Finnegans la importó. El backend no registra importaciones efectivas y ningún dato ni texto lo sugiere.
+- **Historial conservado.** Las novedades rechazadas o eliminadas después de exportarlas siguen visibles (`retired`); las filas de los lotes no se modifican ni se borran (la eliminada queda con `noveltyId = null`, como ya establecía 15L.4).
+- **Sin recorte silencioso.** Más de 10.000 candidatas → `422 FINNEGANS_EXPORT_TOO_MANY_CANDIDATES`.
+- **Rendimiento y Network Transfer.** Sin N+1, lecturas mínimas, estado por novedad en una consulta agregada.
+- **Fuera de alcance.** Cierre mensual, fichadas, rotaciones y cálculos de horas no se modifican.
+
+### 24.3 Etapas
+
+| Etapa | Contenido | Estado |
+|---|---|---|
+| FN6-0 | Diagnóstico y decisiones (§24.1–§24.2); corrección de Production (§23.3) | Hecha (2026-12-23) |
+| FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), sin commit; §24.4 |
+| FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | No iniciada |
+| FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | No iniciada |
+| FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | No iniciada |
+| FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Requiere autorización |
+
+### 24.4 FN6-1 — Registro
+
+**Cambios (backend, módulo `finnegans-export`):**
+
+- `finnegansExport.readiness.ts`: sin `closureApproved`, `CLOSURE_NOT_APPROVED` ni `CIERRE_PENDIENTE` (D15). `readiness.ready` sigue siendo "todas las filas listas".
+- `finnegansExport.rows.ts`: los constructores de filas ya no reciben el estado del cierre; se retira `hasNonClosureBlocker`.
+- `finnegansExport.service.ts`:
+  - `withPeriodFinnegansConfig` usa la configuración congelada sólo con cierre `CERRADO` (D16, con `isMonthlyClosureApproved`, sin cambios en el módulo de cierres).
+  - `assertDatasetReady` ya no emite el error de cierre.
+  - `buildDataset` rechaza más candidatas que el límite (`422`).
+  - `getPreview` suma por fila `exportable`, `reasonCodes`, `rangeInProgress` y `exportState`, y en la respuesta `exportBatches` y `retired`. El estado se consulta en paralelo con el dataset.
+- `finnegansExport.repository.ts`: `FINNEGANS_EXPORT_CANDIDATE_LIMIT` (10.000; se pide uno más); `findClosuresForExport` en SQL que devuelve `{ finnegans }` sólo para cierres `CERRADO` (el resto del snapshot no viaja); `findNoveltyStatuses` para las retiradas.
+- `finnegansExport.batch.repository.ts`: `findLatestExportsByNovelty`, una consulta con `DISTINCT ON` que devuelve por novedad la última fila del período, la cantidad de archivos distintos y la fecha y el usuario del lote. El período sale del lote, así que otros meses no cuentan (MONTHLY_SPLIT incluido). Las filas de novedades eliminadas se agrupan por legajo interno, código, detalle, vigencia y valor.
+- `finnegansExport.exportState.ts` (nuevo, puro): `NEW` / `EXPORTED` / `MODIFIED` comparando las columnas del formato de importación salvo `FECHAAPLICACION` (contra `LEGACY_V1`, sólo las comunes); motivos de retiro `REJECTED`, `DELETED`, `NOT_APPROVED`, `NO_LONGER_EXPORTED`; lotes referenciados una vez.
+
+**Contrato:** cambios aditivos en la vista previa y retiro de un error (`docs/BACKEND_API_CONTRACTS.md`). El frontend no cambia en esta etapa; sigue funcionando y deja de recibir `CIERRE_PENDIENTE`.
+
+**Consultas de la vista previa:** novedades, cierres y cobertura (como antes), último lote y estado por novedad en paralelo, y una consulta de estados sólo si hay retiradas. Ninguna por fila.
+
+**Pruebas:**
+
+- Unitarias nuevas: `finnegansExport.exportState.test.ts` (estados, layouts, retiradas, lotes referenciados).
+- Unitarias actualizadas o agregadas: readiness, filas, repositorio (SQL de cierres y límite) y servicio (D15 en vista previa y exportación, D16 con cierre reabierto, reapertura concurrente, límite con y sin exceso, estado por novedad, filas bloqueadas, D17 con reloj simulado, retiradas).
+- Integración (PostgreSQL 18 local, base limpia con el historial completo de migraciones, como en CI):
+  - `finnegansExport.integration.test.ts`: reapertura concurrente sin configuración congelada (exporta) y con ella (`409 CONTENT_CHANGED`, sin lote).
+  - Bloque FN6: sin cierre, cuenta por novedad y período con MONTHLY_SPLIT, modificada y reexportada, rechazada y eliminada con el historial intacto, y SQL de cierres.
+  - `noveltyCoverage.integration.test.ts`: expectativas del estado de fila sin cierre.
+
+**Verificación:** `tsc` limpio; módulo 295 unitarias; integraciones 53/53 (`finnegansExport` + `noveltyCoverage`); suite completa del backend 5.211 OK (608 omitidas por falta de base); `build` OK. El clúster temporal se eliminó.
+
+**Limitaciones vigentes hasta FN6-3 (la rama no se integra antes):**
+
+- La exportación definitiva sigue siendo de todo el período (o un legajo) y el motivo, por lote.
+- Con períodos abiertos, la relectura bajo bloqueo detecta cambios previos, pero no impide que una novedad cambie entre la relectura y el commit (H6). Lo resuelven el lock por período y `Novelty FOR SHARE` de FN6-3.
+- `rangeInProgress` sólo se informa; el aviso visible llega en FN6-4.
+
+### 24.5 Migraciones
+
+- FN6-1 no necesita migración: el estado por novedad, la fecha, el usuario y la detección de cambios salen de `FinnegansExportBatchItem` (`noveltyId`, columnas) y `FinnegansExportBatch` (`period`, `createdAt`, `createdByUserId`), con los índices existentes (`item(noveltyId)`, `item(batchId)`, `batch(period, version)`).
+- FN6-2 (D20): `selectionHash TEXT NULL`, aditiva, sin backfill. Antes de aplicarla en Production hay que cumplir §23.3.
 

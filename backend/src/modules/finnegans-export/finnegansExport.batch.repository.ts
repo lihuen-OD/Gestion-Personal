@@ -66,6 +66,35 @@ function isUniqueConstraintOn(error: unknown, fields: string[]): boolean {
 
 type BatchWithCreatedBy = Prisma.FinnegansExportBatchGetPayload<{ include: typeof batchWithCreatedBy }>;
 
+/**
+ * FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): última fila con la que una
+ * novedad salió en un archivo generado del período, y en cuántos archivos
+ * distintos del período se incluyó. Generar el archivo no implica que Finnegans
+ * lo haya importado. Las filas cuya novedad se eliminó (noveltyId = null por
+ * SetNull) se agrupan por legajo interno, código, detalle, vigencia y valor.
+ */
+export interface PeriodExportedItem {
+  exportKey: string;
+  noveltyId: string | null;
+  employeeId: string;
+  legajo: string;
+  employeeName: string;
+  noveltyCode: string;
+  detail: string;
+  costCenter: string;
+  value1: string;
+  validFrom: string;
+  validTo: string;
+  additionalData: string;
+  description: string;
+  batchId: string;
+  version: number;
+  layout: FinnegansExportLayout;
+  createdAt: Date;
+  createdByName: string | null;
+  fileCount: number;
+}
+
 export const finnegansExportBatchRepository = {
   findByIdempotencyKey(idempotencyKey: string) {
     return prisma.finnegansExportBatch.findUnique({
@@ -111,6 +140,30 @@ export const finnegansExportBatchRepository = {
     });
   },
 
+  /**
+   * FN6: una fila por novedad exportada en el período (la de la versión más
+   * nueva) con la cantidad de archivos que la incluyeron. Una sola consulta; el
+   * período sale del lote, así que las exportaciones de otros meses no cuentan.
+   */
+  findLatestExportsByNovelty(period: string, employeeId?: string, db: Pick<PrismaTransactionClient, "$queryRaw"> = prisma) {
+    const employeeFilter = employeeId ? Prisma.sql`AND i."employeeId" = ${employeeId}` : Prisma.empty;
+    return db.$queryRaw<PeriodExportedItem[]>`
+      WITH exported AS (
+        SELECT i."noveltyId", i."employeeId", i.legajo, i."employeeName", i."noveltyCode", i.detail, i."costCenter", i.value1,
+          i."validFrom", i."validTo", i."additionalData", i.description,
+          b.id AS "batchId", b.version, b.layout, b."createdAt", u.name AS "createdByName",
+          COALESCE(i."noveltyId", concat_ws('|', 'sin-novedad', i."employeeId", i."noveltyCode", i.detail, i."validFrom", i."validTo", i.value1)) AS "exportKey"
+        FROM "FinnegansExportBatchItem" i
+        JOIN "FinnegansExportBatch" b ON b.id = i."batchId"
+        LEFT JOIN "User" u ON u.id = b."createdByUserId"
+        WHERE b.period = ${period} ${employeeFilter}
+      ), counts AS (
+        SELECT "exportKey", COUNT(DISTINCT "batchId")::int AS "fileCount" FROM exported GROUP BY "exportKey"
+      )
+      SELECT DISTINCT ON (e."exportKey") e.*, c."fileCount"
+      FROM exported e JOIN counts c ON c."exportKey" = e."exportKey"
+      ORDER BY e."exportKey", e.version DESC`;
+  },
   async hasAnyBatch(period: string) {
     const existing = await prisma.finnegansExportBatch.findFirst({ where: { period }, select: { id: true } });
     return !!existing;

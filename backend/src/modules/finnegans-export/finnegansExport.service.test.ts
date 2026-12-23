@@ -1,14 +1,22 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { finnegansExportRepository } from "./finnegansExport.repository";
 import { finnegansExportBatchRepository } from "./finnegansExport.batch.repository";
 import { finnegansExportService, toCsv } from "./finnegansExport.service";
 import { auditService } from "../audit/audit.service";
 
+// FN6: el límite de candidatas se puede bajar por prueba; por defecto no
+// interfiere con las pruebas del límite de filas del XLS.
+const limits = vi.hoisted(() => ({ candidates: 100_000 }));
+
 vi.mock("./finnegansExport.repository", () => ({
+  get FINNEGANS_EXPORT_CANDIDATE_LIMIT() {
+    return limits.candidates;
+  },
   finnegansExportRepository: {
     findExportableNovelties: vi.fn(),
     findClosuresForExport: vi.fn(),
     findCoverageDaysForExport: vi.fn(),
+    findNoveltyStatuses: vi.fn(),
   },
 }));
 
@@ -21,6 +29,7 @@ vi.mock("./finnegansExport.batch.repository", () => ({
     findLatestForPeriod: vi.fn(),
     findManyForPeriod: vi.fn(),
     findManyForPeriodWithItems: vi.fn(),
+    findLatestExportsByNovelty: vi.fn(),
   },
 }));
 
@@ -154,6 +163,9 @@ beforeEach(() => {
   repo.findExportableNovelties.mockResolvedValue([]);
   repo.findClosuresForExport.mockResolvedValue([]);
   repo.findCoverageDaysForExport.mockResolvedValue(new Map());
+  repo.findNoveltyStatuses.mockResolvedValue([]);
+  limits.candidates = 100_000;
+  batchRepo.findLatestExportsByNovelty.mockResolvedValue([]);
   batchRepo.findByIdempotencyKey.mockResolvedValue(null);
   batchRepo.hasAnyBatch.mockResolvedValue(false);
   fakeTx.$queryRaw.mockResolvedValue([{ role: "NIVEL_1_RRHH", status: "ACTIVO" }]);
@@ -171,14 +183,17 @@ describe("finnegansExportService.getPreview — Etapa 15L.3A/15L.4", () => {
     expect(repo.findClosuresForExport).not.toHaveBeenCalled();
   });
 
-  it("informa cierre pendiente como blocker pero NO tira error — la pantalla sigue siendo consultable", async () => {
+  it.each([
+    ["cierre ABIERTO", [{ employeeId: "employee-1", status: "ABIERTO", snapshot: null }]],
+    ["sin cierre", []],
+  ])("FN6, D15: con %s la fila está lista y es exportable", async (_label, closures) => {
     repo.findExportableNovelties.mockResolvedValue([novelty({ finnegansRequiresValidity: false })]);
-    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "ABIERTO", snapshot: null }]);
+    repo.findClosuresForExport.mockResolvedValue(closures as never);
 
     const result = await finnegansExportService.getPreview({ period: "2026-09" });
 
-    expect(result.readiness.ready).toBe(false);
-    expect(result.rows[0]!.estado).toBe("CIERRE_PENDIENTE");
+    expect(result.readiness).toMatchObject({ ready: true, blockedRows: 0, reasons: [] });
+    expect(result.rows[0]).toMatchObject({ estado: "LISTO", exportable: true, reasonCodes: [] });
     expect(mockedRegister).not.toHaveBeenCalled();
   });
 
@@ -250,15 +265,14 @@ describe("finnegansExportService.exportDefinitive — selección y readiness (si
     expect(mockedRegister).not.toHaveBeenCalled();
   });
 
-  it("cierre no aprobado: bloquea con FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED, sin crear batch (test L)", async () => {
+  it("FN6, D15: cierre ABIERTO ya no bloquea la exportación definitiva (antes test L)", async () => {
     repo.findExportableNovelties.mockResolvedValue([novelty()]);
     repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "ABIERTO", snapshot: null }]);
 
-    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject({
-      statusCode: 409,
-      code: "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED",
-    });
-    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+    const result = await finnegansExportService.exportDefinitive(requestInput());
+
+    expect(result.rows).toHaveLength(1);
+    expect(batchRepo.createBatchWithItems).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -540,9 +554,22 @@ describe("finnegansExportService — sin UUIDs en mensajes visibles (test S)", (
     }
   });
 
-  it("el mensaje de cierre pendiente no contiene ids", async () => {
+  it("FN6: más candidatas que el límite → 422 explícito (nunca un recorte silencioso), sin ids en el mensaje", async () => {
+    limits.candidates = 2;
+    repo.findExportableNovelties.mockResolvedValue([novelty({ id: "n-1" }), novelty({ id: "n-2" }), novelty({ id: "n-3" })]);
+    repo.findClosuresForExport.mockResolvedValue([]);
+    const expected = { statusCode: 422, code: "FINNEGANS_EXPORT_TOO_MANY_CANDIDATES", details: { limit: 2 } };
+    await expect(finnegansExportService.getPreview({ period: "2026-09" })).rejects.toMatchObject(expected);
+    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject(expected);
+    expect(batchRepo.createBatchWithItems).not.toHaveBeenCalled();
+
+    repo.findExportableNovelties.mockResolvedValue([novelty({ id: "n-1" }), novelty({ id: "n-2" })]);
+    expect((await finnegansExportService.getPreview({ period: "2026-09" })).rows).toHaveLength(2);
+  });
+
+  it("FN6: el mensaje del límite de candidatas no contiene ids", async () => {
+    limits.candidates = 0;
     repo.findExportableNovelties.mockResolvedValue([novelty()]);
-    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "ABIERTO", snapshot: null }]);
 
     try {
       await finnegansExportService.exportDefinitive(requestInput());
@@ -681,6 +708,13 @@ describe("finnegansExportService — configuración del período (snapshot del c
     const preview = await finnegansExportService.getPreview({ period: "2026-09" });
 
     expect(preview.lastExport).toMatchObject({ sameAsCurrent: true });
+  });
+
+  it("FN6, D16: cierre ABIERTO (reabierto) con configuración congelada → usa la configuración vigente", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty({ finnegansCode: "NUEVO", finnegansValueUnit: "DAYS", quantityDays: decimal("2") })]);
+    repo.findClosuresForExport.mockResolvedValue([{ employeeId: "employee-1", status: "ABIERTO", snapshot: frozenSnapshot([frozenType()]) }] as never);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09" });
+    expect(preview.rows[0]).toMatchObject({ Novedad: "NUEVO", "Valor 1": "2", estado: "LISTO" });
   });
 
   it("cierre histórico sin configuración congelada: usa el tipo vigente (comportamiento anterior)", async () => {
@@ -957,9 +991,19 @@ describe("finnegansExportService.exportDefinitive — FN3 §14 (concurrencia)", 
     await expect(finnegansExportService.exportDefinitive(requestInput({ format: "XLS", confirmationFingerprint: confirmed }))).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
   });
 
-  it("3c. el cierre se reabrió entre la validación y el bloqueo: 409 de cierre pendiente", async () => {
+  it("3c. FN6, D16: el cierre se reabrió entre la validación y el bloqueo → vuelve la configuración vigente; con otro contenido, 409", async () => {
+    // Congelado al cerrar: TB; vigente: VAC. Al reabrirse, la relectura usa la vigente.
+    const frozen = { finnegans: { model: "FINNEGANS_CONFIG_V1", types: [{ noveltyTypeId: "type-1", name: "Vacaciones", status: "ACTIVO", exportsToFinnegans: true, finnegansCode: "TB", finnegansValueUnit: "UNIT", finnegansRequiresValidity: false, coverageMode: "NONE" }] } };
+    repo.findClosuresForExport
+      .mockResolvedValueOnce([{ employeeId: "employee-1", status: "CERRADO", snapshot: frozen }] as never)
+      .mockResolvedValueOnce([{ employeeId: "employee-1", status: "ABIERTO", snapshot: frozen }] as never);
+    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
+    expect(mockedRegister).not.toHaveBeenCalled();
+  });
+
+  it("3c. FN6, D15: reapertura sin cambio de configuración → exporta igual", async () => {
     repo.findClosuresForExport.mockResolvedValueOnce(closed()).mockResolvedValueOnce(closed("ABIERTO"));
-    await expect(finnegansExportService.exportDefinitive(requestInput())).rejects.toMatchObject({ statusCode: 409, code: "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED" });
+    await expect(finnegansExportService.exportDefinitive(requestInput())).resolves.toMatchObject({ rows: [expect.objectContaining({ Novedad: "VAC" })] });
   });
 
   it.each([
@@ -1186,5 +1230,92 @@ describe("finnegansExportService — FN3 §16 (respuesta desde las filas persist
     batchRepo.findByIdWithItems.mockResolvedValue(stored);
     expect((await finnegansExportService.exportDefinitive(requestInput({ format: "XLSX", idempotencyKey: "idem-1" }))).rows).toEqual(first.rows);
     expect((await finnegansExportService.getHistoryDetail("batch-1")).rows).toEqual(first.rows);
+  });
+});
+
+// FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): la vista previa informa,
+// por fila, si es exportable, si su rango sigue en curso y su situación frente a
+// los archivos generados del período; además, lo exportado que ya no es candidato.
+describe("finnegansExportService.getPreview — FN6 estado por novedad", () => {
+  const exportedItem = (overrides: Record<string, unknown> = {}) => ({
+    exportKey: "novelty-1", noveltyId: "novelty-1", employeeId: "employee-1", legajo: "100", employeeName: "Gomez, Ana", noveltyCode: "VAC", detail: "Vacaciones",
+    costCenter: "", value1: "1", validFrom: "", validTo: "", additionalData: "", description: "",
+    batchId: "batch-2", version: 2, layout: "LEGACY_V1", createdAt: new Date("2026-09-20T15:00:00.000Z"), createdByName: "RRHH Uno", fileCount: 2, ...overrides,
+  });
+
+  beforeEach(() => {
+    repo.findClosuresForExport.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("consulta el historial por novedad una sola vez, con el período y el legajo filtrado", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty()]);
+    await finnegansExportService.getPreview({ period: "2026-09", employeeId: "employee-1" });
+    expect(batchRepo.findLatestExportsByNovelty).toHaveBeenCalledTimes(1);
+    expect(batchRepo.findLatestExportsByNovelty).toHaveBeenCalledWith("2026-09", "employee-1");
+    expect(repo.findNoveltyStatuses).not.toHaveBeenCalled();
+  });
+
+  it("nueva, exportada y modificada; los lotes referenciados viajan una vez, con fecha y usuario", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty({ id: "novelty-1" }), novelty({ id: "novelty-2" }), novelty({ id: "novelty-3" })]);
+    batchRepo.findLatestExportsByNovelty.mockResolvedValue([
+      exportedItem(),
+      exportedItem({ exportKey: "novelty-2", noveltyId: "novelty-2", value1: "2", fileCount: 1 }),
+    ] as never);
+
+    const preview = await finnegansExportService.getPreview({ period: "2026-09" });
+
+    expect(preview.rows.map((row) => row.exportState)).toEqual([
+      { status: "EXPORTED", fileCount: 2, lastBatchId: "batch-2" },
+      { status: "MODIFIED", fileCount: 1, lastBatchId: "batch-2" },
+      { status: "NEW", fileCount: 0, lastBatchId: null },
+    ]);
+    expect(preview.exportBatches).toEqual([{ id: "batch-2", version: 2, createdAt: "2026-09-20T15:00:00.000Z", createdByName: "RRHH Uno" }]);
+    expect(preview.retired).toEqual([]);
+  });
+
+  it("fila bloqueada: no exportable y con sus motivos; las demás siguen exportables", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty({ id: "novelty-1", finnegansCode: null }), novelty({ id: "novelty-2" })]);
+    const preview = await finnegansExportService.getPreview({ period: "2026-09" });
+    expect(preview.rows.map(({ exportable, reasonCodes }) => ({ exportable, reasonCodes }))).toEqual([
+      { exportable: false, reasonCodes: ["MISSING_LINK"] },
+      { exportable: true, reasonCodes: [] },
+    ]);
+  });
+
+  it("D17: el rango que termina hoy o después se marca en curso, sin bloquear", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty({ fromDate: new Date("2026-09-05"), toDate: new Date("2026-09-06") })]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-06T12:00:00-03:00"));
+    expect((await finnegansExportService.getPreview({ period: "2026-09" })).rows[0]).toMatchObject({ rangeInProgress: true, exportable: true });
+    vi.setSystemTime(new Date("2026-09-07T00:30:00-03:00"));
+    expect((await finnegansExportService.getPreview({ period: "2026-09" })).rows[0]).toMatchObject({ rangeInProgress: false });
+  });
+
+  it("conserva el historial de lo exportado que ya no es candidato: rechazada, eliminada, no aprobada o fuera de la exportación", async () => {
+    repo.findExportableNovelties.mockResolvedValue([novelty({ id: "novelty-1" })]);
+    batchRepo.findLatestExportsByNovelty.mockResolvedValue([
+      exportedItem({ exportKey: "rej", noveltyId: "rej" }),
+      exportedItem({ exportKey: "sin-novedad|x", noveltyId: null, batchId: "batch-1", version: 1, fileCount: 1 }),
+      exportedItem({ exportKey: "pend", noveltyId: "pend" }),
+      exportedItem({ exportKey: "moved", noveltyId: "moved" }),
+    ] as never);
+    repo.findNoveltyStatuses.mockResolvedValue([{ id: "rej", status: "RECHAZADO" }, { id: "pend", status: "PENDIENTE" }, { id: "moved", status: "APROBADO" }] as never);
+
+    const preview = await finnegansExportService.getPreview({ period: "2026-09" });
+
+    expect(repo.findNoveltyStatuses).toHaveBeenCalledTimes(1);
+    expect(repo.findNoveltyStatuses).toHaveBeenCalledWith(["rej", "pend", "moved"]);
+    expect(preview.retired.map(({ reason, sourceId, lastBatchId }) => ({ reason, sourceId, lastBatchId }))).toEqual([
+      { reason: "REJECTED", sourceId: "rej", lastBatchId: "batch-2" },
+      { reason: "DELETED", sourceId: undefined, lastBatchId: "batch-1" },
+      { reason: "NOT_APPROVED", sourceId: "pend", lastBatchId: "batch-2" },
+      { reason: "NO_LONGER_EXPORTED", sourceId: "moved", lastBatchId: "batch-2" },
+    ]);
+    expect(preview.rows[0]!.exportState.status).toBe("NEW");
+    expect(preview.exportBatches.map((batch) => batch.id)).toEqual(["batch-2", "batch-1"]);
   });
 });

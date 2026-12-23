@@ -3,7 +3,9 @@
  * (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): formato de
  * importación XLS de punta a punta, legajos con ceros, descripción según la
  * configuración congelada, lotes históricos intactos, confirmación de
- * advertencias, idempotencia y versiones concurrentes.
+ * advertencias, idempotencia y versiones concurrentes. FN6 (§24): exportación
+ * sin cierre (D15), configuración congelada sólo con cierre CERRADO (D16) y
+ * estado de cada novedad frente a los archivos generados del período.
  *
  * Opt-in: sólo corre con `FINNEGANS_EXPORT_IT_DATABASE_URL` → `localhost`,
  * base `clock_it*` PROPIA con el schema de este commit. VACÍA la base al
@@ -198,15 +200,32 @@ describe.skipIf(!url)("Exportación Finnegans FN3 contra PostgreSQL local", () =
       return pending;
     }
 
-    const lockClosureExclusive = (tx: Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0]) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${closureLockKey()}, 0))`;
+    type Tx = Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0];
+    const lockClosureExclusiveFor = (employeeId: string) => (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`closure:${employeeId}:${PERIOD}`}, 0))`;
+    const lockClosureExclusive = (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${closureLockKey()}, 0))`;
+    const reopen = (employeeId: string) => (tx: Tx) => tx.monthlyTimeClosure.update({ where: { employeeId_period: { employeeId, period: PERIOD } }, data: { status: "ABIERTO" } });
+    const reclose = (employeeId: string) => holder.monthlyTimeClosure.update({ where: { employeeId_period: { employeeId, period: PERIOD } }, data: { status: "CERRADO" } });
 
-    it("3. reapertura del cierre después de la vista previa: 409 de cierre pendiente, sin lote", async () => {
+    it("3. FN6, D15: reapertura de un cierre sin configuración congelada mientras se exporta: el contenido no cambia y exporta", async () => {
       const preview = await service.getPreview({ period: PERIOD, format: "XLS" });
       const before = await holder.finnegansExportBatch.count();
-      const outcome = await duringExport(lockClosureExclusive, (tx) => tx.monthlyTimeClosure.update({ where: { employeeId_period: { employeeId: employees.current, period: PERIOD } }, data: { status: "ABIERTO" } }), { reexportReason: "Reapertura concurrente", confirmationFingerprint: preview.import!.confirmationFingerprint });
-      expect(outcome.error).toMatchObject({ statusCode: 409, code: "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED" });
+      const outcome = await duringExport(lockClosureExclusive, reopen(employees.current), { reexportReason: "Reapertura concurrente", confirmationFingerprint: preview.import!.confirmationFingerprint });
+      expect(outcome.error).toBeUndefined();
+      expect(await holder.finnegansExportBatch.count()).toBe(before + 1);
+      await reclose(employees.current);
+    });
+
+    it("3. FN6, D16: reapertura del cierre con configuración congelada mientras se exporta: vuelve la vigente → 409, sin lote", async () => {
+      const preview = await service.getPreview({ period: PERIOD, format: "XLS" });
+      const before = await holder.finnegansExportBatch.count();
+      const outcome = await duringExport(lockClosureExclusiveFor(employees.frozen), reopen(employees.frozen), { reexportReason: "Reapertura concurrente", confirmationFingerprint: preview.import!.confirmationFingerprint });
+      expect(outcome.error).toMatchObject({ statusCode: 409, code: "FINNEGANS_EXPORT_CONTENT_CHANGED" });
       expect(await holder.finnegansExportBatch.count()).toBe(before);
-      await holder.monthlyTimeClosure.update({ where: { employeeId_period: { employeeId: employees.current, period: PERIOD } }, data: { status: "CERRADO" } });
+      // Reabierto, la vista previa ya usa la configuración vigente (Valor 1 = 0, con descripción).
+      const reopened = await service.getPreview({ period: PERIOD, format: "XLS" });
+      expect(reopened.import!.rows.find((row) => row.LEGAJO === "00456")).toMatchObject({ VALOR1: "0", DESCRIPCION: "Reposo médico" });
+      await reclose(employees.frozen);
+      expect((await service.getPreview({ period: PERIOD, format: "XLS" })).import!.rows.find((row) => row.LEGAJO === "00456")).toMatchObject({ VALOR1: "1", DESCRIPCION: "" });
     });
 
     it("3. reapertura, edición y recierre mientras se exporta: el contenido confirmado ya no es el actual → 409, sin lote", async () => {
@@ -357,6 +376,89 @@ describe.skipIf(!url)("Exportación Finnegans FN3 contra PostgreSQL local", () =
       expect(stored[0]!.id).toBe(winners[0]!.value!.batch.id);
       expect(stored[0]!.scopeEmployeeId).toBe(scopes[results.indexOf(winners[0]!)] ?? null);
       expect(await holder.auditLog.count({ where: { entity: "FinnegansExport", entityId: stored[0]!.id } })).toBe(1);
+    });
+  });
+
+  // FN6 (plan §24): otro legajo y otros meses, para no alterar los casos anteriores.
+  describe("FN6 — exportación sin cierre y estado por novedad", () => {
+    const OCT = "2026-10";
+    const NOV = "2026-11";
+    let employeeId = "";
+    let splitNovelty = "";
+    let splitType = "";
+    const exportPeriod = (period: string, reexportReason?: string) =>
+      service.exportDefinitive({ period, format: "XLS", idempotencyKey: randomUUID(), ...(reexportReason ? { reexportReason } : {}) } as never, { userId });
+    const rowOf = async (period: string, noveltyId: string) => (await service.getPreview({ period, format: "XLS" })).rows.find((row) => row.sourceId === noveltyId);
+
+    beforeAll(async () => {
+      employeeId = (await holder.employee.create({ data: { legajo: "00999", dni: "30000999", firstName: "Sol", lastName: "Paz" } })).id;
+      // Valor 1 = 0 con MONTHLY_SPLIT (D9): una fila por mes con la porción del mes.
+      splitType = (await holder.noveltyType.create({
+        data: {
+          code: "NOV-IT-FN6", name: "Licencia FN6", uiColor: "blue", kind: "LICENCIA", status: "ACTIVO",
+          exportsToFinnegans: true, finnegansCode: "LFN6", finnegansName: "Licencia", finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "MONTHLY_SPLIT", finnegansIncludeDescription: true,
+        },
+      })).id;
+      splitNovelty = (await holder.novelty.create({ data: { employeeId, noveltyTypeId: splitType, fromDate: day("2026-10-28"), toDate: day("2026-11-03"), status: "APROBADO", observation: "Inicial" } })).id;
+    });
+
+    it("D15: sin ningún cierre, la novedad es exportable y la primera exportación del mes no pide motivo", async () => {
+      expect(await holder.monthlyTimeClosure.count({ where: { employeeId } })).toBe(0);
+      expect(await rowOf(OCT, splitNovelty)).toMatchObject({ estado: "LISTO", exportable: true, reasonCodes: [], exportState: { status: "NEW", fileCount: 0, lastBatchId: null } });
+      const result = await exportPeriod(OCT);
+      expect(result.batch).toMatchObject({ version: 1, rowCount: 1 });
+    });
+
+    it("cuenta por novedad y período: octubre la ve exportada (fecha y usuario); noviembre sigue nueva", async () => {
+      const october = await service.getPreview({ period: OCT, format: "XLS" });
+      const row = october.rows.find((item) => item.sourceId === splitNovelty)!;
+      expect(row.exportState).toMatchObject({ status: "EXPORTED", fileCount: 1 });
+      expect(october.exportBatches).toEqual([expect.objectContaining({ id: row.exportState.lastBatchId, version: 1, createdByName: "RRHH" })]);
+      expect(await rowOf(NOV, splitNovelty)).toMatchObject({ exportState: { status: "NEW", fileCount: 0 } });
+
+      await exportPeriod(NOV);
+      expect(await rowOf(NOV, splitNovelty)).toMatchObject({ exportState: { status: "EXPORTED", fileCount: 1 } });
+      // Exportar noviembre no suma en octubre.
+      expect(await rowOf(OCT, splitNovelty)).toMatchObject({ exportState: { status: "EXPORTED", fileCount: 1 } });
+    });
+
+    it("modificada desde la última exportación; al volver a exportarla, exportada con dos archivos", async () => {
+      await holder.novelty.update({ where: { id: splitNovelty }, data: { observation: "Extendida" } });
+      expect(await rowOf(OCT, splitNovelty)).toMatchObject({ exportState: { status: "MODIFIED", fileCount: 1 } });
+      await exportPeriod(OCT, "Cambio de observación");
+      expect(await rowOf(OCT, splitNovelty)).toMatchObject({ exportState: { status: "EXPORTED", fileCount: 2 } });
+    });
+
+    it("conserva el historial de novedades rechazadas y eliminadas después de exportarlas", async () => {
+      const single = (await holder.novelty.create({ data: { employeeId, noveltyTypeId: splitType, fromDate: day("2026-10-10"), toDate: day("2026-10-10"), status: "APROBADO" } })).id;
+      await exportPeriod(OCT, "Nueva novedad");
+      const items = await holder.finnegansExportBatchItem.count({ where: { employeeId } });
+
+      await holder.novelty.update({ where: { id: splitNovelty }, data: { status: "RECHAZADO" } });
+      await holder.novelty.delete({ where: { id: single } });
+      const october = await service.getPreview({ period: OCT, format: "XLS", employeeId } as never);
+
+      expect(october.rows).toEqual([]);
+      expect(october.retired.map(({ reason, sourceId, legajo, fileCount }) => ({ reason, sourceId, legajo, fileCount })).sort((a, b) => a.reason.localeCompare(b.reason))).toEqual([
+        { reason: "DELETED", sourceId: undefined, legajo: "00999", fileCount: 1 },
+        { reason: "REJECTED", sourceId: splitNovelty, legajo: "00999", fileCount: 3 },
+      ]);
+      // Las filas exportadas siguen intactas (la eliminada, sin referencia a la novedad).
+      expect(await holder.finnegansExportBatchItem.count({ where: { employeeId } })).toBe(items);
+      expect(await holder.finnegansExportBatchItem.count({ where: { employeeId, noveltyId: null } })).toBe(1);
+    });
+
+    it("D16 + Network Transfer: de los cierres sólo viaja `snapshot.finnegans`, y sólo si el cierre está CERRADO", async () => {
+      const { finnegansExportRepository } = await import("./finnegansExport.repository");
+      const finnegans = { model: "FINNEGANS_CONFIG_V1", types: [] };
+      await holder.monthlyTimeClosure.create({ data: { employeeId, period: "2026-12", status: "CERRADO", snapshot: { accounting: { totalWorkedMinutes: 1 }, finnegans } } });
+      await holder.monthlyTimeClosure.create({ data: { employeeId: employees.current, period: "2026-12", status: "ABIERTO", snapshot: { accounting: {}, finnegans } } });
+      await holder.monthlyTimeClosure.create({ data: { employeeId: employees.frozen, period: "2026-12", status: "CERRADO", snapshot: { accounting: {} } } });
+      const closures = await finnegansExportRepository.findClosuresForExport([employeeId, employees.current, employees.frozen], "2026-12");
+      const byEmployee = new Map(closures.map((closure) => [closure.employeeId, closure]));
+      expect(byEmployee.get(employeeId)).toEqual({ employeeId, status: "CERRADO", snapshot: { finnegans } });
+      expect(byEmployee.get(employees.current)).toEqual({ employeeId: employees.current, status: "ABIERTO", snapshot: null });
+      expect(byEmployee.get(employees.frozen)).toEqual({ employeeId: employees.frozen, status: "CERRADO", snapshot: null });
     });
   });
 

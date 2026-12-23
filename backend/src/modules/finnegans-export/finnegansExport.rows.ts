@@ -25,7 +25,6 @@ export interface DatasetRow {
   employeeId: string;
   row: FinnegansExportRow;
   ready: boolean;
-  hasNonClosureBlocker: boolean;
   reasonCodes: FinnegansReadinessReasonCode[];
   /** Días de cobertura en revisión dentro del período (0 si no aplica). */
   reviewDays: number;
@@ -118,7 +117,7 @@ function reviewDaysOf(days: NoveltyExportCoverageDay[] | undefined) {
   return (days ?? []).filter((day) => day.state === "REVIEW_REQUIRED").length;
 }
 
-function legacyRow(item: FinnegansExportNovelty, closureApproved: boolean, days: NoveltyExportCoverageDay[] | undefined): DatasetRow {
+function legacyRow(item: FinnegansExportNovelty, days: NoveltyExportCoverageDay[] | undefined): DatasetRow {
   // Sin cobertura no hay horas que leer, pero un día en revisión (p. ej. Falta
   // sin aviso incompatible con trabajo real) igual bloquea, como en el cierre.
   const reviewDays = reviewDaysOf(days);
@@ -129,14 +128,12 @@ function legacyRow(item: FinnegansExportNovelty, closureApproved: boolean, days:
     finnegansValueUnit: item.noveltyType.finnegansValueUnit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
-    closureApproved,
     reviewDays,
   });
   return {
     employeeId: item.employeeId,
     row: baseRow(item, item.fromDate, item.fromDate, item.toDate, legacyValue1(item), readiness.estado),
     ready: readiness.ready,
-    hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
     reasonCodes: readiness.reasonCodes,
     reviewDays,
     description: descriptionOf(item),
@@ -157,7 +154,7 @@ function legacyRow(item: FinnegansExportNovelty, closureApproved: boolean, days:
  * Un día en revisión bloquea la fila; sin horas que exportar no hay fila.
  * Devuelve null cuando no corresponde ninguna fila en este período.
  */
-function coverageRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined, closureApproved: boolean): DatasetRow | null {
+function coverageRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
   const unit = item.noveltyType.finnegansValueUnit;
   const bounds = periodBounds(period);
   const portionFrom = item.fromDate < bounds.start ? bounds.start : item.fromDate;
@@ -183,7 +180,6 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
     finnegansValueUnit: unit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
-    closureApproved,
     coverage: { missing },
     reviewDays,
   });
@@ -200,7 +196,6 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
     employeeId: item.employeeId,
     row: baseRow(item, portionFrom, portionFrom, item.toDate ? portionTo : null, value1, readiness.estado),
     ready: readiness.ready,
-    hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
     reasonCodes: readiness.reasonCodes,
     reviewDays,
     description: descriptionOf(item),
@@ -219,7 +214,7 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
  * La Fecha Aplicación de esta fila sólo se usa en el layout legado; el formato
  * de importación la reemplaza por la elegida (D3).
  */
-function strategyRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined, closureApproved: boolean): DatasetRow | null {
+function strategyRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
   const unit = item.noveltyType.finnegansValueUnit;
   const split = effectivePeriodStrategy(item.noveltyType) === "MONTHLY_SPLIT";
   const bounds = periodBounds(period);
@@ -245,14 +240,12 @@ function strategyRow(item: FinnegansExportNovelty, period: string, days: Novelty
     finnegansValueUnit: unit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
-    closureApproved,
     reviewDays,
   });
   return {
     employeeId: item.employeeId,
     row: baseRow(item, split ? from : item.fromDate, from, item.toDate ? to : null, value1, readiness.estado),
     ready: readiness.ready,
-    hasNonClosureBlocker: readiness.reasonCodes.some((code) => code !== "CLOSURE_NOT_APPROVED"),
     reasonCodes: readiness.reasonCodes,
     reviewDays,
     description: descriptionOf(item),
@@ -270,23 +263,21 @@ export function buildFinnegansNoveltyExportRows(input: {
   period: string;
   novelties: FinnegansExportNovelty[];
   coverageByNovelty: ReadonlyMap<string, NoveltyExportCoverageDay[]>;
-  isClosureApproved: (employeeId: string) => boolean;
 }): DatasetRow[] {
   const rows: DatasetRow[] = [];
   for (const item of input.novelties) {
-    const closureApproved = input.isClosureApproved(item.employeeId);
     const type = item.noveltyType;
     // FN3: FIXED_ZERO o una estrategia explícita distinta de la histórica.
     if (type.finnegansValueUnit === "FIXED_ZERO" || (type.finnegansPeriodStrategy && type.finnegansPeriodStrategy !== effectivePeriodStrategy({ coverageMode: type.coverageMode }))) {
-      const row = strategyRow(item, input.period, input.coverageByNovelty.get(item.id), closureApproved);
+      const row = strategyRow(item, input.period, input.coverageByNovelty.get(item.id));
       if (row) rows.push(row);
       continue;
     }
     if (item.noveltyType.coverageMode === "NONE") {
-      rows.push(legacyRow(item, closureApproved, input.coverageByNovelty.get(item.id)));
+      rows.push(legacyRow(item, input.coverageByNovelty.get(item.id)));
       continue;
     }
-    const row = coverageRow(item, input.period, input.coverageByNovelty.get(item.id), closureApproved);
+    const row = coverageRow(item, input.period, input.coverageByNovelty.get(item.id));
     if (row) rows.push(row);
   }
   return rows;

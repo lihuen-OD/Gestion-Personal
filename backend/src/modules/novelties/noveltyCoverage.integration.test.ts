@@ -624,7 +624,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       const [vacation] = await create("rrhh", { employeeIds: [employees.b], noveltyTypeId: vacacionesFinnegans, fromDate: "2027-04-29", toDate: "2027-05-02" });
       const rowFor = async (period: string) => (await finnegansExportService.getPreview({ period })).rows.find((row) => row.sourceId === vacation!.id);
 
-      expect(await rowFor("2027-04")).toMatchObject({ Novedad: "VACF", "Valor 1": "16", "Fecha Aplicación": "29/04/2027", estado: "CIERRE_PENDIENTE" });
+      expect(await rowFor("2027-04")).toMatchObject({ Novedad: "VACF", "Valor 1": "16", "Fecha Aplicación": "29/04/2027", estado: "LISTO" }); // FN6, D15: sin cierre, igual lista.
       // Mayo: sábado 8 h + domingo 8 h base (nunca 24 h con el ×2).
       expect(await rowFor("2027-05")).toMatchObject({ "Valor 1": "16", "Fecha Aplicación": "01/05/2027" });
 
@@ -637,7 +637,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       // "No cubre este día": la base efectiva de ese día pasa a 0 y abril exporta sólo el 29.
       const zero = m.noveltySchemas.noveltyCoverageResolutionSchema.parse({ resolution: "CONFIRMED_ZERO", note: "Trabajó ese día" });
       await m.novelties.resolveCoverageDay(vacation!.id, "2027-04-30", zero, as("rrhh"));
-      expect(await rowFor("2027-04")).toMatchObject({ "Valor 1": "8", estado: "CIERRE_PENDIENTE" });
+      expect(await rowFor("2027-04")).toMatchObject({ "Valor 1": "8", estado: "LISTO" });
       // Mismos datos, mismo resultado.
       expect(await finnegansExportService.getPreview({ period: "2027-04" })).toEqual(await finnegansExportService.getPreview({ period: "2027-04" }));
     });
@@ -654,7 +654,9 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
         const [closure] = await m.workforce.closeClosures(period, [employees.a], as("sup"));
         return closure!;
       };
-      const visible = (rows: Array<Record<string, unknown>>) => rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, ...cells }) => cells);
+      // FN6: la vista previa agrega, por fila, datos de selección que no son celdas exportadas.
+      const visible = (rows: Array<Record<string, unknown>>) =>
+        rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, exportable: _exportable, reasonCodes: _reasonCodes, rangeInProgress: _rangeInProgress, exportState: _exportState, ...cells }) => cells);
 
       // Junio: TBF en horas, cierre CERRADO. Después el tipo cambia a NUEVO en días.
       await create("rrhh", { employeeIds: [employees.a], noveltyTypeId: tramiteFinnegans, fromDate: "2027-06-14" });

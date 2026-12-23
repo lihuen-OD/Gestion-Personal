@@ -1,8 +1,18 @@
-import type { Prisma } from "@prisma/client";
+import type { MonthlyClosureStatus, Prisma } from "@prisma/client";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { periodNoveltyCoverageDaysForExport } from "../novelties/noveltyCoverageAccounting";
 
 export type FinnegansExportNovelty = Awaited<ReturnType<typeof finnegansExportRepository.findExportableNovelties>>[number];
+
+/**
+ * FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): máximo de novedades
+ * candidatas que procesa una exportación. El repositorio pide una más para que
+ * el servicio pueda rechazar el exceso: el conjunto nunca se recorta en silencio.
+ */
+export const FINNEGANS_EXPORT_CANDIDATE_LIMIT = 10_000;
+
+/** Cierre de un legajo para la exportación: `snapshot` trae sólo la configuración de Finnegans congelada (FN6). */
+export type FinnegansExportClosure = { employeeId: string; status: MonthlyClosureStatus; snapshot: Prisma.JsonValue | null };
 
 function periodRange(period: string) {
   const [yearPart, monthPart] = period.split("-");
@@ -69,7 +79,7 @@ export const finnegansExportRepository = {
         noveltyType: true,
       },
       orderBy: [{ fromDate: "asc" }, { employee: { legajo: "asc" } }],
-      take: 10000,
+      take: FINNEGANS_EXPORT_CANDIDATE_LIMIT + 1,
     });
   },
 
@@ -84,12 +94,20 @@ export const finnegansExportRepository = {
     return periodNoveltyCoverageDaysForExport(period, employeeIds, db);
   },
 
-  findClosuresForExport(employeeIds: string[], period: string, db: Pick<PrismaTransactionClient, "monthlyTimeClosure"> = prisma) {
+  // FN6, D16 + Network Transfer: sólo los cierres CERRADO aportan configuración
+  // congelada, y de su snapshot sólo se lee `finnegans` (el resto del cierre
+  // nunca viaja). La forma `{ finnegans }` es la que lee frozenFinnegansConfigOf.
+  findClosuresForExport(employeeIds: string[], period: string, db: Pick<PrismaTransactionClient, "$queryRaw"> = prisma): Promise<FinnegansExportClosure[]> {
     if (!employeeIds.length) return Promise.resolve([]);
-    return db.monthlyTimeClosure.findMany({
-      where: { employeeId: { in: employeeIds }, period },
-      // §16.2: el snapshot trae la configuración de Finnegans congelada.
-      select: { employeeId: true, status: true, snapshot: true },
-    });
+    return db.$queryRaw<FinnegansExportClosure[]>`
+      SELECT "employeeId", status,
+        CASE WHEN status = 'CERRADO' AND snapshot ? 'finnegans' THEN jsonb_build_object('finnegans', snapshot -> 'finnegans') END AS snapshot
+      FROM "MonthlyTimeClosure"
+      WHERE period = ${period} AND "employeeId" = ANY(${employeeIds}::text[])`;
+  },
+  /** FN6: estado actual de novedades exportadas que ya no son candidatas (rechazadas, devueltas, etc.). */
+  findNoveltyStatuses(ids: string[]) {
+    if (!ids.length) return Promise.resolve([]);
+    return prisma.novelty.findMany({ where: { id: { in: ids } }, select: { id: true, status: true } });
   },
 };

@@ -1832,7 +1832,7 @@ preview=true     (aceptado por compatibilidad textual; este GET siempre se
 el gate de cierre mensual). Este GET nunca exige cierre mensual aprobado,
 nunca audita y nunca crea historial.
 
-Respuesta JSON (`{ data: { period, rows, readiness, hash, lastExport } }`):
+Respuesta JSON (`{ data: { period, rows, readiness, hash, lastExport, exportBatches, retired } }`):
 
 ```txt
 readiness.ready        boolean
@@ -1842,11 +1842,31 @@ readiness.blockedRows  number
 readiness.reasons      string[]  (motivos humanos, sin ids técnicos)
 hash                    string   (SHA-256 del dataset actual, Etapa 15L.4 §7)
 lastExport              FinnegansExportBatchSummary & { sameAsCurrent: boolean } | null
+exportBatches           { id, version, createdAt, createdByName }[]  (FN6: sólo los lotes que referencian las filas y `retired`)
+retired                 FinnegansRetiredExport[]  (FN6: incluidas en archivos del período que hoy ya no se exportarían)
 ```
 
 Cada fila trae, además de las columnas de abajo, un campo `estado`
-(`LISTO`/`FALTA_CANTIDAD`/`FALTA_CONFIGURACION`/`REVISION_PENDIENTE`/`CIERRE_PENDIENTE`) — sólo
-para la UI de preview, nunca se exporta en el CSV/XLSX.
+(`LISTO`/`FALTA_CANTIDAD`/`FALTA_CONFIGURACION`/`REVISION_PENDIENTE`) — sólo
+para la UI de preview, nunca se exporta en el CSV/XLSX. FN6
+(`docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24) suma, también sólo para la UI:
+
+```txt
+exportable        boolean   (fila lista; el cierre mensual ya no bloquea, D15)
+reasonCodes       string[]  (motivos de bloqueo de la fila; [] si es exportable)
+rangeInProgress   boolean   (el rango de la fila termina hoy o después; exportable, con aviso, D17)
+exportState       { status: "NEW" | "EXPORTED" | "MODIFIED", fileCount: number, lastBatchId: string | null }
+```
+
+`exportState` se calcula por novedad **y período** con los lotes del período (los de otros meses no
+cuentan): `fileCount` = archivos generados que la incluyeron; `MODIFIED` = sus columnas difieren de la
+última inclusión (sin `FECHAAPLICACION`; contra un lote `LEGACY_V1`, sólo las columnas en común).
+"Exportada" significa incluida en un archivo generado, **no** importada en Finnegans. `retired[]`
+(`reason`: `REJECTED` | `DELETED` | `NOT_APPROVED` | `NO_LONGER_EXPORTED`, con legajo, nombre, detalle,
+código, Valor 1, vigencia, `fileCount` y `lastBatchId`) conserva a la vista el historial de novedades
+rechazadas o eliminadas después de exportarlas; es informativo y nunca se exporta. Más de 10.000
+novedades candidatas → `422 FINNEGANS_EXPORT_TOO_MANY_CANDIDATES` (`details.limit`): el conjunto nunca
+se recorta en silencio (también en la exportación definitiva).
 
 **Etapa 9 de cobertura** (`docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §16):
 
@@ -1856,7 +1876,7 @@ para la UI de preview, nunca se exporta en el CSV/XLSX.
   - `UNIT`: `1`, sólo en el mes de `fromDate`.
   - Un día en revisión deja la fila en `REVISION_PENDIENTE` (sin valor); sin cobertura calculada, `FALTA_CANTIDAD`.
 - Novedad de un tipo **sin cobertura**: sin cambios (15L.3A/15L.3B.1/15L.5).
-- **Configuración del período (§16.2):** preview y exportación definitiva usan, por novedad, la configuración de Finnegans congelada en el snapshot del cierre del legajo (código, unidad, vigencia, nombre, si exporta, si está activo, si tiene cobertura). Si el cierre no existe, es anterior a esa congelación o no incluye el tipo, usan el tipo vigente. Un cambio posterior del tipo no altera el período ni aparece como "cambio desde la última exportación".
+- **Configuración del período (§16.2; FN6, D16):** preview y exportación definitiva usan, por novedad, la configuración de Finnegans congelada en el snapshot del cierre `CERRADO` del legajo (un cierre `ABIERTO`, aunque conserve su snapshot, usa la vigente; de los cierres sólo se lee `snapshot.finnegans`) (código, unidad, vigencia, nombre, si exporta, si está activo, si tiene cobertura). Si el cierre no existe, es anterior a esa congelación o no incluye el tipo, usan el tipo vigente. Un cambio posterior del tipo no altera el período ni aparece como "cambio desde la última exportación".
 
 ### Finnegans novedades — exportación definitiva (Etapa 15L.4)
 
@@ -1882,11 +1902,13 @@ Reemplaza al GET sin `preview` y a `GET .../novelties.csv` de 15L.3A
 Revalida todo desde cero: si hay días de cobertura en revisión responde
 `409 FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING` ("No se puede generar la
 exportación porque hay N días de novedades pendientes de revisión.", con
-precedencia sobre los demás); exige que el cierre mensual de cada empleado
-incluido esté `CERRADO` (si no, `409 FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`; el código conserva su nombre),
-que cada fila esté completamente lista (si no, `409 FINNEGANS_EXPORT_NOT_READY`
-— con precedencia sobre el de cierre si ambos aplican), y que venga motivo
-si corresponde (si no, `400 FINNEGANS_EXPORT_REASON_REQUIRED`). Si autoriza,
+precedencia sobre los demás); exige que cada fila esté completamente lista
+(si no, `409 FINNEGANS_EXPORT_NOT_READY`) y que venga motivo si corresponde
+(si no, `400 FINNEGANS_EXPORT_REASON_REQUIRED`). FN6, D15: el cierre mensual ya
+no se exige y `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` ya no se emite. Hasta
+FN6-3 la exportación sigue siendo de todo el período (o un legajo) y el motivo
+se exige por lote; FN6-3 la reemplaza por la exportación de una selección con
+motivo sólo si incluye novedades ya exportadas (plan §24). Si autoriza,
 crea un `FinnegansExportBatch` + snapshot de filas (`FinnegansExportBatchItem`)
 y audita (`AuditLog`, `action: EXPORT`, `entity: FinnegansExport`,
 `entityId: batch.id`).
@@ -1961,7 +1983,9 @@ y `confirmedWarnings`. `batch` (POST e historial) suma `layout`
 
 Concurrencia (plan §14, cualquier formato): la creación del lote revalida en una
 única transacción el rol del usuario (`403 FORBIDDEN`), los cierres bajo su lock
-compartido (`409 FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED`), el contenido (`409
+compartido (FN6: el lock se conserva para que la fuente de configuración, D16, no
+cambie a mitad de la exportación; una reapertura que cambia la configuración da `409
+FINNEGANS_EXPORT_CONTENT_CHANGED`), el contenido (`409
 FINNEGANS_EXPORT_CONTENT_CHANGED`) y el motivo según la versión asignada (`400
 FINNEGANS_EXPORT_REASON_REQUIRED`). Lote, filas y `AuditLog` se escriben juntos;
 pedidos simultáneos con la misma `idempotencyKey` reciben el mismo lote y dejan un

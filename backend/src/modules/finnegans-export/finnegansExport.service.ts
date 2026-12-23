@@ -7,10 +7,11 @@ import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { lockClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
-import { finnegansExportRepository, type FinnegansExportNovelty } from "./finnegansExport.repository";
+import { FINNEGANS_EXPORT_CANDIDATE_LIMIT, finnegansExportRepository, type FinnegansExportClosure, type FinnegansExportNovelty } from "./finnegansExport.repository";
 import { frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
-import { argentinaCalendarDate, calendarDateKey } from "../../shared/datetime/argentinaTime";
-import { buildReadinessSummary, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
+import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { buildReadinessSummary, type FinnegansReadinessReasonCode, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
+import { resolvePeriodExportState, retiredNoveltyIds, type FinnegansExportBatchRef, type FinnegansRetiredExport, type FinnegansRowExportState } from "./finnegansExport.exportState";
 import { buildFinnegansNoveltyExportRows, effectivePeriodStrategy, type DatasetRow, type FinnegansExportRow } from "./finnegansExport.rows";
 import {
   describeDuplicateWarnings,
@@ -74,11 +75,30 @@ export type FinnegansExportBatchSummary = {
   sameAsPrevious: boolean;
 };
 
-export type FinnegansExportPreviewResult = FinnegansExportResult & {
+/**
+ * FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): fila de la vista previa con
+ * lo que necesita la selección. `exportable` = lista (el cierre ya no bloquea,
+ * D15); `rangeInProgress` = el rango de la fila termina hoy o después (D17:
+ * se puede exportar, con aviso); `exportState` = nueva, exportada o modificada
+ * frente a los archivos generados del período.
+ */
+export type FinnegansExportPreviewRow = FinnegansExportRow & {
+  exportable: boolean;
+  reasonCodes: FinnegansReadinessReasonCode[];
+  rangeInProgress: boolean;
+  exportState: FinnegansRowExportState;
+};
+
+export type FinnegansExportPreviewResult = Omit<FinnegansExportResult, "rows"> & {
+  rows: FinnegansExportPreviewRow[];
   /** Hash del layout pedido: con format XLS, el del contenido de nueve columnas (lo que se confirma, D7). */
   hash: string;
   import?: FinnegansImportLayoutResult;
   lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null;
+  /** FN6: lotes que referencian `exportState.lastBatchId` y `retired[].lastBatchId`. */
+  exportBatches: FinnegansExportBatchRef[];
+  /** FN6: novedades incluidas en archivos del período que hoy ya no se exportarían (historial conservado). */
+  retired: FinnegansRetiredExport[];
 };
 
 export type FinnegansExportDefinitiveResult = {
@@ -130,13 +150,12 @@ export function toCsv(rows: FinnegansExportRow[]) {
 // repositorio (status/tipo/pertenencia mensual por fromDate, sin exigir
 // todavía vínculo/valor/cierre); acá se calcula, por fila, si además está
 // LISTA para exportar (readiness) y se agrega el resumen que consume tanto
-// preview como definitivo. El cierre mensual se consulta siempre (también
-// en preview, para poder informarlo como blocker sin bloquear la pantalla)
-// pero sólo para los empleados que efectivamente tienen alguna novedad
-// candidata.
+// preview como definitivo. FN6: el cierre mensual ya no bloquea; se consulta
+// sólo para los empleados con alguna novedad candidata, para resolver la
+// configuración congelada de los períodos CERRADO (D16).
 /**
  * §16.2: configuración de Finnegans de cada novedad para el período: la
- * congelada en el snapshot del cierre del legajo (código, unidad, vigencia,
+ * congelada en el snapshot del cierre CERRADO del legajo (FN6, D16) (código, unidad, vigencia,
  * nombre, si exporta, si está activo, si tiene cobertura) o, si el cierre no
  * existe o es anterior a esa congelación (o el tipo no figura en él), la del
  * tipo vigente. Con ella se decide si la novedad es candidata.
@@ -144,11 +163,17 @@ export function toCsv(rows: FinnegansExportRow[]) {
 function withPeriodFinnegansConfig(
   period: string,
   novelties: FinnegansExportNovelty[],
-  closuresByEmployeeId: ReadonlyMap<string, { snapshot?: Prisma.JsonValue | null }>,
+  closuresByEmployeeId: ReadonlyMap<string, FinnegansExportClosure>,
 ): FinnegansExportNovelty[] {
   const frozenByEmployee = new Map<string, ReturnType<typeof frozenFinnegansConfigOf>>();
+  // FN6, D16: la configuración congelada vale sólo mientras el cierre está
+  // CERRADO. Un cierre reabierto conserva su snapshot, pero el período vuelve a
+  // usar la configuración vigente (la que congelará el próximo cierre).
   const frozenFor = (employeeId: string) => {
-    if (!frozenByEmployee.has(employeeId)) frozenByEmployee.set(employeeId, frozenFinnegansConfigOf(closuresByEmployeeId.get(employeeId)?.snapshot ?? null));
+    if (!frozenByEmployee.has(employeeId)) {
+      const closure = closuresByEmployeeId.get(employeeId);
+      frozenByEmployee.set(employeeId, isMonthlyClosureApproved(closure) ? frozenFinnegansConfigOf(closure!.snapshot) : null);
+    }
     return frozenByEmployee.get(employeeId)!;
   };
   const periodStart = `${period}-01`;
@@ -179,6 +204,15 @@ function withPeriodFinnegansConfig(
 
 async function buildDataset(period: string, employeeId?: string, db?: PrismaTransactionClient): Promise<{ rows: DatasetRow[]; readiness: FinnegansReadinessSummary }> {
   const novelties = await finnegansExportRepository.findExportableNovelties(period, employeeId, db);
+  // FN6: el conjunto candidato nunca se recorta en silencio.
+  if (novelties.length > FINNEGANS_EXPORT_CANDIDATE_LIMIT) {
+    throw new AppError(
+      `El período supera el máximo de ${FINNEGANS_EXPORT_CANDIDATE_LIMIT.toLocaleString("es-AR")} novedades candidatas que procesa una exportación.`,
+      422,
+      "FINNEGANS_EXPORT_TOO_MANY_CANDIDATES",
+      { limit: FINNEGANS_EXPORT_CANDIDATE_LIMIT },
+    );
+  }
   const employeeIds = Array.from(new Set(novelties.map((item) => item.employeeId)));
   // Etapa 9 de cobertura (NOVELTY_COVERAGE_ENGINE.md §16): estados diarios en
   // lote de los legajos con novedades candidatas (las horas de los tipos con
@@ -194,10 +228,9 @@ async function buildDataset(period: string, employeeId?: string, db?: PrismaTran
     period,
     novelties: candidates,
     coverageByNovelty,
-    isClosureApproved: (id) => isMonthlyClosureApproved(closuresByEmployeeId.get(id)),
   });
   const readiness = buildReadinessSummary(
-    rows.map((entry) => ({ employeeId: entry.employeeId, reviewDays: entry.reviewDays, readiness: { ready: entry.ready, estado: entry.row.estado!, reasonCodes: entry.reasonCodes } })),
+    rows.map((entry) => ({ reviewDays: entry.reviewDays, readiness: { ready: entry.ready, estado: entry.row.estado!, reasonCodes: entry.reasonCodes } })),
   );
 
   return { rows, readiness };
@@ -418,11 +451,8 @@ function assertDatasetReady(rows: DatasetRow[], readiness: FinnegansReadinessSum
         "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING",
       );
     }
-    const hasDataBlocker = rows.some((entry) => entry.hasNonClosureBlocker);
-    if (hasDataBlocker) {
-      throw new AppError("Hay novedades que necesitan completar su configuración antes de exportar.", 409, "FINNEGANS_EXPORT_NOT_READY");
-    }
-    throw new AppError("El período tiene cierres pendientes para personas incluidas en la exportación.", 409, "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED");
+    // FN6, D15: el cierre mensual ya no bloquea; sólo los datos de las novedades.
+    throw new AppError("Hay novedades que necesitan completar su configuración antes de exportar.", 409, "FINNEGANS_EXPORT_NOT_READY");
   }
 }
 
@@ -498,15 +528,31 @@ export const finnegansExportService = {
   async getPreview(query: Pick<FinnegansExportQuery, "period" | "employeeId" | "format" | "applicationDate">): Promise<FinnegansExportPreviewResult> {
     const isImport = query.format === "XLS";
     const applicationDate = isImport ? resolveApplicationDate(query.period, query.applicationDate) : null;
-    const { rows, readiness } = await buildDataset(query.period, query.employeeId);
+    // FN6: el estado de exportación por novedad sale de una consulta agregada en
+    // paralelo con el dataset (sin N+1).
+    const [{ rows, readiness }, lastBatch, exported] = await Promise.all([
+      buildDataset(query.period, query.employeeId),
+      finnegansExportBatchRepository.findLatestForPeriod(query.period),
+      finnegansExportBatchRepository.findLatestExportsByNovelty(query.period, query.employeeId),
+    ]);
     const { importResult, hash } = prepareExportContent(rows, applicationDate);
     const layout: FinnegansExportLayout = importResult ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1";
-
-    const lastBatch = await finnegansExportBatchRepository.findLatestForPeriod(query.period);
     // Un batch de otro layout nunca es "igual": sus columnas son otras.
     const lastExport = lastBatch ? { ...toBatchSummary(lastBatch), sameAsCurrent: lastBatch.layout === layout && lastBatch.hash === hash } : null;
 
-    return { period: query.period, rows: rows.map((entry) => entry.row), ...(importResult ? { import: importResult } : {}), readiness, hash, lastExport };
+    const missingIds = retiredNoveltyIds(rows, exported);
+    const statuses = missingIds.length ? await finnegansExportRepository.findNoveltyStatuses(missingIds) : [];
+    const { states, retired, exportBatches } = resolvePeriodExportState(rows, exported, new Map(statuses.map((item) => [item.id, item.status])));
+    const today = todayArgentinaDateKey();
+    const previewRows: FinnegansExportPreviewRow[] = rows.map((entry, index) => ({
+      ...entry.row,
+      exportable: entry.ready,
+      reasonCodes: entry.reasonCodes,
+      rangeInProgress: entry.rangeToKey >= today,
+      exportState: states[index]!,
+    }));
+
+    return { period: query.period, rows: previewRows, ...(importResult ? { import: importResult } : {}), readiness, hash, lastExport, exportBatches, retired };
   },
 
   // Etapa 15L.4 §3/§18: revalida todo desde cero (nunca confía en una

@@ -13,15 +13,15 @@ export type FinnegansReadinessReasonCode =
   // Etapa 9 de cobertura (NOVELTY_COVERAGE_ENGINE.md §16): la cantidad sale
   // de la cobertura diaria; un día en revisión nunca se exporta como definitivo.
   | "COVERAGE_REVIEW_PENDING"
-  | "COVERAGE_MISSING"
-  | "CLOSURE_NOT_APPROVED";
+  | "COVERAGE_MISSING";
 
 // Estado visible en la tabla de preview (Etapa 15L.3A §30). "Falta
 // configuración" agrupa todo lo que depende del catálogo (vínculo, unidad de
 // Valor 1, vigencia incompleta); "Falta cantidad" es específico de
-// quantityHours/quantityDays; "Cierre pendiente" es el único estado que
-// depende del empleado, no del tipo de novedad.
-export type FinnegansRowStatus = "LISTO" | "FALTA_CANTIDAD" | "FALTA_CONFIGURACION" | "REVISION_PENDIENTE" | "CIERRE_PENDIENTE";
+// quantityHours/quantityDays. FN6, D15 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md
+// §24): el cierre mensual ya no bloquea la exportación, así que no hay estado
+// "Cierre pendiente".
+export type FinnegansRowStatus = "LISTO" | "FALTA_CANTIDAD" | "FALTA_CONFIGURACION" | "REVISION_PENDIENTE";
 
 export interface NoveltyReadinessInput {
   quantityHours: { toString(): string } | null;
@@ -30,7 +30,6 @@ export interface NoveltyReadinessInput {
   finnegansValueUnit: FinnegansValueUnit | null;
   finnegansRequiresValidity: boolean;
   hasFinnegansCode: boolean;
-  closureApproved: boolean;
   /**
    * Tipos con cobertura: la cantidad sale de la cobertura diaria (no de
    * quantityHours/quantityDays); `missing`: sin cobertura calculada en el período.
@@ -73,7 +72,6 @@ export function evaluateNoveltyReadiness(input: NoveltyReadinessInput): NoveltyR
     reasonCodes.push("MISSING_VALIDITY_TO_DATE");
   }
 
-  if (!input.closureApproved) reasonCodes.push("CLOSURE_NOT_APPROVED");
 
   return { ready: reasonCodes.length === 0, estado: resolveRowStatus(reasonCodes), reasonCodes };
 }
@@ -86,7 +84,6 @@ function resolveRowStatus(reasonCodes: FinnegansReadinessReasonCode[]): Finnegan
   if (reasonCodes.includes("MISSING_HOURS_QUANTITY") || reasonCodes.includes("MISSING_DAYS_QUANTITY") || reasonCodes.includes("COVERAGE_MISSING")) {
     return "FALTA_CANTIDAD";
   }
-  if (reasonCodes.includes("CLOSURE_NOT_APPROVED")) return "CIERRE_PENDIENTE";
   return "LISTO";
 }
 
@@ -106,7 +103,6 @@ const REASON_ORDER: FinnegansReadinessReasonCode[] = [
   "MISSING_VALIDITY_TO_DATE",
   "COVERAGE_REVIEW_PENDING",
   "COVERAGE_MISSING",
-  "CLOSURE_NOT_APPROVED",
 ];
 
 function pluralize(count: number, singular: string, plural: string) {
@@ -122,26 +118,21 @@ const REASON_LABELS: Record<FinnegansReadinessReasonCode, (count: number) => str
   // Cuenta días (no novedades): es lo que hay que resolver en la grilla.
   COVERAGE_REVIEW_PENDING: (count) => pluralize(count, "día de novedades pendiente de revisión", "días de novedades pendientes de revisión"),
   COVERAGE_MISSING: (count) => pluralize(count, "novedad sin cobertura calculada en el período", "novedades sin cobertura calculada en el período"),
-  CLOSURE_NOT_APPROVED: (count) => pluralize(count, "persona con cierre mensual pendiente", "personas con cierre mensual pendiente"),
 };
 
 // Etapa 15L.3A §16/§17/§29: agrega los blockers de todas las filas en un
-// resumen legible por RRHH, sin exponer ningún id técnico. CLOSURE_NOT_APPROVED
-// cuenta personas distintas (no filas) — el resto cuenta novedades (filas).
-export function buildReadinessSummary(rows: readonly { employeeId: string; readiness: NoveltyReadiness; reviewDays?: number }[]): FinnegansReadinessSummary {
+// resumen legible por RRHH, sin exponer ningún id técnico. Cuenta novedades
+// (filas), salvo la revisión pendiente, que cuenta días. FN6, D15: `ready`
+// sigue significando "todas las filas listas"; una fila bloqueada ya no impide
+// exportar las demás cuando se exporta una selección (FN6-3).
+export function buildReadinessSummary(rows: readonly { readiness: NoveltyReadiness; reviewDays?: number }[]): FinnegansReadinessSummary {
   const totalRows = rows.length;
   const readyRows = rows.filter((row) => row.readiness.ready).length;
   const blockedRows = totalRows - readyRows;
 
   const rowReasonCounts = new Map<FinnegansReadinessReasonCode, number>();
-  const closureEmployeeIds = new Set<string>();
-
   for (const row of rows) {
     for (const code of row.readiness.reasonCodes) {
-      if (code === "CLOSURE_NOT_APPROVED") {
-        closureEmployeeIds.add(row.employeeId);
-        continue;
-      }
       const increment = code === "COVERAGE_REVIEW_PENDING" ? row.reviewDays ?? 1 : 1;
       rowReasonCounts.set(code, (rowReasonCounts.get(code) ?? 0) + increment);
     }
@@ -149,10 +140,6 @@ export function buildReadinessSummary(rows: readonly { employeeId: string; readi
 
   const reasons: string[] = [];
   for (const code of REASON_ORDER) {
-    if (code === "CLOSURE_NOT_APPROVED") {
-      if (closureEmployeeIds.size) reasons.push(REASON_LABELS.CLOSURE_NOT_APPROVED(closureEmployeeIds.size));
-      continue;
-    }
     const count = rowReasonCounts.get(code) ?? 0;
     if (count) reasons.push(REASON_LABELS[code](count));
   }

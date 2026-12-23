@@ -44,8 +44,8 @@ function novelty(overrides: Overrides = {}): FinnegansExportNovelty {
 
 const day = (dateKey: string, baseMinutes: number, state: NoveltyExportCoverageDay["state"] = "COUNTED"): NoveltyExportCoverageDay => ({ dateKey, baseMinutes, state });
 
-function build(period: string, items: FinnegansExportNovelty[], coverage: Record<string, NoveltyExportCoverageDay[]> = {}, closureApproved = true) {
-  return buildFinnegansNoveltyExportRows({ period, novelties: items, coverageByNovelty: new Map(Object.entries(coverage)), isClosureApproved: () => closureApproved });
+function build(period: string, items: FinnegansExportNovelty[], coverage: Record<string, NoveltyExportCoverageDay[]> = {}) {
+  return buildFinnegansNoveltyExportRows({ period, novelties: items, coverageByNovelty: new Map(Object.entries(coverage)) });
 }
 
 describe("buildFinnegansNoveltyExportRows — tipos representativos", () => {
@@ -60,7 +60,7 @@ describe("buildFinnegansNoveltyExportRows — tipos representativos", () => {
 
   it("Trámite bancario en revisión (trabajo real incompatible): no exporta horas y bloquea", () => {
     const [row] = build("2026-11", [novelty()], { "nov-1": [day("2026-11-19", 240, "REVIEW_REQUIRED")] });
-    expect(row).toMatchObject({ ready: false, reviewDays: 1, hasNonClosureBlocker: true, reasonCodes: ["COVERAGE_REVIEW_PENDING"], row: { "Valor 1": "", estado: "REVISION_PENDIENTE" } });
+    expect(row).toMatchObject({ ready: false, reviewDays: 1, reasonCodes: ["COVERAGE_REVIEW_PENDING"], row: { "Valor 1": "", estado: "REVISION_PENDIENTE" } });
   });
 
   it("Vacaciones por rango con días heterogéneos: suma la base de cada día (lunes 8, franco 0, feriado no convocado 0, domingo ×2 = 8 base)", () => {
@@ -163,8 +163,8 @@ describe("buildFinnegansNoveltyExportRows — códigos y cierre", () => {
     expect(build("2026-11", [novelty({ code: null })], { "nov-1": [day("2026-11-16", 240)] })[0]).toMatchObject({ ready: false, reasonCodes: ["MISSING_LINK"], row: { estado: "FALTA_CONFIGURACION" } });
   });
 
-  it("cierre no aprobado: lista para exportar salvo el cierre", () => {
-    expect(build("2026-11", [novelty()], { "nov-1": [day("2026-11-16", 240)] }, false)[0]).toMatchObject({ ready: false, hasNonClosureBlocker: false, reasonCodes: ["CLOSURE_NOT_APPROVED"], row: { "Valor 1": "4" } });
+  it("FN6, D15: la fila no depende del cierre mensual (lista sin consultar ningún cierre)", () => {
+    expect(build("2026-11", [novelty()], { "nov-1": [day("2026-11-16", 240)] })[0]).toMatchObject({ ready: true, reasonCodes: [], row: { "Valor 1": "4", estado: "LISTO" } });
   });
 
   it("la misma entrada produce exactamente las mismas filas (reproducible)", () => {

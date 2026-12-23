@@ -78,6 +78,8 @@ Resultado: Horas normales 5 + Sereno 3 + Colectivo 1 = **9 h trabajadas** (no 8,
 > Confirmado en el diagnóstico de la Etapa 15E.2 (`docs/decisions/TIME_EXPORT_CLOSURE_GATE_15E2.md`): el módulo `finnegans-export` (`GET /api/finnegans-export/novelties[.csv]`) exporta exclusivamente novedades, tal como ya documentaba esta sección — nunca horas/liquidación. Por eso el requisito de cierre mensual `APROBADO` de 15E.2 se aplicó a `GET /api/time-entries/export(.csv)`; este módulo tiene, desde la Etapa 15L.3A (`docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md`), su **propio** gate de cierre mensual, independiente del de horas (ver más abajo).
 >
 > Desde la simplificación operativa (2026-11-27) el cierre mensual sólo tiene los estados `ABIERTO` y `CERRADO`: donde esta sección o las decisiones 15E.2/15L.3A dicen "cierre `APROBADO`", el estado exigido hoy es `CERRADO` (`backend/src/shared/monthlyClosure/closureLock.ts`). El código de error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` conserva su nombre por compatibilidad.
+>
+> **FN6 (2026-12-23, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24, D15/D16):** la exportación de novedades ya no depende del cierre mensual; ese gate y el error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` se retiraron. El cierre `CERRADO` sólo decide la configuración de Finnegans del período (la congelada en su snapshot); un período abierto usa la vigente. La exportación de horas para liquidación no cambia.
 
 Exportación Finnegans reemplaza el enfoque de liquidación dentro de la app.
 
