@@ -1231,8 +1231,8 @@ Requisitos adicionales del mismo día:
 | FN6-0 | Diagnóstico y decisiones (§24.1–§24.2); corrección de Production (§23.3) | Hecha (2026-12-23) |
 | FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), commit local `64c6133`; §24.4 |
 | FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | Hecha (2026-12-23), commit local `38024b9`, solo PostgreSQL local; §24.6 |
-| FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | Implementada (2026-12-23), sin commit, pendiente de `/codex:review`; §24.7 |
-| FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | No iniciada |
+| FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | Hecha (2026-12-23), commit local `c16d0dc`, con las correcciones de la primera `/codex:review`; §24.7 |
+| FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | Implementada (2026-12-23), con las correcciones de la segunda `/codex:review` (2/3), sin commit; §24.8 |
 | FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Requiere autorización |
 
 ### 24.4 FN6-1 — Registro
@@ -1432,3 +1432,42 @@ Se mantiene READ COMMITTED.
   - Suite completa del backend: 5.285 OK, 619 omitidas por falta de base.
   - Integración en PostgreSQL 18 local descartable, con el historial completo: exportación 32/32 en tres corridas seguidas; cobertura 29/29.
   - Las suites de migración no se repitieron: no hay cambios de esquema.
+
+### 24.8 FN6-4 — Interfaz de exportación selectiva
+
+Sin cambios de backend, contrato ni esquema. Neon no se tocó.
+
+**Pantalla (`FinnegansExportPage`):**
+
+- Indicadores: sin exportar, modificadas, exportadas y no exportables.
+- Pestañas Sin exportar (inicial), Modificadas, Exportadas y Todas, con sus conteos; búsqueda por legajo, persona, código o detalle.
+- Selección individual, de las visibles (casilla general con estado intermedio), «Elegir sin exportar», «Elegir todas» y «Limpiar». Por defecto quedan elegidas las exportables sin exportar; vuelve a ese estado con otro período y después de generar un archivo. Al actualizar la vista previa se conserva lo elegido que sigue siendo exportable. Se informa cuántas elegidas no se ven con el filtro.
+- Cada fila muestra en cuántos archivos salió, la última versión, su fecha y quién la generó. Una novedad no exportable tiene la casilla deshabilitada y el motivo en texto (sin códigos).
+- Avisos: rango en curso (D17), elegidas ya exportadas (anticipa la confirmación) y límites del XLS sobre lo elegido.
+- «Exportadas que ya no corresponden»: las retiradas, con la aclaración de que generar el archivo no las quita de Finnegans.
+- Historial: la etiqueta y el resumen salen de la composición (D19); el diff contra la versión anterior ya no se muestra porque compara selecciones distintas.
+- Texto de la pantalla: «Exportada» significa incluida en un archivo generado acá; la importación en Finnegans es aparte y la app no la registra.
+
+**Revisión y archivo (`FinnegansReviewModal`):**
+
+- «Revisar y generar» llama a `/review` y el modal muestra `review.import.rows` con las nueve columnas, nunca la vista previa. Marca «Cambió» en las filas que difieren de lo que se veía al elegir.
+- La confirmación de reexportación y el motivo aparecen sólo si `requiresReexportConfirmation`. La confirmación vale para la huella de esa revisión; las descripciones vuelven a ocultarse con cada revisión.
+- Cada revisión crea su `idempotencyKey`. Doble clic: una sola llamada. Sin respuesta o con 5xx, el modal queda abierto con «Reintentar», que reenvía el mismo pedido con la misma key; el motivo y la confirmación quedan fijos.
+- `CONTENT_CHANGED` o `IDEMPOTENCY_KEY_CONFLICT`: se descartan las filas revisadas y se pide «Revisar de nuevo» (revisión y key nuevas). `SELECTION_NOT_EXPORTABLE` o `NOT_READY`: se cierra la revisión, se actualiza la vista previa y la selección se poda con ella (no depende de `details`, que en producción no viaja).
+- El archivo sale de `import.rows` de la respuesta del POST. Si la descarga falla, se informa que la versión quedó registrada y se descarga desde el historial.
+
+**Verificación:**
+
+- Frontend: `tsc -b` limpio, 169 archivos y 2.109 pruebas OK (con las correcciones de abajo), `build` OK. Pruebas nuevas: página (selección, filtros, revisión, reexportación, doble clic, reintento con la misma key, `CONTENT_CHANGED`, poda, errores sin códigos, historial, período, fecha y privacidad), reglas puras (`finnegansSelection.test.ts`) y servicio.
+- El presupuesto del bundle inicial (`performance:check`, 400.000 B) ya fallaba antes de FN6-4: 476.616 B en `c16d0dc`; con FN6-4, 477.359 B (+743 B de CSS). La pantalla sigue en su chunk diferido y `xlsx` sigue fuera del bundle inicial.
+- Backend sin cambios: suite completa 5.346 OK, con integración de exportación (32) y cobertura (29) en PostgreSQL 18 local descartable.
+- QA visual con Playwright contra instancias propias (backend, frontend y base local con datos sintéticos): 1366×768, 1440×900, 1920×1080, tablet y mobile sin desborde horizontal ni errores de consola. A 1366 las tablas de la pantalla entran sin desplazamiento; el modal desplaza la tabla de nueve columnas dentro de su contenedor. Primera exportación y reexportación con motivo de punta a punta; el doble clic generó un solo POST.
+
+**Correcciones de la segunda `/codex:review` (2/3 de la fase):**
+
+- **P2-1. Cambios concurrentes que no tocan el archivo.** «Cambió» comparaba sólo las nueve columnas: una exportación de otra persona o un cambio de nombre o detalle pasaban sin marca y, al cancelar, la tabla seguía mostrando el estado viejo. Ahora compara todo lo visible (columnas, persona, detalle, aviso, rango en curso y estado de exportación) y, si hubo diferencias, cancelar actualiza la vista previa.
+- **P2-2. Cobertura en revisión.** `COVERAGE_REVIEW_PENDING` (que el backend valida antes que la huella) se trataba como bloqueo y dejaba la fila elegida y la revisión vigente. Ahora descarta la revisión, actualiza la vista previa (la fila pasa a no exportable y sale de la selección) y muestra el mensaje del servidor.
+- **P2-3. Selección manual.** Una fecha fuera de rango o un error al cargar la vista previa vaciaban la selección. Ahora se conserva y se poda recién con la próxima vista previa válida.
+- **P2-4. Actualización del período.** Mientras llega la vista previa nueva, la tabla anterior sigue visible pero la selección queda bloqueada (casillas y acciones). Un aviso debajo de los filtros indica la actualización y la tabla queda atenuada (`aria-busy`).
+- **Pruebas:** 14 nuevas (página y reglas puras), entre ellas exportación concurrente con cambio de nombre, cobertura al revisar y al generar (con revisión y key nuevas después), fecha inválida, error y reintento, y bloqueo durante la actualización. Con el comportamiento anterior, las 14 fallan.
+- **Playwright** (instancias propias, base local): actualización lenta del período (aviso y bloqueo), fecha inválida y error de carga con reintento (la selección manual se conserva), exportación real desde otra pestaña más cambio de nombre en la base antes de revisar (el modal marca las dos filas y cancelar actualiza la tabla). La cobertura en revisión se simuló con un 409 del backend interceptado (armar días en revisión reales excede este QA). Sin errores de consola fuera de los provocados.

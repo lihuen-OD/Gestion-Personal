@@ -2347,6 +2347,23 @@ a.employee-hours-status-item:hover{border-color:var(--ds-blue-300);background:va
 .info-note.readiness-blocked b{color:var(--color-warning)!important}
 .info-note.readiness-blocked p{margin:8px 0 4px;font-weight:600;color:var(--color-text-secondary)}
 .readiness-reasons{margin:0;padding-left:18px;display:grid;gap:3px;font-size:12px}
+/* FN6-4: exportación selectiva de novedades a Finnegans */
+.finnegans-notes{display:grid;gap:var(--space-2);padding-top:var(--space-3)}
+.finnegans-notes:empty{display:none}
+.finnegans-notes .info-note{margin:0}
+.finnegans-filter-tabs{margin:0;padding:var(--space-4) 0 var(--space-3)}
+.finnegans-review-toolbar{display:flex;justify-content:flex-end;padding-top:var(--space-2)}
+.modal-body .form-stack.finnegans-review{grid-template-columns:minmax(0,1fr);gap:var(--space-3)}
+.modal-body .form-stack.finnegans-review>.form-actions{grid-column:1/-1}
+.modal-body .finnegans-review-toolbar{padding:0}
+.finnegans-badges{display:flex;flex-wrap:wrap;gap:var(--space-1)}
+.finnegans-reason{display:grid;gap:var(--space-1);margin-top:var(--space-3)}
+.finnegans-reason textarea{min-height:72px;resize:vertical}
+tr.finnegans-row-blocked td{background:var(--color-bg-subtle)}
+.finnegans-person{min-width:136px}
+.finnegans-nowrap{white-space:nowrap}
+.finnegans-notes .finnegans-refreshing{display:flex;align-items:center;gap:var(--space-2)}
+.finnegans-table-refreshing tbody{opacity:.55;transition:opacity .15s}
 .sortable-header{display:inline-block;margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;letter-spacing:inherit;text-align:inherit;text-transform:inherit;cursor:pointer}
 .sortable-header svg{display:inline-block;margin-left:4px;vertical-align:-2px;opacity:.45}
 .sortable-header-tail{white-space:nowrap}

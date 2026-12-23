@@ -1987,17 +1987,19 @@ huella, guarda y responde exactamente esas filas (sin `exportState` ni
 visible que no se exporta (nombre), o que otra exportación incluya alguna de esas
 novedades, cambia la huella y el POST responde `409 FINNEGANS_EXPORT_CONTENT_CHANGED`.
 
-**Consumo previsto en el frontend (FN6-4):**
+**Consumo en el frontend (FN6-4, `FinnegansExportPage` + `FinnegansReviewModal`):**
 
 1. La vista previa sólo sirve para elegir: no es lo que se confirma.
 2. Al pedir la exportación, se llama a `/review` con la selección, el formato y la fecha de aplicación.
-3. El modal de confirmación muestra `review.rows` (en XLS, `review.import.rows` con su `aviso`), la `composition` y `rangeInProgressCount`, nunca las filas de la vista previa. Puede marcar las filas que difieren de la vista previa, comparándolas por `sourceId`.
+3. El modal de confirmación muestra `review.rows` (en XLS, `review.import.rows` con su `aviso`), la `composition` y `rangeInProgressCount`, nunca las filas de la vista previa. Marca las filas que difieren de la vista previa (por `sourceId`), comparando todo lo visible: las nueve columnas, persona, detalle, aviso, rango en curso y estado de exportación. Si hubo diferencias, al cancelar actualiza la vista previa.
 4. Si `requiresReexportConfirmation`, pide la confirmación explícita y el motivo.
 5. Al confirmar, envía el POST con la misma selección, formato y fecha, la `confirmationFingerprint` de esa revisión y una `idempotencyKey` creada para esa confirmación. Los reintentos de red reutilizan esa key; una revisión nueva usa una key nueva.
 6. Errores:
-   - `409 CONTENT_CHANGED`: vuelve a llamar a `/review` y muestra el modal con las filas nuevas. Nunca reenvía una huella vieja.
-   - `409 SELECTION_NOT_EXPORTABLE` o `409 NOT_READY`: actualiza la vista previa y señala `details.noveltyIds`.
-   - `403`: sin permiso.
+   - Sin respuesta o `5xx`: el resultado es incierto; el reintento reenvía el mismo pedido con la misma key (si el lote se había creado, se recibe ese mismo lote).
+   - `409 CONTENT_CHANGED` o `409 IDEMPOTENCY_KEY_CONFLICT`: descarta la revisión y pide una nueva (con key nueva) antes de volver a confirmar. Nunca reenvía una huella vieja.
+   - `409 SELECTION_NOT_EXPORTABLE`, `409 NOT_READY` o `409 COVERAGE_REVIEW_PENDING`: descarta la revisión, actualiza la vista previa y quita de la selección lo que ya no es exportable. Para la cobertura muestra el mensaje del servidor (personas y días). No usa `details.noveltyIds`, que en producción no se envía.
+   - `409 REEXPORT_CONFIRMATION_REQUIRED` o `400 REASON_REQUIRED`: pide la confirmación o el motivo; si la revisión no los pedía, pide una revisión nueva.
+   - `403`: sin permiso. Los mensajes a RRHH nunca muestran el código técnico.
 7. El archivo descargado se arma con `rows` (o `import.rows`) de la respuesta del POST, que son las filas guardadas.
 
 ### Finnegans novedades — formato de importación (FN3)

@@ -3,7 +3,44 @@ import { apiRequest } from "./apiClient";
 // Etapa 15L.3A (docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md): estado
 // de preparación de una fila, calculado en el backend — nunca se infiere en
 // el frontend.
-export type FinnegansRowStatus = "LISTO" | "FALTA_CANTIDAD" | "FALTA_CONFIGURACION" | "REVISION_PENDIENTE" | "CIERRE_PENDIENTE";
+// FN6, D15: el cierre mensual ya no bloquea (se retiró `CIERRE_PENDIENTE`).
+export type FinnegansRowStatus = "LISTO" | "FALTA_CANTIDAD" | "FALTA_CONFIGURACION" | "REVISION_PENDIENTE";
+
+/** FN6: motivos de bloqueo de una fila (el backend los calcula; la pantalla sólo los traduce). */
+export type FinnegansReasonCode =
+  | "MISSING_LINK"
+  | "MISSING_VALUE_UNIT"
+  | "MISSING_HOURS_QUANTITY"
+  | "MISSING_DAYS_QUANTITY"
+  | "MISSING_VALIDITY_TO_DATE"
+  | "COVERAGE_REVIEW_PENDING"
+  | "COVERAGE_MISSING";
+
+/**
+ * FN6 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): situación de una
+ * novedad frente a los archivos generados del período. "Exportada" significa
+ * incluida en un archivo generado, nunca importada en Finnegans.
+ */
+export type FinnegansExportStatus = "NEW" | "EXPORTED" | "MODIFIED";
+export type FinnegansRowExportState = { status: FinnegansExportStatus; fileCount: number; lastBatchId: string | null };
+export type FinnegansExportBatchRef = { id: string; version: number; createdAt: string; createdByName: string | null };
+export type FinnegansRetiredReason = "REJECTED" | "DELETED" | "NOT_APPROVED" | "NO_LONGER_EXPORTED";
+export type FinnegansRetiredExport = {
+  reason: FinnegansRetiredReason;
+  sourceId?: string;
+  employeeId: string;
+  legajo: string;
+  employeeName: string;
+  detail: string;
+  noveltyCode: string;
+  value1: string;
+  validFrom: string;
+  validTo: string;
+  fileCount: number;
+  lastBatchId: string;
+};
+/** FN6, D19: filas de un archivo frente a los archivos anteriores del período. */
+export type FinnegansBatchComposition = { new: number; reexportedUnchanged: number; reexportedModified: number };
 
 export type FinnegansReadinessSummary = {
   ready: boolean;
@@ -57,8 +94,6 @@ export type FinnegansImportResult = {
   applicationDate: string;
   rows: FinnegansImportRow[];
   warnings: FinnegansDuplicateWarnings;
-  /** Ausente en lotes guardados. */
-  confirmationFingerprint?: string;
 };
 
 export type FinnegansExportDiffSummary = {
@@ -85,26 +120,66 @@ export type FinnegansExportBatchSummary = {
   sameAsPrevious: boolean;
 };
 
+/**
+ * FN6-4: una novedad de la vista previa — las nueve columnas del formato de
+ * importación (`row`) y lo que necesita la selección. Sólo para elegir: lo que
+ * se confirma y se exporta son las filas de la revisión.
+ */
+export type FinnegansPreviewEntry = {
+  noveltyId: string;
+  row: FinnegansImportRow;
+  exportable: boolean;
+  reasonCodes: FinnegansReasonCode[];
+  rangeInProgress: boolean;
+  exportState: FinnegansRowExportState;
+};
+
 export type FinnegansExportPreview = {
   period: string;
-  rows: FinnegansExportRow[];
+  /** "YYYY-MM-DD": la fecha de aplicación resuelta (D3). */
+  applicationDate: string;
+  entries: FinnegansPreviewEntry[];
   readiness: FinnegansReadinessSummary;
   hash: string;
-  import?: FinnegansImportResult;
   lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null;
+  /** FN6: lotes que referencian `exportState.lastBatchId` y `retired[].lastBatchId`. */
+  exportBatches: FinnegansExportBatchRef[];
+  /** FN6: incluidas en archivos del período que hoy ya no se exportarían. */
+  retired: FinnegansRetiredExport[];
+};
+
+/** FN6-3/FN6-4: una fila exacta de la revisión — la que se guardará y se exportará. */
+export type FinnegansReviewEntry = {
+  noveltyId: string;
+  row: FinnegansImportRow;
+  exportState: FinnegansRowExportState;
+  rangeInProgress: boolean;
+};
+
+export type FinnegansSelectionReview = {
+  period: string;
+  applicationDate: string;
+  selectionHash: string;
+  confirmationFingerprint: string;
+  selectedCount: number;
+  composition: FinnegansBatchComposition;
+  rangeInProgressCount: number;
+  requiresReexportConfirmation: boolean;
+  warnings: FinnegansDuplicateWarnings;
+  entries: FinnegansReviewEntry[];
 };
 
 export type FinnegansExportResult = {
   period: string;
-  rows: FinnegansExportRow[];
   import?: FinnegansImportResult;
   readiness: FinnegansReadinessSummary;
-  batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null };
+  batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null; composition: FinnegansBatchComposition };
 };
 
 // Etapa 15L.4 §33: cada versión trae el resumen de diff contra su anterior
-// inmediata (null para la primera versión de un período).
-export type FinnegansExportHistoryEntry = FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null };
+// inmediata (null para la primera versión de un período). FN6, D19: y su
+// composición (nuevas y reexportadas).
+export type FinnegansExportHistoryEntry = FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null; composition: FinnegansBatchComposition };
 
 export type FinnegansExportHistory = {
   period: string;
@@ -132,13 +207,62 @@ type ApiFinnegansRow = {
   estado?: FinnegansRowStatus;
 };
 
+type ApiPreviewRow = ApiFinnegansRow & { exportable: boolean; reasonCodes: FinnegansReasonCode[]; rangeInProgress: boolean; exportState: FinnegansRowExportState };
+
 type ApiPreviewResponse = {
-  data: { period: string; rows: ApiFinnegansRow[]; import?: FinnegansImportResult; readiness: FinnegansReadinessSummary; hash: string; lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null };
+  data: {
+    period: string;
+    rows: ApiPreviewRow[];
+    import?: FinnegansImportResult;
+    readiness: FinnegansReadinessSummary;
+    hash: string;
+    lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null;
+    exportBatches: FinnegansExportBatchRef[];
+    retired: FinnegansRetiredExport[];
+  };
+};
+
+type ApiReviewResponse = {
+  data: {
+    period: string;
+    applicationDate: string | null;
+    selectionHash: string;
+    confirmationFingerprint: string;
+    selectedCount: number;
+    composition: FinnegansBatchComposition;
+    rangeInProgressCount: number;
+    requiresReexportConfirmation: boolean;
+    rows: Array<ApiFinnegansRow & { exportState: FinnegansRowExportState; rangeInProgress: boolean }>;
+    import?: FinnegansImportResult;
+  };
 };
 
 type ApiExportResponse = {
-  data: { period: string; rows: ApiFinnegansRow[]; import?: FinnegansImportResult; readiness: FinnegansReadinessSummary; batch: FinnegansExportBatchSummary & { diff: FinnegansExportDiffSummary | null } };
+  data: { period: string; import?: FinnegansImportResult; readiness: FinnegansReadinessSummary; batch: FinnegansExportResult["batch"] };
 };
+
+/** FN6-4: pedido de exportación de una selección revisada (sólo XLS desde la interfaz, D12). */
+export type FinnegansExportRequest = {
+  period: string;
+  noveltyIds: string[];
+  applicationDate: string;
+  confirmationFingerprint: string;
+  acknowledgePreviouslyExported?: boolean;
+  reexportReason?: string;
+  idempotencyKey: string;
+};
+
+/**
+ * `rows` e `import.rows` salen de las mismas filas del backend, en el mismo
+ * orden (FN6-3): se unen por posición y se verifica que coincida la novedad.
+ */
+function zipWithImport<T extends { sourceId?: string }>(rows: T[], importResult: FinnegansImportResult | undefined, what: string) {
+  const importRows = importResult?.rows ?? [];
+  if (importRows.length !== rows.length || rows.some((row, index) => row.sourceId !== importRows[index]!.sourceId || !row.sourceId)) {
+    throw new Error(`La respuesta de ${what} no trae las filas del formato de importación esperadas.`);
+  }
+  return rows.map((row, index) => ({ noveltyId: row.sourceId!, source: row, row: importRows[index]! }));
+}
 
 type ApiHistoryResponse = { data: FinnegansExportHistory };
 
@@ -169,32 +293,66 @@ export const finnegansExportApiService = {
   // si existe).
   // FN4: con `format: "XLS"` trae además `import` (nueve columnas, advertencias
   // y huella de confirmación) para la fecha de aplicación pedida (o la default).
-  async getPreview(period: string, options: { format?: "XLS"; applicationDate?: string } = {}): Promise<FinnegansExportPreview> {
-    const params = new URLSearchParams({ period, preview: "true" });
-    if (options.format) params.set("format", options.format);
+  // FN6-4: siempre en el formato de importación (XLS, D12). Cada fila trae su
+  // estado de exportación y sus motivos de bloqueo.
+  async getPreview(period: string, options: { applicationDate?: string } = {}): Promise<FinnegansExportPreview> {
+    const params = new URLSearchParams({ period, preview: "true", format: "XLS" });
     if (options.applicationDate) params.set("applicationDate", options.applicationDate);
-    const response = await apiRequest<ApiPreviewResponse>(`/finnegans-export/novelties?${params.toString()}`);
+    const { data } = await apiRequest<ApiPreviewResponse>(`/finnegans-export/novelties?${params.toString()}`);
     return {
-      period: response.data.period,
-      rows: response.data.rows.map(mapFromApi),
-      readiness: response.data.readiness,
-      hash: response.data.hash,
-      ...(response.data.import ? { import: response.data.import } : {}),
-      lastExport: response.data.lastExport,
+      period: data.period,
+      applicationDate: data.import?.applicationDate ?? "",
+      entries: zipWithImport(data.rows, data.import, "la vista previa").map(({ noveltyId, source, row }) => ({
+        noveltyId,
+        row,
+        exportable: source.exportable,
+        reasonCodes: source.reasonCodes,
+        rangeInProgress: source.rangeInProgress,
+        exportState: source.exportState,
+      })),
+      readiness: data.readiness,
+      hash: data.hash,
+      lastExport: data.lastExport,
+      exportBatches: data.exportBatches,
+      retired: data.retired,
     };
   },
 
-  // Etapa 15L.4 §18/§22/§23: operación definitiva — revalida todo en el
-  // backend y, si autoriza, deja un batch persistente. `idempotencyKey` se
-  // genera una vez por intento de exportación (crypto.randomUUID()); un
-  // reintento con la misma key nunca crea una versión nueva.
-  // FN4: XLS manda la fecha de aplicación y la huella de la preview que RRHH vio
-  // (y confirmó, si hay advertencias); si el contenido cambió, el backend responde 409.
-  async exportDefinitive(input: { period: string; format: FinnegansExportFormat; reexportReason?: string; idempotencyKey: string; applicationDate?: string; confirmationFingerprint?: string }): Promise<FinnegansExportResult> {
-    const response = await apiRequest<ApiExportResponse>("/finnegans-export/novelties/export", { method: "POST", body: input });
+  // FN6-3/FN6-4: revisión de una selección (sólo lectura). Devuelve las filas
+  // exactas que se exportarán y la huella que la exportación tiene que enviar.
+  // El error se muestra en el modal (`silentErrors`), no como aviso global.
+  async reviewSelection(input: { period: string; applicationDate: string; noveltyIds: string[] }): Promise<FinnegansSelectionReview> {
+    const { data } = await apiRequest<ApiReviewResponse>("/finnegans-export/novelties/export/review", {
+      method: "POST",
+      body: { period: input.period, format: "XLS", applicationDate: input.applicationDate, noveltyIds: input.noveltyIds },
+      silentErrors: true,
+    });
+    return {
+      period: data.period,
+      applicationDate: data.import?.applicationDate ?? data.applicationDate ?? input.applicationDate,
+      selectionHash: data.selectionHash,
+      confirmationFingerprint: data.confirmationFingerprint,
+      selectedCount: data.selectedCount,
+      composition: data.composition,
+      rangeInProgressCount: data.rangeInProgressCount,
+      requiresReexportConfirmation: data.requiresReexportConfirmation,
+      warnings: data.import?.warnings ?? { total: 0, overlappingRanges: 0, sameDates: 0, identicalRows: 0 },
+      entries: zipWithImport(data.rows, data.import, "la revisión").map(({ noveltyId, source, row }) => ({
+        noveltyId,
+        row,
+        exportState: source.exportState,
+        rangeInProgress: source.rangeInProgress,
+      })),
+    };
+  },
+
+  // Etapa 15L.4 §18/§22/§23 + FN6-4: genera el archivo de la selección revisada.
+  // `idempotencyKey` es una por confirmación: un doble clic o un reintento tras
+  // un error de conexión reusan la misma y nunca crean otra versión.
+  async exportDefinitive(input: FinnegansExportRequest): Promise<FinnegansExportResult> {
+    const response = await apiRequest<ApiExportResponse>("/finnegans-export/novelties/export", { method: "POST", body: { ...input, format: "XLS" }, silentErrors: true });
     return {
       period: response.data.period,
-      rows: response.data.rows.map(mapFromApi),
       ...(response.data.import ? { import: response.data.import } : {}),
       readiness: response.data.readiness,
       batch: response.data.batch,
