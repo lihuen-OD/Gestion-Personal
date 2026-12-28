@@ -676,6 +676,196 @@ describe.skipIf(!url)("Exportación Finnegans FN3 contra PostgreSQL local", () =
     });
   });
 
+  // FN6-5 (plan §24.10/§24.11): corregir desde la exportación con el servicio
+  // real de novedades (GET y PATCH, alcance, validaciones y período cerrado),
+  // vigencia de un día y exportación posterior, sin tocar los archivos
+  // generados, su historial ni los cierres.
+  describe("FN6-5 — corrección de novedades bloqueadas y vigencia de un día", () => {
+    const MAR = "2027-03";
+    const APR = "2027-04";
+    let novelties: typeof import("../novelties/novelties.service").noveltiesService;
+    let rrhh: Express.AuthUser;
+    let outsider: Express.AuthUser;
+    let employeeId = "";
+    let closedEmployeeId = "";
+    let rangeType = "";
+    let dayType = "";
+    let timedType = "";
+    let documentId = "";
+    const audit = () => ({ userId });
+    const rowOf = async (period: string, noveltyId: string) => (await service.getPreview({ period, format: "XLS" })).rows.find((row) => row.sourceId === noveltyId);
+    /** Todo lo generado: lotes con sus filas, el detalle de cada lote (la descarga) y los cierres con su snapshot. */
+    const generated = async () => {
+      const batches = await holder.finnegansExportBatch.findMany({ orderBy: { id: "asc" }, include: { items: { orderBy: { id: "asc" } } } });
+      const details = await Promise.all(batches.map((batch) => service.getHistoryDetail(batch.id)));
+      const closures = await holder.monthlyTimeClosure.findMany({ orderBy: { id: "asc" } });
+      return { batches, details, closures };
+    };
+    const finnegansType = (code: string, data: Record<string, unknown>) => holder.noveltyType.create({
+      data: {
+        code, name: `Tipo ${code}`, uiColor: "blue", kind: "LICENCIA", status: "ACTIVO",
+        exportsToFinnegans: true, finnegansCode: code, finnegansName: `Tipo ${code}`, finnegansValueUnit: "FIXED_ZERO", finnegansRequiresValidity: true,
+        ...data,
+      },
+    });
+
+    beforeAll(async () => {
+      ({ noveltiesService: novelties } = await import("../novelties/novelties.service"));
+      rrhh = { id: userId, email: "rrhh@example.com", name: "RRHH", role: "NIVEL_1_RRHH" } as Express.AuthUser;
+      const outsiderId = (await holder.user.create({ data: { name: "Carga", email: "carga-fn65@example.com", passwordHash: "x", role: "NIVEL_3_CARGA_HORARIA" } })).id;
+      outsider = { id: outsiderId, email: "carga-fn65@example.com", name: "Carga", role: "NIVEL_3_CARGA_HORARIA" } as Express.AuthUser;
+      employeeId = (await holder.employee.create({ data: { legajo: "00321", dni: "30000321", firstName: "Iris", lastName: "Mena" } })).id;
+      closedEmployeeId = (await holder.employee.create({ data: { legajo: "00654", dni: "30000654", firstName: "Hugo", lastName: "Sanz" } })).id;
+      rangeType = (await finnegansType("RNG65", { allowsDateRange: true })).id;
+      dayType = (await finnegansType("DIA65", { allowsDateRange: false })).id;
+      // Registra tiempo: cuenta para el cierre (NOVELTY_COVERAGE_ENGINE.md §6.3).
+      timedType = (await finnegansType("TMP65", { allowsDateRange: true, coverageMode: "FIXED_MINUTES", coverageFixedMinutes: 480, coverageOnDayOff: "NO_COVERAGE", coverageOnHoliday: "NO_COVERAGE", coverageCountsTowardTotal: true })).id;
+      // Cierre CERRADO con su snapshot en el mes de las correcciones (D16: sin `finnegans`, usa el tipo vigente).
+      await holder.monthlyTimeClosure.create({ data: { employeeId, period: MAR, status: "CERRADO", snapshot: { accounting: { totalWorkedMinutes: 9_600 } } } });
+      await holder.monthlyTimeClosure.create({ data: { employeeId: closedEmployeeId, period: APR, status: "CERRADO", snapshot: { accounting: { totalWorkedMinutes: 4_800 } } } });
+      const category = await holder.documentCategory.create({ data: { code: "CERT-FN65", name: "Certificado" } });
+      documentId = (await holder.employeeDocument.create({ data: { employeeId, categoryId: category.id, fileName: "certificado.pdf", fileMimeType: "application/pdf", fileSizeBytes: 1_024, storageKey: "fn65/certificado.pdf" } })).id;
+    });
+
+    it("GET: devuelve lo guardado dentro del alcance; fuera del alcance o inexistente, el mismo 404 (y el PATCH tampoco la toca)", async () => {
+      const novelty = await holder.novelty.create({ data: { employeeId, noveltyTypeId: rangeType, fromDate: day("2027-03-02"), toDate: null, status: "APROBADO", observation: "Sin hasta" } });
+      expect(await novelties.get(novelty.id, rrhh)).toMatchObject({ id: novelty.id, employeeId, noveltyTypeId: rangeType, fromDate: day("2027-03-02"), toDate: null, observation: "Sin hasta" });
+      const notFound = { statusCode: 404, code: "NOVELTY_NOT_FOUND" };
+      await expect(novelties.get(novelty.id, outsider)).rejects.toMatchObject(notFound);
+      await expect(novelties.get(randomUUID(), rrhh)).rejects.toMatchObject(notFound);
+      await expect(novelties.update(novelty.id, { toDate: day("2027-03-04") }, outsider, { userId: outsider.id })).rejects.toMatchObject(notFound);
+      expect(await holder.novelty.findUniqueOrThrow({ where: { id: novelty.id } })).toMatchObject({ toDate: null, updatedAt: novelty.updatedAt });
+      await holder.novelty.delete({ where: { id: novelty.id } });
+    });
+
+    it("vigencia de un día: un tipo sin rango exporta Fecha hasta = Fecha desde, sin escribir la fecha en la novedad", async () => {
+      const novelty = await holder.novelty.create({ data: { employeeId, noveltyTypeId: dayType, fromDate: day("2027-03-04"), toDate: null, status: "APROBADO" } });
+      const row = await rowOf(MAR, novelty.id);
+      expect(row).toMatchObject({ exportable: true, reasonCodes: [], fixes: [], "Fecha desde": "04/03/2027", "Fecha hasta": "04/03/2027" });
+
+      const result = await exportSelected({ period: MAR, noveltyIds: [novelty.id] });
+      expect(await holder.finnegansExportBatchItem.findFirstOrThrow({ where: { batchId: result.batch.id, noveltyId: novelty.id } })).toMatchObject({ validFrom: "04/03/2027", validTo: "04/03/2027" });
+      expect((await holder.novelty.findUniqueOrThrow({ where: { id: novelty.id } })).toDate).toBeNull();
+    });
+
+    it("un tipo con rango sin Fecha hasta queda bloqueado: nunca se completa y el PATCH sin la fecha se rechaza", async () => {
+      const novelty = await holder.novelty.create({ data: { employeeId, noveltyTypeId: rangeType, fromDate: day("2027-03-10"), toDate: null, status: "APROBADO", observation: "Inicial" } });
+      expect(await rowOf(MAR, novelty.id)).toMatchObject({ exportable: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: ["NOVELTY"], "Fecha hasta": "" });
+      await expect(novelties.update(novelty.id, { observation: "Otra" }, rrhh, audit())).rejects.toMatchObject({ statusCode: 400, code: "NOVELTY_VALIDITY_REQUIRED" });
+      expect(await holder.novelty.findUniqueOrThrow({ where: { id: novelty.id } })).toMatchObject({ toDate: null, observation: "Inicial" });
+      await holder.novelty.delete({ where: { id: novelty.id } });
+    });
+
+    it("corregir con el PATCH desbloquea la fila; la exportación posterior lleva las fechas corregidas y la documentación queda vinculada", async () => {
+      const novelty = await holder.novelty.create({ data: { employeeId, noveltyTypeId: rangeType, fromDate: day("2027-03-15"), toDate: null, status: "APROBADO", observation: "Reposo" } });
+      await holder.employeeDocument.update({ where: { id: documentId }, data: { noveltyId: novelty.id } });
+      const documentBefore = await holder.employeeDocument.findUniqueOrThrow({ where: { id: documentId } });
+      const before = await generated();
+
+      const updated = await novelties.update(novelty.id, { toDate: day("2027-03-17") }, rrhh, audit());
+      expect(updated).toMatchObject({ id: novelty.id, fromDate: day("2027-03-15"), toDate: day("2027-03-17"), status: "APROBADO", observation: "Reposo" });
+      expect(await holder.employeeDocument.findUniqueOrThrow({ where: { id: documentId } })).toEqual(documentBefore);
+      expect(await holder.auditLog.count({ where: { entity: "Novelty", entityId: novelty.id, action: "UPDATE" } })).toBe(1);
+      // Lo ya generado y los cierres (con el CERRADO del mes) no cambian.
+      expect(await generated()).toEqual(before);
+
+      expect(await rowOf(MAR, novelty.id)).toMatchObject({ exportable: true, reasonCodes: [], fixes: [], "Fecha desde": "15/03/2027", "Fecha hasta": "17/03/2027", exportState: { status: "NEW", fileCount: 0 } });
+      const result = await exportSelected({ period: MAR, noveltyIds: [novelty.id] });
+      expect(result.batch).toMatchObject({ rowCount: 1, composition: { new: 1, reexportedUnchanged: 0, reexportedModified: 0 } });
+      expect(await holder.finnegansExportBatchItem.findFirstOrThrow({ where: { batchId: result.batch.id, noveltyId: novelty.id } })).toMatchObject({ validFrom: "15/03/2027", validTo: "17/03/2027" });
+    });
+
+    it("corregir una ya exportada: queda modificada; los archivos, su descarga, el historial y los cierres no cambian", async () => {
+      const exported = await holder.novelty.findFirstOrThrow({ where: { employeeId, noveltyTypeId: rangeType, fromDate: day("2027-03-15") } });
+      expect((await rowOf(MAR, exported.id))!.exportState).toMatchObject({ status: "EXPORTED", fileCount: 1 });
+      const before = await generated();
+      const history = await service.getHistory({ period: MAR });
+
+      await novelties.update(exported.id, { toDate: day("2027-03-18"), observation: "Reposo extendido" }, rrhh, audit());
+
+      expect(await generated()).toEqual(before);
+      expect(await service.getHistory({ period: MAR })).toEqual(history);
+      expect(await holder.employeeDocument.findUniqueOrThrow({ where: { id: documentId } })).toMatchObject({ noveltyId: exported.id });
+      expect(await rowOf(MAR, exported.id)).toMatchObject({ exportable: true, "Fecha hasta": "18/03/2027", exportState: { status: "MODIFIED", fileCount: 1 } });
+    });
+
+    it("período cerrado: un tipo que registra tiempo responde PERIOD_CLOSED (el período anterior o el nuevo) sin cambiar nada", async () => {
+      const inClosed = await holder.novelty.create({ data: { employeeId: closedEmployeeId, noveltyTypeId: timedType, fromDate: day("2027-04-06"), toDate: day("2027-04-07"), status: "APROBADO" } });
+      const inOpen = await holder.novelty.create({ data: { employeeId: closedEmployeeId, noveltyTypeId: timedType, fromDate: day("2027-05-04"), toDate: day("2027-05-05"), status: "APROBADO" } });
+      const audits = await holder.auditLog.count({ where: { entity: "Novelty" } });
+      const before = await generated();
+
+      await expect(novelties.update(inClosed.id, { toDate: day("2027-04-08") }, rrhh, audit())).rejects.toMatchObject({ statusCode: 409, code: "PERIOD_CLOSED" });
+      await expect(novelties.update(inOpen.id, { fromDate: day("2027-04-20"), toDate: day("2027-04-21") }, rrhh, audit())).rejects.toMatchObject({ statusCode: 409, code: "PERIOD_CLOSED" });
+
+      expect(await holder.novelty.findUniqueOrThrow({ where: { id: inClosed.id } })).toEqual(inClosed);
+      expect(await holder.novelty.findUniqueOrThrow({ where: { id: inOpen.id } })).toEqual(inOpen);
+      expect(await holder.auditLog.count({ where: { entity: "Novelty" } })).toBe(audits);
+      expect(await generated()).toEqual(before);
+    });
+
+    // §24.12 (revisión final): si el tipo admitía rango también se congela en el cierre CERRADO.
+    it("§24.12: el cierre congela si el tipo admitía rango; cambiar el tipo después no cambia el período en ningún sentido ni lo generado", async () => {
+      const JUN = "2027-06";
+      const { buildClosureSnapshots } = await import("../workforce-management/closureSnapshot");
+      const dayToRange = (await finnegansType("D2R65", { allowsDateRange: false })).id;
+      const rangeToDay = (await finnegansType("R2D65", { allowsDateRange: true })).id;
+      const single = (await holder.employee.create({ data: { legajo: "00811", dni: "30000811", firstName: "Ema", lastName: "Gil" } })).id;
+      const ranged = (await holder.employee.create({ data: { legajo: "00812", dni: "30000812", firstName: "Leo", lastName: "Paz" } })).id;
+      const singleDay = await holder.novelty.create({ data: { employeeId: single, noveltyTypeId: dayToRange, fromDate: day("2027-06-03"), toDate: null, status: "APROBADO" } });
+      const openRange = await holder.novelty.create({ data: { employeeId: ranged, noveltyTypeId: rangeToDay, fromDate: day("2027-06-04"), toDate: null, status: "APROBADO" } });
+      const snapshots = await buildClosureSnapshots(appPrisma, [single, ranged], JUN);
+      const closures = await Promise.all([single, ranged].map((employeeId) => holder.monthlyTimeClosure.create({ data: { employeeId, period: JUN, status: "CERRADO", snapshot: snapshots.get(employeeId)! } })));
+      expect((snapshots.get(single) as { finnegans: { types: unknown[] } }).finnegans.types).toEqual([expect.objectContaining({ noveltyTypeId: dayToRange, allowsDateRange: false })]);
+      expect((snapshots.get(ranged) as { finnegans: { types: unknown[] } }).finnegans.types).toEqual([expect.objectContaining({ noveltyTypeId: rangeToDay, allowsDateRange: true })]);
+
+      const singleRow = { exportable: true, reasonCodes: [], fixes: [], "Fecha desde": "03/06/2027", "Fecha hasta": "03/06/2027" };
+      const blockedRow = { exportable: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: ["NOVELTY"], "Fecha hasta": "" };
+      expect(await rowOf(JUN, singleDay.id)).toMatchObject(singleRow);
+      expect(await rowOf(JUN, openRange.id)).toMatchObject(blockedRow);
+      await exportSelected({ period: JUN, noveltyIds: [singleDay.id] });
+      const before = await generated();
+
+      // Después del cierre: el de un día pasa a admitir rango y el de rango deja de admitirlo.
+      await holder.noveltyType.update({ where: { id: dayToRange }, data: { allowsDateRange: true } });
+      await holder.noveltyType.update({ where: { id: rangeToDay }, data: { allowsDateRange: false } });
+
+      expect(await rowOf(JUN, singleDay.id)).toMatchObject({ ...singleRow, exportState: { status: "EXPORTED", fileCount: 1 } });
+      expect(await rowOf(JUN, openRange.id)).toMatchObject(blockedRow);
+      expect(await generated()).toEqual(before);
+
+      // Control: reabierto, el período vuelve a la configuración vigente (D16).
+      await holder.monthlyTimeClosure.update({ where: { id: closures[0]!.id }, data: { status: "ABIERTO" } });
+      await holder.monthlyTimeClosure.update({ where: { id: closures[1]!.id }, data: { status: "ABIERTO" } });
+      expect(await rowOf(JUN, singleDay.id)).toMatchObject({ exportable: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], "Fecha hasta": "" });
+      expect(await rowOf(JUN, openRange.id)).toMatchObject({ exportable: true, "Fecha hasta": "04/06/2027" });
+    });
+
+    it("§24.12: un snapshot anterior sin el dato no se completa ni se infiere del tipo vigente (en ningún sentido) y no se modifica", async () => {
+      const JUL = "2027-07";
+      const legacyType = (await finnegansType("LEG65", { allowsDateRange: false })).id;
+      const employee = (await holder.employee.create({ data: { legajo: "00813", dni: "30000813", firstName: "Ada", lastName: "Sol" } })).id;
+      const novelty = await holder.novelty.create({ data: { employeeId: employee, noveltyTypeId: legacyType, fromDate: day("2027-07-05"), toDate: null, status: "APROBADO" } });
+      // Congelado antes de §24.12: sin `allowsDateRange`.
+      const frozenType = { noveltyTypeId: legacyType, name: "Tipo LEG65", status: "ACTIVO", exportsToFinnegans: true, finnegansCode: "LEG65", finnegansValueUnit: "FIXED_ZERO", finnegansRequiresValidity: true, coverageMode: "NONE", finnegansPeriodStrategy: null, finnegansIncludeDescription: false };
+      const closure = await holder.monthlyTimeClosure.create({ data: { employeeId: employee, period: JUL, status: "CERRADO", snapshot: { accounting: {}, finnegans: { model: "FINNEGANS_CONFIG_V1", types: [frozenType] } } } });
+      const unknownRow = { exportable: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: [], "Fecha hasta": "" };
+
+      expect(await rowOf(JUL, novelty.id)).toMatchObject(unknownRow);
+      await holder.noveltyType.update({ where: { id: legacyType }, data: { allowsDateRange: true } });
+      expect(await rowOf(JUL, novelty.id)).toMatchObject(unknownRow);
+      expect(await holder.monthlyTimeClosure.findUniqueOrThrow({ where: { id: closure.id } })).toEqual(closure);
+    });
+
+    it("período cerrado: un tipo sin tiempo no cuenta para el cierre (§6.3) — se corrige y el snapshot del cierre queda igual", async () => {
+      const novelty = await holder.novelty.create({ data: { employeeId: closedEmployeeId, noveltyTypeId: dayType, fromDate: day("2027-04-09"), toDate: null, status: "APROBADO" } });
+      const closure = await holder.monthlyTimeClosure.findFirstOrThrow({ where: { employeeId: closedEmployeeId, period: APR } });
+      await novelties.update(novelty.id, { observation: "Aclaración" }, rrhh, audit());
+      expect(await holder.monthlyTimeClosure.findUniqueOrThrow({ where: { id: closure.id } })).toEqual(closure);
+      expect(await holder.novelty.findUniqueOrThrow({ where: { id: novelty.id } })).toMatchObject({ observation: "Aclaración", toDate: null });
+    });
+  });
+
   // FN4 §21/§22: límites de celda del XLS contra la base real (al final: agrega filas al período).
   it("§21. XLS: una descripción de 800 caracteres se persiste completa; una de 4.111 se rechaza antes de crear el lote o auditar", async () => {
     const employeeId = (await holder.employee.create({ data: { legajo: "00789", dni: "30000789", firstName: "Eva", lastName: "Ríos" } })).id;

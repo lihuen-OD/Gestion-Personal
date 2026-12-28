@@ -17,6 +17,9 @@ import {
   type FinnegansReviewEntry,
   type FinnegansSelectionReview,
 } from "../services/api/finnegansExportApiService";
+import { noveltyApiService, type NoveltyCorrectionSource } from "../services/api/noveltyApiService";
+import { employeeApiService } from "../services/api/employeeApiService";
+import type { Employee } from "../types";
 import { currentMonthPeriod } from "../utils/period";
 import { downloadFinnegansImportXls } from "../utils/finnegansExportFile";
 
@@ -46,6 +49,27 @@ vi.mock("../services/api/finnegansExportApiService", async (importOriginal) => {
   };
 });
 
+// FN6-5: el formulario de corrección tiene sus propias pruebas (NoveltyModal.test.tsx);
+// acá sólo importa qué recibe y qué pasa al guardar o cerrar.
+vi.mock("../services/api/noveltyApiService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/api/noveltyApiService")>();
+  return { ...actual, noveltyApiService: { ...actual.noveltyApiService, getForCorrection: vi.fn() } };
+});
+vi.mock("../services/api/employeeApiService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/api/employeeApiService")>();
+  return { ...actual, employeeApiService: { ...actual.employeeApiService, getById: vi.fn() } };
+});
+vi.mock("../components/novelties/NoveltyModal", () => ({
+  NoveltyModal: (props: { employees: Array<{ id: string }>; correction?: { id: string }; correctionReasons?: readonly string[]; close: () => void; saved: (items: unknown[]) => void }) => (
+    <div role="dialog" aria-label="Corregir novedad">
+      <span>{`corrigiendo ${props.correction?.id} de ${props.employees.map((employee) => employee.id).join(",")}`}</span>
+      <span>{`motivos: ${(props.correctionReasons ?? []).join(",")}`}</span>
+      <button onClick={() => props.saved([])}>Guardar corrección</button>
+      <button onClick={props.close}>Cancelar</button>
+    </div>
+  ),
+}));
+
 // FN4 §20: el límite de filas se baja en las pruebas para no renderizar 65.536 filas.
 const fileLimits = vi.hoisted(() => ({ maxRows: 65_535 }));
 vi.mock("../utils/finnegansExportFile", async (importOriginal) => {
@@ -64,6 +88,8 @@ vi.mock("xlsx", () => ({
 }));
 
 const service = vi.mocked(finnegansExportApiService);
+const noveltyService = vi.mocked(noveltyApiService);
+const employeeService = vi.mocked(employeeApiService);
 
 function importRow(overrides: Partial<FinnegansImportRow> = {}): FinnegansImportRow {
   return {
@@ -92,6 +118,9 @@ function entry(noveltyId: string, overrides: EntryOverrides = {}): FinnegansPrev
     row: importRow({ sourceId: noveltyId, ...row }),
     exportable: true,
     reasonCodes: [],
+    fixes: [],
+    noveltyTypeId: "type-1",
+    employeeId: `emp-${noveltyId}`,
     rangeInProgress: false,
     exportState: { status: "NEW", fileCount: 0, lastBatchId: null, ...exportState },
     ...rest,
@@ -893,5 +922,192 @@ describe("FinnegansExportPage — período, fecha y privacidad (FN4 §20–§22)
     expect(await screen.findByText("No hay novedades aprobadas para exportar en este período.")).toBeInTheDocument();
     expect(screen.getByText("No hay novedades para exportar en este período.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /revisar y generar/i })).not.toBeInTheDocument();
+  });
+});
+
+// FN6-5 (plan §24.10): corregir desde la fila bloqueada, sin perder la selección.
+describe("FinnegansExportPage — corregir novedades bloqueadas (FN6-5)", () => {
+  const source = (id: string): NoveltyCorrectionSource => ({ id, employeeId: `emp-${id}`, noveltyTypeId: "type-1", fromDate: `${initialPeriod}-03`, toDate: null, quantityHours: null, observation: "", targetHourConceptId: null });
+  const blockedE = (exportState: Partial<FinnegansPreviewEntry["exportState"]> = {}) =>
+    entry("nov-e", { row: E.row, exportable: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: ["NOVELTY"], exportState });
+  const fixedE = (exportState: Partial<FinnegansPreviewEntry["exportState"]> = {}) => entry("nov-e", { row: E.row, exportState });
+  const correctButton = () => within(table()).getByRole("button", { name: /^Corregir novedad: Sosa, Ines/ });
+
+  beforeEach(() => {
+    noveltyService.getForCorrection.mockImplementation(async (id: string) => source(id));
+    employeeService.getById.mockImplementation(async (id: string) => ({ id }) as Employee);
+  });
+
+  it("abre el formulario con la novedad y su persona; al guardar actualiza, conserva la selección manual y suma la corregida si nunca se exportó", async () => {
+    const user = userEvent.setup();
+    service.getPreview.mockResolvedValueOnce(buildPreview([A, B, blockedE()]));
+    renderPage();
+    await user.click(await screen.findByRole("checkbox", { name: /Gomez, Ana/ }));
+    expect(checkboxFor("Gomez, Ana")).not.toBeChecked();
+
+    await user.click(correctButton());
+    expect(noveltyService.getForCorrection).toHaveBeenCalledWith("nov-e");
+    expect(employeeService.getById).toHaveBeenCalledWith("emp-nov-e");
+    expect(screen.getByText("corrigiendo nov-e de emp-nov-e")).toBeInTheDocument();
+    // §24.12: el formulario recibe el motivo del bloqueo (decide qué exige).
+    expect(screen.getByText("motivos: MISSING_VALIDITY_TO_DATE")).toBeInTheDocument();
+
+    service.getPreview.mockResolvedValueOnce(buildPreview([A, B, fixedE()]));
+    await user.click(screen.getByRole("button", { name: "Guardar corrección" }));
+
+    expect(await screen.findByText(/Se guardó la corrección/)).toBeInTheDocument();
+    await waitFor(() => expect(checkboxFor("Sosa, Ines")).toBeChecked());
+    expect(checkboxFor("Gomez, Ana")).not.toBeChecked();
+    expect(checkboxFor("Perez, Luis")).toBeChecked();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("una corregida que ya salió en un archivo no se elige sola", async () => {
+    const user = userEvent.setup();
+    const exported = { status: "MODIFIED" as const, fileCount: 1, lastBatchId: "batch-1" };
+    service.getPreview.mockResolvedValueOnce(buildPreview([B, blockedE(exported)], { exportBatches: [BATCH_REF] }));
+    renderPage();
+    await screen.findByText("Perez, Luis");
+    await user.click(screen.getByRole("tab", { name: /Todas/ }));
+    await user.click(correctButton());
+
+    service.getPreview.mockResolvedValueOnce(buildPreview([B, fixedE(exported)], { exportBatches: [BATCH_REF] }));
+    await user.click(screen.getByRole("button", { name: "Guardar corrección" }));
+
+    await waitFor(() => expect(checkboxFor("Sosa, Ines")).toBeEnabled());
+    expect(checkboxFor("Sosa, Ines")).not.toBeChecked();
+    expect(checkboxFor("Perez, Luis")).toBeChecked();
+  });
+
+  it("cerrar sin guardar no consulta de nuevo ni cambia la selección", async () => {
+    const user = userEvent.setup();
+    service.getPreview.mockResolvedValue(buildPreview([A, blockedE()]));
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /^Corregir novedad: Sosa, Ines/ }));
+    const calls = service.getPreview.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(service.getPreview.mock.calls.length).toBe(calls);
+    expect(checkboxFor("Gomez, Ana")).toBeChecked();
+  });
+
+  it("la novedad ya no existe o está fuera de alcance: avisa y actualiza la vista previa", async () => {
+    const user = userEvent.setup();
+    service.getPreview.mockResolvedValue(buildPreview([A, blockedE()]));
+    noveltyService.getForCorrection.mockRejectedValueOnce(apiError(404, "NOVELTY_NOT_FOUND"));
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /^Corregir novedad: Sosa, Ines/ }));
+    expect(await screen.findByText(/La novedad ya no existe o no está a tu alcance/)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(service.getPreview.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  // La sesión vive en sessionStorage (por pestaña): la configuración y Gestión horaria se abren en la misma.
+  it("configuración del tipo y cobertura: enlaces en la misma pestaña, cada uno sólo donde corresponde", async () => {
+    const typeBlocked = entry("nov-f", { row: { employeeName: "Vega, Rosa", LEGAJO: "600" }, exportable: false, reasonCodes: ["MISSING_LINK"], fixes: ["NOVELTY_TYPE"], noveltyTypeId: "type-9" });
+    const coverageBlocked = entry("nov-g", { row: { employeeName: "Luna, Pablo", LEGAJO: "700" }, exportable: false, reasonCodes: ["COVERAGE_REVIEW_PENDING"], fixes: ["COVERAGE"] });
+    service.getPreview.mockResolvedValue(buildPreview([A, typeBlocked, coverageBlocked]));
+    renderPage();
+
+    const link = await screen.findByRole("link", { name: /Configurar tipo/ });
+    expect(link).toHaveAttribute("href", "/configuracion/tipos-novedades/type-9");
+    expect(link).not.toHaveAttribute("target");
+    const coverageRow = within(table()).getByText("Luna, Pablo").closest("tr")!;
+    const hoursLink = within(coverageRow).getByRole("link", { name: /^Revisar cobertura en Gestión horaria: Luna, Pablo/ });
+    expect(hoursLink).toHaveAttribute("href", `/horas/emp-nov-g?period=${initialPeriod}`);
+    expect(hoursLink).not.toHaveAttribute("target");
+    expect(within(coverageRow).queryByRole("button", { name: /Corregir novedad/ })).not.toBeInTheDocument();
+    expect(within(coverageRow).queryByRole("link", { name: /Configurar tipo/ })).not.toBeInTheDocument();
+    const typeRow = within(table()).getByText("Vega, Rosa").closest("tr")!;
+    expect(within(typeRow).queryByRole("link", { name: /Gestión horaria/ })).not.toBeInTheDocument();
+  });
+
+  it("el código Finnegans no se corta en dos líneas", async () => {
+    service.getPreview.mockResolvedValue(buildPreview([entry("nov-h", { row: { employeeName: "Paz, Leo", NOVEDAD: "LIC-ENF 50%" } })]));
+    renderPage();
+    expect(await screen.findByText("LIC-ENF 50%")).toHaveClass("cell-nowrap");
+  });
+});
+
+// FN6-5 (plan §24.11): al volver de resolver un bloqueo en otra pantalla, la misma vista.
+describe("FinnegansExportPage — volver de Configurar tipo o Gestión horaria (FN6-5)", () => {
+  const RETURN_KEY = "finnegans-export:return";
+  const rosa = { employeeName: "Vega, Rosa", LEGAJO: "600" };
+  const typeBlocked = () => entry("nov-f", { row: rosa, exportable: false, reasonCodes: ["MISSING_LINK"], fixes: ["NOVELTY_TYPE"], noveltyTypeId: "type-9" });
+  const typeFixed = (exportState: Partial<FinnegansPreviewEntry["exportState"]> = {}) => entry("nov-f", { row: rosa, noveltyTypeId: "type-9", exportState });
+  const coverageBlocked = () => entry("nov-g", { row: { employeeName: "Luna, Pablo", LEGAJO: "700" }, exportable: false, reasonCodes: ["COVERAGE_REVIEW_PENDING"], fixes: ["COVERAGE"] });
+
+  beforeEach(() => window.sessionStorage.clear());
+  afterEach(() => window.sessionStorage.clear());
+
+  it("restaura una sola vez el período, la fecha, la pestaña y la selección manual; suma la del tipo corregido si quedó lista sin exportar", async () => {
+    const user = userEvent.setup();
+    const date = `${changedPeriod}-20`;
+    service.getPreview.mockResolvedValue(buildPreview([A, B, typeBlocked()]));
+    const first = renderPage();
+    await screen.findByText("Gomez, Ana");
+
+    service.getPreview.mockResolvedValue(buildPreview([A, B, typeBlocked()], { period: changedPeriod }));
+    fireEvent.change(screen.getByLabelText("Periodo"), { target: { value: changedPeriod } });
+    await waitFor(() => expect(service.getPreview).toHaveBeenLastCalledWith(changedPeriod, {}));
+    fireEvent.change(screen.getByLabelText("Fecha de aplicación"), { target: { value: date } });
+    await waitFor(() => expect(service.getPreview).toHaveBeenLastCalledWith(changedPeriod, { applicationDate: date }));
+    await user.click(screen.getByRole("tab", { name: /Todas/ }));
+    await user.click(checkboxFor("Gomez, Ana"));
+    await user.click(within(table()).getByRole("link", { name: /Configurar tipo/ }));
+
+    expect(JSON.parse(window.sessionStorage.getItem(RETURN_KEY)!)).toEqual({ userId: "user-1", period: changedPeriod, applicationDate: date, filter: "ALL", selected: ["nov-b"], fixing: ["nov-f"] });
+    first.unmount();
+
+    // Volver: el tipo quedó configurado.
+    service.getPreview.mockResolvedValue(buildPreview([A, B, typeFixed()], { period: changedPeriod }));
+    const second = renderPage();
+    await waitFor(() => expect(checkboxFor("Vega, Rosa")).toBeChecked());
+    expect(service.getPreview).toHaveBeenCalledTimes(1 + 2 + 1);
+    expect(service.getPreview).toHaveBeenLastCalledWith(changedPeriod, { applicationDate: date });
+    expect(screen.getByLabelText("Periodo")).toHaveValue(changedPeriod);
+    expect(screen.getByLabelText("Fecha de aplicación")).toHaveValue(date);
+    expect(screen.getByRole("tab", { name: /Todas/ })).toHaveAttribute("aria-selected", "true");
+    expect(checkboxFor("Gomez, Ana")).not.toBeChecked();
+    expect(checkboxFor("Perez, Luis")).toBeChecked();
+    expect(window.sessionStorage.getItem(RETURN_KEY)).toBeNull();
+    second.unmount();
+
+    // Una visita posterior vuelve a la vista por defecto.
+    service.getPreview.mockResolvedValue(fullPreview());
+    renderPage();
+    await waitFor(() => expect(checkboxFor("Gomez, Ana")).toBeChecked());
+    expect(service.getPreview).toHaveBeenLastCalledWith(initialPeriod, {});
+  });
+
+  it("volver de Gestión horaria: conserva la selección; una ya exportada que quedó lista no se elige sola", async () => {
+    const user = userEvent.setup();
+    service.getPreview.mockResolvedValue(buildPreview([A, B, coverageBlocked()]));
+    const first = renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(checkboxFor("Perez, Luis"));
+    await user.click(within(table()).getByRole("link", { name: /Revisar cobertura/ }));
+    expect(JSON.parse(window.sessionStorage.getItem(RETURN_KEY)!)).toMatchObject({ period: initialPeriod, selected: ["nov-a"], fixing: ["nov-g"] });
+    first.unmount();
+
+    const exported = { status: "MODIFIED" as const, fileCount: 1, lastBatchId: "batch-1" };
+    service.getPreview.mockResolvedValue(buildPreview([A, B, entry("nov-g", { row: { employeeName: "Luna, Pablo", LEGAJO: "700" }, exportState: exported })], { exportBatches: [BATCH_REF] }));
+    renderPage();
+    await screen.findByText("Gomez, Ana");
+    await user.click(screen.getByRole("tab", { name: /Todas/ }));
+    await waitFor(() => expect(checkboxFor("Luna, Pablo")).toBeEnabled());
+    expect(checkboxFor("Luna, Pablo")).not.toBeChecked();
+    expect(checkboxFor("Gomez, Ana")).toBeChecked();
+    expect(checkboxFor("Perez, Luis")).not.toBeChecked();
+  });
+
+  it("lo guardado por otro usuario no se restaura", async () => {
+    window.sessionStorage.setItem(RETURN_KEY, JSON.stringify({ userId: "user-2", period: changedPeriod, applicationDate: "", filter: "ALL", selected: [], fixing: [] }));
+    service.getPreview.mockResolvedValue(fullPreview());
+    renderPage();
+    await waitFor(() => expect(checkboxFor("Gomez, Ana")).toBeChecked());
+    expect(service.getPreview).toHaveBeenLastCalledWith(initialPeriod, {});
+    expect(screen.getByRole("tab", { name: /Sin exportar/ })).toHaveAttribute("aria-selected", "true");
+    expect(window.sessionStorage.getItem(RETURN_KEY)).toBeNull();
   });
 });

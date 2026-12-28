@@ -27,7 +27,21 @@ describe("finnegansExportApiService (FN6-4)", () => {
     const preview = await finnegansExportApiService.getPreview("2026-08", { applicationDate: "2026-08-31" });
     expect(request).toHaveBeenCalledWith("/finnegans-export/novelties?period=2026-08&preview=true&format=XLS&applicationDate=2026-08-31");
     expect(preview.applicationDate).toBe("2026-08-31");
-    expect(preview.entries).toEqual([{ noveltyId: "a", row: imported("a"), exportable: true, reasonCodes: [], rangeInProgress: true, exportState: state }]);
+    expect(preview.entries).toEqual([{ noveltyId: "a", row: imported("a"), exportable: true, reasonCodes: [], fixes: [], noveltyTypeId: null, employeeId: null, rangeInProgress: true, exportState: state }]);
+  });
+
+  it("FN6-5: trae las correcciones posibles, el tipo y la persona de cada fila bloqueada, sin sumarlos a las columnas", async () => {
+    request.mockResolvedValue({
+      data: {
+        period: "2026-08",
+        rows: [{ ...legacy("a"), noveltyTypeId: "type-1", employeeId: "emp-1", exportable: false, reasonCodes: ["MISSING_LINK", "COVERAGE_REVIEW_PENDING"], fixes: ["NOVELTY_TYPE", "COVERAGE"], rangeInProgress: false, exportState: state }],
+        import: { applicationDate: "2026-08-31", rows: [imported("a")], warnings },
+        readiness: { ready: false, totalRows: 1, readyRows: 0, blockedRows: 1, reasons: [] },
+        hash: "h", lastExport: null, exportBatches: [], retired: [],
+      },
+    });
+    const [entry] = (await finnegansExportApiService.getPreview("2026-08")).entries;
+    expect(entry).toMatchObject({ exportable: false, fixes: ["NOVELTY_TYPE", "COVERAGE"], noveltyTypeId: "type-1", employeeId: "emp-1", row: imported("a") });
   });
 
   it("rechaza una respuesta cuyas filas no coinciden con las de importación (nunca muestra una fila de otra novedad)", async () => {

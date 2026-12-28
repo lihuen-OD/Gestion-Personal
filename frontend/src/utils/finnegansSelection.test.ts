@@ -12,6 +12,8 @@ import {
   matchesFilter,
   matchesSearch,
   pruneSelection,
+  selectionAfterFix,
+  blockedByTheSameFix,
 } from "./finnegansSelection";
 
 const row = (overrides: Partial<FinnegansImportRow> = {}): FinnegansImportRow => ({
@@ -20,7 +22,7 @@ const row = (overrides: Partial<FinnegansImportRow> = {}): FinnegansImportRow =>
 });
 
 const entry = (noveltyId: string, status: "NEW" | "EXPORTED" | "MODIFIED", exportable = true, overrides: Partial<FinnegansImportRow> = {}): FinnegansPreviewEntry => ({
-  noveltyId, row: row({ sourceId: noveltyId, ...overrides }), exportable, reasonCodes: exportable ? [] : ["MISSING_LINK"], rangeInProgress: false,
+  noveltyId, row: row({ sourceId: noveltyId, ...overrides }), exportable, reasonCodes: exportable ? [] : ["MISSING_LINK"], fixes: exportable ? [] : ["NOVELTY_TYPE"], noveltyTypeId: "type-1", employeeId: "emp-1", rangeInProgress: false,
   exportState: { status, fileCount: status === "NEW" ? 0 : 1, lastBatchId: status === "NEW" ? null : "b-1" },
 });
 
@@ -141,5 +143,38 @@ describe("finnegansSelection — errores para RRHH", () => {
     for (const code of ["FINNEGANS_EXPORT_APPLICATION_DATE_OUT_OF_RANGE", "FINNEGANS_EXPORT_XLS_ROW_LIMIT_EXCEEDED", "FINNEGANS_EXPORT_XLS_CELL_TOO_LONG", "FINNEGANS_EXPORT_TOO_MANY_CANDIDATES"]) {
       expect(describeExportFailure(api(422, code, "Mensaje para RRHH"), "review")).toEqual({ action: "blocked", message: "Mensaje para RRHH" });
     }
+  });
+});
+
+// FN6-5 (plan §24.10): la selección después de corregir una novedad bloqueada.
+describe("finnegansSelection — selección después de una corrección (FN6-5)", () => {
+  it("conserva la selección manual y suma la corregida si quedó exportable y nunca se exportó", () => {
+    const entries = [entry("a", "NEW"), entry("b", "NEW"), entry("fixed", "NEW")];
+    expect([...selectionAfterFix(new Set(["b"]), entries, ["fixed"])].sort()).toEqual(["b", "fixed"]);
+  });
+
+  it("una corregida ya exportada (modificada o no) no se elige sola", () => {
+    for (const status of ["EXPORTED", "MODIFIED"] as const) {
+      const entries = [entry("b", "NEW"), entry("fixed", status)];
+      expect([...selectionAfterFix(new Set(["b"]), entries, ["fixed"])]).toEqual(["b"]);
+    }
+  });
+
+  it("si sigue bloqueada o ya no está en el período, no se agrega; la manual se poda como siempre", () => {
+    expect([...selectionAfterFix(new Set(["b", "gone"]), [entry("b", "NEW"), entry("fixed", "NEW", false)], ["fixed"])]).toEqual(["b"]);
+    expect([...selectionAfterFix(new Set(["b"]), [entry("b", "NEW")], ["fixed"])]).toEqual(["b"]);
+  });
+
+  it("al volver de configurar un tipo, suma todas las que se fueron a corregir y quedaron listas sin exportar", () => {
+    const entries = [entry("b", "NEW"), entry("t1", "NEW"), entry("t2", "MODIFIED"), entry("t3", "NEW", false)];
+    expect([...selectionAfterFix(new Set(["b"]), entries, ["t1", "t2", "t3"])].sort()).toEqual(["b", "t1"]);
+  });
+
+  it("blockedByTheSameFix: las bloqueadas del mismo tipo o de la misma persona, según la corrección", () => {
+    const blocked = (id: string, fixes: FinnegansPreviewEntry["fixes"], noveltyTypeId: string, employeeId: string): FinnegansPreviewEntry => ({ ...entry(id, "NEW", false), fixes, noveltyTypeId, employeeId });
+    const list = [blocked("x", ["NOVELTY_TYPE"], "t-1", "e-1"), blocked("y", ["NOVELTY_TYPE", "COVERAGE"], "t-1", "e-2"), blocked("z", ["COVERAGE"], "t-2", "e-1"), blocked("w", ["NOVELTY"], "t-1", "e-1"), entry("ok", "NEW")];
+    expect(blockedByTheSameFix(list, list[0]!, "NOVELTY_TYPE")).toEqual(["x", "y"]);
+    expect(blockedByTheSameFix(list, list[2]!, "COVERAGE")).toEqual(["z"]);
+    expect(blockedByTheSameFix(list, list[1]!, "COVERAGE")).toEqual(["y"]);
   });
 });

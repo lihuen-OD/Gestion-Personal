@@ -106,7 +106,7 @@ Columnas de exportación (CSV/XLSX, sin cambios desde la Etapa 15L.3A):
 | Valor 1 | Depende de `NoveltyType.finnegansValueUnit` (horas/días/unidad) — sin ningún fallback entre cantidades. En un tipo con cobertura horaria, las horas salen de la cobertura diaria (base, sin multiplicador) y no de `quantityHours`; ver abajo. |
 | Fecha Aplicación | Fecha de aplicación de la transacción (`fromDate`). |
 | Fecha desde | Vacía salvo que el tipo exija vigencia (`finnegansRequiresValidity`). |
-| Fecha hasta | Vacía salvo que el tipo exija vigencia; si falta, la fila queda bloqueada en vez de exportarse con la celda vacía. |
+| Fecha hasta | Vacía salvo que el tipo exija vigencia; si falta, la fila queda bloqueada en vez de exportarse con la celda vacía. Un tipo sin rango (`allowsDateRange = false`) se carga siempre para un solo día: su Fecha hasta es la Fecha desde (FN6-5, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24.10). En un tipo con rango no se completa: se corrige la novedad. |
 
 **Tipos con cobertura horaria** (Etapa 9 del motor de cobertura,
 `docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §16): la novedad se exporta por

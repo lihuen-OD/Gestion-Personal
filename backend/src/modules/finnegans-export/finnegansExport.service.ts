@@ -8,9 +8,9 @@ import { lockClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGua
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
 import { FINNEGANS_EXPORT_CANDIDATE_LIMIT, finnegansExportRepository, type ExportableNoveltiesFilter, type FinnegansExportClosure, type FinnegansExportNovelty } from "./finnegansExport.repository";
-import { frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
+import { frozenAllowsDateRangeOf, frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
 import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
-import { buildReadinessSummary, type FinnegansReadinessReasonCode, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
+import { buildReadinessSummary, type FinnegansBlockFix, type FinnegansReadinessReasonCode, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
 import {
   batchComposition,
   periodCompositions,
@@ -23,7 +23,7 @@ import {
   type FinnegansRetiredExport,
   type FinnegansRowExportState,
 } from "./finnegansExport.exportState";
-import { buildFinnegansNoveltyExportRows, effectivePeriodStrategy, type DatasetRow, type FinnegansExportRow } from "./finnegansExport.rows";
+import { buildFinnegansNoveltyExportRows, effectivePeriodStrategy, type DatasetRow, type FinnegansExportCandidate, type FinnegansExportRow } from "./finnegansExport.rows";
 import {
   describeDuplicateWarnings,
   formatApplicationDate,
@@ -94,6 +94,8 @@ export type FinnegansExportBatchSummary = {
 export type FinnegansExportPreviewRow = FinnegansExportRow & {
   exportable: boolean;
   reasonCodes: FinnegansReadinessReasonCode[];
+  /** FN6-5: qué corregir para desbloquearla (la novedad o la configuración de su tipo). */
+  fixes: FinnegansBlockFix[];
   rangeInProgress: boolean;
   exportState: FinnegansRowExportState;
 };
@@ -210,7 +212,7 @@ function withPeriodFinnegansConfig(
   period: string,
   novelties: FinnegansExportNovelty[],
   closuresByEmployeeId: ReadonlyMap<string, FinnegansExportClosure>,
-): FinnegansExportNovelty[] {
+): FinnegansExportCandidate[] {
   const frozenByEmployee = new Map<string, ReturnType<typeof frozenFinnegansConfigOf>>();
   // FN6, D16: la configuración congelada vale sólo mientras el cierre está
   // CERRADO. Un cierre reabierto conserva su snapshot, pero el período vuelve a
@@ -244,7 +246,8 @@ function withPeriodFinnegansConfig(
     // mes (FN3, D4: estrategia efectiva; sin configurar, la histórica).
     const startsBeforePeriod = calendarDateKey(item.fromDate) < periodStart;
     if (startsBeforePeriod && effectivePeriodStrategy(noveltyType) === "START_MONTH") return [];
-    return [{ ...item, noveltyType }];
+    // FN6-5 (§24.12): si admitía rango también sale del cierre (null = snapshot anterior, desconocido).
+    return [frozen ? { ...item, noveltyType, frozenConfig: { allowsDateRange: frozenAllowsDateRangeOf(frozen) } } : { ...item, noveltyType }];
   });
 }
 
@@ -815,6 +818,7 @@ export const finnegansExportService = {
       ...entry.row,
       exportable: entry.ready,
       reasonCodes: entry.reasonCodes,
+      fixes: entry.fixes ?? [],
       rangeInProgress: entry.rangeToKey >= today,
       exportState: states[index]!,
     }));

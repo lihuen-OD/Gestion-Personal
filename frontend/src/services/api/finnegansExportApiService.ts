@@ -22,6 +22,8 @@ export type FinnegansReasonCode =
  * incluida en un archivo generado, nunca importada en Finnegans.
  */
 export type FinnegansExportStatus = "NEW" | "EXPORTED" | "MODIFIED";
+/** FN6-5: qué corregir para desbloquear una fila — la novedad o la configuración de su tipo. */
+export type FinnegansBlockFix = "NOVELTY" | "NOVELTY_TYPE" | "COVERAGE";
 export type FinnegansRowExportState = { status: FinnegansExportStatus; fileCount: number; lastBatchId: string | null };
 export type FinnegansExportBatchRef = { id: string; version: number; createdAt: string; createdByName: string | null };
 export type FinnegansRetiredReason = "REJECTED" | "DELETED" | "NOT_APPROVED" | "NO_LONGER_EXPORTED";
@@ -130,6 +132,12 @@ export type FinnegansPreviewEntry = {
   row: FinnegansImportRow;
   exportable: boolean;
   reasonCodes: FinnegansReasonCode[];
+  /** FN6-5: dónde se resuelve el bloqueo (vacío si está lista): la novedad, su tipo o Gestión horaria (cobertura). */
+  fixes: FinnegansBlockFix[];
+  /** Referencia técnica para abrir la configuración del tipo; nunca se muestra. */
+  noveltyTypeId: string | null;
+  /** Referencia técnica para abrir Gestión horaria de la persona; nunca se muestra. */
+  employeeId: string | null;
   rangeInProgress: boolean;
   exportState: FinnegansRowExportState;
 };
@@ -205,9 +213,11 @@ type ApiFinnegansRow = {
   employeeName?: string;
   detail?: string;
   estado?: FinnegansRowStatus;
+  noveltyTypeId?: string;
+  employeeId?: string;
 };
 
-type ApiPreviewRow = ApiFinnegansRow & { exportable: boolean; reasonCodes: FinnegansReasonCode[]; rangeInProgress: boolean; exportState: FinnegansRowExportState };
+type ApiPreviewRow = ApiFinnegansRow & { exportable: boolean; reasonCodes: FinnegansReasonCode[]; fixes?: FinnegansBlockFix[]; rangeInProgress: boolean; exportState: FinnegansRowExportState };
 
 type ApiPreviewResponse = {
   data: {
@@ -307,6 +317,9 @@ export const finnegansExportApiService = {
         row,
         exportable: source.exportable,
         reasonCodes: source.reasonCodes,
+        fixes: source.fixes ?? [],
+        noveltyTypeId: source.noveltyTypeId ?? null,
+        employeeId: source.employeeId ?? null,
         rangeInProgress: source.rangeInProgress,
         exportState: source.exportState,
       })),

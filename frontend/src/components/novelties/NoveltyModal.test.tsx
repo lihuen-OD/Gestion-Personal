@@ -1,18 +1,19 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
+import type { HourConcept } from "../../types/hourConcept.types";
 import userEvent from "@testing-library/user-event";
 import { NoveltyModal } from "./NoveltyModal";
 import { ApiError } from "../../services/api/apiClient";
 import { noveltyApiService } from "../../services/api/noveltyApiService";
 import { noveltyTypeApiService } from "../../services/api/noveltyTypeApiService";
 import { hourConceptApiService } from "../../services/api/hourConceptApiService";
-import type { NoveltyCoveragePreview, NoveltyCoveragePreviewDay } from "../../services/api/noveltyApiService";
+import type { NoveltyCorrectionSource, NoveltyCoveragePreview, NoveltyCoveragePreviewDay } from "../../services/api/noveltyApiService";
 import type { Employee, Novelty } from "../../types";
 import type { NoveltyType } from "../../types/noveltyType.types";
 import { defaultNoveltyTypeCoverage } from "../../utils/noveltyTypeCoverage";
 
 vi.mock("../../services/api/noveltyApiService", () => ({
-  noveltyApiService: { create: vi.fn(), createWithDocument: vi.fn(), previewCoverage: vi.fn() },
+  noveltyApiService: { create: vi.fn(), createWithDocument: vi.fn(), previewCoverage: vi.fn(), update: vi.fn() },
 }));
 vi.mock("../../services/api/noveltyTypeApiService", () => ({
   noveltyTypeApiService: { getAll: vi.fn() },
@@ -577,5 +578,178 @@ describe("NoveltyModal — límite de personas con documentación (ADR §15.1)",
     expect(screen.queryByText(/personas por vez/)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Guardar novedad" }));
     await waitFor(() => expect(noveltyApiService.create).toHaveBeenCalledWith(expect.objectContaining({ employeeIds: people(26).map((item) => item.id) })));
+  });
+});
+
+// FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.10): el mismo formulario
+// corrige una novedad guardada (PATCH, mismas validaciones), sin crear otra.
+describe("NoveltyModal — FN6-5: corregir una novedad", () => {
+  const conVigencia = buildNoveltyType({ id: "type-vig", name: "Con vigencia", rules: { ...baseRules, finnegansRequiresValidity: true } });
+  const source = (overrides: Partial<NoveltyCorrectionSource> = {}): NoveltyCorrectionSource => ({
+    id: "nov-9", employeeId: "employee-1", noveltyTypeId: "type-vig", fromDate: "2026-11-16", toDate: null, quantityHours: null, observation: "Certificado", targetHourConceptId: null, ...overrides,
+  });
+  const updated = { id: "nov-9", employeeId: "employee-1" } as Novelty;
+
+  beforeEach(() => {
+    vi.mocked(noveltyApiService.update).mockResolvedValue(updated);
+  });
+
+  it("precarga lo guardado, deja fijos persona y tipo, valida igual que el alta y guarda con PATCH sin crear", async () => {
+    const { saved } = renderModal([tramite, conVigencia], { correction: source() });
+    expect(await screen.findByRole("dialog", { name: "Corregir novedad" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Tipo de novedad" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "Tipo de novedad" })).toHaveValue("type-vig");
+    expect(screen.getByLabelText("Desde *")).toHaveValue("2026-11-16");
+    expect(screen.getByLabelText("Hasta *")).toHaveValue("");
+    expect(screen.getByLabelText("Observación")).toHaveValue("Certificado");
+
+    await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+    expect(screen.getByText("Este tipo de novedad exige indicar la fecha hasta.")).toBeInTheDocument();
+    expect(noveltyApiService.update).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByLabelText("Hasta *"), "2026-11-16");
+    await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+    await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledWith("nov-9", expect.objectContaining({ noveltyTypeId: "type-vig", fromDate: "2026-11-16", toDate: "2026-11-16", observation: "Certificado" })));
+    expect(noveltyApiService.create).not.toHaveBeenCalled();
+    expect(saved).toHaveBeenCalledWith([updated]);
+  });
+
+  it("la documentación ya guardada no se vuelve a pedir", async () => {
+    const conCertificado = buildNoveltyType({ id: "type-doc", name: "Con certificado", rules: { ...baseRules, requiresDocumentation: true } });
+    renderModal([conCertificado], { correction: source({ noveltyTypeId: "type-doc" }) });
+    await screen.findByRole("dialog", { name: "Corregir novedad" });
+    expect(screen.queryByLabelText("Documentación *")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+    await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+    expect(noveltyApiService.createWithDocument).not.toHaveBeenCalled();
+  });
+
+  it("precarga la duración guardada de un tipo con cantidad manual", async () => {
+    renderModal([llegadaTarde], { correction: source({ noveltyTypeId: "type-llegada", quantityHours: 1.5 }) });
+    expect(await screen.findByLabelText(/Duración/)).toHaveValue("01:30");
+  });
+
+  it("período cerrado: lo informa como corrección y no cierra el formulario", async () => {
+    vi.mocked(noveltyApiService.update).mockRejectedValue(new ApiError("closed", "PERIOD_CLOSED", 409));
+    const { saved } = renderModal([conVigencia], { correction: source({ toDate: "2026-11-17" }) });
+    await userEvent.click(await screen.findByRole("button", { name: "Guardar corrección" }));
+    expect(await screen.findByText(/No se puede corregir esta novedad porque el período está cerrado/)).toBeInTheDocument();
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it("tipo que el rol no puede cargar: avisa y no ofrece guardar", async () => {
+    authAs("Nivel 3 - Administrativo de Carga Horaria");
+    renderModal([conVigencia], { correction: source() });
+    expect(await screen.findByText(/no se puede corregir desde acá/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Guardar corrección" })).not.toBeInTheDocument();
+  });
+  // §24.12 (revisión final): la hora sobre la que aplica nunca cambia sola.
+  describe("la hora sobre la que aplica se conserva por id", () => {
+    const conHoras = buildNoveltyType({ id: "type-horas", name: "Licencia con horas", rules: { ...baseRules, allowsHours: true } });
+    const concept = (id: string, name: string, code: string, status: "ACTIVO" | "INACTIVO" = "ACTIVO", systemRole: "NORMAL_BASE" | null = null) =>
+      ({ id, code, name, kind: "OTRO", status, systemRole, createdAt: "", updatedAt: "" }) as HourConcept;
+    const normal = concept("hc-normal", "Hora normal", "HN", "ACTIVO", "NORMAL_BASE");
+    const extraOld = concept("hc-extra-old", "Hora extra", "HE-OLD", "INACTIVO");
+    const extraNew = concept("hc-extra-new", "Hora extra", "HE-NEW");
+    const withExtra = [buildEmployee({ enabledHours: ["Hora extra"], enabledHourConcepts: [{ ...extraNew, enabled: true }] })];
+    const lastPatch = () => vi.mocked(noveltyApiService.update).mock.lastCall![1];
+    const targetSelect = () => screen.findByRole("combobox", { name: "Aplica sobre hora" });
+
+    beforeEach(() => {
+      vi.mocked(hourConceptApiService.getAll).mockResolvedValue([normal, extraOld, extraNew]);
+    });
+
+    it("guardada inactiva con el nombre repetido: se muestra tal cual y corregir otros datos no la manda (el backend la conserva)", async () => {
+      renderModal([conHoras], { employees: withExtra, correction: source({ noveltyTypeId: "type-horas", targetHourConceptId: "hc-extra-old", quantityHours: 2 }) });
+      const select = await targetSelect();
+      await waitFor(() => expect(select).toHaveValue("hc-extra-old"));
+      expect(within(select).getAllByRole("option").map((option) => option.textContent)).toEqual(["Hora extra · HE-OLD (inactivo)", "Hora normal", "Hora extra · HE-NEW"]);
+      await userEvent.clear(screen.getByLabelText("Observación"));
+      await userEvent.type(screen.getByLabelText("Observación"), "Aclarada");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+      expect(lastPatch()).toMatchObject({ observation: "Aclarada" });
+      expect(lastPatch()).not.toHaveProperty("targetHourConceptId");
+      expect(lastPatch()).not.toHaveProperty("quantityHours");
+    });
+
+    it("sin hora guardada: queda «Sin hora asignada» y no se asigna la hora normal", async () => {
+      renderModal([conHoras], { correction: source({ noveltyTypeId: "type-horas", targetHourConceptId: null }) });
+      const select = await targetSelect();
+      await waitFor(() => expect(select).toHaveValue(""));
+      expect(within(select).getAllByRole("option")[0]).toHaveTextContent("Sin hora asignada");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+      expect(lastPatch()).not.toHaveProperty("targetHourConceptId");
+    });
+
+    it("elegir otra en el selector manda exactamente ese id, aunque el nombre se repita", async () => {
+      renderModal([conHoras], { employees: withExtra, correction: source({ noveltyTypeId: "type-horas", targetHourConceptId: "hc-extra-old" }) });
+      await userEvent.selectOptions(await targetSelect(), "hc-extra-new");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+      expect(lastPatch()).toMatchObject({ targetHourConceptId: "hc-extra-new" });
+    });
+  });
+
+  // §24.12 (revisión final): una corrección por falta de horas tiene que resolverla.
+  describe("bloqueada por falta de horas", () => {
+    const conHoras = buildNoveltyType({ id: "type-horas", name: "Licencia con horas", rules: { ...baseRules, allowsHours: true } });
+
+    it("la cantidad es obligatoria: sin ella no guarda; con una válida, sí", async () => {
+      renderModal([conHoras], { correction: source({ noveltyTypeId: "type-horas" }), correctionReasons: ["MISSING_HOURS_QUANTITY"] });
+      await userEvent.click(await screen.findByRole("button", { name: "Guardar corrección" }));
+      expect(screen.getByText("Indicá la cantidad en formato HH:MM, entre 00:01 y 744:00.")).toBeInTheDocument();
+      expect(noveltyApiService.update).not.toHaveBeenCalled();
+
+      expect(screen.getByText(/la exportación a Finnegans la necesita/)).toBeInTheDocument();
+      await userEvent.type(screen.getByLabelText("Cantidad de horas informativa *"), "02:30");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledWith("nov-9", expect.objectContaining({ quantityHours: 2.5 })));
+    });
+
+    it("sin ese motivo sigue siendo opcional, como en el alta", async () => {
+      renderModal([conHoras], { correction: source({ noveltyTypeId: "type-horas" }), correctionReasons: ["MISSING_VALIDITY_TO_DATE"] });
+      expect(await screen.findByLabelText("Cantidad de horas informativa")).toBeInTheDocument();
+      await userEvent.click(await screen.findByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+      // Sin cantidad guardada y sin tocar el campo: no se manda y el backend conserva el null (§24.13).
+      expect(vi.mocked(noveltyApiService.update).mock.lastCall![1]).not.toHaveProperty("quantityHours");
+    });
+
+    it("si el tipo ya no carga horas, lo explica y no guarda", async () => {
+      renderModal([conVigencia], { correction: source({ toDate: "2026-11-17" }), correctionReasons: ["MISSING_HOURS_QUANTITY"] });
+      await userEvent.click(await screen.findByRole("button", { name: "Guardar corrección" }));
+      expect(screen.getByText(/Este tipo ya no permite cargar horas/)).toBeInTheDocument();
+      expect(noveltyApiService.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("la cantidad guardada se conserva si no se toca (§24.13)", () => {
+    const conHoras = buildNoveltyType({ id: "type-horas", name: "Licencia con horas", rules: { ...baseRules, allowsHours: true } });
+    const lastPatch = () => vi.mocked(noveltyApiService.update).mock.lastCall![1];
+
+    it.each([
+      ["informativa", conHoras, "Cantidad de horas informativa", "01:20"],
+      ["manual", llegadaTarde, /Duración/, "01:20"],
+    ] as const)("cantidad %s que no es de minutos enteros: corregir la observación no la redondea", async (_kind, type, label, shown) => {
+      renderModal([type], { correction: source({ noveltyTypeId: type.id, quantityHours: 1.3333 }) });
+      expect(await screen.findByLabelText(label)).toHaveValue(shown);
+      await userEvent.clear(screen.getByLabelText("Observación"));
+      await userEvent.type(screen.getByLabelText("Observación"), "Certificado corregido");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledTimes(1));
+      expect(lastPatch()).toMatchObject({ observation: "Certificado corregido" });
+      expect(lastPatch()).not.toHaveProperty("quantityHours");
+    });
+
+    it("si el usuario cambia la cantidad, se manda la nueva", async () => {
+      renderModal([conHoras], { correction: source({ noveltyTypeId: "type-horas", quantityHours: 1.3333 }) });
+      const field = await screen.findByLabelText("Cantidad de horas informativa");
+      await userEvent.clear(field);
+      await userEvent.type(field, "01:30");
+      await userEvent.click(screen.getByRole("button", { name: "Guardar corrección" }));
+      await waitFor(() => expect(noveltyApiService.update).toHaveBeenCalledWith("nov-9", expect.objectContaining({ quantityHours: 1.5 })));
+    });
   });
 });

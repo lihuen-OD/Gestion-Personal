@@ -335,7 +335,7 @@ La coherencia `XLS` ⇔ `FINNEGANS_IMPORT_V1` queda en la aplicación (FN3): un 
 
 ### 11.4 Compatibilidad con snapshots, cierres y exportaciones históricas
 
-- `closureSnapshot.ts`: el modelo `FINNEGANS_CONFIG_V1` congela además `finnegansPeriodStrategy` y `finnegansIncludeDescription` en los cierres nuevos. `rebuildClosureSnapshots` ya conserva la configuración congelada, así que un recálculo no altera cierres viejos.
+- `closureSnapshot.ts`: el modelo `FINNEGANS_CONFIG_V1` congela además `finnegansPeriodStrategy` y `finnegansIncludeDescription` en los cierres nuevos. `rebuildClosureSnapshots` ya conserva la configuración congelada, así que un recálculo no altera cierres viejos. FN6-5 agrega `allowsDateRange` con el mismo criterio (§24.12).
 - `frozenFinnegansExtrasOf`: un tipo congelado antes de FN2 (sin esos campos) se lee como `null` / `false`; `finnegansExport.service.ts::withPeriodFinnegansConfig` lo aplica, de modo que un período cerrado nunca toma la configuración vigente del tipo.
 - Batches existentes: `LEGACY_V1`, hash, diff e historial sin cambios. La API no produce `XLS` ni acepta `FIXED_ZERO`/los campos nuevos hasta FN3/FN4 (test en `noveltyTypes.schemas.test.ts`); `GET /api/novelty-types` los devuelve como lectura.
 - Tipos que admiten `FinnegansValueUnit`: `format` del batch pasó de `"XLSX" | "CSV"` al enum de Prisma (sólo tipos, sin cambio de salida).
@@ -1232,8 +1232,8 @@ Requisitos adicionales del mismo día:
 | FN6-1 | Backend de lectura: D15, D16, lectura parcial del snapshot, estado por novedad, historial de retiradas, D17, sin recorte silencioso | Hecha (2026-12-23), commit local `64c6133`; §24.4 |
 | FN6-2 | Migración `selectionHash` (D20) con `.down.sql`, inventario `--config=fn6` e integración de migración | Hecha (2026-12-23), commit local `38024b9`, solo PostgreSQL local; §24.6 |
 | FN6-3 | Exportación selectiva: `noveltyIds`, `/review`, motivo sólo si la selección incluye ya exportadas, confirmación `acknowledgePreviouslyExported`, huella con el estado de exportación, lock por período + `Novelty FOR SHARE`, idempotencia con `selectionHash`, auditoría y composición del historial (D19) | Hecha (2026-12-23), commit local `c16d0dc`, con las correcciones de la primera `/codex:review`; §24.7 |
-| FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | Implementada (2026-12-23), con las correcciones de la segunda `/codex:review` (2/3), sin commit; §24.8 |
-| FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Requiere autorización |
+| FN6-4 | Frontend: selección (por defecto, exportables nuevas), filtros (todas, sin exportar, exportadas, modificadas), aviso de rango en curso, retiradas, modal de confirmación, historial | Hecha (2026-12-23), con las correcciones de la segunda `/codex:review` (2/3), commit local `7acf893`; §24.8 |
+| FN6-5 | Documentación final, Neon Development e importación real parcial y de reexportación en Finnegans | Migración aplicada en Development (2026-12-28); mejoras de las pruebas funcionales (corrección desde la fila, vigencia de un día, códigos) implementadas sin commit; cierre (vuelta con la selección, cobertura, integraciones reales) en §24.11; hallazgos de la revisión final de Codex corregidos en §24.12; cantidad exacta al corregir en §24.13; aprobación funcional en §24.14; importación en Finnegans pendiente; §24.9–§24.14 |
 
 ### 24.4 FN6-1 — Registro
 
@@ -1471,3 +1471,197 @@ Sin cambios de backend, contrato ni esquema. Neon no se tocó.
 - **P2-4. Actualización del período.** Mientras llega la vista previa nueva, la tabla anterior sigue visible pero la selección queda bloqueada (casillas y acciones). Un aviso debajo de los filtros indica la actualización y la tabla queda atenuada (`aria-busy`).
 - **Pruebas:** 14 nuevas (página y reglas puras), entre ellas exportación concurrente con cambio de nombre, cobertura al revisar y al generar (con revisión y key nuevas después), fecha inválida, error y reintento, y bloqueo durante la actualización. Con el comportamiento anterior, las 14 fallan.
 - **Playwright** (instancias propias, base local): actualización lenta del período (aviso y bloqueo), fecha inválida y error de carga con reintento (la selección manual se conserva), exportación real desde otra pestaña más cambio de nombre en la base antes de revisar (el modal marca las dos filas y cancelar actualiza la tabla). La cobertura en revisión se simuló con un 409 del backend interceptado (armar días en revisión reales excede este QA). Sin errores de consola fuera de los provocados.
+
+### 24.9 FN6-5 — Neon Development (2026-12-28)
+
+Autorizado por el usuario sólo para Development; Production fuera de alcance. Sin exportaciones de prueba automáticas y sin borrar registros.
+
+- **Identidad.** Proyecto `solitary-scene-44555429`, rama `development` (`br-dark-resonance-aib3a9t0`, no es la rama por defecto), endpoint `ep-gentle-resonance-aiftcbel`, base `neondb`. Se revalidó con la API de Neon justo antes de migrar. Las lecturas usan el pooler y `migrate` el host directo; un lanzador en memoria verifica el host del pooler, lo cambia por el directo y no imprime credenciales.
+- **Antes de migrar:**
+  - 95 de las 96 migraciones aplicadas; pendiente sólo `20261223120000_finnegans_export_batch_selection`, sin migraciones aplicadas que falten en el repositorio;
+  - `checksums`: sólo las dos diferencias conocidas de B1 (§23.1);
+  - 3 lotes Finnegans (los de FN5), `selectionHash` ausente;
+  - inventario `--config=fn6`: 45 tablas, integridad en 0.
+- **Compatibilidad con lo desplegado.** El SHA de Render staging sólo se ve en su panel. El compute de Development estaba inactivo desde el 2026-12-23, así que no había backend conectado. El backend de `origin/development` (igual a `0d6fa0a`) no tiene SQL crudo sobre `FinnegansExportBatch` y Prisma lista las columnas: la columna nueva admite NULL, sin default, y su CHECK acepta NULL, así que un backend anterior sigue funcionando. Matiz semántico: un backend sin FN6 vería los lotes selectivos como versiones de todo el período (diff y «igual a la anterior»).
+- **`migrate deploy`:** aplicó sólo la migración de FN6; `migrate status` informa «up to date» con 96.
+- **Después de migrar:**
+  - `compare --config=fn6`: `ok`, 0 tablas preexistentes con cambios, sólo la migración nueva, ninguna migración previa alterada, la columna nueva sin valores e integridad en 0;
+  - `checksums`: sin pendientes y sólo B1, que no se modificó;
+  - `selectionHash` `text` NULL y `FinnegansExportBatch_selection_hash_format_check` validado; 3 lotes, ninguno con selección.
+- **Rollback.** `prisma/rollbacks/20261223120000_finnegans_export_batch_selection.down.sql`. Aborta en cuanto exista un lote selectivo (§24.6): las pruebas funcionales lo dejan bloqueado salvo que se borren esos lotes, lo que requiere decisión aparte.
+- **Pruebas funcionales.** Backend local en 4064 (`tsx --env-file`, `AUTOMATIC_JOBS_ENABLED=false` y `CLOCK_POSTPROCESS_WORKER_ENABLED=false`, `CORS_ORIGIN=http://localhost:5194`) y frontend en 5194 (`VITE_API_URL=http://localhost:4064/api`). Salud con la base OK y preflight de CORS aceptado sólo para 5194. No puede correr a la vez otro backend con jobs contra Development (`PUBLIC_STAGING_PLAN.md`).
+- **Evidencia.** Fuera del repositorio, en `backups/fn6/`, con permisos 600: checksums, inventarios, comparación y logs de `migrate status` y `deploy`.
+- **Pendiente.** Pruebas del usuario (selección, reexportación con motivo, historial), importación real parcial y de reexportación en Finnegans, y Production: verificación de §23.3 antes de cualquier migración de FN6.
+
+### 24.10 FN6-5 — Mejoras de las pruebas funcionales (2026-12-28)
+
+Pedidas durante las pruebas en Development: las filas no exportables mostraban el motivo sin una acción para resolverlo, algunas novedades de un día quedaban sin fecha hasta y los códigos Finnegans se cortaban en dos líneas. Sin migración ni cambios de datos.
+
+**Corregir desde la fila (frontend + lectura nueva):**
+
+- Cada fila de la vista previa trae `fixes` (`NOVELTY`, `NOVELTY_TYPE`), calculado en el backend con `blockFixes` (`finnegansExport.readiness.ts`) a partir de los motivos y del tipo:
+  - código o unidad faltantes → configuración del tipo;
+  - cantidad faltante → la novedad si el tipo la carga (horas en tipos con horas; días, que el backend calcula con las fechas, en el resto); si no, es una unidad mal configurada en el tipo;
+  - fecha hasta faltante → la novedad (tipo con rango);
+  - motivos de cobertura → sin acción (se resuelven en Gestión horaria o con el recálculo). Superado en §24.11: `COVERAGE`, con acceso a Gestión horaria.
+- «Corregir novedad» abre el **mismo formulario de carga** (`NoveltyModal`) en modo corrección. No existía un formulario de edición: el backend ya tenía `PATCH /api/novelties/:id` («Corregir», mismas validaciones que el alta, recálculo de cobertura, auditoría y `PERIOD_CLOSED`), pero ninguna pantalla lo usaba. En este modo:
+  - persona y tipo quedan fijos;
+  - los campos se precargan con lo guardado (`toDate` nulo = vacío);
+  - la documentación ya guardada no se vuelve a pedir;
+  - la hora sobre la que aplica se conserva aunque el legajo ya no la tenga habilitada;
+  - si el rol no puede cargar el tipo, avisa y no ofrece guardar.
+- `GET /api/novelties/:id` (nuevo, sólo lectura, mismo alcance que `PATCH`) trae la novedad para precargarla; la persona sale de `GET /api/employees/:id`.
+- Después de guardar se actualiza la vista previa y se conserva la selección manual (`selectionAfterCorrection`, hoy `selectionAfterFix`, §24.11). La novedad corregida se elige sola sólo si quedó exportable y nunca salió en un archivo: una ya exportada no se elige sola.
+- «Configurar tipo» abre `/configuracion/tipos-novedades/:id` en la **misma pestaña**. La sesión vive en `sessionStorage` (por pestaña), así que una pestaña nueva pedía iniciar sesión de nuevo; al volver, la vista previa se recargaba con la selección por defecto (corregido en §24.11).
+- Las acciones usan el patrón `.table-link` de las tablas (con `.button` la columna «Estado» desbordaba la tabla a 1366 px).
+
+**Novedades de un día sin fecha hasta (investigación):**
+
+- `toDate` nulo significa siempre un solo día. Lo dicen la carga (`noveltyLoad.ts`: «vacío = un solo día; nunca un rango abierto») y todo el sistema (motor de cobertura §12.9).
+- Llega a la exportación por dos caminos:
+  1. un tipo **sin rango** (`allowsDateRange = false`), cuyo alta guarda siempre `toDate = null` (`normalizeCreateInput`);
+  2. un tipo **con rango** cargado con «Hasta» vacío cuando todavía no exigía vigencia.
+- El caso de Development es el 2. Los 15 casos están en tipos con rango y se cargaron antes de que su tipo pasara a exigir vigencia.
+- **Normalización (sólo lectura, al exportar):** en un tipo sin rango, la vigencia conocida es `fromDate` (`knownValidityTo` en `finnegansExport.rows.ts`), así que Fecha hasta = Fecha desde y la fila deja de bloquearse. Antes, esas novedades nunca podían exportarse si el tipo exigía vigencia, y corregirlas no servía porque el alta vuelve a guardar `null`.
+- **En un tipo con rango no se completa** (Etapa 15L.3A §11/§12): puede ser un dato anterior a §12.9, cuando un `toDate` nulo podía leerse como rango abierto. Se corrige la novedad con «Corregir novedad», que exige «Hasta» si el tipo exige vigencia.
+- Sin efecto sobre lo ya exportado: las filas afectadas estaban bloqueadas (nunca salieron en un archivo) y los hashes y la huella usan columnas explícitas.
+
+**Códigos Finnegans en una línea:** `.table-shell` fuerza `white-space: normal` y `overflow-wrap: anywhere` con `!important` en cada celda, así que `.finnegans-nowrap` no tenía efecto en las `td` y códigos como `FINN_LCT_7072` se partían. Las celdas de código, legajo y las columnas del modal de revisión pasan a la utilidad existente `cell-nowrap`; `.finnegans-nowrap` queda para los `span`.
+
+**Verificación:**
+
+- **Backend:**
+  - pruebas nuevas de `blockFixes`, de la vigencia de un día (tipo sin rango listo, con rango bloqueado, estrategia explícita, sin vigencia sin fechas) y de `noveltiesService.get`;
+  - suite completa 5.296 OK y `tsc` limpio.
+  - Las integraciones no se corrieron: ninguna usa tipos con vigencia y los campos nuevos no entran en lo persistido. Se agregaron y corrieron en §24.11 (una aserción de cobertura que comparaba filas exactas de la vista previa tuvo que ignorar los campos nuevos).
+- **Frontend:**
+  - pruebas nuevas de la página (corregir, conservar la selección, no elegir una ya exportada, cancelar, 404, enlace al tipo, código en una línea), del modo corrección de `NoveltyModal`, de `selectionAfterCorrection`, de `correctionLoadValues` y del servicio;
+  - suite completa 2.127 OK, `tsc -b` y `build` OK.
+- **QA visual con Playwright** contra instancias propias (base local con datos sintéticos, códigos con el formato real):
+  - corrección de punta a punta, con «Hasta» obligatoria y la selección manual conservada;
+  - enlace al tipo en la misma pestaña con la sesión activa;
+  - códigos en una línea (estilo computado y cajas de línea);
+  - sin desborde horizontal a 1366, 1440, tablet y mobile, y sin errores de consola. La base de QA se eliminó. (La medición a 1366 se tomó sin filas con «Corregir novedad»; con ellas la tabla desbordaba 6 px: corregido en §24.11.)
+
+**Pendiente:** commit (sin autorizar todavía). Una revisión Codex de FN6 queda en el cupo (1/3).
+
+### 24.11 FN6-5 — Cierre: volver con la selección, cobertura e integraciones (2026-12-28)
+
+Pedido antes de cerrar FN6. Sin migración ni cambios de datos; Neon no se tocó.
+
+**Volver de «Configurar tipo» o de Gestión horaria con la misma vista:**
+
+- Al seguir un enlace de corrección, la página guarda en `sessionStorage` (`utils/finnegansExportReturn.ts`, clave `finnegans-export:return`):
+  - usuario, período, fecha de aplicación, pestaña y selección;
+  - las novedades bloqueadas que resuelve esa corrección (`blockedByTheSameFix`): las del mismo tipo o las de la misma persona.
+- Al volver (Atrás o el menú) se restaura **una sola vez** y siempre **con su propio período**: la selección nunca se aplica a otro período ni a otro usuario. Lo inválido se descarta entero. Sólo guarda identificadores y filtros (sin búsqueda ni datos personales); se borra al leerlo.
+- La primera vista previa poda la selección como siempre y suma las novedades que se fueron a corregir sólo si quedaron exportables y **sin exportar** (`selectionAfterFix`, la misma regla que «Corregir novedad»).
+
+**Bloqueos de cobertura:** `blockFixes` devuelve `COVERAGE` para `COVERAGE_REVIEW_PENDING` y `COVERAGE_MISSING`. La fila ofrece «Revisar cobertura», que abre `/horas/:employeeId?period=YYYY-MM` (Gestión horaria de la persona, con la cobertura por revisar) en la misma pestaña.
+
+**Diseño:** los enlaces de corrección pueden partirse en dos líneas sólo si falta lugar, con el ícono alineado a la primera. Con una fila «Corregir novedad» la tabla desbordaba 6 px a 1366 px. Ahora no desborda a 1366, 1440, 1920, tablet ni mobile; a 1440 o más quedan en una línea.
+
+**Corrección: permisos, cierres y documentación (verificado en el código y en PostgreSQL):**
+
+- **Alcance:** fuera de `employeeAccessWhere`, `GET` y `PATCH` responden el mismo `404 NOVELTY_NOT_FOUND` y no cambian nada.
+- **Roles de carga:** un rol que no puede cargar el tipo recibe `403 NOVELTY_LOAD_FORBIDDEN`; el formulario ya avisaba antes de guardar.
+- **Validaciones:** son las del alta. Un tipo con rango que exige vigencia rechaza el `PATCH` sin «Hasta» (`400 NOVELTY_VALIDITY_REQUIRED`): nunca se completa la fecha.
+- **Período cerrado:** un tipo que registra tiempo responde `409 PERIOD_CLOSED`, tanto en el período anterior como al mover la novedad a uno cerrado, sin cambios ni auditoría. Un tipo sin tiempo (`coverageMode NONE`) no cuenta para el cierre (regla vigente del motor de cobertura §6.3): se corrige y el snapshot del cierre queda igual. Lo exportado de ese mes la muestra «Modificada».
+- **Documentación:** el `PATCH` no la pide ni la toca, así que el `EmployeeDocument` vinculado queda igual.
+- **Contrato:** el `PATCH` decía «`CERRADO` → `PERIOD_CLOSED` para todos los roles» sin la excepción de los tipos sin tiempo; se precisó.
+
+**Integraciones reales en PostgreSQL:** nuevo bloque «FN6-5» en `finnegansExport.integration.test.ts` con el servicio real de novedades.
+
+- `GET`: lo guardado, y el 404 fuera del alcance o si no existe.
+- Un tipo sin rango exporta «Fecha hasta = Fecha desde» sin escribir la fecha en la novedad.
+- Un tipo con rango sin «Hasta» queda bloqueado (`fixes: ["NOVELTY"]`) y el `PATCH` sin la fecha se rechaza.
+- El `PATCH` con la fecha desbloquea la fila. La exportación posterior lleva las fechas corregidas y la auditoría y la documentación quedan.
+- Corregir una ya exportada la deja «Modificada» y no cambia los lotes con sus filas, la descarga, el historial ni los cierres con su snapshot, incluido un CERRADO del mes.
+- `PERIOD_CLOSED` (período anterior y nuevo) y la excepción de los tipos sin tiempo.
+
+**Verificación:**
+
+- **Integraciones** (PostgreSQL 18 local, bases `clock_it_fn65*` eliminadas al terminar):
+  - exportación Finnegans: 39 de 39, 7 nuevas;
+  - cobertura de novedades: 29 de 29. Su comparación exacta de filas de la vista previa ahora ignora `fixes` y `noveltyTypeId`, como ya hacía con los demás campos de la vista previa; las filas exportadas y el detalle no los llevan;
+  - recálculo de cobertura: OK.
+- **Backend:** suite completa 5.296 OK y `tsc` limpio.
+- **Frontend:**
+  - pruebas nuevas de `finnegansExportReturn`, de `selectionAfterFix` y `blockedByTheSameFix`, y de la página (vuelta con período, fecha, pestaña y selección; una sola vez; otro usuario; enlace de cobertura);
+  - suite completa 2.136 OK, `tsc -b` y `build` OK.
+- **QA con Playwright** contra instancias propias (base local sintética, eliminada al terminar):
+  - enlace de cobertura a la persona y período correctos;
+  - la selección manual se conserva al volver con Atrás desde Gestión horaria y al volver por el menú desde el tipo;
+  - al volver con el tipo ya corregido, la fila destrabada queda elegida;
+  - una visita posterior arranca con la vista por defecto;
+  - sin errores de consola.
+
+**Pendiente:** revisión final de Codex (1 de 3 en el cupo de FN6) y commit, ambos sin autorizar todavía. Importación real en Finnegans. (La revisión se hizo: §24.12.)
+
+### 24.12 FN6-5 — Hallazgos de la revisión final de Codex (2026-12-28)
+
+La revisión `/codex:review` (la tercera y última del cupo de FN6) marcó dos P1 y un P2; los tres se corrigieron. Sin migración, Neon sin tocar y sin cambiar snapshots existentes.
+
+**P1 — Vigencia con la configuración del cierre.** La normalización de §24.10 («tipo sin rango: Fecha hasta = Fecha desde») leía `allowsDateRange` del tipo vigente aun en un período con cierre `CERRADO` (D16). Si el tipo cambiaba después del cierre, una novedad del período pasaba de exportable a bloqueada, o al revés, sin reabrirlo.
+
+- `FINNEGANS_CONFIG_V1` congela además `allowsDateRange` en los cierres nuevos (`buildClosureSnapshots`). Es opcional, con el mismo criterio que FN2 (§11.4): no hace falta un V2.
+- **Snapshots anteriores** (sin el campo): `frozenAllowsDateRangeOf` devuelve null (desconocido).
+  - Nunca se completa con el tipo vigente, porque pudo cambiar después del cierre.
+  - Una novedad sin fecha hasta no se da por de un día: el período se exporta como entonces (bloqueada) hasta que RRHH lo reabra y lo vuelva a cerrar.
+  - `rebuildClosureSnapshots` ya conserva la configuración congelada, así que tampoco le agrega el campo.
+- **Correcciones ofrecidas con configuración congelada:** nunca «Configurar tipo», porque cambiar el tipo no cambia ese período. Si no se sabe si el tipo admitía rango, la falta de fecha hasta no tiene acción.
+- Sin cierre o con el cierre reabierto (D16), manda el tipo vigente, como antes.
+
+**P1 — Hora sobre la que aplica.** El formulario de corrección volvía a resolver la hora por nombre entre los conceptos activos. Uno inactivo se mandaba como `null`, uno nulo pasaba a «Hora normal» y con nombres repetidos podía tomar otro. Ahora:
+
+- El selector de la corrección trabaja por id (`correctionTargetHourOptions`). Muestra primero la guardada tal cual: inactiva, inexistente o «Sin hora asignada». Después vienen las alternativas activas (la `NORMAL_BASE` y las habilitadas del legajo), con el código cuando el nombre se repite.
+- Mientras no se elija otra, el `PATCH` no manda `targetHourConceptId` y el backend conserva la guardada. Elegir otra manda exactamente ese id.
+- El alta general no cambia.
+
+**P2 — Horas obligatorias al corregir una fila sin horas.** La página pasa al formulario los motivos del bloqueo (`correctionReasons`).
+
+- Con `MISSING_HOURS_QUANTITY`, la cantidad pasa a ser obligatoria: 00:01 a 744:00, igual que el backend (`positive().max(744)`). El campo lleva «*» y una ayuda que lo explica.
+- Si el tipo ya no carga horas, el formulario lo explica y no guarda, porque esa corrección no resolvería el bloqueo.
+- En el alta general y en otras correcciones la cantidad sigue siendo opcional.
+
+**Migración:** no hace falta. `MonthlyTimeClosure.snapshot` es JSON y el campo nuevo es opcional dentro del mismo modelo V1. `NoveltyType.allowsDateRange` ya existe y `schema.prisma` no cambió: la base limpia migrada coincide con el esquema. No se completan snapshots viejos: sería inferir su configuración desde la vigente.
+
+**Verificación:**
+
+- **Pruebas nuevas:**
+  - `blockFixes` con configuración congelada y desconocida;
+  - filas con `frozenConfig` en ambos sentidos y con un snapshot anterior;
+  - `buildClosureSnapshots` y `rebuildClosureSnapshots`;
+  - `noveltyLoadIssues` con `requireHours` y `correctionTargetHourOptions`;
+  - `NoveltyModal`: hora inactiva con nombre repetido, sin hora, cambio explícito, horas obligatorias, opcionales y tipo sin horas;
+  - la página pasa los motivos.
+- **Integraciones reales en PostgreSQL:**
+  - snapshot armado con `buildClosureSnapshots`, el tipo cambiado en ambos sentidos después del cierre, y los lotes, la descarga, el historial y los cierres intactos (con control reabriendo el cierre);
+  - snapshot anterior sin el dato, en ambos sentidos y sin modificarlo.
+  - Exportación 41 de 41, cobertura 29 de 29 y recálculo OK, 81 en total.
+- **Defectos reintroducidos uno por uno:** vigencia con el tipo vigente, cierre sin congelar el campo, `PATCH` con la hora por nombre, horas no exigidas y página sin pasar los motivos. Cada uno hizo fallar sus pruebas, de 1 a 5, y el código se restauró.
+- **Suites completas:** backend 5.303 y frontend 2.149; `tsc`, `tsc -b` y `build` OK.
+- **Playwright** contra instancias propias (base local sintética, eliminada):
+  - la hora inactiva de nombre repetido queda elegida;
+  - sin horas no guarda y con 02:30 sí; en la base, 2,50 h y la misma hora guardada; la fila queda lista y elegida;
+  - un cierre anterior sin el dato muestra el motivo sin acciones;
+  - sin errores de consola ni desborde de la página.
+
+**Pendiente:** commit (sin autorizar). El cupo de Codex de FN6 está agotado (3 de 3). Importación real en Finnegans.
+
+### 24.13 FN6-5 — Decisiones del responsable y cantidad exacta al corregir (2026-12-28)
+
+- **Aprobado:** las tres correcciones de §24.12.
+- **Decidido:** las novedades sin impacto horario (`coverageMode` NONE) pueden corregirse en un período cerrado, con las validaciones existentes. Es el comportamiento actual (§24.11, `NOVELTY_COVERAGE_ENGINE.md` §6.3); no cambia código.
+- **Cantidad exacta:** el campo de cantidad muestra minutos enteros, así que reenviar una cantidad guardada sin tocarla podía redondearla (1,3333 h se mostraba 01:20 y volvía como 1,3333…). Si el campo conserva el valor con que se abrió la corrección, el `PATCH` no manda `quantityHours` y el backend conserva la guardada (`correctionQuantityUnchanged`). Vale para la cantidad informativa y la duración manual; si el tipo no muestra cantidad, el envío no cambia. Cambiarla manda la nueva.
+- **Verificación:** pruebas de regresión en `NoveltyModal` (cantidad informativa y manual sin tocar, y cambio explícito); con el defecto reintroducido fallan 4. Suites del frontend afectadas 1.219 de 1.219, `tsc -b` y `build` OK. Backend sin cambios.
+
+**Pendiente:** commit (sin autorizar). Importación real en Finnegans.
+
+### 24.14 FN6 — Aprobación funcional y cierre de la rama (2026-12-28)
+
+- **Aprobado funcionalmente por el responsable**, tras sus pruebas en local (backend 4064 sobre Neon Development, frontend 5194).
+- **Vacaciones excluidas de Finnegans:** se mantienen sin exportar. FN6 no habilita tipos ni cambia su configuración. En Neon Development, «VACACIONES AGRARIOS» (022) y «VACACIONES ADMINISTRATIVAS» (023) siguen con `exportsToFinnegans = false` (consulta de solo lectura, 2026-12-28). Habilitarlas sigue siendo una decisión de RRHH (§9, criterio de aceptación 6).
+- **Migración FN6** (`20261223120000_finnegans_export_batch_selection`): aplicada sólo en Neon Development (§24.9); falta en Production.
+- **Cierre:** commit y push de `feat/finnegans-selective-export`; PR hacia `pre-development` preparado, sin merge ni despliegue.
+- **Pendiente:** importación real del archivo en Finnegans. No se hizo.

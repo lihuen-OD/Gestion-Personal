@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildReadinessSummary, evaluateNoveltyReadiness, type NoveltyReadinessInput } from "./finnegansExport.readiness";
+import { blockFixes, buildReadinessSummary, evaluateNoveltyReadiness, type NoveltyReadinessInput } from "./finnegansExport.readiness";
 
 function baseInput(overrides: Partial<NoveltyReadinessInput> = {}): NoveltyReadinessInput {
   return {
@@ -132,5 +132,43 @@ describe("buildReadinessSummary — Etapa 15L.3A", () => {
       "1 novedad sin código Finnegans configurado",
       "1 novedad sin fecha hasta (vigencia requerida)",
     ]);
+  });
+});
+
+// FN6-5 (plan §24.10): qué corregir para desbloquear una fila.
+describe("blockFixes — FN6-5", () => {
+  const hoursType = { allowsHours: true, allowsDateRange: false };
+  const daysType = { allowsHours: false, allowsDateRange: true };
+
+  it("código o unidad faltantes: configuración del tipo", () => {
+    expect(blockFixes(["MISSING_LINK"], daysType)).toEqual(["NOVELTY_TYPE"]);
+    expect(blockFixes(["MISSING_VALUE_UNIT"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("cantidad: la novedad si el tipo la carga; si no, la unidad del tipo está mal configurada", () => {
+    expect(blockFixes(["MISSING_HOURS_QUANTITY"], hoursType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_HOURS_QUANTITY"], daysType)).toEqual(["NOVELTY_TYPE"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], daysType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("fecha hasta: la novedad en un tipo con rango; un tipo sin rango no la carga", () => {
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], daysType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("cobertura: Gestión horaria; varias correcciones, sin repetir y en orden fijo", () => {
+    expect(blockFixes(["COVERAGE_REVIEW_PENDING"], daysType)).toEqual(["COVERAGE"]);
+    expect(blockFixes(["COVERAGE_MISSING", "COVERAGE_REVIEW_PENDING"], hoursType)).toEqual(["COVERAGE"]);
+    expect(blockFixes(["COVERAGE_REVIEW_PENDING", "MISSING_VALIDITY_TO_DATE", "MISSING_LINK", "MISSING_DAYS_QUANTITY"], daysType)).toEqual(["NOVELTY", "NOVELTY_TYPE", "COVERAGE"]);
+    expect(blockFixes([], daysType)).toEqual([]);
+  });
+
+  it("§24.12: con la configuración congelada no se ofrece el tipo; sin saber si admitía rango, la fecha hasta no tiene corrección", () => {
+    expect(blockFixes(["MISSING_LINK", "MISSING_HOURS_QUANTITY"], { ...hoursType, frozen: true })).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], { ...hoursType, frozen: true })).toEqual([]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], { ...daysType, frozen: true })).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE", "COVERAGE_MISSING"], { allowsHours: false, allowsDateRange: null, frozen: true })).toEqual(["COVERAGE"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], { allowsHours: false, allowsDateRange: null })).toEqual([]);
   });
 });

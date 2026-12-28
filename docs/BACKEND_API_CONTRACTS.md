@@ -1402,13 +1402,21 @@ Mismos roles, body y reglas que `POST /api/novelties`, más `document`, con los 
 - Si una subida falla, borra las anteriores y responde `502 NOVELTY_DOCUMENT_UPLOAD_FAILED` (un archivo inválido responde su `4xx` de validación). Si la transacción falla, borra los archivos subidos y responde el error del alta. Nunca queda una novedad sin su documento; si el borrado compensatorio falla, el archivo queda huérfano en el storage, sin filas, y se registra como error crítico.
 - Respuesta: igual que `POST /api/novelties`.
 
+### Ver una novedad
+
+```txt
+GET /api/novelties/:id
+```
+
+FN6-5 (`docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24.10): la novedad tal como está guardada (mismo cuerpo que la respuesta de `PATCH`), para corregirla con el formulario de carga. Mismos roles y alcance que `PATCH`: fuera de alcance o inexistente → `404 NOVELTY_NOT_FOUND`. Sólo lectura: no audita ni se cachea.
+
 ### Corregir
 
 ```txt
 PATCH /api/novelties/:id
 ```
 
-Roles operativos (RRHH, Supervisión, Carga horaria) dentro del alcance del legajo (fuera de alcance → `404 NOVELTY_NOT_FOUND`) y de los roles de carga del tipo. Body parcial: `noveltyTypeId`, `fromDate`, `toDate`, `quantityHours`, `quantityDays`, `observation`, `targetHourConceptId` (al menos uno). Aplica las mismas validaciones que el alta (tipo activo, cantidades, solapamiento excluyendo la propia fila), recalcula la cobertura diaria en la misma transacción y deja la novedad efectiva (`APROBADO`). Un período `CERRADO` (el anterior o el nuevo) responde `409 PERIOD_CLOSED` para todos los roles.
+Roles operativos (RRHH, Supervisión, Carga horaria) dentro del alcance del legajo (fuera de alcance → `404 NOVELTY_NOT_FOUND`) y de los roles de carga del tipo. Body parcial: `noveltyTypeId`, `fromDate`, `toDate`, `quantityHours`, `quantityDays`, `observation`, `targetHourConceptId` (al menos uno). Aplica las mismas validaciones que el alta (tipo activo, cantidades, solapamiento excluyendo la propia fila), recalcula la cobertura diaria en la misma transacción y deja la novedad efectiva (`APROBADO`). Un período `CERRADO` (el anterior o el nuevo) responde `409 PERIOD_CLOSED` para todos los roles cuando el tipo registra tiempo (`coverageMode` distinto de `NONE`); un tipo sin tiempo no cuenta para el cierre (`docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §6.3). No exige ni modifica la documentación: los `EmployeeDocument` vinculados por `noveltyId` se conservan.
 
 Los endpoints `POST /api/novelties/:id/approve|reject` y `POST /api/novelties/bulk-approve` fueron retirados: toda novedad nace efectiva (`APROBADO`) al guardarse y no se notifica a RRHH.
 
@@ -1856,7 +1864,11 @@ exportable        boolean   (fila lista; el cierre mensual ya no bloquea, D15)
 reasonCodes       string[]  (motivos de bloqueo de la fila; [] si es exportable)
 rangeInProgress   boolean   (el rango de la fila termina hoy o después; exportable, con aviso, D17)
 exportState       { status: "NEW" | "EXPORTED" | "MODIFIED", fileCount: number, lastBatchId: string | null }
+fixes             ("NOVELTY" | "NOVELTY_TYPE" | "COVERAGE")[]  (FN6-5: dónde se resuelve el bloqueo; [] si es exportable)
+noveltyTypeId     string    (FN6-5: referencia técnica para abrir la configuración del tipo; nunca se muestra ni entra en hashes ni archivos)
 ```
+
+`fixes` depende del tipo (§24.10): código o unidad faltantes → `NOVELTY_TYPE`; cantidad faltante → `NOVELTY` si el tipo la carga (horas en tipos con horas, días calculados con las fechas en el resto) y `NOVELTY_TYPE` si no; fecha hasta faltante → `NOVELTY` en un tipo con rango (en uno sin rango la vigencia es `fromDate`); días en revisión o sin cobertura calculada → `COVERAGE`, que se resuelve en Gestión horaria de la persona en el período (§24.11; el frontend usa el `employeeId` que cada fila ya trae). Con la configuración congelada de un cierre `CERRADO` (§24.12) nunca hay `NOVELTY_TYPE` (cambiar el tipo no cambia ese período), y si el cierre no guardó si el tipo admitía rango, la fecha hasta faltante no tiene corrección.
 
 `exportState` se calcula por novedad **y período** con los lotes del período (los de otros meses no
 cuentan): `fileCount` = archivos generados que la incluyeron; `MODIFIED` = sus columnas difieren de la

@@ -6,6 +6,8 @@ import {
   adaptNoveltyLoadValues,
   buildNoveltyCreateInput,
   buildNoveltyPreviewInput,
+  correctionLoadValues,
+  correctionTargetHourOptions,
   initialNoveltyLoadValues,
   noveltyLoadIssues,
   noveltyLoadLayout,
@@ -151,5 +153,83 @@ describe("límite de personas por alta (ADR §15.1)", () => {
   it("sin documento: se conserva el máximo de 250", () => {
     expect(employees(fixed, values(), 250)).toEqual([]);
     expect(employees(fixed, values(), 251)).toEqual(["Podés cargar la novedad para hasta 250 personas por vez."]);
+  });
+});
+
+// FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.10): corregir con los campos del alta.
+describe("corrección de una novedad guardada (FN6-5)", () => {
+  const source = { fromDate: "2026-11-16", toDate: null, quantityHours: null, observation: "Nota" };
+
+  it("toDate nulo queda vacío (un solo día); un rango guardado se conserva sólo si el tipo lo admite", () => {
+    expect(correctionLoadValues(expected, source)).toEqual(values({ observation: "Nota" }));
+    expect(correctionLoadValues(expected, { ...source, toDate: "2026-11-20" }).toDate).toBe("2026-11-20");
+    expect(correctionLoadValues(fixed, { ...source, toDate: "2026-11-20" }).toDate).toBe("");
+  });
+
+  it("la cantidad guardada vuelve al campo de horas que el tipo usa", () => {
+    expect(correctionLoadValues(manual, { ...source, quantityHours: 1.5 }).duration).toBe("01:30");
+    expect(correctionLoadValues(fixed, { ...source, quantityHours: 1.5 })).toMatchObject({ duration: "", legacyHours: "" });
+  });
+
+  it("la documentación obligatoria no se vuelve a pedir al corregir", () => {
+    const withDocument = type({}, { requiresDocumentation: true });
+    expect(noveltyLoadIssues(withDocument, values(), 1).map((issue) => issue.field)).toContain("file");
+    expect(noveltyLoadIssues(withDocument, values(), 1, { correction: true })).toEqual([]);
+  });
+});
+
+// FN6-5 (plan §24.12): hallazgos de la revisión final.
+describe("corrección: horas obligatorias por el motivo del bloqueo (FN6-5 §24.12)", () => {
+  const legacyHoursType = type({}, { allowsHours: true });
+  const hoursIssue = (options: Parameters<typeof noveltyLoadIssues>[3], legacyHours = "") => noveltyLoadIssues(legacyHoursType, values({ legacyHours }), 1, options).filter((issue) => issue.field === "legacyHours");
+
+  it("sin horas por falta de cantidad: vacía o inválida no pasa; una cantidad válida (00:01–744:00) sí", () => {
+    expect(hoursIssue({ correction: true, requireHours: true })).toHaveLength(1);
+    expect(hoursIssue({ correction: true, requireHours: true }, "00:00")).toHaveLength(1);
+    expect(hoursIssue({ correction: true, requireHours: true }, "744:01")).toHaveLength(1);
+    expect(hoursIssue({ correction: true, requireHours: true }, "02:30")).toEqual([]);
+  });
+
+  it("sin ese motivo (y en el alta) la cantidad sigue siendo opcional", () => {
+    expect(hoursIssue({ correction: true })).toEqual([]);
+    expect(hoursIssue({})).toEqual([]);
+  });
+
+  it("si el tipo ya no carga horas, la corrección no puede resolver el bloqueo: no se guarda", () => {
+    const issues = noveltyLoadIssues(type({}, { allowsHours: false }), values(), 1, { correction: true, requireHours: true });
+    expect(issues).toEqual([{ field: "type", message: expect.stringContaining("ya no permite cargar horas") }]);
+  });
+});
+
+describe("corrección: «Aplica sobre hora» por id (FN6-5 §24.12)", () => {
+  const concept = (id: string, name: string, code: string, status: "ACTIVO" | "INACTIVO" = "ACTIVO", systemRole: "NORMAL_BASE" | null = null) => ({ id, name, code, status, systemRole });
+  const normal = concept("hc-n", "Hora normal", "HN", "ACTIVO", "NORMAL_BASE");
+  const otherNormalName = concept("hc-n2", "Hora normal", "HN2");
+  const extraOld = concept("hc-old", "Hora extra", "HE1", "INACTIVO");
+  const extraNew = concept("hc-new", "Hora extra", "HE2");
+  const night = concept("hc-night", "Nocturna", "NOC");
+  const concepts = [normal, otherNormalName, extraOld, extraNew, night];
+
+  it("primero la guardada tal cual (inactiva, con código si el nombre se repite) y después las activas habilitadas por id", () => {
+    expect(correctionTargetHourOptions("hc-old", concepts, [{ enabledHourConcepts: [{ id: "hc-new" }] }])).toEqual([
+      { value: "hc-old", label: "Hora extra · HE1 (inactivo)" },
+      { value: "hc-n", label: "Hora normal" },
+      { value: "hc-new", label: "Hora extra · HE2" },
+    ]);
+  });
+
+  it("sin hora guardada: «Sin hora asignada» (null), nunca la hora normal por defecto", () => {
+    expect(correctionTargetHourOptions(null, concepts, [{ enabledHourConcepts: [] }])[0]).toEqual({ value: "", label: "Sin hora asignada" });
+  });
+
+  it("una guardada que ya no existe se conserva por id; la normal sale de NORMAL_BASE y no por nombre", () => {
+    expect(correctionTargetHourOptions("hc-gone", concepts, [{ enabledHourConcepts: [] }])).toEqual([
+      { value: "hc-gone", label: "La hora guardada (ya no existe)" },
+      { value: "hc-n", label: "Hora normal" },
+    ]);
+  });
+
+  it("sin la lista por id, las habilitadas por nombre (todas las activas con ese nombre, con su código)", () => {
+    expect(correctionTargetHourOptions("hc-n", concepts, [{ enabledHours: ["Hora extra", "Nocturna"] }]).map((option) => option.value)).toEqual(["hc-n", "hc-new", "hc-night"]);
   });
 });

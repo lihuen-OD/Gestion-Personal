@@ -2,7 +2,7 @@ import type { FinnegansPeriodStrategy, Prisma } from "@prisma/client";
 import { calendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { NoveltyExportCoverageDay } from "../novelties/noveltyCoverageAccounting";
 import type { FinnegansExportNovelty } from "./finnegansExport.repository";
-import { evaluateNoveltyReadiness, type FinnegansReadinessReasonCode, type FinnegansRowStatus } from "./finnegansExport.readiness";
+import { blockFixes, evaluateNoveltyReadiness, type FinnegansBlockFix, type FinnegansReadinessReasonCode, type FinnegansRowStatus } from "./finnegansExport.readiness";
 
 export type FinnegansExportRow = {
   Legajo: string;
@@ -14,6 +14,8 @@ export type FinnegansExportRow = {
   "Fecha hasta": string;
   sourceId?: string;
   employeeId?: string;
+  /** FN6-5: referencia técnica (como sourceId) para ofrecer la configuración del tipo; nunca va al archivo ni a los hashes. */
+  noveltyTypeId?: string;
   employeeName?: string;
   detail?: string;
   // Etapa 15L.3A §30: sólo para la tabla de preview del frontend — nunca se
@@ -26,6 +28,8 @@ export interface DatasetRow {
   row: FinnegansExportRow;
   ready: boolean;
   reasonCodes: FinnegansReadinessReasonCode[];
+  /** FN6-5: qué corregir para desbloquear la fila (vacío si está lista o se resuelve en Gestión horaria). */
+  fixes?: FinnegansBlockFix[];
   /** Días de cobertura en revisión dentro del período (0 si no aplica). */
   reviewDays: number;
   /** FN3: DESCRIPCION del formato de importación ("" salvo tipo con descripción habilitada). */
@@ -45,9 +49,43 @@ export function effectivePeriodStrategy(type: { finnegansPeriodStrategy?: Finneg
 }
 
 /** FN3, D6: observación como DESCRIPCION sólo si el tipo (o su configuración congelada) lo habilita; en una línea. */
-function descriptionOf(item: FinnegansExportNovelty): string {
+function descriptionOf(item: FinnegansExportCandidate): string {
   if (!item.noveltyType.finnegansIncludeDescription) return "";
   return (item.observation ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Una novedad candidata con la configuración de Finnegans del período (D16):
+ * `noveltyType` ya trae la congelada en el cierre CERRADO del legajo o la
+ * vigente. `frozenConfig` sólo existe con configuración congelada.
+ */
+export type FinnegansExportCandidate = FinnegansExportNovelty & {
+  /** FN6-5 (§24.12): `allowsDateRange` del cierre; null = snapshot anterior que no lo guardó (desconocido). */
+  frozenConfig?: { allowsDateRange: boolean | null };
+};
+
+/** Si el tipo admite rango en el período: el del cierre CERRADO (null si no se guardó) o el vigente. */
+function periodAllowsDateRange(item: FinnegansExportCandidate): boolean | null {
+  return item.frozenConfig ? item.frozenConfig.allowsDateRange : item.noveltyType.allowsDateRange;
+}
+
+/**
+ * FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.10/§24.12): fin de
+ * vigencia conocido. Un tipo sin rango (`allowsDateRange = false`) se carga
+ * siempre para un solo día y el alta guarda `toDate = null`
+ * (normalizeCreateInput): su vigencia es `fromDate`, no una fecha inventada.
+ * En un tipo con rango, `toDate = null` sigue sin fecha hasta (Etapa 15L.3A
+ * §11/§12): se corrige la novedad, nunca se completa acá. Con un cierre
+ * anterior a FN6-5 no se sabe si el tipo admitía rango al cerrar: tampoco se
+ * completa (se exporta como entonces, bloqueada).
+ */
+function knownValidityTo(item: FinnegansExportCandidate): Date | null {
+  return item.toDate ?? (periodAllowsDateRange(item) === false ? item.fromDate : null);
+}
+
+/** Qué corregir, con la configuración del período (§24.12: la de un cierre CERRADO no se cambia desde el tipo). */
+function fixesOf(item: FinnegansExportCandidate, reasonCodes: FinnegansReadinessReasonCode[]) {
+  return blockFixes(reasonCodes, { allowsHours: item.noveltyType.allowsHours, allowsDateRange: periodAllowsDateRange(item), frozen: !!item.frozenConfig });
 }
 
 function rangeKeys(from: Date, to: Date | null) {
@@ -85,7 +123,7 @@ function inclusiveDays(from: Date, to: Date) {
 
 // Etapa 15L.3A §8/§9/§10: novedades SIN cobertura — Valor 1 depende sólo de
 // finnegansValueUnit, sin fallback entre cantidades (comportamiento previo).
-function legacyValue1(item: FinnegansExportNovelty): string {
+function legacyValue1(item: FinnegansExportCandidate): string {
   const unit = item.noveltyType.finnegansValueUnit;
   if (unit === "HOURS") return decimalToString(item.quantityHours);
   if (unit === "DAYS") return decimalToString(item.quantityDays);
@@ -93,7 +131,7 @@ function legacyValue1(item: FinnegansExportNovelty): string {
   return "";
 }
 
-function baseRow(item: FinnegansExportNovelty, applicationDate: Date, validFrom: Date, validTo: Date | null, value1: string, estado: FinnegansRowStatus): FinnegansExportRow {
+function baseRow(item: FinnegansExportCandidate, applicationDate: Date, validFrom: Date, validTo: Date | null, value1: string, estado: FinnegansRowStatus): FinnegansExportRow {
   const requiresValidity = item.noveltyType.finnegansRequiresValidity;
   return {
     Legajo: item.employee.legajoFinnegans || item.employee.legajo,
@@ -107,6 +145,7 @@ function baseRow(item: FinnegansExportNovelty, applicationDate: Date, validFrom:
     "Fecha hasta": requiresValidity ? formatDate(validTo) : "",
     sourceId: item.id,
     employeeId: item.employeeId,
+    noveltyTypeId: item.noveltyTypeId,
     employeeName: `${item.employee.lastName}, ${item.employee.firstName}`,
     detail: item.noveltyType.name,
     estado,
@@ -117,14 +156,14 @@ function reviewDaysOf(days: NoveltyExportCoverageDay[] | undefined) {
   return (days ?? []).filter((day) => day.state === "REVIEW_REQUIRED").length;
 }
 
-function legacyRow(item: FinnegansExportNovelty, days: NoveltyExportCoverageDay[] | undefined): DatasetRow {
+function legacyRow(item: FinnegansExportCandidate, days: NoveltyExportCoverageDay[] | undefined): DatasetRow {
   // Sin cobertura no hay horas que leer, pero un día en revisión (p. ej. Falta
   // sin aviso incompatible con trabajo real) igual bloquea, como en el cierre.
   const reviewDays = reviewDaysOf(days);
   const readiness = evaluateNoveltyReadiness({
     quantityHours: item.quantityHours,
     quantityDays: item.quantityDays,
-    toDate: item.toDate,
+    toDate: knownValidityTo(item),
     finnegansValueUnit: item.noveltyType.finnegansValueUnit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
@@ -132,9 +171,10 @@ function legacyRow(item: FinnegansExportNovelty, days: NoveltyExportCoverageDay[
   });
   return {
     employeeId: item.employeeId,
-    row: baseRow(item, item.fromDate, item.fromDate, item.toDate, legacyValue1(item), readiness.estado),
+    row: baseRow(item, item.fromDate, item.fromDate, knownValidityTo(item), legacyValue1(item), readiness.estado),
     ready: readiness.ready,
     reasonCodes: readiness.reasonCodes,
+    fixes: fixesOf(item, readiness.reasonCodes),
     reviewDays,
     description: descriptionOf(item),
     ...rangeKeys(item.fromDate, item.toDate),
@@ -154,7 +194,7 @@ function legacyRow(item: FinnegansExportNovelty, days: NoveltyExportCoverageDay[
  * Un día en revisión bloquea la fila; sin horas que exportar no hay fila.
  * Devuelve null cuando no corresponde ninguna fila en este período.
  */
-function coverageRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
+function coverageRow(item: FinnegansExportCandidate, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
   const unit = item.noveltyType.finnegansValueUnit;
   const bounds = periodBounds(period);
   const portionFrom = item.fromDate < bounds.start ? bounds.start : item.fromDate;
@@ -176,7 +216,7 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
   const readiness = evaluateNoveltyReadiness({
     quantityHours: null,
     quantityDays: null,
-    toDate: item.toDate,
+    toDate: knownValidityTo(item),
     finnegansValueUnit: unit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
@@ -194,9 +234,10 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
           : "";
   return {
     employeeId: item.employeeId,
-    row: baseRow(item, portionFrom, portionFrom, item.toDate ? portionTo : null, value1, readiness.estado),
+    row: baseRow(item, portionFrom, portionFrom, knownValidityTo(item) ? portionTo : null, value1, readiness.estado),
     ready: readiness.ready,
     reasonCodes: readiness.reasonCodes,
+    fixes: fixesOf(item, readiness.reasonCodes),
     reviewDays,
     description: descriptionOf(item),
     ...rangeKeys(portionFrom, portionTo),
@@ -214,7 +255,7 @@ function coverageRow(item: FinnegansExportNovelty, period: string, days: Novelty
  * La Fecha Aplicación de esta fila sólo se usa en el layout legado; el formato
  * de importación la reemplaza por la elegida (D3).
  */
-function strategyRow(item: FinnegansExportNovelty, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
+function strategyRow(item: FinnegansExportCandidate, period: string, days: NoveltyExportCoverageDay[] | undefined): DatasetRow | null {
   const unit = item.noveltyType.finnegansValueUnit;
   const split = effectivePeriodStrategy(item.noveltyType) === "MONTHLY_SPLIT";
   const bounds = periodBounds(period);
@@ -236,7 +277,7 @@ function strategyRow(item: FinnegansExportNovelty, period: string, days: Novelty
   const readiness = evaluateNoveltyReadiness({
     quantityHours: unit === "HOURS" ? null : { toString: () => value1 },
     quantityDays: unit === "DAYS" && value1 === "" ? null : { toString: () => value1 },
-    toDate: item.toDate,
+    toDate: knownValidityTo(item),
     finnegansValueUnit: unit,
     finnegansRequiresValidity: item.noveltyType.finnegansRequiresValidity,
     hasFinnegansCode: !!item.noveltyType.finnegansCode,
@@ -244,9 +285,10 @@ function strategyRow(item: FinnegansExportNovelty, period: string, days: Novelty
   });
   return {
     employeeId: item.employeeId,
-    row: baseRow(item, split ? from : item.fromDate, from, item.toDate ? to : null, value1, readiness.estado),
+    row: baseRow(item, split ? from : item.fromDate, from, knownValidityTo(item) ? to : null, value1, readiness.estado),
     ready: readiness.ready,
     reasonCodes: readiness.reasonCodes,
+    fixes: fixesOf(item, readiness.reasonCodes),
     reviewDays,
     description: descriptionOf(item),
     ...rangeKeys(from, to),
@@ -261,7 +303,7 @@ function strategyRow(item: FinnegansExportNovelty, period: string, days: Novelty
  */
 export function buildFinnegansNoveltyExportRows(input: {
   period: string;
-  novelties: FinnegansExportNovelty[];
+  novelties: FinnegansExportCandidate[];
   coverageByNovelty: ReadonlyMap<string, NoveltyExportCoverageDay[]>;
 }): DatasetRow[] {
   const rows: DatasetRow[] = [];

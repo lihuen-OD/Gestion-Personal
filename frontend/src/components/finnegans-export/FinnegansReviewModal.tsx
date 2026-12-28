@@ -118,7 +118,7 @@ export function FinnegansReviewModal({ session, failure, exporting, reviewing, o
                           <span className="table-sub">{entry.row.detail}</span>
                         </td>
                         {FINNEGANS_IMPORT_COLUMNS.map((column) => (
-                          <td key={column} className={column === "DESCRIPCION" ? undefined : "finnegans-nowrap"}>
+                          <td key={column} className={column === "DESCRIPCION" ? undefined : "cell-nowrap"}>
                             {column === "LEGAJO" ? <b>{entry.row.LEGAJO}</b>
                               : column === "DESCRIPCION" ? (!entry.row.DESCRIPCION ? "-" : showDescriptions ? <OverflowCell value={entry.row.DESCRIPCION} /> : <span className="table-sub">Oculta</span>)
                               : entry.row[column] || "-"}

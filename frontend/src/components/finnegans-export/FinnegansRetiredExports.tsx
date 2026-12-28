@@ -41,8 +41,8 @@ export function FinnegansRetiredExports({ retired, batches }: { retired: Finnega
                   <OverflowCell value={item.employeeName || "-"} />
                   <span className="table-sub">{item.detail}</span>
                 </td>
-                <td className="finnegans-nowrap"><b>{item.legajo}</b></td>
-                <td>{item.noveltyCode || "-"}</td>
+                <td className="cell-nowrap"><b>{item.legajo}</b></td>
+                <td className="cell-nowrap">{item.noveltyCode || "-"}</td>
                 <td>{item.value1 || "-"}</td>
                 <td><FinnegansValidity from={item.validFrom} to={item.validTo} /></td>
                 <td><Badge tone={item.reason === "NO_LONGER_EXPORTED" ? "warning" : "danger"}>{retiredReasonLabels[item.reason]}</Badge></td>

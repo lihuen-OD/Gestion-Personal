@@ -2362,6 +2362,9 @@ a.employee-hours-status-item:hover{border-color:var(--ds-blue-300);background:va
 tr.finnegans-row-blocked td{background:var(--color-bg-subtle)}
 .finnegans-person{min-width:136px}
 .finnegans-nowrap{white-space:nowrap}
+.finnegans-fix-actions{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-3);margin-top:var(--space-2)}
+.finnegans-fix-actions .table-link{margin-left:0;padding:0;cursor:pointer;align-items:flex-start;white-space:normal;text-align:left}.finnegans-fix-actions .table-link svg{flex:none;margin-top:2px}
+.finnegans-fix-actions .table-link:disabled{opacity:.55;cursor:not-allowed}
 .finnegans-notes .finnegans-refreshing{display:flex;align-items:center;gap:var(--space-2)}
 .finnegans-table-refreshing tbody{opacity:.55;transition:opacity .15s}
 .sortable-header{display:inline-block;margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;letter-spacing:inherit;text-align:inherit;text-transform:inherit;cursor:pointer}

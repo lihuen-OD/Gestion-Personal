@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Navigate } from "react-router-dom";
-import { AlertTriangle, CheckCircle2, Eye, EyeOff, FileBarChart, FilePen, FilePlus2, History, ListChecks, RefreshCw } from "lucide-react";
+import { Link, Navigate } from "react-router-dom";
+import { AlertTriangle, CalendarClock, CheckCircle2, Eye, EyeOff, FileBarChart, FilePen, FilePlus2, History, ListChecks, RefreshCw, Settings2 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { roleLevel } from "../utils/roles";
 import { useAsyncAction } from "../utils/useAsyncAction";
@@ -17,11 +17,17 @@ import { FinnegansExportHistory } from "../components/finnegans-export/Finnegans
 import { FinnegansRetiredExports } from "../components/finnegans-export/FinnegansRetiredExports";
 import { FinnegansValidity } from "../components/finnegans-export/FinnegansValidity";
 import { FinnegansReviewModal, type FinnegansReviewSession } from "../components/finnegans-export/FinnegansReviewModal";
+import { NoveltyModal } from "../components/novelties/NoveltyModal";
+import { ApiError, getUserErrorMessage } from "../services/api/apiClient";
+import { employeeApiService } from "../services/api/employeeApiService";
+import { noveltyApiService, type NoveltyCorrectionSource } from "../services/api/noveltyApiService";
+import type { Employee } from "../types";
 import {
   finnegansExportApiService,
   type FinnegansExportHistoryEntry,
   type FinnegansExportPreview,
   type FinnegansExportRequest,
+  type FinnegansPreviewEntry,
 } from "../services/api/finnegansExportApiService";
 import { downloadFinnegansImportXls, FINNEGANS_XLS_MAX_DATA_ROWS, FinnegansXlsCellTooLongError, FinnegansXlsRowLimitError, findXlsCellTooLong } from "../utils/finnegansExportFile";
 import {
@@ -36,12 +42,15 @@ import {
   filterCounts,
   matchesFilter,
   matchesSearch,
+  blockedByTheSameFix,
   pruneSelection,
   reasonLabels,
+  selectionAfterFix,
   type FinnegansExportFailure,
   type FinnegansExportFilter,
 } from "../utils/finnegansSelection";
 import { currentMonthPeriod } from "../utils/period";
+import { clearFinnegansExportReturn, readFinnegansExportReturn, saveFinnegansExportReturn } from "../utils/finnegansExportReturn";
 import { formatCalendarDate, formatDateTime } from "../utils/date";
 
 // FN6-4 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): RRHH elige
@@ -64,26 +73,35 @@ const plural = (count: number, singular: string, pluralForm: string) => `${count
 
 export function FinnegansExportPage() {
   const { user } = useAuth();
-  const [period, setPeriod] = useState(currentMonthPeriod());
+  // FN6-5: al volver de resolver un bloqueo en otra pantalla, la vista que se
+  // dejó (período, fecha, pestaña y selección). Se lee una vez y se descarta.
+  const [returned] = useState(() => readFinnegansExportReturn(user?.id));
+  useEffect(() => clearFinnegansExportReturn(), []);
+  const [period, setPeriod] = useState(returned?.period ?? currentMonthPeriod());
   // "" = la fecha por defecto del backend (último día del período, D3).
-  const [applicationDate, setApplicationDate] = useState("");
+  const [applicationDate, setApplicationDate] = useState(returned?.applicationDate ?? "");
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<FinnegansExportFilter>("NEW");
+  const [filter, setFilter] = useState<FinnegansExportFilter>(returned?.filter ?? "NEW");
   // FN4 §21 (privacidad): ver descripciones se autoriza para UNA preview recibida.
   const [descriptionsRevealedFor, setDescriptionsRevealedFor] = useState<FinnegansExportPreview | null>(null);
   const [preview, setPreview] = useState<FinnegansExportPreview | undefined>();
   const [status, setStatus] = useState<"loading" | "success" | "error">("loading");
   const [refreshing, setRefreshing] = useState(true);
   const [retry, setRetry] = useState(0);
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(returned?.selected));
   // La selección vuelve a "sin exportar" con un período nuevo y después de generar un archivo.
-  const resetSelection = useRef(true);
+  const resetSelection = useRef(!returned);
   const [pageError, setPageError] = useState("");
   const [notice, setNotice] = useState("");
   const [historyBatches, setHistoryBatches] = useState<FinnegansExportHistoryEntry[]>([]);
   const [historyStatus, setHistoryStatus] = useState<"loading" | "success" | "error">("loading");
   const [session, setSession] = useState<FinnegansReviewSession | null>(null);
   const [modalFailure, setModalFailure] = useState<FinnegansExportFailure | null>(null);
+  // FN6-5: corregir una novedad bloqueada con el formulario de carga.
+  const [correction, setCorrection] = useState<{ source: NoveltyCorrectionSource; employee: Employee; reasons: FinnegansPreviewEntry["reasonCodes"] } | null>(null);
+  const [openingCorrectionId, setOpeningCorrectionId] = useState<string | null>(null);
+  // Las novedades que se fueron a corregir, para decidir su selección con la vista previa nueva.
+  const fixedIds = useRef<readonly string[]>(returned?.fixing ?? []);
 
   const bounds = applicationDateBounds(period);
   const dateError = !bounds
@@ -113,9 +131,12 @@ export function FinnegansExportPage() {
       .then((result) => {
         if (!mounted) return;
         const reset = resetSelection.current;
+        const fixed = fixedIds.current;
         resetSelection.current = false;
+        fixedIds.current = [];
         setPreview(result);
-        setSelected((current) => (reset ? defaultSelection(result.entries) : pruneSelection(current, result.entries)));
+        // FN6-5: después de una corrección se conserva la selección manual.
+        setSelected((current) => (reset ? defaultSelection(result.entries) : fixed.length ? selectionAfterFix(current, result.entries, fixed) : pruneSelection(current, result.entries)));
         setStatus("success");
       })
       .catch(() => {
@@ -234,6 +255,41 @@ export function FinnegansExportPage() {
       }
     }
   });
+
+  const { isRunning: openingCorrection, run: openCorrection } = useAsyncAction(async (noveltyId: string, reasons: FinnegansPreviewEntry["reasonCodes"]) => {
+    setPageError("");
+    setNotice("");
+    setOpeningCorrectionId(noveltyId);
+    try {
+      const source = await noveltyApiService.getForCorrection(noveltyId);
+      const employee = await employeeApiService.getById(source.employeeId);
+      setCorrection({ source, employee, reasons });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        setPageError("La novedad ya no existe o no está a tu alcance. Se actualizaron las novedades del período.");
+        setRetry((value) => value + 1);
+      } else {
+        setPageError(getUserErrorMessage(error, "No pudimos abrir la novedad para corregirla. Intentá nuevamente."));
+      }
+    } finally {
+      setOpeningCorrectionId(null);
+    }
+  });
+
+  const correctionSaved = () => {
+    if (!correction) return;
+    fixedIds.current = [correction.source.id];
+    setCorrection(null);
+    setNotice("Se guardó la corrección. Las novedades del período se actualizan con los datos nuevos.");
+    setRetry((value) => value + 1);
+  };
+
+  // FN6-5: antes de ir a resolver un bloqueo a otra pantalla, se guarda la vista para volver a ella.
+  const rememberReturn = (fixing: string[]) => {
+    if (!user) return;
+    // La selección es la de la vista previa en pantalla: se guarda con su período.
+    saveFinnegansExportReturn({ userId: user.id, period: preview?.period ?? period, applicationDate, filter, selected: [...selected], fixing });
+  };
 
   const startReview = () => {
     if (!preview) return;
@@ -368,7 +424,7 @@ export function FinnegansExportPage() {
             {blockedCount ? (
               <div className="info-note readiness-blocked">
                 <b>⚠ {blockedCount === 1 ? "1 novedad no se puede exportar todavía" : `${blockedCount} novedades no se pueden exportar todavía`}</b>
-                <p>El motivo figura en la columna «Estado». Las demás se pueden exportar igual.</p>
+                <p>El motivo figura en la columna «Estado», con la acción para corregirlo cuando se resuelve desde acá. Las demás se pueden exportar igual.</p>
               </div>
             ) : null}
             {selectedInProgress ? (
@@ -477,8 +533,8 @@ export function FinnegansExportPage() {
                       <OverflowCell value={row.employeeName || "-"} />
                       <span className="table-sub">{row.detail}</span>
                     </td>
-                    <td className="finnegans-nowrap"><b>{row.LEGAJO}</b></td>
-                    <td>{row.NOVEDAD || "-"}</td>
+                    <td className="cell-nowrap"><b>{row.LEGAJO}</b></td>
+                    <td className="cell-nowrap">{row.NOVEDAD || "-"}</td>
                     <td>{row.VALOR1 || "-"}</td>
                     <td><FinnegansValidity from={row.FECHADESDE} to={row.FECHAHASTA} /></td>
                     <td>{!row.DESCRIPCION ? "-" : showDescriptions ? <OverflowCell value={row.DESCRIPCION} /> : <span className="table-sub">Oculta</span>}</td>
@@ -495,6 +551,44 @@ export function FinnegansExportPage() {
                         {row.aviso ? <Badge tone="warning">{duplicateWarningLabels[row.aviso]}</Badge> : null}
                       </div>
                       {entry.reasonCodes.map((code) => <span key={code} className="table-sub">{reasonLabels[code]}</span>)}
+                      {!entry.exportable && entry.fixes.length ? (
+                        <div className="finnegans-fix-actions">
+                          {entry.fixes.includes("NOVELTY") ? (
+                            <button
+                              type="button"
+                              className="table-link"
+                              disabled={selectionLocked || openingCorrection}
+                              aria-label={`Corregir novedad: ${label}`}
+                              onClick={() => void openCorrection(entry.noveltyId, entry.reasonCodes)}
+                            >
+                              <FilePen size={14} aria-hidden="true" />
+                              {openingCorrectionId === entry.noveltyId ? "Abriendo..." : "Corregir novedad"}
+                            </button>
+                          ) : null}
+                          {entry.fixes.includes("NOVELTY_TYPE") && entry.noveltyTypeId ? (
+                            <Link
+                              className="table-link"
+                              to={`/configuracion/tipos-novedades/${entry.noveltyTypeId}`}
+                              aria-label={row.detail ? `Configurar tipo ${row.detail}` : "Configurar tipo"}
+                              onClick={() => rememberReturn(blockedByTheSameFix(entries, entry, "NOVELTY_TYPE"))}
+                            >
+                              <Settings2 size={14} aria-hidden="true" />
+                              Configurar tipo
+                            </Link>
+                          ) : null}
+                          {entry.fixes.includes("COVERAGE") && entry.employeeId ? (
+                            <Link
+                              className="table-link"
+                              to={`/horas/${entry.employeeId}?period=${encodeURIComponent(preview?.period ?? period)}`}
+                              aria-label={`Revisar cobertura en Gestión horaria: ${label}`}
+                              onClick={() => rememberReturn(blockedByTheSameFix(entries, entry, "COVERAGE"))}
+                            >
+                              <CalendarClock size={14} aria-hidden="true" />
+                              Revisar cobertura
+                            </Link>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </td>
                   </tr>
                 );
@@ -513,6 +607,17 @@ export function FinnegansExportPage() {
       <Section title="Historial de archivos" subtitle="Archivos ya generados para el período. Cada uno se descarga tal como se generó." action={<History size={22} />}>
         {bounds ? <FinnegansExportHistory status={historyStatus} batches={historyBatches} period={period} /> : <div className="empty"><span>Elegí un período para ver el historial.</span></div>}
       </Section>
+
+      {correction ? (
+        <NoveltyModal
+          employees={[correction.employee]}
+          correction={correction.source}
+          correctionReasons={correction.reasons}
+          contextNote="Al guardar se recalcula la cobertura de la novedad y se actualizan las novedades del período. La selección que hiciste se conserva."
+          close={() => setCorrection(null)}
+          saved={correctionSaved}
+        />
+      ) : null}
 
       {session ? (
         <FinnegansReviewModal

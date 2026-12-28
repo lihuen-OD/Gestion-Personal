@@ -76,6 +76,41 @@ export function evaluateNoveltyReadiness(input: NoveltyReadinessInput): NoveltyR
   return { ready: reasonCodes.length === 0, estado: resolveRowStatus(reasonCodes), reasonCodes };
 }
 
+/**
+ * FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.10): qué hay que corregir
+ * para desbloquear la fila — los datos de la novedad o la configuración de su
+ * tipo. Depende del tipo: las horas sólo se cargan en tipos con horas y los
+ * días los calcula el backend con las fechas, así que una cantidad que el
+ * tipo no carga es un problema de configuración. Los motivos de cobertura
+ * (días en revisión o sin cobertura calculada) se resuelven en Gestión horaria
+ * de la persona en el período (`COVERAGE`).
+ */
+export type FinnegansBlockFix = "NOVELTY" | "NOVELTY_TYPE" | "COVERAGE";
+
+/**
+ * `allowsHours` es el del tipo vigente (lo que permite el formulario de
+ * corrección). `allowsDateRange` y `frozen` son los del período (§24.12): con
+ * la configuración congelada de un cierre CERRADO, cambiar el tipo no cambia
+ * ese período, así que nunca se ofrece `NOVELTY_TYPE`; si el cierre no guardó
+ * si el tipo admitía rango (null), la falta de fecha hasta no tiene corrección
+ * desde acá.
+ */
+export function blockFixes(
+  reasonCodes: readonly FinnegansReadinessReasonCode[],
+  type: { allowsHours: boolean; allowsDateRange: boolean | null; frozen?: boolean },
+): FinnegansBlockFix[] {
+  const fixes = new Set<FinnegansBlockFix>();
+  for (const code of reasonCodes) {
+    if (code === "MISSING_LINK" || code === "MISSING_VALUE_UNIT") fixes.add("NOVELTY_TYPE");
+    else if (code === "MISSING_HOURS_QUANTITY") fixes.add(type.allowsHours ? "NOVELTY" : "NOVELTY_TYPE");
+    else if (code === "MISSING_DAYS_QUANTITY") fixes.add(type.allowsHours ? "NOVELTY_TYPE" : "NOVELTY");
+    else if (code === "MISSING_VALIDITY_TO_DATE" && type.allowsDateRange !== null) fixes.add(type.allowsDateRange ? "NOVELTY" : "NOVELTY_TYPE");
+    else if (code === "COVERAGE_REVIEW_PENDING" || code === "COVERAGE_MISSING") fixes.add("COVERAGE");
+  }
+  if (type.frozen) fixes.delete("NOVELTY_TYPE");
+  return (["NOVELTY", "NOVELTY_TYPE", "COVERAGE"] as const).filter((fix) => fixes.has(fix));
+}
+
 function resolveRowStatus(reasonCodes: FinnegansReadinessReasonCode[]): FinnegansRowStatus {
   if (reasonCodes.includes("MISSING_LINK") || reasonCodes.includes("MISSING_VALUE_UNIT") || reasonCodes.includes("MISSING_VALIDITY_TO_DATE")) {
     return "FALTA_CONFIGURACION";

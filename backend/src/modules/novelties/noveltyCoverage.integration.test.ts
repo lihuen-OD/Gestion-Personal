@@ -665,7 +665,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       };
       // FN6: la vista previa agrega, por fila, datos de selección que no son celdas exportadas.
       const visible = (rows: Array<Record<string, unknown>>) =>
-        rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, exportable: _exportable, reasonCodes: _reasonCodes, rangeInProgress: _rangeInProgress, exportState: _exportState, ...cells }) => cells);
+        rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, noveltyTypeId: _noveltyTypeId, exportable: _exportable, reasonCodes: _reasonCodes, fixes: _fixes, rangeInProgress: _rangeInProgress, exportState: _exportState, ...cells }) => cells);
 
       // Junio: TBF en horas, cierre CERRADO. Después el tipo cambia a NUEVO en días.
       await create("rrhh", { employeeIds: [employees.a], noveltyTypeId: tramiteFinnegans, fromDate: "2027-06-14" });

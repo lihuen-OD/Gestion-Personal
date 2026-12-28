@@ -67,6 +67,33 @@ export function pruneSelection(selected: ReadonlySet<string>, entries: readonly 
   return new Set([...selected].filter((id) => exportable.has(id)));
 }
 
+/**
+ * FN6-5: selección después de actualizar la vista previa por una corrección
+ * (la novedad, la configuración de su tipo o su cobertura). Conserva la manual
+ * (podada a las exportables) y suma las novedades que se fueron a corregir
+ * sólo si quedaron exportables y nunca salieron en un archivo: una ya
+ * exportada (modificada o no) no se elige sola, porque reexportarla pide
+ * confirmación.
+ */
+export function selectionAfterFix(selected: ReadonlySet<string>, entries: readonly FinnegansPreviewEntry[], fixedIds: readonly string[]): Set<string> {
+  const next = pruneSelection(selected, entries);
+  const fixed = new Set(fixedIds);
+  for (const entry of entries) {
+    if (fixed.has(entry.noveltyId) && entry.exportable && entry.exportState.status === "NEW") next.add(entry.noveltyId);
+  }
+  return next;
+}
+
+/**
+ * FN6-5: las filas bloqueadas que resuelve la misma corrección fuera de esta
+ * pantalla: las del mismo tipo (configuración) o las de la misma persona
+ * (cobertura en Gestión horaria).
+ */
+export function blockedByTheSameFix(entries: readonly FinnegansPreviewEntry[], entry: FinnegansPreviewEntry, fix: "NOVELTY_TYPE" | "COVERAGE"): string[] {
+  const sameTarget = (item: FinnegansPreviewEntry) => (fix === "NOVELTY_TYPE" ? item.noveltyTypeId === entry.noveltyTypeId : item.employeeId === entry.employeeId);
+  return entries.filter((item) => !item.exportable && item.fixes.includes(fix) && sameTarget(item)).map((item) => item.noveltyId);
+}
+
 export function matchesFilter(entry: FinnegansPreviewEntry, filter: FinnegansExportFilter) {
   return filter === "ALL" || entry.exportState.status === filter;
 }
