@@ -89,7 +89,8 @@ export function MonthlyClosureHoursExportDialog({ period, closedCount, closedEmp
       {emptyReason ? <p className="closure-export-empty">{emptyReason}</p> : null}
       <div className="info-note">
         El Excel tiene una fila por legajo con Horas totales, Horas normales y cada concepto horario, en horas para liquidación
-        (con los multiplicadores de horas especiales) tal como quedaron en cada cierre. No incluye novedades: se exportan a Finnegans.
+        (con los multiplicadores de horas especiales) tal como quedaron en cada cierre. Horas normales incluye la cobertura de novedades
+        aprobadas que computan en la liquidación (por ejemplo, vacaciones); esas novedades también se informan en la exportación a Finnegans.
       </div>
       {error ? <div className="form-error" role="alert">{error}</div> : null}
       <div className="form-actions">

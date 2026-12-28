@@ -54,6 +54,23 @@ export function missingAssignmentNote(legajos: string[]) {
   return `${legajos.length === 1 ? "El legajo" : "Los legajos"} ${listed} ${legajos.length === 1 ? "tiene" : "tienen"} el mes cerrado antes de que el sistema guardara los conceptos asignados: no se dispone de ese dato histórico, así que un concepto sin horas se muestra con — aunque pudiera haber estado asignado.`;
 }
 
+/** Legajos por fila en las listas completas de la hoja Información (legibles con el ancho de la columna). */
+export const INFO_LEGAJOS_PER_ROW = 15;
+
+type InfoNote = string | { text: string; details: string[] };
+
+/**
+ * Cierres V1 (anteriores al motor de cobertura): la hoja Horas no los distingue
+ * de un V2 con cobertura 0, así que se nombran todos, sin recortar, en filas de
+ * hasta INFO_LEGAJOS_PER_ROW legajos debajo de la aclaración.
+ */
+export function missingNoveltyCoverageNote(legajos: string[]): { text: string; details: string[] } {
+  const details: string[] = [];
+  for (let index = 0; index < legajos.length; index += INFO_LEGAJOS_PER_ROW) details.push(legajos.slice(index, index + INFO_LEGAJOS_PER_ROW).join(", "));
+  const count = legajos.length === 1 ? "1 legajo tiene" : `${legajos.length} legajos tienen`;
+  return { text: `${count} el mes cerrado antes de que el sistema calculara la cobertura de novedades: el cierre no guardó ese dato, así que sus Horas normales no incluyen novedades. ${legajos.length === 1 ? "Legajo" : "Legajos"}:`, details };
+}
+
 export const CLOSURE_HOURS_EXPORT_NOTES = [
   "Los valores salen del cierre mensual de cada legajo, tal como quedó al cerrarse. La exportación no recalcula horas.",
   "Todas las horas están expresadas para liquidación: incluyen los multiplicadores de horas especiales (por ejemplo, feriados o domingos) de cada concepto.",
@@ -62,7 +79,8 @@ export const CLOSURE_HOURS_EXPORT_NOTES = [
   "Si dos conceptos dentro de la jornada coinciden en el mismo horario, cada uno conserva sus minutos en su propia columna.",
   "Los conceptos adicionales (por ejemplo, Colectivo) suman sus horas por separado.",
   "Se incluyen todos los conceptos activos y los que tuvieron horas en algún cierre exportado aunque hoy estén deshabilitados. En cada legajo, un guion (—) indica que el concepto no le correspondía (no estaba asignado al cerrar el mes); 00:00, que estaba asignado y no tuvo horas. Las horas registradas se informan siempre, aunque el concepto ya no esté asignado.",
-  "No incluye novedades (vacaciones, licencias y similares): se informan en la exportación a Finnegans.",
+  "Horas normales incluye la cobertura de novedades aprobadas que computan en la liquidación (por ejemplo, vacaciones o licencias), tal como quedó en el cierre y con los multiplicadores que correspondan. No incluye novedades pendientes de aprobación, en revisión ni informativas (por ejemplo, llegadas tarde), ni los días que la novedad no cubre. La cobertura nunca se suma a las columnas de conceptos.",
+  "Esas mismas novedades también se informan en la exportación a Finnegans.",
   "No incluye valores monetarios ni cálculos de sueldos.",
   "Si un mes se reabre después de exportarlo, este archivo deja de reflejar el cierre vigente: volvé a exportarlo después de cerrarlo otra vez.",
 ];
@@ -179,13 +197,25 @@ function writeInfoSheet(workbook: ExcelJS.Workbook, info: ClosureHoursExportInfo
   const notesStart = 3 + facts.length + 1;
   sheet.getCell(`A${notesStart}`).value = "Aclaraciones";
   sheet.getCell(`A${notesStart}`).font = { bold: true, size: 12, color: { argb: COLORS.title } };
-  const notes = table.legajosWithoutAssignment.length ? [...CLOSURE_HOURS_EXPORT_NOTES, missingAssignmentNote(table.legajosWithoutAssignment)] : CLOSURE_HOURS_EXPORT_NOTES;
+  const notes: InfoNote[] = [
+    ...CLOSURE_HOURS_EXPORT_NOTES,
+    ...(table.legajosWithoutAssignment.length ? [missingAssignmentNote(table.legajosWithoutAssignment)] : []),
+    ...(table.legajosWithoutNoveltyCoverage.length ? [missingNoveltyCoverageNote(table.legajosWithoutNoveltyCoverage)] : []),
+  ];
+  let rowNumber = notesStart + 1;
   notes.forEach((note, index) => {
-    const row = sheet.getRow(notesStart + 1 + index);
+    const { text, details } = typeof note === "string" ? { text: note, details: [] } : note;
+    const row = sheet.getRow(rowNumber++);
     row.getCell(1).value = `${index + 1}.`;
     row.getCell(1).alignment = { vertical: "top", horizontal: "right" };
-    row.getCell(2).value = note;
+    row.getCell(2).value = text;
     row.getCell(2).alignment = { vertical: "top", wrapText: true };
+    // Continuación de la misma aclaración, sin número: una fila por tramo de la lista.
+    for (const detail of details) {
+      const detailCell = sheet.getRow(rowNumber++).getCell(2);
+      detailCell.value = detail;
+      detailCell.alignment = { vertical: "top", wrapText: true, indent: 1 };
+    }
   });
 }
 

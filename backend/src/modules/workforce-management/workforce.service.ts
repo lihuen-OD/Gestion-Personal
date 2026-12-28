@@ -742,9 +742,13 @@ export const workforceService = {
           closures: closed.map((employeeId) => {
             const closure = closureByEmployee.get(employeeId)!;
             const recalculation = (closure.snapshot as { recalculation?: { at?: string } } | null)?.recalculation;
+            const composition = compositions.get(employeeId)!;
             return {
               employeeId,
               legajo: employeeById.get(employeeId)!.legajo,
+              // Horas normales del archivo = trabajadas + cobertura (null: cierre V1 sin el dato).
+              workedNormalMinutes: composition.normalMinutes,
+              noveltyMinutes: composition.noveltyMinutes,
               closureId: closure.id,
               closedAt: closure.closedAt,
               snapshotRecalculatedAt: recalculation?.at ?? null,

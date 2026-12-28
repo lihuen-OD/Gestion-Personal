@@ -1816,19 +1816,17 @@ describe("workforceService.closureHoursExport", () => {
   const EMP_A = "11111111-1111-4111-8111-111111111111";
   const EMP_B = "22222222-2222-4222-8222-222222222222";
   const rrhh = { id: "user-1", name: "Laura RRHH", role: roles.rrhh } as unknown as Express.AuthUser;
-  const settlementSnapshot = (normalMinutes: number, concepts: Array<{ hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; settlementMinutes: number; name: string; code: string }>) => ({
-    accounting: {
-      model: "WORKED_TIME_ACCOUNTING_V2",
-      concepts: concepts.map((concept) => ({ ...concept, realMinutes: concept.settlementMinutes })),
-      settlement: {
-        normalMinutes,
-        withinBaseMinutes: concepts.filter((concept) => concept.treatment === "WITHIN_BASE").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
-        additiveMinutes: concepts.filter((concept) => concept.treatment === "ADDITIVE_TO_WORKED_TOTAL").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
-        noveltyMinutes: 0,
-        totalMinutes: 0,
+  const settlementSnapshot = (normalMinutes: number, concepts: Array<{ hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; settlementMinutes: number; name: string; code: string }>, noveltyMinutes = 0) => {
+    const withinBaseMinutes = concepts.filter((concept) => concept.treatment === "WITHIN_BASE").reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+    const additiveMinutes = concepts.filter((concept) => concept.treatment === "ADDITIVE_TO_WORKED_TOTAL").reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+    return {
+      accounting: {
+        model: "WORKED_TIME_ACCOUNTING_V2",
+        concepts: concepts.map((concept) => ({ ...concept, realMinutes: concept.settlementMinutes })),
+        settlement: { normalMinutes, withinBaseMinutes, additiveMinutes, noveltyMinutes, totalMinutes: normalMinutes + withinBaseMinutes + additiveMinutes + noveltyMinutes },
       },
-    },
-  });
+    };
+  };
   const employees = [
     { id: EMP_A, legajo: "0010", firstName: "Ana", lastName: "Pérez" },
     { id: EMP_B, legajo: "0002", firstName: "Luis", lastName: "Gómez" },
@@ -1844,7 +1842,8 @@ describe("workforceService.closureHoursExport", () => {
   it("exporta los seleccionados desde el snapshot: lock compartido antes de leer, sin recalcular y con AuditLog en la misma transacción", async () => {
     mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([
       closedRow(EMP_A, settlementSnapshot(600, [{ hourConceptId: "c-col", treatment: "ADDITIVE_TO_WORKED_TOTAL", settlementMinutes: 120, name: "Colectivo", code: "HOR-003" }])),
-      closedRow(EMP_B, settlementSnapshot(480, [])),
+      // Con cobertura efectiva de novedades (vacaciones 8 h ×2): va a Horas normales.
+      closedRow(EMP_B, settlementSnapshot(480, [], 960)),
     ]);
 
     const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh, { userId: "user-1" });
@@ -1870,8 +1869,11 @@ describe("workforceService.closureHoursExport", () => {
         employeeCount: 2,
         fileSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
         columns: ["Horas totales", "Horas normales", "Colectivo"],
-        totals: { totalMinutes: 1200, normalMinutes: 1080, conceptMinutes: [120] },
-        closures: expect.arrayContaining([expect.objectContaining({ employeeId: EMP_A, legajo: "0010", closureId: expect.any(String), snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) })]),
+        totals: { totalMinutes: 2160, normalMinutes: 2040, noveltyMinutes: 960, conceptMinutes: [120] },
+        closures: expect.arrayContaining([
+          expect.objectContaining({ employeeId: EMP_A, legajo: "0010", workedNormalMinutes: 600, noveltyMinutes: 0, closureId: expect.any(String), snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) }),
+          expect.objectContaining({ employeeId: EMP_B, legajo: "0002", workedNormalMinutes: 480, noveltyMinutes: 960 }),
+        ]),
       }),
     }));
     const [, auditInput] = (auditService.registerWithin as Mock).mock.calls[0]!;
