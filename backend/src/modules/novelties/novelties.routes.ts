@@ -30,6 +30,8 @@ noveltiesRouter.post("/", requireAnyRole(operationalRoles), validateBody(createN
 noveltiesRouter.post("/with-document", requireAnyRole(operationalRoles), jsonBody(EMPLOYEE_DOCUMENT_BODY_LIMIT_BYTES), validateBody(createNoveltyWithDocumentSchema), asyncHandler(noveltiesController.createWithDocument));
 // Etapa 3: antes de "/:id" para que no se lea "coverage-preview" como un id.
 noveltiesRouter.post("/coverage-preview", requireAnyRole(operationalRoles), validateBody(noveltyCoveragePreviewSchema), asyncHandler(noveltiesController.previewCoverage));
+// FN6-5: lectura de una novedad para corregirla (después de "/coverage-preview").
+noveltiesRouter.get("/:id", requireAnyRole(operationalRoles), asyncHandler(noveltiesController.get));
 noveltiesRouter.patch("/:id", requireAnyRole(operationalRoles), validateBody(updateNoveltySchema), asyncHandler(noveltiesController.update));
 noveltiesRouter.delete("/:id", requireAnyRole(operationalRoles), asyncHandler(noveltiesController.remove));
 noveltiesRouter.get("/:id/coverage", requireAnyRole(operationalRoles), asyncHandler(noveltiesController.getCoverage));

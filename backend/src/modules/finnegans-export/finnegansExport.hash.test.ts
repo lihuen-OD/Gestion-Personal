@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeConfirmationFingerprint, computeExportHash, computeImportHash, type FingerprintInput, type HashableExportRow } from "./finnegansExport.hash";
+import { computeConfirmationFingerprint, computeExportHash, computeImportHash, computeSelectionHash, type FingerprintInput, type HashableExportRow } from "./finnegansExport.hash";
 
 function row(overrides: Partial<HashableExportRow> = {}): HashableExportRow {
   return {
@@ -83,9 +83,9 @@ describe("hashes de contenido — valores fijos", () => {
   });
 });
 
-describe("computeConfirmationFingerprint — FN3 §15", () => {
-  const fpRow = (overrides: Partial<FingerprintInput["rows"][number]> = {}) => ({ noveltyId: "n-1", employeeId: "e-1", rangeFrom: "2026-09-05", rangeTo: "2026-09-06", columns: ["00100", "VAC", "", "1", "", "30/09/2026", "", "", ""], warning: null, ...overrides });
-  const input = (overrides: Partial<FingerprintInput> = {}): FingerprintInput => ({ layout: "FINNEGANS_IMPORT_V1", applicationDate: "2026-09-30", warnings: { total: 0, overlappingRanges: 0, sameDates: 0, identicalRows: 0 }, rows: [fpRow(), fpRow({ noveltyId: "n-2" })], ...overrides });
+describe("computeConfirmationFingerprint — FN3 §15 / FN6", () => {
+  const fpRow = (overrides: Partial<FingerprintInput["rows"][number]> = {}) => ({ noveltyId: "n-1", employeeId: "e-1", rangeFrom: "2026-09-05", rangeTo: "2026-09-06", columns: ["00100", "VAC", "", "1", "", "30/09/2026", "", "", ""], employeeName: "Gomez, Ana", detail: "Vacaciones", warning: null, fileCount: 0, lastBatchId: null, ...overrides });
+  const input = (overrides: Partial<FingerprintInput> = {}): FingerprintInput => ({ layout: "FINNEGANS_IMPORT_V1", applicationDate: "2026-09-30", warnings: { total: 0, overlappingRanges: 0, sameDates: 0, identicalRows: 0 }, selectionHash: computeSelectionHash(["n-1", "n-2"]), rows: [fpRow(), fpRow({ noveltyId: "n-2" })], ...overrides });
   const base = computeConfirmationFingerprint(input());
 
   it("es determinista e independiente del orden de filas y de claves del resumen", () => {
@@ -101,11 +101,38 @@ describe("computeConfirmationFingerprint — FN3 §15", () => {
     ["la fecha de aplicación", { applicationDate: "2026-09-15" }],
     ["el layout", { layout: "LEGACY_V1" }],
     ["una columna exportada", { rows: [fpRow(), fpRow({ noveltyId: "n-2", columns: ["00100", "VAC", "", "2", "", "30/09/2026", "", "", ""] })] }],
+    ["la selección", { selectionHash: computeSelectionHash(["n-1", "n-2", "n-3"]) }],
+    ["otra inclusión de una novedad en un archivo del período", { rows: [fpRow(), fpRow({ noveltyId: "n-2", fileCount: 1, lastBatchId: "b-1" })] }],
+    ["el último archivo que la incluyó", { rows: [fpRow({ fileCount: 1, lastBatchId: "b-2" }), fpRow({ noveltyId: "n-2" })] }],
   ] as const)("cambia con %s", (_label, overrides) => {
     expect(computeConfirmationFingerprint(input(overrides as Partial<FingerprintInput>))).not.toBe(base);
   });
 
+  // FN6-3: cada campo de la fila (lo que la revisión muestra y el lote guarda) está cubierto.
+  it.each([
+    ["noveltyId", "n-9"], ["employeeId", "e-9"], ["rangeFrom", "2026-09-01"], ["rangeTo", "2026-09-30"],
+    ["columns", ["00100", "VAC", "", "1", "", "30/09/2026", "", "", "otra descripción"]],
+    ["employeeName", "Gomez, Ana María"], ["detail", "Vacaciones anuales"],
+    ["warning", "MISMAS_FECHAS"], ["fileCount", 3], ["lastBatchId", "b-9"],
+  ] as const)("FN6-3: cambia con el campo %s de una fila", (field, value) => {
+    expect(Object.keys(fpRow()).sort()).toEqual(["columns", "detail", "employeeId", "employeeName", "fileCount", "lastBatchId", "noveltyId", "rangeFrom", "rangeTo", "warning"]);
+    expect(computeConfirmationFingerprint(input({ rows: [fpRow(), fpRow({ noveltyId: "n-2", [field]: value })] }))).not.toBe(base);
+  });
+
   it("no coincide con el hash del contenido exportable", () => {
     expect(base).not.toBe(computeImportHash([]));
+  });
+});
+
+describe("computeSelectionHash — FN6 (D20)", () => {
+  it("es independiente del orden y de repetidos, y SHA-256 hex en minúsculas", () => {
+    const hash = computeSelectionHash(["b", "a", "c"]);
+    expect(computeSelectionHash(["c", "a", "b", "a"])).toBe(hash);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("cambia si cambia el conjunto", () => {
+    expect(computeSelectionHash(["a", "b"])).not.toBe(computeSelectionHash(["a", "b", "c"]));
+    expect(computeSelectionHash(["a"])).not.toBe(computeSelectionHash(["b"]));
   });
 });

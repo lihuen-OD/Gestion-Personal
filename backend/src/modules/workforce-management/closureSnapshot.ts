@@ -112,11 +112,27 @@ export type FrozenFinnegansNoveltyType = {
   finnegansPeriodStrategy?: FinnegansPeriodStrategy | null;
   /** FN2: ausente en snapshots anteriores. */
   finnegansIncludeDescription?: boolean;
+  /**
+   * FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.12): si el tipo admitía
+   * rango al cerrar; decide si una novedad sin fecha hasta vale por un día.
+   * Ausente en snapshots anteriores: ver `frozenAllowsDateRangeOf`.
+   */
+  allowsDateRange?: boolean;
 };
 
 /** Campos FN2 de un tipo congelado; ausentes = comportamiento histórico (estrategia null, sin descripción). */
 export function frozenFinnegansExtrasOf(frozen: FrozenFinnegansNoveltyType): { finnegansPeriodStrategy: FinnegansPeriodStrategy | null; finnegansIncludeDescription: boolean } {
   return { finnegansPeriodStrategy: frozen.finnegansPeriodStrategy ?? null, finnegansIncludeDescription: frozen.finnegansIncludeDescription === true };
+}
+
+/**
+ * FN6-5 (§24.12): si el tipo congelado admitía rango, o null si el snapshot es
+ * anterior a FN6-5 y no lo guardó. Null nunca se completa con el tipo vigente
+ * (podría haber cambiado después del cierre): quien lo lee lo trata como
+ * desconocido, sin dar por un día una novedad sin fecha hasta.
+ */
+export function frozenAllowsDateRangeOf(frozen: FrozenFinnegansNoveltyType): boolean | null {
+  return typeof frozen.allowsDateRange === "boolean" ? frozen.allowsDateRange : null;
 }
 
 /**
@@ -267,7 +283,7 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
     },
     select: {
       employeeId: true,
-      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true, finnegansPeriodStrategy: true, finnegansIncludeDescription: true } },
+      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true, finnegansPeriodStrategy: true, finnegansIncludeDescription: true, allowsDateRange: true } },
     },
   });
   const byEmployee = new Map<string, Map<string, FrozenFinnegansNoveltyType>>();
@@ -285,6 +301,7 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
       coverageMode: type.coverageMode,
       finnegansPeriodStrategy: type.finnegansPeriodStrategy,
       finnegansIncludeDescription: type.finnegansIncludeDescription,
+      allowsDateRange: type.allowsDateRange,
     });
   }
   return new Map([...byEmployee].map(([employeeId, types]) => [employeeId, [...types.values()].sort((left, right) => left.noveltyTypeId.localeCompare(right.noveltyTypeId))]));

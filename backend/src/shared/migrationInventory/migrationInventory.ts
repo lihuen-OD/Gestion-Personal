@@ -113,12 +113,26 @@ export const FINNEGANS_EXPORT_SCOPE_CONFIG: InventoryConfig = {
   createdTables: [],
 };
 
+/**
+ * FN6, D20 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24):
+ * `20261223120000_finnegans_export_batch_selection`. Sólo agrega
+ * `FinnegansExportBatch.selectionHash` (nullable, con un CHECK de formato): todo lo demás
+ * idéntico y todos los lotes previos en NULL.
+ */
+export const FINNEGANS_EXPORT_SELECTION_CONFIG: InventoryConfig = {
+  preservedTables: FINNEGANS_EXPORT_SCOPE_CONFIG.preservedTables,
+  newColumns: { FinnegansExportBatch: ["selectionHash"] },
+  droppedTables: [],
+  createdTables: [],
+};
+
 export const INVENTORY_CONFIGS: Readonly<Record<string, InventoryConfig>> = {
   r49: R49_PENDING_MIGRATIONS_CONFIG,
   r8: R8_PENDING_MIGRATIONS_CONFIG,
   hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG,
   fn2: FINNEGANS_IMPORT_FORMAT_CONFIG,
   fn3: FINNEGANS_EXPORT_SCOPE_CONFIG,
+  fn6: FINNEGANS_EXPORT_SELECTION_CONFIG,
 };
 
 export type TableInventory = { rows: number; idsHash: string; rowsHash: string; columns: number } | "ABSENT";

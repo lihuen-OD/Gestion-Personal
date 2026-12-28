@@ -20,6 +20,7 @@ type Overrides = {
   unit?: "HOURS" | "DAYS" | "UNIT" | null;
   code?: string | null;
   requiresValidity?: boolean;
+  allowsDateRange?: boolean;
   name?: string;
 };
 
@@ -27,6 +28,7 @@ function novelty(overrides: Overrides = {}): FinnegansExportNovelty {
   return {
     id: overrides.id ?? "nov-1",
     employeeId: "emp-1",
+    noveltyTypeId: "type-1",
     fromDate: utc(overrides.fromDate ?? "2026-11-16"),
     toDate: overrides.toDate === undefined ? null : overrides.toDate === null ? null : utc(overrides.toDate),
     quantityHours: overrides.quantityHours ? decimal(overrides.quantityHours) : null,
@@ -38,14 +40,15 @@ function novelty(overrides: Overrides = {}): FinnegansExportNovelty {
       finnegansValueUnit: overrides.unit === undefined ? "HOURS" : overrides.unit,
       finnegansCode: overrides.code === undefined ? "COD" : overrides.code,
       finnegansRequiresValidity: overrides.requiresValidity ?? false,
+      allowsDateRange: overrides.allowsDateRange ?? true,
     },
   } as unknown as FinnegansExportNovelty;
 }
 
 const day = (dateKey: string, baseMinutes: number, state: NoveltyExportCoverageDay["state"] = "COUNTED"): NoveltyExportCoverageDay => ({ dateKey, baseMinutes, state });
 
-function build(period: string, items: FinnegansExportNovelty[], coverage: Record<string, NoveltyExportCoverageDay[]> = {}, closureApproved = true) {
-  return buildFinnegansNoveltyExportRows({ period, novelties: items, coverageByNovelty: new Map(Object.entries(coverage)), isClosureApproved: () => closureApproved });
+function build(period: string, items: FinnegansExportNovelty[], coverage: Record<string, NoveltyExportCoverageDay[]> = {}) {
+  return buildFinnegansNoveltyExportRows({ period, novelties: items, coverageByNovelty: new Map(Object.entries(coverage)) });
 }
 
 describe("buildFinnegansNoveltyExportRows — tipos representativos", () => {
@@ -60,7 +63,7 @@ describe("buildFinnegansNoveltyExportRows — tipos representativos", () => {
 
   it("Trámite bancario en revisión (trabajo real incompatible): no exporta horas y bloquea", () => {
     const [row] = build("2026-11", [novelty()], { "nov-1": [day("2026-11-19", 240, "REVIEW_REQUIRED")] });
-    expect(row).toMatchObject({ ready: false, reviewDays: 1, hasNonClosureBlocker: true, reasonCodes: ["COVERAGE_REVIEW_PENDING"], row: { "Valor 1": "", estado: "REVISION_PENDIENTE" } });
+    expect(row).toMatchObject({ ready: false, reviewDays: 1, reasonCodes: ["COVERAGE_REVIEW_PENDING"], fixes: ["COVERAGE"], row: { "Valor 1": "", estado: "REVISION_PENDIENTE" } });
   });
 
   it("Vacaciones por rango con días heterogéneos: suma la base de cada día (lunes 8, franco 0, feriado no convocado 0, domingo ×2 = 8 base)", () => {
@@ -116,7 +119,7 @@ describe("buildFinnegansNoveltyExportRows — tipos representativos", () => {
 
   it("cobertura faltante: se bloquea, no se inventa una cantidad", () => {
     const [row] = build("2026-11", [novelty()], {});
-    expect(row).toMatchObject({ ready: false, reasonCodes: ["COVERAGE_MISSING"], row: { "Valor 1": "", estado: "FALTA_CANTIDAD" } });
+    expect(row).toMatchObject({ ready: false, reasonCodes: ["COVERAGE_MISSING"], fixes: ["COVERAGE"], row: { "Valor 1": "", estado: "FALTA_CANTIDAD" } });
   });
 });
 
@@ -163,8 +166,8 @@ describe("buildFinnegansNoveltyExportRows — códigos y cierre", () => {
     expect(build("2026-11", [novelty({ code: null })], { "nov-1": [day("2026-11-16", 240)] })[0]).toMatchObject({ ready: false, reasonCodes: ["MISSING_LINK"], row: { estado: "FALTA_CONFIGURACION" } });
   });
 
-  it("cierre no aprobado: lista para exportar salvo el cierre", () => {
-    expect(build("2026-11", [novelty()], { "nov-1": [day("2026-11-16", 240)] }, false)[0]).toMatchObject({ ready: false, hasNonClosureBlocker: false, reasonCodes: ["CLOSURE_NOT_APPROVED"], row: { "Valor 1": "4" } });
+  it("FN6, D15: la fila no depende del cierre mensual (lista sin consultar ningún cierre)", () => {
+    expect(build("2026-11", [novelty()], { "nov-1": [day("2026-11-16", 240)] })[0]).toMatchObject({ ready: true, reasonCodes: [], row: { "Valor 1": "4", estado: "LISTO" } });
   });
 
   it("la misma entrada produce exactamente las mismas filas (reproducible)", () => {
@@ -240,5 +243,79 @@ describe("buildFinnegansNoveltyExportRows — FN3", () => {
       novelty({ id: "u", coverageMode: "NONE", unit: "UNIT" }),
     ]);
     expect(rows.map((entry) => [entry.row["Valor 1"], entry.row["Fecha Aplicación"]])).toEqual([["2.5", "16/11/2026"], ["3", "16/11/2026"], ["1", "16/11/2026"]]);
+  });
+});
+
+// FN6-5 (plan §24.10): una novedad de un tipo sin rango es de un solo día; su
+// vigencia es fromDate. En un tipo con rango, toDate nulo no se completa.
+describe("buildFinnegansNoveltyExportRows — vigencia de un solo día (FN6-5)", () => {
+  it("tipo sin rango que exige vigencia: Fecha hasta = Fecha desde y la fila queda lista", () => {
+    for (const coverageMode of ["NONE", "FIXED_MINUTES"] as const) {
+      const [entry] = build("2026-11", [novelty({ coverageMode, unit: "UNIT", toDate: null, requiresValidity: true, allowsDateRange: false })], { "nov-1": [day("2026-11-16", 480)] });
+      expect(entry!.ready).toBe(true);
+      expect(entry!.reasonCodes).not.toContain("MISSING_VALIDITY_TO_DATE");
+      expect([entry!.row["Fecha desde"], entry!.row["Fecha hasta"]]).toEqual(["16/11/2026", "16/11/2026"]);
+    }
+  });
+
+  it("tipo con rango y toDate nulo: sigue bloqueada, sin inventar la Fecha hasta", () => {
+    for (const coverageMode of ["NONE", "FIXED_MINUTES"] as const) {
+      const [entry] = build("2026-11", [novelty({ coverageMode, unit: "UNIT", toDate: null, requiresValidity: true, allowsDateRange: true })], { "nov-1": [day("2026-11-16", 480)] });
+      expect(entry!.ready).toBe(false);
+      expect(entry!.reasonCodes).toContain("MISSING_VALIDITY_TO_DATE");
+      expect(entry!.row["Fecha hasta"]).toBe("");
+    }
+  });
+
+  it("estrategia explícita (FIXED_ZERO) en un tipo sin rango: misma vigencia de un día", () => {
+    const base = novelty({ coverageMode: "NONE", unit: null, toDate: null, requiresValidity: true, allowsDateRange: false });
+    const item = { ...base, noveltyType: { ...base.noveltyType, finnegansValueUnit: "FIXED_ZERO" } } as FinnegansExportNovelty;
+    const [entry] = build("2026-11", [item]);
+    expect(entry!.ready).toBe(true);
+    expect([entry!.row["Fecha desde"], entry!.row["Fecha hasta"]]).toEqual(["16/11/2026", "16/11/2026"]);
+  });
+
+  it("sin exigir vigencia no se informan fechas (sin cambios)", () => {
+    const [entry] = build("2026-11", [novelty({ coverageMode: "NONE", unit: "UNIT", toDate: null, allowsDateRange: false })]);
+    expect([entry!.row["Fecha desde"], entry!.row["Fecha hasta"]]).toEqual(["", ""]);
+  });
+
+  it("la fila lleva el tipo como referencia técnica para ofrecer su configuración", () => {
+    const [entry] = build("2026-11", [novelty({ coverageMode: "NONE", unit: null })]);
+    expect(entry!.row.noveltyTypeId).toBe("type-1");
+  });
+});
+
+// FN6-5 (plan §24.12): con un cierre CERRADO manda si el tipo admitía rango al cerrar, no el vigente.
+describe("buildFinnegansNoveltyExportRows — vigencia con la configuración congelada (FN6-5)", () => {
+  const frozen = (allowsDateRangeNow: boolean, frozenAllowsDateRange: boolean | null) =>
+    ({ ...novelty({ coverageMode: "NONE", unit: "UNIT", toDate: null, requiresValidity: true, allowsDateRange: allowsDateRangeNow }), frozenConfig: { allowsDateRange: frozenAllowsDateRange } });
+
+  it("congelado sin rango: un día aunque hoy el tipo admita rango", () => {
+    const [entry] = build("2026-11", [frozen(true, false)]);
+    expect(entry).toMatchObject({ ready: true, reasonCodes: [], fixes: [] });
+    expect([entry!.row["Fecha desde"], entry!.row["Fecha hasta"]]).toEqual(["16/11/2026", "16/11/2026"]);
+  });
+
+  it("congelado con rango: sigue bloqueada aunque hoy el tipo sea de un día; se corrige la novedad", () => {
+    const [entry] = build("2026-11", [frozen(false, true)]);
+    expect(entry).toMatchObject({ ready: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: ["NOVELTY"] });
+    expect(entry!.row["Fecha hasta"]).toBe("");
+  });
+
+  it("snapshot anterior sin el dato: no se infiere del tipo vigente (en ninguno de los dos sentidos) ni se ofrece una corrección", () => {
+    for (const allowsDateRangeNow of [false, true]) {
+      const [entry] = build("2026-11", [frozen(allowsDateRangeNow, null)]);
+      expect(entry).toMatchObject({ ready: false, reasonCodes: ["MISSING_VALIDITY_TO_DATE"], fixes: [] });
+      expect(entry!.row["Fecha hasta"]).toBe("");
+    }
+  });
+
+  it("con la configuración congelada nunca se ofrece «Configurar tipo» (no cambia ese período)", () => {
+    const base = frozen(true, true);
+    const unlinked = { ...base, noveltyType: { ...base.noveltyType, finnegansCode: null } };
+    const [entry] = build("2026-11", [unlinked]);
+    expect(entry!.reasonCodes).toContain("MISSING_LINK");
+    expect(entry!.fixes).not.toContain("NOVELTY_TYPE");
   });
 });

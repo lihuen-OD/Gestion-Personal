@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FINNEGANS_EXPORT_CANDIDATE_LIMIT } from "./finnegansExport.repository";
 
 // FN3 §17 (Codex Review 3/3): mes 01–12. Antes `2026-00`/`2026-13` pasaban y el
 // repositorio los corría de mes con Date.UTC; ahora son 400 antes de consultar
@@ -7,9 +8,16 @@ const periodSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "period must us
 // FN3 (docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §13): fecha de
 // aplicación "YYYY-MM-DD"; el rango (período o mes siguiente, D3) lo valida el servicio.
 const applicationDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "applicationDate must use YYYY-MM-DD format");
-// FN3, D7 (§15): huella (SHA-256 hex) de lo que RRHH vio y confirmó en la preview
-// (`import.confirmationFingerprint`), distinta del hash del contenido exportable.
+// FN3, D7 (§15) / FN6: huella (SHA-256 hex) de lo que RRHH revisó y confirmó
+// (`confirmationFingerprint` de la revisión), distinta del hash del contenido exportable.
 const confirmationFingerprintSchema = z.string().regex(/^[a-f0-9]{64}$/, "confirmationFingerprint must be a SHA-256 hex digest");
+// FN6, D18: selección explícita de novedades (una, varias o todas las
+// exportables), sin repetidas y con el mismo máximo que las candidatas.
+const noveltyIdsSchema = z
+  .array(z.string().uuid())
+  .min(1, "noveltyIds must include at least one novelty")
+  .max(FINNEGANS_EXPORT_CANDIDATE_LIMIT, `noveltyIds must include at most ${FINNEGANS_EXPORT_CANDIDATE_LIMIT} novelties`)
+  .refine((ids) => new Set(ids).size === ids.length, "noveltyIds must not repeat ids");
 
 // Etapa 15L.3A (docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md): `period`
 // pasa a ser obligatorio y `from`/`to` se retiran — el gate de cierre mensual
@@ -44,33 +52,52 @@ export const finnegansExportQuerySchema = z
 export type FinnegansExportQuery = z.infer<typeof finnegansExportQuerySchema>;
 
 
-// Etapa 15L.4 §10/§22/§23: cuerpo de la exportación definitiva.
-// `reexportReason` es opcional acá a nivel de esquema (zod no sabe todavía
-// si el período ya tiene un batch anterior) — la obligatoriedad real para
-// una reexportación la exige el backend en
-// finnegansExport.service.ts::exportDefinitive, no este schema.
-// `idempotencyKey` es obligatoria: la genera el frontend una vez por click
-// de exportación (crypto.randomUUID()) y protege contra un batch duplicado
-// por doble click/retry de red.
+// FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24, D18): revisión previa de
+// una selección, sólo lectura. Devuelve el desglose (nuevas, reexportadas sin
+// cambios y con cambios), las advertencias del archivo y la huella que la
+// exportación tiene que enviar.
+export const finnegansSelectionReviewSchema = z
+  .object({
+    period: periodSchema,
+    format: finnegansExportFormatSchema,
+    applicationDate: applicationDateSchema.optional(),
+    noveltyIds: noveltyIdsSchema,
+  })
+  .refine((body) => body.format === "XLS" || !body.applicationDate, { message: "applicationDate only applies to format XLS", path: ["applicationDate"] });
+
+export type FinnegansSelectionReviewRequest = z.infer<typeof finnegansSelectionReviewSchema>;
+
+// Etapa 15L.4 §10/§22/§23 + FN6: cuerpo de la exportación definitiva.
+// `idempotencyKey` es obligatoria: la genera el frontend una vez por click de
+// exportación (crypto.randomUUID()) y protege contra un batch duplicado por
+// doble click/retry de red.
+//
+// FN6, D18: se exporta la selección `noveltyIds`, ya revisada:
+// `confirmationFingerprint` es la de la revisión (todos los formatos). Si la
+// selección incluye novedades ya incluidas en archivos del período, el servicio
+// exige `acknowledgePreviouslyExported: true` y `reexportReason`; este schema no
+// lo sabe, sólo valida la forma. `employeeId` se acepta sólo para rechazarlo en
+// el servicio con un error explícito: una selección nunca lleva alcance por
+// legajo (D14).
 //
 // FN3: `format: "XLS"` genera el layout FINNEGANS_IMPORT_V1 (nueve columnas,
 // D8); `XLSX`/`CSV` conservan el layout histórico sin cambios. Sólo con XLS:
-// `applicationDate` (default: último día del período, D3) y `confirmationFingerprint`
-// (obligatoria si hay advertencias D11; si viene, el contenido debe seguir siendo
-// exactamente el confirmado).
+// `applicationDate` (default: último día del período, D3).
 export const finnegansExportRequestSchema = z
   .object({
     period: periodSchema,
     employeeId: z.string().uuid().optional(),
     format: finnegansExportFormatSchema,
+    noveltyIds: noveltyIdsSchema,
     reexportReason: z.string().trim().min(5, "reexportReason must be at least 5 characters").max(500).optional(),
+    acknowledgePreviouslyExported: z.boolean().optional(),
     idempotencyKey: z.string().uuid(),
     applicationDate: applicationDateSchema.optional(),
-    confirmationFingerprint: confirmationFingerprintSchema.optional(),
+    confirmationFingerprint: confirmationFingerprintSchema,
   })
-  .refine((body) => body.format === "XLS" || (!body.applicationDate && !body.confirmationFingerprint), {
-    message: "applicationDate and confirmationFingerprint only apply to format XLS",
-    path: ["format"],
+  .refine((body) => body.format === "XLS" || !body.applicationDate, {
+    message: "applicationDate only applies to format XLS",
+    path: ["applicationDate"],
   });
 
 export type FinnegansExportRequest = z.infer<typeof finnegansExportRequestSchema>;

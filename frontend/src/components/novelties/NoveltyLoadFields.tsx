@@ -36,12 +36,18 @@ export function NoveltyLoadFields({
   onChange,
   issues,
   disabled,
+  documentSaved,
+  hoursRequired,
 }: {
   type: NoveltyType;
   values: NoveltyLoadValues;
   onChange: (values: NoveltyLoadValues) => void;
   issues?: NoveltyLoadIssue[];
   disabled?: boolean;
+  /** FN6-5: al corregir, la documentación ya está guardada y no se vuelve a pedir. */
+  documentSaved?: boolean;
+  /** FN6-5 (§24.12): la corrección viene de una fila sin horas; la cantidad pasa a ser obligatoria. */
+  hoursRequired?: boolean;
 }) {
   const id = useId();
   const layout = noveltyLoadLayout(type);
@@ -88,7 +94,10 @@ export function NoveltyLoadFields({
       <DurationInput
         className="novelty-load-duration-field"
         label="Cantidad de horas informativa"
-        hint="Horas y minutos (HH:MM). Este valor es sólo un dato adicional: no cubre horas ni suma al total."
+        required={hoursRequired}
+        hint={hoursRequired
+          ? "Horas y minutos (HH:MM). No cubre horas ni suma al total, pero la exportación a Finnegans la necesita."
+          : "Horas y minutos (HH:MM). Este valor es sólo un dato adicional: no cubre horas ni suma al total."}
         minMinutes={LEGACY_HOURS_LIMITS.minMinutes}
         maxMinutes={LEGACY_HOURS_LIMITS.maxMinutes}
         value={values.legacyHours}
@@ -102,7 +111,7 @@ export function NoveltyLoadFields({
       {(props) => <textarea {...props} spellCheck lang="es-AR" value={values.observation} disabled={disabled} placeholder="Detalle de la novedad" onChange={(event) => set({ observation: event.target.value })} />}
     </Field>
 
-    {layout.documentationRequired ? (
+    {layout.documentationRequired && !documentSaved ? (
       <div className="document-upload-card novelty-load-document">
         <Field id={`${id}-file`} label="Documentación *" hint="Obligatoria para este tipo. Imagen, PDF, Word o Excel, hasta 10 MB." error={issueFor(issues, "file")}>
           {(props) => <input {...props} type="file" accept={DOCUMENT_FILE_ACCEPT} disabled={disabled} onChange={(event) => set({ file: event.target.files?.[0] || null })} />}

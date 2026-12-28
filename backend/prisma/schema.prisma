@@ -1835,6 +1835,11 @@ model FinnegansExportBatch {
   // previos a D14: ningún cliente envió el filtro). Parte de la identidad del
   // pedido idempotente. Snapshot del pedido, sin FK: nunca cambia ni se anula.
   scopeEmployeeId String?
+  // FN6, D20 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): SHA-256 hex de los
+  // ids de novedad elegidos; null = lote previo a FN6 (todo el período o un
+  // legajo, D14). Parte de la identidad del pedido idempotente. CHECK de
+  // formato en la base (hex de 64); nunca junto con scopeEmployeeId (FN6-3).
+  selectionHash   String?
   createdByUserId String?
   createdAt       DateTime              @default(now()) @db.Timestamptz(3)
 

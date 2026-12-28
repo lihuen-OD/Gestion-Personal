@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildReadinessSummary, evaluateNoveltyReadiness, type NoveltyReadinessInput } from "./finnegansExport.readiness";
+import { blockFixes, buildReadinessSummary, evaluateNoveltyReadiness, type NoveltyReadinessInput } from "./finnegansExport.readiness";
 
 function baseInput(overrides: Partial<NoveltyReadinessInput> = {}): NoveltyReadinessInput {
   return {
@@ -9,7 +9,6 @@ function baseInput(overrides: Partial<NoveltyReadinessInput> = {}): NoveltyReadi
     finnegansValueUnit: "UNIT",
     finnegansRequiresValidity: false,
     hasFinnegansCode: true,
-    closureApproved: true,
     ...overrides,
   };
 }
@@ -84,17 +83,11 @@ describe("evaluateNoveltyReadiness — Etapa 15L.3A", () => {
     expect(result.estado).toBe("FALTA_CONFIGURACION");
   });
 
-  it("cierre no aprobado, sin ningún otro blocker: estado Cierre pendiente", () => {
-    const result = evaluateNoveltyReadiness(baseInput({ closureApproved: false }));
-    expect(result.ready).toBe(false);
-    expect(result.reasonCodes).toEqual(["CLOSURE_NOT_APPROVED"]);
-    expect(result.estado).toBe("CIERRE_PENDIENTE");
-  });
-
-  it("configuración incompleta domina sobre cierre pendiente en el estado mostrado", () => {
-    const result = evaluateNoveltyReadiness(baseInput({ hasFinnegansCode: false, closureApproved: false }));
-    expect(result.estado).toBe("FALTA_CONFIGURACION");
-    expect(result.reasonCodes).toEqual(["MISSING_LINK", "CLOSURE_NOT_APPROVED"]);
+  it("FN6, D15: el cierre mensual no forma parte de la evaluación (no hay motivo ni estado de cierre)", () => {
+    const input = baseInput() as NoveltyReadinessInput & { closureApproved?: boolean };
+    input.closureApproved = false;
+    const result = evaluateNoveltyReadiness(input);
+    expect(result).toEqual({ ready: true, estado: "LISTO", reasonCodes: [] });
   });
 });
 
@@ -107,48 +100,75 @@ describe("buildReadinessSummary — Etapa 15L.3A", () => {
   it("todas listas: ready=true, sin motivos", () => {
     const ready = evaluateNoveltyReadiness(baseInput());
     const summary = buildReadinessSummary([
-      { employeeId: "e1", readiness: ready },
-      { employeeId: "e2", readiness: ready },
+      { readiness: ready },
+      { readiness: ready },
     ]);
     expect(summary).toEqual({ ready: true, totalRows: 2, readyRows: 2, blockedRows: 0, reasons: [] });
-  });
-
-  it("cuenta CLOSURE_NOT_APPROVED por persona distinta, no por fila", () => {
-    const blocked = evaluateNoveltyReadiness(baseInput({ closureApproved: false }));
-    const summary = buildReadinessSummary([
-      { employeeId: "e1", readiness: blocked },
-      { employeeId: "e1", readiness: blocked },
-      { employeeId: "e2", readiness: blocked },
-    ]);
-    expect(summary.blockedRows).toBe(3);
-    expect(summary.reasons).toEqual(["2 personas con cierre mensual pendiente"]);
   });
 
   it("cuenta blockers de datos por fila (novedad), no por persona", () => {
     const missingDays = evaluateNoveltyReadiness(baseInput({ finnegansValueUnit: "DAYS" }));
     const summary = buildReadinessSummary([
-      { employeeId: "e1", readiness: missingDays },
-      { employeeId: "e1", readiness: missingDays },
+      { readiness: missingDays },
+      { readiness: missingDays },
     ]);
     expect(summary.reasons).toEqual(["2 novedades sin cantidad de días"]);
   });
 
   it("singular vs plural", () => {
     const missingDays = evaluateNoveltyReadiness(baseInput({ finnegansValueUnit: "DAYS" }));
-    const summary = buildReadinessSummary([{ employeeId: "e1", readiness: missingDays }]);
+    const summary = buildReadinessSummary([{ readiness: missingDays }]);
     expect(summary.reasons).toEqual(["1 novedad sin cantidad de días"]);
   });
 
   it("agrega múltiples tipos de motivo en orden estable", () => {
     const missingLink = evaluateNoveltyReadiness(baseInput({ hasFinnegansCode: false }));
-    const closurePending = evaluateNoveltyReadiness(baseInput({ closureApproved: false }));
+    const missingValidity = evaluateNoveltyReadiness(baseInput({ finnegansRequiresValidity: true }));
     const summary = buildReadinessSummary([
-      { employeeId: "e1", readiness: missingLink },
-      { employeeId: "e2", readiness: closurePending },
+      { readiness: missingValidity },
+      { readiness: missingLink },
     ]);
     expect(summary.reasons).toEqual([
       "1 novedad sin código Finnegans configurado",
-      "1 persona con cierre mensual pendiente",
+      "1 novedad sin fecha hasta (vigencia requerida)",
     ]);
+  });
+});
+
+// FN6-5 (plan §24.10): qué corregir para desbloquear una fila.
+describe("blockFixes — FN6-5", () => {
+  const hoursType = { allowsHours: true, allowsDateRange: false };
+  const daysType = { allowsHours: false, allowsDateRange: true };
+
+  it("código o unidad faltantes: configuración del tipo", () => {
+    expect(blockFixes(["MISSING_LINK"], daysType)).toEqual(["NOVELTY_TYPE"]);
+    expect(blockFixes(["MISSING_VALUE_UNIT"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("cantidad: la novedad si el tipo la carga; si no, la unidad del tipo está mal configurada", () => {
+    expect(blockFixes(["MISSING_HOURS_QUANTITY"], hoursType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_HOURS_QUANTITY"], daysType)).toEqual(["NOVELTY_TYPE"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], daysType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("fecha hasta: la novedad en un tipo con rango; un tipo sin rango no la carga", () => {
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], daysType)).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], hoursType)).toEqual(["NOVELTY_TYPE"]);
+  });
+
+  it("cobertura: Gestión horaria; varias correcciones, sin repetir y en orden fijo", () => {
+    expect(blockFixes(["COVERAGE_REVIEW_PENDING"], daysType)).toEqual(["COVERAGE"]);
+    expect(blockFixes(["COVERAGE_MISSING", "COVERAGE_REVIEW_PENDING"], hoursType)).toEqual(["COVERAGE"]);
+    expect(blockFixes(["COVERAGE_REVIEW_PENDING", "MISSING_VALIDITY_TO_DATE", "MISSING_LINK", "MISSING_DAYS_QUANTITY"], daysType)).toEqual(["NOVELTY", "NOVELTY_TYPE", "COVERAGE"]);
+    expect(blockFixes([], daysType)).toEqual([]);
+  });
+
+  it("§24.12: con la configuración congelada no se ofrece el tipo; sin saber si admitía rango, la fecha hasta no tiene corrección", () => {
+    expect(blockFixes(["MISSING_LINK", "MISSING_HOURS_QUANTITY"], { ...hoursType, frozen: true })).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_DAYS_QUANTITY"], { ...hoursType, frozen: true })).toEqual([]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], { ...daysType, frozen: true })).toEqual(["NOVELTY"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE", "COVERAGE_MISSING"], { allowsHours: false, allowsDateRange: null, frozen: true })).toEqual(["COVERAGE"]);
+    expect(blockFixes(["MISSING_VALIDITY_TO_DATE"], { allowsHours: false, allowsDateRange: null })).toEqual([]);
   });
 });

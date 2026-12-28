@@ -429,6 +429,16 @@ export const noveltiesService = {
     return createNovelties(noveltyInput, document, user, audit);
   },
 
+  /**
+   * FN6-5: una novedad para corregirla (mismo alcance que PATCH; fuera de
+   * alcance → 404). Sólo lectura: no audita ni cachea.
+   */
+  async get(id: string, user: Express.AuthUser) {
+    const item = await noveltiesRepository.findById(id, employeeAccessWhere(user));
+    if (!item) throw new AppError("Novelty not found", 404, "NOVELTY_NOT_FOUND");
+    return redactPiiForRole(item, user);
+  },
+
   async update(id: string, input: UpdateNoveltyInput, user: Express.AuthUser, audit?: AuditContext) {
     const before = await noveltiesRepository.findById(id, employeeAccessWhere(user));
     if (!before) throw new AppError("Novelty not found", 404, "NOVELTY_NOT_FOUND");

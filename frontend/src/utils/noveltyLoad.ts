@@ -1,4 +1,5 @@
 import type { NoveltyCoveragePreview, NoveltyCoveragePreviewDay, NoveltyCoveragePreviewInput } from "../services/api/noveltyApiService";
+import type { HourConcept } from "../types/hourConcept.types";
 import type { NoveltyType } from "../types/noveltyType.types";
 import type { NoveltyCoverageReviewReason } from "../types/workedTimeAccounting.types";
 import { documentFileProblem } from "./documentFile";
@@ -92,6 +93,41 @@ export function initialNoveltyLoadValues(type: NoveltyType | undefined, defaults
   return base;
 }
 
+/**
+ * FN6-5: valores para corregir una novedad guardada, en los mismos campos del
+ * alta. `toDate` nulo queda vacío (= un solo día); el documento ya está
+ * guardado y no se vuelve a pedir.
+ */
+export function correctionLoadValues(
+  type: NoveltyType,
+  source: { fromDate: string; toDate: string | null; quantityHours: number | null; observation: string },
+): NoveltyLoadValues {
+  const layout = noveltyLoadLayout(type);
+  const minutes = source.quantityHours == null ? null : Math.round(source.quantityHours * 60);
+  return {
+    fromDate: source.fromDate,
+    toDate: layout.dateMode === "range" ? source.toDate ?? "" : "",
+    duration: layout.quantity === "MANUAL" && minutes != null ? formatDayDurationInput(minutes) : "",
+    legacyHours: layout.legacyHours && minutes != null ? formatDurationInput(minutes) : "",
+    observation: source.observation,
+    file: null,
+  };
+}
+
+/**
+ * §24.13: el campo de cantidad muestra minutos enteros, así que reenviar una
+ * cantidad guardada que no se tocó podría redondearla (1,333 h → 01:20 → 1,3333).
+ * Si el campo que el tipo muestra conserva el valor con el que se abrió la
+ * corrección, el PATCH no manda la cantidad y el backend conserva la guardada.
+ * Sin campo de cantidad se mantiene el envío habitual.
+ */
+export function correctionQuantityUnchanged(type: NoveltyType, initial: NoveltyLoadValues, values: NoveltyLoadValues): boolean {
+  const layout = noveltyLoadLayout(type);
+  if (layout.quantity === "MANUAL") return values.duration === initial.duration;
+  if (layout.legacyHours) return values.legacyHours === initial.legacyHours;
+  return false;
+}
+
 /** Al cambiar de tipo se limpian los valores que el tipo nuevo no usa. */
 export function adaptNoveltyLoadValues(values: NoveltyLoadValues, type: NoveltyType): NoveltyLoadValues {
   const layout = noveltyLoadLayout(type);
@@ -118,7 +154,13 @@ export type NoveltyLoadIssueField = "employees" | "type" | "fromDate" | "toDate"
 export type NoveltyLoadIssue = { field: NoveltyLoadIssueField; message: string };
 
 /** Datos faltantes o mal escritos antes de enviar. Las reglas de negocio las valida el backend al crear. */
-export function noveltyLoadIssues(type: NoveltyType | undefined, values: NoveltyLoadValues, employeeCount: number): NoveltyLoadIssue[] {
+/**
+ * `correction`: al corregir no se vuelve a pedir la documentación ya guardada.
+ * `requireHours` (FN6-5, §24.12): la corrección viene de una fila bloqueada por
+ * falta de horas, así que la cantidad pasa a ser obligatoria (en el alta sigue
+ * siendo opcional): guardar sin ella no resolvería el bloqueo.
+ */
+export function noveltyLoadIssues(type: NoveltyType | undefined, values: NoveltyLoadValues, employeeCount: number, options: { correction?: boolean; requireHours?: boolean } = {}): NoveltyLoadIssue[] {
   const issues: NoveltyLoadIssue[] = [];
   if (employeeCount < 1) issues.push({ field: "employees", message: "Seleccioná al menos una persona." });
   const limit = noveltyEmployeeLimit(type, values);
@@ -143,13 +185,18 @@ export function noveltyLoadIssues(type: NoveltyType | undefined, values: Novelty
   if (layout.quantity === "MANUAL" && parseDayDurationInput(values.duration) == null) {
     issues.push({ field: "duration", message: "Indicá la duración en formato HH:MM, entre 00:01 y 24:00." });
   }
-  if (layout.legacyHours && Number.isNaN(parseLegacyHours(values.legacyHours))) {
+  const legacyHours = layout.legacyHours ? parseLegacyHours(values.legacyHours) : null;
+  if (layout.legacyHours && (Number.isNaN(legacyHours) || (options.requireHours && legacyHours == null))) {
     issues.push({ field: "legacyHours", message: "Indicá la cantidad en formato HH:MM, entre 00:01 y 744:00." });
+  } else if (options.requireHours && !layout.legacyHours && layout.quantity !== "MANUAL") {
+    // El tipo ya no carga horas: la falta de horas se resuelve en su configuración, no acá.
+    issues.push({ field: "type", message: "Este tipo ya no permite cargar horas: la falta de horas se corrige en la configuración del tipo." });
   }
   if (layout.observationRequired && !values.observation.trim()) {
     issues.push({ field: "observation", message: "Escribí la observación: este tipo de novedad la exige." });
   }
-  if (layout.documentationRequired) {
+  // Al corregir, el documento ya está guardado: PATCH no lo reemplaza.
+  if (layout.documentationRequired && !options.correction) {
     if (!values.file) issues.push({ field: "file", message: "Adjuntá la documentación: este tipo de novedad la exige." });
     else {
       const problem = documentFileProblem(values.file);
@@ -312,4 +359,36 @@ export function summarizeNoveltyPreview(preview: NoveltyCoveragePreview): Novelt
     }
   }
   return summary;
+}
+
+export type CorrectionTargetHourOption = { value: string; label: string };
+
+/**
+ * FN6-5 (§24.12): opciones de «Aplica sobre hora» al corregir, por id (nunca
+ * por nombre: puede repetirse). Primero la guardada, tal cual: un concepto
+ * inactivo o que ya no existe, o ninguno (`""` = null). Después, como
+ * alternativas activas, la hora normal (NORMAL_BASE) y las habilitadas del
+ * legajo. Un nombre repetido lleva su código.
+ */
+export function correctionTargetHourOptions(
+  savedId: string | null,
+  concepts: readonly Pick<HourConcept, "id" | "code" | "name" | "status" | "systemRole">[],
+  employees: readonly { enabledHours?: string[]; enabledHourConcepts?: Array<Pick<HourConcept, "id">> }[],
+): CorrectionTargetHourOption[] {
+  const saved = savedId ? concepts.find((concept) => concept.id === savedId) : undefined;
+  const active = concepts.filter((concept) => concept.status === "ACTIVO");
+  const hasNormalBase = active.some((concept) => concept.systemRole === "NORMAL_BASE");
+  const enabledIds = new Set(employees.flatMap((employee) => (employee.enabledHourConcepts ?? []).map((concept) => concept.id)));
+  // Sin la lista por id (respuesta anterior), las habilitadas por nombre.
+  const enabledNames = new Set(employees.flatMap((employee) => (employee.enabledHourConcepts ? [] : employee.enabledHours ?? [])));
+  const alternatives = active.filter((concept) =>
+    concept.id !== savedId &&
+    ((hasNormalBase ? concept.systemRole === "NORMAL_BASE" : concept.name === "Hora normal") || enabledIds.has(concept.id) || enabledNames.has(concept.name)));
+  const listed = [...(saved ? [saved] : []), ...alternatives];
+  const repeated = (name: string) => listed.filter((concept) => concept.name === name).length > 1;
+  const label = (concept: (typeof listed)[number]) => `${concept.name}${repeated(concept.name) ? ` · ${concept.code}` : ""}${concept.status === "ACTIVO" ? "" : " (inactivo)"}`;
+  const first: CorrectionTargetHourOption = savedId === null
+    ? { value: "", label: "Sin hora asignada" }
+    : { value: savedId, label: saved ? label(saved) : "La hora guardada (ya no existe)" };
+  return [first, ...alternatives.map((concept) => ({ value: concept.id, label: label(concept) }))];
 }
