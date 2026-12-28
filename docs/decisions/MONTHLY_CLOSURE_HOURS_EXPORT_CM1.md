@@ -1,6 +1,11 @@
 # CM1 — Exportación mensual de horas para liquidación
 
 **Estado:** implementado (rama `feat/monthly-closure-hours-export`, 2026-12-17). Sin migraciones.
+**Actualización 2026-12-28** (rama `fix/hours-export-novelty-coverage`): Horas normales incluye la cobertura efectiva de novedades (D8, reemplaza D2). Sin migraciones, sin cambios en el motor, los snapshots ni los datos.
+
+**Aprobación funcional (2026-12-28):** el usuario aprobó la corrección en Neon Development (backend de la rama con jobs y worker apagados; período de prueba diciembre de 2026, el único cerrado con cobertura). Validación previa: integraciones del CI contra PostgreSQL local, suites completas de backend y frontend, descarga con Playwright comparada contra pre-development (conceptos idénticos, Horas totales = `settlement.totalMinutes`, diferencia = cobertura) y recálculo con LibreOffice. Revisión Codex: un P2 (lista completa de cierres V1 en Información), corregido.
+
+**Riesgo pendiente — doble liquidación externa:** las novedades cuya cobertura ahora entra en Horas normales se siguen exportando a Finnegans (FN6, sin cambios). Si liquidación carga los dos archivos para el mismo concepto, esas horas se pagarían dos veces. El sistema no lo impide ni lo detecta: la hoja Información y el diálogo lo advierten, y debe confirmarse con liquidación antes de usar el archivo en producción.
 
 ## 1. Objetivo
 
@@ -11,23 +16,27 @@ RRHH exporta, desde **Cierres mensuales**, un `.xlsx` con las horas del período
 | # | Decisión |
 |---|---|
 | D1 | Valores **para liquidación** por concepto (§17 de `WORKED_TIME_ACCOUNTING_MODEL.md`): incluyen el multiplicador de Hora Especial de cada componente. El archivo lo dice en su título y en la hoja Información, así nunca se presenta lo liquidable como tiempo real (`PERFORMANCE_STANDARDS.md` §9). |
-| D2 | **Sin novedades** (cobertura de vacaciones, licencias, etc.): se exportan a Finnegans. Por eso el total del archivo no es `settlement.totalMinutes` cuando hay cobertura. |
+| D2 | ~~Sin novedades~~ **Reemplazada por D8 (2026-12-28).** |
 | D3 | **Horas totales = suma literal de las columnas** = Horas normales + Σ conceptos. Exclusivo de esta exportación: no modifica ni reemplaza "Total trabajado". Con dos conceptos dentro de la jornada superpuestos, cada uno conserva sus minutos en su columna (como `settlement.withinBaseMinutes`). |
 | D4 | **Columnas de conceptos** = todos los conceptos activos (aunque nadie tenga horas: 00:00) ∪ los presentes en algún cierre exportado, aunque hoy estén deshabilitados. Orden y rótulos de `orderExportConcepts` (compartido con el export de Carga de horas): primero dentro de la jornada, después adicionales, por nombre; nombre repetido → `Nombre (CÓDIGO)`. Rótulo = nombre vigente; si el concepto ya no existe, el congelado en el cierre. |
 | D5 | **Sin redondeos propios**: se usan los minutos enteros congelados en el snapshot. El único redondeo es el que ya hace el motor (`accountDay`, por día y concepto, sólo con multiplicadores fraccionarios). Excel recibe `minutos / 1440`. |
 | D6 | **Trazabilidad en `AuditLog`**, sin tabla nueva ni migración (ver §6). |
 | D7 | **Archivo generado en el backend con ExcelJS** (ver §7). |
+| D8 | **Horas normales = normales trabajadas + cobertura efectiva de novedades** (decisión del usuario, 2026-12-28). La cobertura es `settlement.noveltyMinutes` del snapshot: sólo coberturas `COUNTED` (APROBADA, que suma y sin revisión), con el multiplicador que ya aplicó el motor. Va **entera** a Horas normales; nunca se redistribuye a conceptos (`Novelty.targetHourConceptId` no se usa: el motor de cobertura no imputa a conceptos). Sereno, Camioneta, Colectivo y los demás conceptos no cambian. Horas totales conserva su fórmula (suma de columnas), así que incluye la cobertura y coincide con `settlement.totalMinutes` del cierre. Quedan fuera las novedades pendientes, en revisión e informativas y los días que la novedad no cubre. Las mismas novedades siguen yendo a Finnegans (FN6 sin cambios): **evitar el doble pago es una verificación de liquidación**, fuera del sistema. |
 
 ## 3. Fuente de los datos: el snapshot del cierre, sin recalcular
 
 `settlementCompositionOf(snapshot)` (`closureSnapshot.ts`) lee de `MonthlyTimeClosure.snapshot.accounting`:
 
-- `settlement.normalMinutes` → **Horas normales** (residual `max(0, base − unión WITHIN_BASE)` × multiplicador de la base: ningún minuto se informa a la vez en Horas normales y en un concepto dentro de la jornada).
+- `settlement.normalMinutes` (residual `max(0, base − unión WITHIN_BASE)` × multiplicador de la base: ningún minuto se informa a la vez en Horas normales y en un concepto dentro de la jornada) **+** `settlement.noveltyMinutes` (cobertura efectiva, D8) → **Horas normales**.
 - `concepts[].settlementMinutes` → una columna por concepto.
+- La cobertura nunca entra en la base, los conceptos ni el total trabajado (`NOVELTY_COVERAGE_ENGINE.md` §12.3): sumarla a Horas normales no repite minutos.
 
 El snapshot ya aplica precedencia manual sobre automática, francos, Horas Especiales y el tratamiento de cada concepto. La exportación no consulta horas, desgloses, reglas ni cobertura.
 
-**Snapshots soportados:** modelos `WORKED_TIME_ACCOUNTING_V1` (desde 2026-10-02) y `V2`. Además, cada concepto debe tener id, tratamiento conocido y minutos enteros ≥ 0, sin duplicados. La suma por tratamiento debe coincidir con `settlement.withinBaseMinutes`/`additiveMinutes` del mismo snapshot. Si no se cumple (por ejemplo, un cierre anterior al modelo único, que sólo tiene `entries`), el legajo se informa con `409 CLOSURE_EXPORT_UNSUPPORTED_CLOSURE` y **no se reconstruye nada**: RRHH decide si reabre y vuelve a cerrar.
+**Snapshots soportados:** modelos `WORKED_TIME_ACCOUNTING_V1` (desde 2026-10-02) y `V2`. Además, cada concepto debe tener id, tratamiento conocido y minutos enteros ≥ 0, sin duplicados. La suma por tratamiento debe coincidir con `settlement.withinBaseMinutes`/`additiveMinutes` del mismo snapshot. En `V2`, `settlement.noveltyMinutes` debe ser entero ≥ 0 y `settlement.totalMinutes` = normales + dentro de la jornada + adicionales + cobertura. Un cierre `V1` es anterior al motor de cobertura: no guardó el dato, sus Horas normales no incluyen novedades y la hoja Información nombra **todos** esos legajos, sin recortar la lista (no se reconstruye nada).
+
+**Auditoría de datos (Neon development, sólo lectura, 2026-12-28):** 61 cierres `CERRADO` V2 (2026-10 a 2026-12), 2 V1 (2026-09) y 5 sin `accounting` (2026-07 a 2026-09, ya rechazados con 409); 8 cierres V2 con cobertura (10.080 min, 3 ítems con multiplicador > 1). Cero inconsistencias entre componentes y total, entre la cobertura por día y la del período, y cero cierres con días en revisión. Cero novedades con cobertura que cuenta asignadas a un concepto especial (45 al concepto base, 2 sin concepto). Si no se cumple (por ejemplo, un cierre anterior al modelo único, que sólo tiene `entries`), el legajo se informa con `409 CLOSURE_EXPORT_UNSUPPORTED_CLOSURE` y **no se reconstruye nada**: RRHH decide si reabre y vuelve a cerrar.
 
 ## 4. Alcance y reglas de la exportación
 
@@ -65,7 +74,8 @@ Limitación conocida: los recálculos controlados de snapshots de meses cerrados
 - `fileSha256`, la huella del archivo entregado;
 - las `columns`;
 - los `totals` en minutos;
-- por legajo: `employeeId`, `legajo`, `closureId`, `closedAt`, `snapshotRecalculatedAt` y `snapshotSha256` (SHA-256 del snapshot tal como estaba guardado).
+- por legajo: `employeeId`, `legajo`, `workedNormalMinutes` y `noveltyMinutes` (los dos componentes de Horas normales; `noveltyMinutes` null en cierres V1), `closureId`, `closedAt`, `snapshotRecalculatedAt` y `snapshotSha256` (SHA-256 del snapshot tal como estaba guardado);
+- `totals.noveltyMinutes`: la cobertura incluida en el total de Horas normales.
 
 Con esto se puede saber, para un archivo dado, de qué cierres salió. También se puede saber si después hubo una reapertura (`MonthlyTimeClosure.reopenedAt` y su propio AuditLog `RETURN`) o un recálculo (huella distinta).
 
@@ -89,6 +99,7 @@ Con esto se puede saber, para un archivo dado, de qué cierres salió. También 
   - Celda de concepto por legajo (nunca vacía): las horas del cierre si existen, aunque el concepto ya no esté asignado; `00:00` si el concepto estaba asignado al cerrar y no tuvo horas; `—` (texto centrado) si no estaba asignado. `SUM` ignora el texto, así que fórmulas y totales no cambian.
   - Asignación: `EmployeeHourConcept` no tiene historia, así que el cierre congela en el snapshot los conceptos asignados al legajo (`assignedConcepts`, modelo `ASSIGNED_HOUR_CONCEPTS_V1`, una consulta en `buildClosureSnapshots`). Los recálculos sin nuevo cierre la conservan, igual que la configuración de Finnegans (`rebuildClosureSnapshots`). Refleja la asignación al cerrar, no los cambios dentro del mes.
   - Cierres anteriores sin ese dato: no se reconstruyen; `—` donde no hay horas, y la hoja Información nombra esos legajos aclarando que no se dispone del dato histórico.
+  - **Horas normales** incluye la cobertura efectiva de novedades (D8); los cierres V1, sin ese dato, se nombran en la hoja Información.
 - **Fórmulas:**
   - Horas totales = `SUM(Horas normales:último concepto)` de la fila.
   - Fila final "Totales generales" = `SUM` por columna.
@@ -96,7 +107,7 @@ Con esto se puede saber, para un archivo dado, de qué cierres salió. También 
 - **Filtro:** autofiltro sobre encabezado y legajos. La fila de totales queda fuera, así que ordenar o filtrar no la mueve.
 - **Presentación:** paneles fijos (encabezado y las dos primeras columnas), anchos según el contenido e impresión horizontal ajustada al ancho.
 
-**Hoja "Información":** período, alcance, legajos incluidos, fecha y hora (Argentina), autor y las aclaraciones contables (`CLOSURE_HOURS_EXPORT_NOTES`).
+**Hoja "Información":** período, alcance, legajos incluidos, fecha y hora (Argentina), autor y las aclaraciones contables (`CLOSURE_HOURS_EXPORT_NOTES`): entre ellas, qué cobertura incluye Horas normales y cuál no, y que esas novedades también se informan a Finnegans. Notas condicionales: cierres sin conceptos asignados (`missingAssignmentNote`) y cierres V1 sin cobertura (`missingNoveltyCoverageNote`). La de V1 lista todos los legajos, sin «y N más», en filas de continuación sin número de hasta 15 legajos (`INFO_LEGAJOS_PER_ROW`), porque la hoja Horas no distingue un cierre V1 de un V2 con cobertura 0 (hallazgo P2 de la revisión Codex, 2026-12-28).
 
 **Nombre del archivo:** `horas_liquidacion_YYYY-MM.xlsx`. Lo fija el frontend, porque CORS no expone `Content-Disposition`.
 

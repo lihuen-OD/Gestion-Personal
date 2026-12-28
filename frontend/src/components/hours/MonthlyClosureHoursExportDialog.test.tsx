@@ -28,6 +28,12 @@ describe("MonthlyClosureHoursExportDialog — tope de la selección", () => {
     expect(CLOSURE_HOURS_EXPORT_MAX_SELECTED).toBe(500);
   });
 
+  it("aclara que Horas normales incluye la cobertura de novedades que también va a Finnegans", () => {
+    renderDialog(closedRows(1));
+    expect(screen.getByText(/Horas normales incluye la cobertura de novedades/)).toHaveTextContent("también se informan en la exportación a Finnegans");
+    expect(screen.queryByText(/No incluye novedades/)).not.toBeInTheDocument();
+  });
+
   it("500 seleccionados se exportan", async () => {
     const rows = closedRows(500);
     renderDialog(rows);
