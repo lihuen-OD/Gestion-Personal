@@ -61,6 +61,7 @@ Para grupos donde es habitual que una persona haga un turno distinto del program
 | `ShiftGroupEvaluationMode` | Modalidad del grupo **con fecha**: `NORMAL` o `FLEXIBLE_DIFERIDO`; `shadow` sólo con `NORMAL`. Sin filas = `NORMAL` |
 | `ShiftTemplateVersion` | Historia de horario, tolerancias, límites, grupo y estado de cada turno |
 | `FlexibleShiftEvaluation` | Resultado por legajo y jornada (único), con copia del turno programado, el detectado, las fichadas y los umbrales usados |
+| `FlexibleEvaluationRetry` | Evaluaciones sin terminar, por fecha y persona. La fila se borra al resolverse |
 
 `ShiftTemplateVersion` la escribe un **trigger** de `ShiftTemplate`, para que ningún camino de escritura (API, importaciones, SQL) la saltee. Un turno nuevo rige desde el día de su alta; un cambio o una baja, desde el día siguiente. La migración carga la versión vigente con fecha del día en que se aplica: no inventa historia anterior.
 
@@ -82,7 +83,9 @@ Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el mart
 1. El turno programado completo.
 2. Otro turno del grupo completo → sin aviso, aunque parezca una tardanza del programado.
 3. El incompleto más cercano; ante diferencias chicas, el programado. Sólo respecto del programado se **afirma** una tardanza o salida anticipada; respecto de otro turno es **posible**.
-4. Nada calza, o dos turnos son indistinguibles → `HORARIO_NO_IDENTIFICADO`.
+4. Nada calza, dos turnos son indistinguibles o falta cobertura por un hueco → `HORARIO_NO_IDENTIFICADO`.
+
+La cobertura es el tiempo trabajado dentro del turno, sin los huecos entre tramos y sin contar dos veces lo superpuesto. Entrar y salir en horario no alcanza: con 07:00–07:10 y 14:50–15:00 no se reconoce el turno. Debajo del 50 % sólo se acepta el programado si llegó en horario y se fue antes de la mitad (salida anticipada). Un resultado incompleto siempre tiene un hallazgo.
 
 "Completo" = entrada y salida dentro de las tolerancias del turno detectado. Entrar antes, salir después o trabajar menos horas no avisan por sí solos.
 
@@ -96,6 +99,7 @@ Programado 07–15, con turnos 07–15, 15–23 y 23–07:
 | 15–22 | Posible salida anticipada de 1 h |
 | 16–22 | Ambas posibles, en una notificación |
 | 10–18 | Horario no identificado; se conservan las 8 h |
+| 07–07:10 y 14:50–15 | Horario no identificado (20 min trabajados) |
 | Sin fichadas | Posible ausencia, salvo franco, novedad u horas manuales |
 
 Umbrales iniciales, **a revisar con los datos de la sombra**: 50 % del turno trabajado, 120 min de desvío máximo, 30 min para distinguir dos turnos, 30 min de margen.
@@ -103,6 +107,15 @@ Umbrales iniciales, **a revisar con los datos de la sombra**: 50 % del turno tra
 ### B.4 Cuándo
 
 En el mantenimiento existente, después del fin más tardío de los turnos del grupo + su tolerancia + el margen (en el ejemplo, 07:50 del día siguiente). Si hay una jornada en curso, espera hasta su límite + el margen; después evalúa sin salida (`SALIDA_FALTANTE`), sin afirmar tardanza ni ausencia. Evaluación, alertas y avisos se confirman en una transacción: un reintento o una segunda instancia no duplican. Tras una caída recupera hasta 7 fechas por corrida.
+
+**Pendientes y reintentos.** El recorrido por fechas nunca espera a una persona. Lo que falla o sigue en curso se anota en `FlexibleEvaluationRetry` **antes** de avanzar el punto de control, así no frena a nadie ni se pierde en un reinicio. Si falla la fecha completa, se anota la fecha (`target = "*"`).
+
+- Un error se reintenta a 1 min, 2, 4… hasta cada 12 h, con un máximo de 30 intentos (más de 10 días). Después queda `AGOTADA`, con un log crítico, hasta que RRHH pida reintentar por API.
+- Una jornada en curso se mira en cada tick y no gasta intentos: la acota su propio límite.
+- El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo. Hasta 100 por corrida, por orden de vencimiento.
+- No duplicar depende de la evaluación (bloqueo y registro único), no de este registro.
+
+`GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje.
 
 Mientras tanto no se generan ingreso tarde o anticipado, salida anticipada o tardía, fuera de turno, jornada insuficiente ni falta de ingreso. **Siguen inmediatos** jornada extendida, conceptos, falta de salida, actividad en franco y problemas de configuración.
 
@@ -131,7 +144,8 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 - Un turno alternativo completo tapa una tardanza real del programado si ambos se superponen. Riesgo aceptado.
 - `JORNADA_EXTENDIDA` usa el máximo del turno adoptado, no el del detectado.
 - Los días con varios bloques no son flexibles.
-- La modalidad se administra por API; no hay pantalla.
+- La modalidad y los pendientes se administran por API; no hay pantalla.
+- Si falla la carga general de una fecha (no la de una persona), esa fecha espera completa hasta su reintento; las demás continúan.
 - En sombra, las alertas actuales se comparan por tipo, no por minutos.
 - Sólo una ausencia se recalcula sola (7 días). Anular una fichada o completar una salida después de evaluar no rehace el resultado.
 - La historia de turnos empieza el día de la migración: para fechas anteriores se usa la plantilla actual.
@@ -147,7 +161,7 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 
 El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: las tablas son aditivas y el código anterior funciona con ellas.
 
-`prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades o evaluaciones, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
+`prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades, evaluaciones o pendientes, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
 
 ### B.8 Activación (pendiente de aprobación expresa)
 
@@ -160,7 +174,7 @@ Nada queda activo al desplegar. Los cambios de modalidad rigen desde mañana o d
    - `onlyFlexible`: avisos nuevos; confirmar que corresponden.
    - `HORARIO_NO_IDENTIFICADO`: si son muchos, falta un turno o hay que ajustar umbrales.
 4. Con aprobación: mismo `PUT` con `{"mode":"FLEXIBLE_DIFERIDO","shadow":false,…}`.
-5. Al día siguiente, después del último turno, comprobar que hay una evaluación por legajo obligado y que no aparece `FLEXIBLE_SHIFT_EVALUATION_FAILED` en los logs.
+5. Al día siguiente, después del último turno, comprobar que hay una evaluación por legajo obligado y que `flexible-evaluations/pending` no tiene filas con `reason: "ERROR"` (en los logs, `FLEXIBLE_SHIFT_EVALUATION_FAILED` y `…_EXHAUSTED`).
 
 Desactivar: `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y alertas anteriores se conservan.
 
@@ -179,4 +193,13 @@ Desactivar: `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y
 | Agrupada marcada como leída sin revisión | Revisión obligatoria en el `UPDATE` | A.3 |
 | Rollback que borraba historia de turnos | Se niega si no es reconstruible | B.7 |
 
-Cada una tiene pruebas de regresión que fallaban con el código anterior. Pendiente: una segunda revisión independiente de todo el diff.
+Cada una tiene pruebas de regresión que fallaban con el código anterior.
+### B.11 Segunda revisión (2026-12-29)
+
+| Hallazgo | Corrección | Sección |
+|---|---|---|
+| Un fallo persistente frenaba las fechas nuevas | Reintentos separados del recorrido | B.4 |
+| Extremos en horario sin cobertura quedaban sin hallazgo | Cobertura real; el hueco no se acepta | B.3 |
+| Listado de evaluaciones sin paginar | Página y resumen resueltos en la base | Contrato de API |
+
+Al probar la concurrencia apareció además un choque al crear el punto de control por primera vez con varias instancias (`jobCheckpoint.repository.ts`, `upsert`): ahora es una inserción que tolera el duplicado. Pendiente: una nueva revisión independiente de todo el diff.
