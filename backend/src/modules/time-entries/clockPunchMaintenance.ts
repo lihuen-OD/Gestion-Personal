@@ -6,7 +6,7 @@ import { storageFilesRepository } from "../../shared/storage/storageFiles.reposi
 import { runAttendanceInactivityCatchUp } from "./attendanceInactivityScheduler";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
 import { runMissingEntryCatchUp } from "./missingEntryScheduler";
-import { runFlexibleShiftEvaluations } from "../shifts/flexibleShiftEvaluation.service";
+import { runFlexibleShadowEvaluations, runFlexibleShiftEvaluations } from "../shifts/flexibleShiftEvaluation.service";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
 import { clockDevicesService } from "../clock-devices/clockDevices.service";
 import { processStorageArchiveBatch } from "../../shared/storage/storageArchive.worker";
@@ -58,11 +58,13 @@ async function runMaintenanceTick() {
     // resolveWorkObligationCandidates/isToleranceExpired ya deciden por sí
     // solos si hay algo que hacer, y la idempotencia de
     // AttendanceInactivityIncident hace seguro reevaluar cada tick.
+    let missingEntryChecked = false;
     try {
       const missingEntry = await withTransferScope("checkMissingExpectedEntries", () => checkMissingExpectedEntries(new Date(now)));
       if (missingEntry.created > 0 || missingEntry.resolved > 0) {
         console.info("MISSING_EXPECTED_ENTRY_CHECKED", missingEntry);
       }
+      missingEntryChecked = true;
     } catch (error) {
       console.error("MISSING_EXPECTED_ENTRY_CHECK_FAILED", {
         severity: "critical",
@@ -70,7 +72,7 @@ async function runMaintenanceTick() {
       });
     }
 
-    // Evaluación diferida de los grupos flexibles o en sombra
+    // Evaluación diferida de los grupos flexibles
     // (SMART_ATTENDANCE_NOTIFICATIONS.md §B). Después de vencer jornadas abiertas.
     try {
       const flexible = await withTransferScope("flexibleShiftEvaluations", () => runFlexibleShiftEvaluations(new Date(now)));
@@ -152,6 +154,11 @@ async function runMaintenanceTick() {
         code: errorCode(error),
       });
     }
+
+    // Sombra: compara con lo que generaron los pasos de arriba, así que va
+    // después de todos; ninguno la espera. Cada fecha exige además que los dos
+    // catch-up la hayan terminado (sus puntos de control), en éste u otro tick.
+    if (missingEntryChecked) await withTransferScope("flexibleShiftShadow", () => runFlexibleShadowEvaluations(new Date(now)));
 
     // F12-PERF-4: archivo a Google Drive al final del tick — sus uploads
     // (segundos cada uno) nunca demoran los chequeos de asistencia de arriba.

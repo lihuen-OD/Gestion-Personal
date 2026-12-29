@@ -5,6 +5,9 @@ import { timeEntriesRepository } from "./timeEntries.repository";
 import { notifyMissingExit } from "./timeEntries.service";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
+import { runAttendanceInactivityCatchUp } from "./attendanceInactivityScheduler";
+import { runMissingEntryCatchUp } from "./missingEntryScheduler";
+import { runFlexibleShadowEvaluations, runFlexibleShiftEvaluations } from "../shifts/flexibleShiftEvaluation.service";
 import { assertNoMaintenanceFailures, InvalidBenchmarkRunError, runCapturingMaintenanceFailures } from "../../../scripts/network-transfer/maintenanceFailures";
 
 // R1.1 (docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §25.1): el tick de
@@ -28,7 +31,7 @@ vi.mock("./attendanceInactivityScheduler", () => ({ runAttendanceInactivityCatch
 vi.mock("./missingEntry.service", () => ({ checkMissingExpectedEntries: vi.fn().mockResolvedValue({ candidates: 0, due: 0, created: 0, resolved: 0 }) }));
 vi.mock("./missingEntryScheduler", () => ({ runMissingEntryCatchUp: vi.fn().mockResolvedValue({ detectedTotal: 0, ranDates: [], bootstrapped: false }) }));
 vi.mock("../shifts/openShiftMonitor.service", () => ({ checkMissingOutRisk: vi.fn().mockResolvedValue({ checked: 0, created: 0 }) }));
-vi.mock("../shifts/flexibleShiftEvaluation.service", () => ({ runFlexibleShiftEvaluations: vi.fn().mockResolvedValue({ evaluated: 0, postponed: 0, failed: 0 }) }));
+vi.mock("../shifts/flexibleShiftEvaluation.service", () => ({ runFlexibleShiftEvaluations: vi.fn().mockResolvedValue({ evaluated: 0, postponed: 0, failed: 0 }), runFlexibleShadowEvaluations: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../clock-devices/clockDevices.service", () => ({ clockDevicesService: { cleanupStalePending: vi.fn().mockResolvedValue({ deleted: 0 }) } }));
 vi.mock("../../shared/storage/storageArchive.worker", () => ({ processStorageArchiveBatch: vi.fn().mockResolvedValue(undefined) }));
 
@@ -79,6 +82,26 @@ describe("R1.1-C — mantenimiento: aviso FALTA_SALIDA tras el cierre técnico",
 
     expect(notify).toHaveBeenCalledTimes(2);
     expect(checkMissingOutRisk).toHaveBeenCalledTimes(1);
+  });
+
+  it("la sombra corre después de los dos catch-up; lo real no los espera", async () => {
+    expireOpenWorkShifts.mockResolvedValueOnce({ count: 0, items: [] });
+
+    await maintainClockPunchAttempts();
+
+    const order = [runFlexibleShiftEvaluations, runAttendanceInactivityCatchUp, runMissingEntryCatchUp, runFlexibleShadowEvaluations].map((step) => (step as unknown as Mock).mock.invocationCallOrder[0]!);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("si la falta de ingreso del día falló, la sombra espera al próximo tick y el resto sigue", async () => {
+    expireOpenWorkShifts.mockResolvedValueOnce({ count: 0, items: [] });
+    (checkMissingExpectedEntries as unknown as Mock).mockRejectedValueOnce(new Error("timeout"));
+
+    await maintainClockPunchAttempts();
+
+    expect(runFlexibleShadowEvaluations).not.toHaveBeenCalled();
+    expect(runFlexibleShiftEvaluations).toHaveBeenCalledTimes(1);
+    expect(runMissingEntryCatchUp).toHaveBeenCalledTimes(1);
   });
 
   it("sin jornadas vencidas no avisa nada", async () => {

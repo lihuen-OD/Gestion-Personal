@@ -882,9 +882,8 @@ export async function evaluateShiftExit(
       fired.SALIDA_TARDIA = true;
       notifiableWinner = "SALIDA_TARDIA";
     }
-    const leftShift = forgottenExit ?? (rotationExit && { startAt: rotationExit.previousBlock.scheduledStartAt, endAt: rotationExit.previousBlock.scheduledEndAt });
-    const winnerMessage = rotationExit && leftShift
-      ? `Registró la salida a las ${hhmm(actualAt)} del turno de las ${hhmm(leftShift.startAt)} a las ${hhmm(leftShift.endAt)}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. Revisá si corresponde a una jornada extendida o a un olvido de salida.`
+    const winnerMessage = rotationExit
+      ? `Registró la salida a las ${hhmm(actualAt)}${forgottenExit ? "" : ` del turno de las ${hhmm(rotationExit.previousBlock.scheduledStartAt)} a las ${hhmm(rotationExit.previousBlock.scheduledEndAt)}`}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. ${forgottenExit ? `Había ingresado a las ${hhmm(shift.startAt)}: por la entrada podría ser el turno de las ${hhmm(forgottenExit.startAt)} a las ${hhmm(forgottenExit.endAt)}, que ya había terminado. ` : ""}Revisá si corresponde a una jornada extendida o a un olvido de salida.`
       : undefined;
     const messageFor = (type: ShiftAlertTypeValue) => (type === notifiableWinner ? winnerMessage : undefined);
 

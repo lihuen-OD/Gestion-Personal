@@ -10,13 +10,14 @@
  * reintento o una segunda instancia no duplica nada. Es definitiva, salvo una
  * ausencia que quedó obsoleta (`correctStaleAbsences`).
  *
- * La sombra corre aparte, después de lo real y con su propio avance, pendientes y
- * registros: lee, compara y sólo escribe eso. No bloquea, no fija fechas de
- * jornadas y su fallo no llega a la evaluación real.
+ * La sombra es otro proceso (`runFlexibleShadowEvaluations`), con su propio avance,
+ * pendientes y registros: lee, compara y sólo escribe eso. No bloquea, no fija
+ * fechas de jornadas y su fallo no llega a la evaluación real.
  */
 import { WorkShiftStatus, type FlexibleEvaluationRetry, type Prisma } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { formatMinutes } from "../../shared/datetime/duration";
+import { AppError } from "../../shared/errors/AppError";
 import { errorCode } from "../../shared/errors/errorCode";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
@@ -24,6 +25,8 @@ import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { findEmployeeIdsExcludedByNovelty, inFlightEntryAttempts } from "../time-entries/attendanceInactivity.service";
+import { ATTENDANCE_INACTIVITY_JOB_KEY } from "../time-entries/attendanceInactivityScheduler";
+import { MISSING_ENTRY_JOB_KEY } from "../time-entries/missingEntryScheduler";
 import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
@@ -46,7 +49,7 @@ const DAY_MS = 24 * 60 * MINUTE;
 export type FlexibleRunResult = { evaluated: number; postponed: number; failed: number };
 
 /** Una corrida es de las evaluaciones reales o de la sombra; nunca de ambas. */
-type Pass = { shadow: boolean; modes: ModeRow[]; now: Date };
+type Pass = { shadow: boolean; modes: ModeRow[]; now: Date; /** Sólo la sombra: última fecha con lo tradicional terminado. */ completeThrough?: string };
 const groupsOn = ({ shadow, modes }: Pass, dateKey: string) => (shadow ? shadowGroupsOn : flexibleGroupsOn)(modes, dateKey);
 
 /** Desde cuándo puede evaluarse una fecha: el fin más tardío de los turnos posibles, su tolerancia y el margen. */
@@ -59,17 +62,33 @@ export function evaluationDueAt(templates: readonly ShiftOccurrence[]): Date {
  * corregir ausencias obsoletas. El recorrido nunca espera a una persona: lo que
  * falla o sigue en curso se anota (flexibleEvaluationRetry.repository.ts) antes
  * de avanzar, así ninguna evaluación frena a otra ni se pierde en un reinicio.
- * Devuelve lo real; la sombra se informa en sus registros.
  */
 export async function runFlexibleShiftEvaluations(now: Date = new Date()): Promise<FlexibleRunResult> {
-  const modes = await loadEvaluationModes();
-  const total = await runPass({ shadow: false, modes, now });
+  return runPass({ shadow: false, modes: await loadEvaluationModes(), now });
+}
+
+/**
+ * Los mismos pasos para los grupos en sombra. Compara con lo que generó la
+ * evaluación de siempre, así que sólo mira fechas que los procesos tradicionales
+ * ya terminaron: si alguno está atrasado o falla, la fecha queda sin comparar y
+ * sin avanzar hasta que se recupere. Se llama después de ellos. Nunca lanza.
+ */
+export async function runFlexibleShadowEvaluations(now: Date = new Date()): Promise<void> {
   try {
-    await runPass({ shadow: true, modes, now });
+    const modes = await loadEvaluationModes();
+    if (!modes.some((row) => row.shadow)) return;
+    const completeThrough = await traditionalChecksCompleteThrough();
+    if (completeThrough) await runPass({ shadow: true, modes, now, completeThrough });
   } catch (error) {
     console.error("FLEXIBLE_SHIFT_SHADOW_RUN_FAILED", { severity: "warning", code: errorCode(error) });
   }
-  return total;
+}
+
+/** Última fecha que terminaron la falta de ingreso Y la inactividad diaria (sus puntos de control avanzan recién al confirmar cada fecha). */
+async function traditionalChecksCompleteThrough(): Promise<string | null> {
+  const [inactivity, missingEntry] = await Promise.all([ATTENDANCE_INACTIVITY_JOB_KEY, MISSING_ENTRY_JOB_KEY].map((key) => jobCheckpointRepository.findLastProcessedDateKey(key)));
+  if (!inactivity || !missingEntry) return null;
+  return inactivity < missingEntry ? inactivity : missingEntry;
 }
 
 async function runPass(pass: Pass): Promise<FlexibleRunResult> {
@@ -95,7 +114,8 @@ async function walkDates(firstDate: string, pass: Pass): Promise<FlexibleRunResu
   const processed = await jobCheckpointRepository.findLastProcessedDateKey(jobKey);
   let dateKey = processed && processed >= firstDate ? nextCalendarDateKey(processed) : firstDate;
   let canAdvance = true;
-  for (let count = 0; dateKey <= today && count < MAX_DATES_PER_RUN; dateKey = nextCalendarDateKey(dateKey)) {
+  const last = pass.completeThrough && pass.completeThrough < today ? pass.completeThrough : today;
+  for (let count = 0; dateKey <= last && count < MAX_DATES_PER_RUN; dateKey = nextCalendarDateKey(dateKey)) {
     // Sólo frena el punto de control una fecha que todavía no terminó (hoy, o
     // ayer hasta el fin del último turno): a lo sumo unas horas.
     let allDue = true;
@@ -381,6 +401,8 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     // En curso y dentro de su límite: se espera. Pasado el límite (vencida, o
     // un régimen que sólo alerta) se evalúa sin salida: nunca indefinidamente.
     if (ofDate.some((shift) => isInProgress(shift, now))) return "postponed";
+    // La sombra compara con las alertas de estas fichadas: antes tienen que existir.
+    if (shadow && (await hasUnprocessedPunches(tx, ofDate.map((shift) => shift.id)))) return "postponed";
 
     const sessions = ofDate.map(({ id, startAt, endAt }) => ({ id, startAt, endAt }));
     const result = evaluateFlexibleDay({ scheduled, candidates: templates, sessions });
@@ -414,6 +436,17 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     if (!shadow) for (const finding of findings) await publish(tx, { dateKey, operationalDate, obligation: day, result, finding, sessions });
     return "saved";
   }, { timeout: 30_000 });
+}
+
+/**
+ * ¿Falta generar alertas de estas jornadas? Un post-proceso agotado no se espera
+ * para siempre: cuenta como fallo, con sus reintentos y su límite.
+ */
+async function hasUnprocessedPunches(tx: PrismaTransactionClient, workShiftIds: string[]): Promise<boolean> {
+  if (!workShiftIds.length) return false;
+  const jobs = await tx.clockPunchPostProcessJob.findMany({ where: { workShiftId: { in: workShiftIds }, status: { not: "COMPLETED" } }, select: { status: true } });
+  if (jobs.some((job) => job.status === "FAILED")) throw new AppError("El post-proceso de una fichada de la jornada falló.", 409, "CLOCK_POSTPROCESS_FAILED");
+  return jobs.length > 0;
 }
 
 const ABSENCE_CORRECTED_NOTE = "Resuelto automáticamente: después de evaluar la fecha se registró actividad u horas de esa jornada.";
@@ -451,17 +484,26 @@ async function currentFindings(tx: PrismaTransactionClient, employeeId: string, 
 
 const range = (shift: ShiftOccurrence) => `${shift.code} (${shift.startTime} a ${shift.endTime})`;
 
+/**
+ * Lo que se afirma depende de la evidencia (§B.3): el turno programado con entrada
+ * y salida, sí; un alternativo incompleto es sólo el más probable; sin salida no
+ * se confirma ninguno, ni siquiera el programado.
+ */
 function messageFor(finding: FlexibleFinding, scheduled: ShiftOccurrence, detected: ShiftOccurrence | null, sessions: readonly WorkedSession[]): string {
   const time = finding.actualAt ? formatArgentinaTime(finding.actualAt) : "";
-  const inferred = detected ? `Por el horario trabajado corresponde al turno ${range(detected)}; tenía programado ${range(scheduled)}.` : "";
+  const probable = detected ? `Por el horario trabajado, el turno más probable es ${range(detected)}; tenía programado ${range(scheduled)}. Si fuera ese turno,` : "";
   const duration = formatMinutes(finding.minutes ?? 0);
   switch (finding.type) {
     case "INGRESO_TARDE": return `Ingresó a las ${time}, ${duration} después del inicio de su turno ${range(scheduled)}.`;
     case "SALIDA_ANTICIPADA": return `Salió a las ${time}, ${duration} antes del fin de su turno ${range(scheduled)}.`;
-    case "POSIBLE_INGRESO_TARDE": return detected?.templateId === scheduled.templateId
-      ? `Ingresó a las ${time}, ${duration} después del inicio de su turno ${range(scheduled)}. Falta la salida: el turno trabajado no se pudo confirmar.`
-      : `Ingresó a las ${time}. ${inferred} Serían ${duration} de tardanza.`;
-    case "POSIBLE_SALIDA_ANTICIPADA": return `Salió a las ${time}. ${inferred} Serían ${duration} de salida anticipada.`;
+    case "POSIBLE_INGRESO_TARDE": {
+      if (sessions.every((session) => session.endAt)) return `Ingresó a las ${time}. ${probable} la tardanza sería de ${duration}.`;
+      const entry = `Ingresó a las ${time} y falta registrar ${sessions.length > 1 ? "una salida de la jornada" : "la salida"}.`;
+      return !detected || detected.templateId === scheduled.templateId
+        ? `${entry} Su turno programado es ${range(scheduled)}, pero no se puede confirmar que lo haya trabajado. Si fue ese turno, la tardanza sería de ${duration}.`
+        : `${entry} Por la entrada podría ser el turno ${range(detected)}, pero no se puede confirmar que lo haya trabajado; tenía programado ${range(scheduled)}. Si fuera ese turno, la tardanza sería de ${duration}.`;
+    }
+    case "POSIBLE_SALIDA_ANTICIPADA": return `Salió a las ${time}. ${probable} se habría ido ${duration} antes del fin.`;
     case "HORARIO_NO_IDENTIFICADO": return `Trabajó ${sessions.map((session) => `de ${formatArgentinaTime(session.startAt)} a ${session.endAt ? formatArgentinaTime(session.endAt) : "sin salida"}`).join(" y ")}, sin que se reconozca ningún turno del grupo. Tenía programado ${range(scheduled)}. Las horas registradas no se modificaron.`;
     case "POSIBLE_AUSENCIA": return "";
   }

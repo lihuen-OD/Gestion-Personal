@@ -27,15 +27,15 @@ const day = (dateKey: string) => new Date(`${dateKey}T00:00:00.000Z`);
 const DUE = "+08:00"; // 23–07 termina 07:00 + 20 de tolerancia + 30 de margen = 07:50.
 
 async function loadModules() {
-  const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, credentials, evaluation, missing, inactivity, monitor, modes, runner, dayLock, { workforceService }, timeEntries] = await Promise.all([
+  const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, credentials, evaluation, missing, inactivity, monitor, modes, runner, dayLock, { workforceService }, timeEntries, maintenance] = await Promise.all([
     import("../../app"), import("../../config/env"), import("../../shared/prisma/client"), import("./clockPunchPostProcess.worker"),
     import("../time-entries/timeEntries.repository"), import("../../shared/security/clockDeviceCredentials"), import("../shifts/flexibleShiftEvaluation.service"),
     import("../time-entries/missingEntry.service"), import("../time-entries/attendanceInactivity.service"), import("../shifts/openShiftMonitor.service"),
     import("../shifts/shiftGroupEvaluationMode.service"),
     import("../shifts/workShiftEvaluationRunner"), import("../employee-day-offs/employeeDayLock"), import("../workforce-management/workforce.service"),
-    import("../time-entries/timeEntries.service"),
+    import("../time-entries/timeEntries.service"), import("../time-entries/clockPunchMaintenance"),
   ]);
-  return { createApp, env, prisma, worker, repo: timeEntriesRepository, credentials, evaluation, missing, inactivity, monitor, modes: modes.shiftGroupEvaluationModeService, runner, dayLock, workforce: workforceService, timeEntries };
+  return { createApp, env, prisma, worker, repo: timeEntriesRepository, credentials, evaluation, missing, inactivity, monitor, modes: modes.shiftGroupEvaluationModeService, runner, dayLock, workforce: workforceService, timeEntries, maintenance };
 }
 
 describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", () => {
@@ -67,7 +67,17 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
   }
   const mode = (value: "NORMAL" | "FLEXIBLE_DIFERIDO", shadow = false, from = "2026-11-10", shiftGroupId = groupId) =>
     holder.shiftGroupEvaluationMode.create({ data: { shiftGroupId, mode: value, shadow, effectiveFrom: day(from) } });
-  const evaluate = async (time = DUE) => { vi.setSystemTime(at(time)); return m.evaluation.runFlexibleShiftEvaluations(at(time)); };
+  /** Lo real y, si algún grupo está en sombra, su comparación con lo tradicional dado por terminado hasta ayer. */
+  const evaluateAt = async (now: Date) => {
+    const total = await m.evaluation.runFlexibleShiftEvaluations(now);
+    if (await holder.shiftGroupEvaluationMode.count({ where: { shadow: true } })) {
+      const yesterday = new Date(+day(new Date(+now - 3 * 3_600_000).toISOString().slice(0, 10)) - 86_400_000);
+      for (const key of ["attendance-inactivity-daily", "missing-entry-catchup"]) await holder.jobCheckpoint.upsert({ where: { key }, create: { key, lastProcessedDate: yesterday }, update: { lastProcessedDate: yesterday } });
+      await m.evaluation.runFlexibleShadowEvaluations(now);
+    }
+    return total;
+  };
+  const evaluate = async (time = DUE) => { vi.setSystemTime(at(time)); return evaluateAt(at(time)); };
   const result = (employeeId: string, dateKey = D) => holder.flexibleShiftEvaluation.findFirst({ where: { employeeId, operationalDate: day(dateKey) }, orderBy: { shadow: "asc" } });
   const alerts = async (employeeId: string) => (await holder.shiftAlert.findMany({ where: { employeeId, status: "PENDIENTE" }, orderBy: { type: "asc" } })).map((row) => [row.type, row.differenceMinutes]);
   const notices = async (employeeId: string) => (await attendanceNotices(holder, { notification: { entityId: employeeId } }, rrhh)).map((row) => [row.title, row.operationalDate!.toISOString().slice(0, 10)]);
@@ -226,7 +236,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     const messages = async (employeeId: string) => (await attendanceNotices(holder, { notification: { entityId: employeeId } }, rrhh)).map((row) => row.message).join(" | ");
     expect(await messages(person.fixed)).toContain("1 h 15 min después del inicio");
     expect(await alerts(person.fixed)).toEqual([["INGRESO_TARDE", 75]]);
-    expect(await messages(person.rotation)).toMatch(/Serían 1 h de tardanza\..*Serían 50 min de salida anticipada\./);
+    expect(await messages(person.rotation)).toMatch(/la tardanza sería de 1 h\..*se habría ido 50 min antes del fin\./);
   });
 
   describe("salida cerca del turno siguiente de la rotación (sexta revisión)", () => {
@@ -257,7 +267,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       await mode("FLEXIBLE_DIFERIDO");
       await leaveConfirming("22:50", "+07:40");
       expect(await alerts(person.rotation)).toEqual([["POSIBLE_OLVIDO_SALIDA", 40]]);
-      expect(await messages()).toEqual([expect.stringMatching(/07:40 del turno de las 23:00 a las 07:00, cerca de su turno de las 07:00, y confirmó/)]);
+      expect(await messages()).toEqual([expect.stringMatching(/07:40, cerca de su turno de las 07:00, y confirmó .*ingresado a las 22:50: por la entrada podría ser el turno de las 23:00 a las 07:00, que ya había terminado/)]);
     });
 
     it("turno original, salida recién al otro día: un único aviso de posible olvido con su contexto, antes y después de evaluar", async () => {
@@ -366,6 +376,149 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     expect(await result(person.fixed)).toMatchObject({ shadow: true, outcome: "PROGRAMADO_INCOMPLETO", currentFindings: expect.arrayContaining(["INGRESO_TARDE"]) });
     const report = await m.modes.evaluations(groupId, { dateFrom: D, dateTo: D, page: 1, take: 50 });
     expect(report.summary).toEqual({ total: 2, outcomes: { TURNO_ALTERNATIVO: 1, PROGRAMADO_INCOMPLETO: 1 }, comparison: { bothNotify: 1, onlyCurrent: 1, onlyFlexible: 0, noneNotifies: 0 } });
+  });
+
+  describe("sombra: se compara recién cuando lo tradicional terminó (séptima revisión)", { timeout: 30_000 }, () => {
+    const NEXT = "2026-11-11";
+    const later = (time: string, days: number) => new Date(+at(time) + days * 86_400_000);
+    /** El tick de mantenimiento completo, tal como corre en el servidor. */
+    const tick = async (now: Date) => { vi.setSystemTime(now); await m.maintenance.maintainClockPunchAttempts(); };
+    const checkpoints = (dateKey: string) => holder.jobCheckpoint.createMany({ data: ["attendance-inactivity-daily", "missing-entry-catchup"].map((key) => ({ key, lastProcessedDate: day(dateKey) })) });
+    const shadows = async (employeeId: string) => (await holder.flexibleShiftEvaluation.findMany({ where: { employeeId, shadow: true }, orderBy: { operationalDate: "asc" } })).map((row) => [row.operationalDate.toISOString().slice(0, 10), row.outcome, row.currentFindings]);
+    const absent = (dateKey: string) => [dateKey, "SIN_FICHADAS", ["FALTA_REGISTRADA"]];
+    let spies: Array<{ mockRestore: () => void }>;
+    beforeEach(async () => {
+      spies = (["error", "warn", "info"] as const).map((level) => vi.spyOn(console, level).mockImplementation(() => undefined));
+      await checkpoints("2026-11-09");
+      await mode("NORMAL", true);
+    });
+    afterEach(() => spies.forEach((spy) => spy.mockRestore()));
+
+    it("servidor detenido más de un día: la ausencia recuperada en el mismo tick cuenta como aviso de siempre", async () => {
+      await tick(later("08:00", 2));
+      expect(await shadows(person.fixed)).toEqual([absent(D), absent(NEXT)]);
+      expect(await shadows(person.rotation)).toEqual([absent(D), absent(NEXT)]);
+      const report = await m.modes.evaluations(groupId, { dateFrom: D, dateTo: NEXT, page: 1, take: 50 });
+      expect(report.summary.comparison).toEqual({ bothNotify: 4, onlyCurrent: 0, onlyFlexible: 0, noneNotifies: 0 });
+    });
+
+    it("recuperación parcial (tope de fechas por tick): sólo compara las fechas ya recuperadas", async () => {
+      const limits = { missing: m.env.MISSING_ENTRY_MAX_CATCHUP_DATES, inactivity: m.env.ATTENDANCE_INACTIVITY_MAX_CATCHUP_DATES };
+      Object.assign(m.env, { MISSING_ENTRY_MAX_CATCHUP_DATES: 1, ATTENDANCE_INACTIVITY_MAX_CATCHUP_DATES: 2 });
+      try {
+        await tick(later("08:00", 2));
+        expect(await shadows(person.fixed)).toEqual([absent(D)]);
+        await tick(later("08:01", 2));
+        expect(await shadows(person.fixed)).toEqual([absent(D), absent(NEXT)]);
+      } finally {
+        Object.assign(m.env, { MISSING_ENTRY_MAX_CATCHUP_DATES: limits.missing, ATTENDANCE_INACTIVITY_MAX_CATCHUP_DATES: limits.inactivity });
+      }
+    });
+
+    it("recuperación que falla: no registra ninguna comparación ni la da por hecha; al recuperarse, la completa", async () => {
+      await holder.$executeRawUnsafe(`ALTER TABLE "AttendanceInactivityIncident" ADD CONSTRAINT it_catchup CHECK (false) NOT VALID`);
+      try {
+        await tick(later("08:00", 2));
+        expect(await holder.flexibleShiftEvaluation.count()).toBe(0);
+      } finally {
+        await holder.$executeRawUnsafe(`ALTER TABLE "AttendanceInactivityIncident" DROP CONSTRAINT it_catchup`);
+      }
+      await tick(later("08:01", 2));
+      expect(await shadows(person.fixed)).toEqual([absent(D), absent(NEXT)]);
+    });
+
+    it("fichada cuyas alertas todavía no se procesaron: espera, sin gastar intentos", async () => {
+      await punch(person.fixed, "IN", at("08:00"), false);
+      await punch(person.fixed, "OUT", at("15:00"), false);
+      await tick(at("+08:00"));
+      expect(await result(person.fixed)).toBeNull();
+      expect(await shadows(person.rotation)).toEqual([absent(D)]);
+      expect(await holder.flexibleEvaluationRetry.findMany()).toEqual([expect.objectContaining({ employeeId: person.fixed, shadow: true, reason: "EN_CURSO", attemptCount: 0 })]);
+      await m.worker.drainClockPunchPostProcess({ employeeIds: [person.fixed] });
+      await tick(at("+08:02"));
+      expect(await shadows(person.fixed)).toEqual([[D, "PROGRAMADO_INCOMPLETO", ["INGRESO_TARDE"]]]);
+      expect(await holder.flexibleEvaluationRetry.count()).toBe(0);
+    });
+
+    it("post-proceso agotado: no se registra la comparación; queda como error reintentable", async () => {
+      await punch(person.fixed, "IN", at("08:00"), false);
+      await punch(person.fixed, "OUT", at("15:00"), false);
+      await holder.clockPunchPostProcessJob.updateMany({ data: { status: "FAILED" } });
+      await tick(at("+08:00"));
+      expect(await result(person.fixed)).toBeNull();
+      expect(await holder.flexibleEvaluationRetry.findMany()).toEqual([expect.objectContaining({ employeeId: person.fixed, shadow: true, reason: "ERROR", lastErrorCode: "CLOCK_POSTPROCESS_FAILED", attemptCount: 1 })]);
+    });
+
+    it("sin puntos de control tradicionales todavía (primer arranque): espera", async () => {
+      await holder.jobCheckpoint.deleteMany();
+      await m.evaluation.runFlexibleShadowEvaluations(at("+08:00"));
+      expect(await holder.flexibleShiftEvaluation.count()).toBe(0);
+    });
+
+    it("varias instancias recuperando y comparando a la vez: una comparación por fecha, siempre con la ausencia tradicional", async () => {
+      const now = later("08:00", 2);
+      vi.setSystemTime(now);
+      const [{ runAttendanceInactivityCatchUp }, { runMissingEntryCatchUp }] = await Promise.all([import("../time-entries/attendanceInactivityScheduler"), import("../time-entries/missingEntryScheduler")]);
+      await Promise.all([
+        ...Array.from({ length: 3 }, () => m.evaluation.runFlexibleShadowEvaluations(now)),
+        ...Array.from({ length: 2 }, async () => { await runAttendanceInactivityCatchUp(now); await runMissingEntryCatchUp(now); await m.evaluation.runFlexibleShadowEvaluations(now); }),
+      ]);
+      await tick(later("08:01", 2));
+      expect(await shadows(person.fixed)).toEqual([absent(D), absent(NEXT)]);
+      expect(await shadows(person.rotation)).toEqual([absent(D), absent(NEXT)]);
+      expect(await holder.flexibleEvaluationRetry.count()).toBe(0);
+    });
+
+    it("la recuperación pendiente de un grupo en sombra no demora la evaluación real de otro", async () => {
+      await holder.shiftGroupEvaluationMode.deleteMany();
+      await mode("FLEXIBLE_DIFERIDO");
+      await mode("NORMAL", true, D, normalGroupId);
+      await holder.jobCheckpoint.deleteMany();
+      await m.evaluation.runFlexibleShiftEvaluations(at("+08:00"));
+      await m.evaluation.runFlexibleShadowEvaluations(at("+08:00"));
+      expect(await result(person.fixed)).toMatchObject({ shadow: false, outcome: "SIN_FICHADAS" });
+      expect(await result(person.normal)).toBeNull();
+    });
+  });
+
+  describe("sin salida no se afirma qué turno se hizo (séptima revisión)", () => {
+    const lateMessage = async (employeeId: string) => (await attendanceNotices(holder, { title: "Posible llegada tarde", notification: { entityId: employeeId } }, rrhh)).map((row) => row.message);
+    beforeEach(() => mode("FLEXIBLE_DIFERIDO"));
+
+    it.each<[string, string, string, string]>([
+      ["tarde", "16:00", "+12:10", "Ingresó a las 16:00 y falta registrar la salida. Por la entrada podría ser el turno T (15:00 a 23:00), pero no se puede confirmar que lo haya trabajado; tenía programado M (07:00 a 15:00). Si fuera ese turno, la tardanza sería de 1 h."],
+      ["noche", "+00:15", "+20:30", "Ingresó a las 00:15 y falta registrar la salida. Por la entrada podría ser el turno N (23:00 a 07:00), pero no se puede confirmar que lo haya trabajado; tenía programado M (07:00 a 15:00). Si fuera ese turno, la tardanza sería de 1 h 15 min."],
+    ])("alternativo (%s) sin salida: hipótesis, falta de salida y tardanza posible; sin horas ni salida inventadas", async (_name, from, due, expected) => {
+      await work(person.fixed, from, null);
+      await currentChecks(due);
+      await evaluate(due);
+      expect(await result(person.fixed)).toMatchObject({ outcome: "SALIDA_FALTANTE" });
+      expect(await lateMessage(person.fixed)).toEqual([expected]);
+      expect((await notices(person.fixed)).map(([title]) => title).sort()).toEqual(["Falta registrar la salida", "Posible llegada tarde"]);
+      expect(await holder.workShift.findFirstOrThrow({ where: { employeeId: person.fixed } })).toMatchObject({ status: "FALTA_SALIDA", endAt: null, totalMinutes: 0 });
+    });
+
+    it("programado sin salida: ídem, respecto de su turno", async () => {
+      await work(person.fixed, "07:50", null);
+      await currentChecks("+04:00");
+      await evaluate();
+      expect(await lateMessage(person.fixed)).toEqual(["Ingresó a las 07:50 y falta registrar la salida. Su turno programado es M (07:00 a 15:00), pero no se puede confirmar que lo haya trabajado. Si fue ese turno, la tardanza sería de 50 min."]);
+    });
+
+    it("varias sesiones, la última sin salida: tampoco afirma el turno", async () => {
+      await work(person.fixed, "16:00", "18:00");
+      await work(person.fixed, "19:00", null);
+      await currentChecks("+15:10");
+      await evaluate("+15:11");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "SALIDA_FALTANTE" });
+      expect(await lateMessage(person.fixed)).toEqual([expect.stringMatching(/^Ingresó a las 16:00 y falta registrar una salida de la jornada\. Por la entrada podría ser el turno T .*no se puede confirmar/)]);
+    });
+
+    it("alternativo con salida, incompleto: turno probable, no confirmado", async () => {
+      await work(person.fixed, "16:00", "23:00");
+      await evaluate();
+      expect(await lateMessage(person.fixed)).toEqual(["Ingresó a las 16:00. Por el horario trabajado, el turno más probable es T (15:00 a 23:00); tenía programado M (07:00 a 15:00). Si fuera ese turno, la tardanza sería de 1 h."]);
+    });
   });
 
   it("jornada en curso al llegar la hora: se espera; al cerrarse se evalúa una vez", async () => {
@@ -922,7 +1075,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     const runAfter = async (offset: number, minutes = 0) => {
       const now = new Date(+at(DUE) + offset * 86_400_000 + minutes * 60_000);
       vi.setSystemTime(now);
-      return m.evaluation.runFlexibleShiftEvaluations(now);
+      return evaluateAt(now);
     };
     const pending = () => holder.flexibleEvaluationRetry.findMany({ orderBy: [{ operationalDate: "asc" }, { target: "asc" }] });
     /** Un fallo real y persistente de la base para una persona. */
