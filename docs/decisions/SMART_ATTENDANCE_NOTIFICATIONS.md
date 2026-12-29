@@ -28,7 +28,7 @@ Entran `ALERTA_FICHADA`, `FALTA_SALIDA`, `FALTA_INGRESO` y `SIN_ACTIVIDAD_REGIST
 
 ### A.2 Fecha de la jornada
 
-`workShiftOperationalDateKey` (la misma que usa asistencia): un turno noche del 29/12 23:00 al 30/12 07:00 es la jornada del 29/12, aunque se fiche después de medianoche. En las faltas sin registro es la fecha operativa del incidente. Varios tramos de una fecha comparten notificación.
+`workShiftOperationalDateKey` (la misma que usa asistencia): un turno noche del 29/12 23:00 al 30/12 07:00 es la jornada del 29/12, aunque se fiche después de medianoche. Si la jornada la gobierna la evaluación flexible, la fecha es la fijada en `WorkShiftAttendanceDate` (§B.2). En las faltas sin registro es la fecha operativa del incidente. Varios tramos de una fecha comparten notificación.
 
 ### A.3 Actividad, lectura y orden
 
@@ -60,8 +60,9 @@ Para grupos donde es habitual que una persona haga un turno distinto del program
 |---|---|
 | `ShiftGroupEvaluationMode` | Modalidad del grupo **con fecha**: `NORMAL` o `FLEXIBLE_DIFERIDO`; `shadow` sólo con `NORMAL`. Sin filas = `NORMAL` |
 | `ShiftTemplateVersion` | Historia de horario, tolerancias, límites, grupo y estado de cada turno |
-| `FlexibleShiftEvaluation` | Resultado por legajo y jornada (único), con copia del turno programado, el detectado, las fichadas y los umbrales usados |
-| `FlexibleEvaluationRetry` | Evaluaciones sin terminar, por fecha y persona. La fila se borra al resolverse |
+| `FlexibleShiftEvaluation` | Resultado por legajo y jornada (único; el de la sombra es otra fila), con copia del turno programado, el detectado, las fichadas y los umbrales usados |
+| `WorkShiftAttendanceDate` | Fecha operativa fijada de cada jornada flexible y la entrada con la que se determinó |
+| `FlexibleEvaluationRetry` | Evaluaciones sin terminar, por fecha y persona (las de la sombra, aparte). La fila se borra al resolverse |
 
 `ShiftTemplateVersion` la escribe un **trigger** de `ShiftTemplate`, para que ningún camino de escritura (API, importaciones, SQL) la saltee. Un turno nuevo rige desde el día de su alta; un cambio o una baja, desde el día siguiente. La migración carga la versión vigente con fecha del día en que se aplica: no inventa historia anterior.
 
@@ -77,6 +78,16 @@ La del legajo que ese día tiene **una sola** obligación, con horario, de un tu
 2. Si la persona salió y volvió antes de que terminara el turno de su entrada anterior, la nueva entrada va con ella, salvo que esté en horario para un turno de otra fecha.
 
 Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el martes 00:30 es del martes; el lunes queda como posible ausencia.
+
+**Invariantes de atribución.** Todo productor nuevo tiene que respetarlos:
+
+1. **Una fecha por jornada, fijada.** El primero que la necesita (normalmente, la evaluación del ingreso) la guarda en `WorkShiftAttendanceDate`; los demás la leen, en paralelo o días después. Cambiar asignación, grupo o turno no la mueve. Sólo se vuelve a determinar si se corrige la hora de entrada; los avisos ya enviados quedan donde estaban.
+2. **La misma fecha en todos los avisos**: alertas inmediatas, falta de salida, olvido de salida, tardanza, salida anticipada, evaluación diferida, reintentos y evaluaciones agotadas. Quien avisa por `workShiftId` no calcula la fecha: la resuelve `recordAttendanceIncident`.
+3. **Cada ausencia tiene un solo dueño.** Si la fecha es flexible, o ya se evaluó como tal, sólo la evaluación flexible la crea o la corrige por actividad. Falta de ingreso (intradiario, cola de ayer y fechas transcurridas) e inactividad la excluyen de **todos** sus pasos, no sólo del alta. Francos, novedades, feriados y la revisión de una persona siguen actuando sobre el incidente.
+4. **Una entrada no justifica dos fechas.** La de una jornada fijada en una fecha tampoco es evidencia de ingreso para un turno `NORMAL` de otra.
+5. **Una fecha evaluada conserva su obligación.** Al corregirla se usan el turno y el grupo con los que se evaluó, no la asignación actual.
+6. **La sombra no participa.** Lo productivo carga sólo grupos en `FLEXIBLE_DIFERIDO`; uno en sombra es para él un grupo `NORMAL` más (§B.8).
+7. **`NORMAL` y las horas no cambian.** Una jornada `NORMAL` no tiene fecha fijada y usa `workShiftOperationalDateKey`. Francos, horas manuales y liquidaciones usan siempre esa regla, también en jornadas flexibles.
 
 ### B.3 Decisión (`flexibleShiftSelection.ts`)
 
@@ -150,7 +161,8 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 - Sólo una ausencia se recalcula sola (7 días). Anular una fichada o completar una salida después de evaluar no rehace el resultado.
 - La historia de turnos empieza el día de la migración: para fechas anteriores se usa la plantilla actual.
 - La aplicación no permite eliminar un turno que ya rigió. Borrarlo por SQL elimina en cascada sus asignaciones y, con ellas, la obligación.
-- Las asignaciones y rotaciones usan su propia vigencia: corregirlas hacia atrás sí cambia lo que falta evaluar.
+- Las asignaciones y rotaciones usan su propia vigencia: corregirlas hacia atrás sí cambia lo que falta evaluar, no lo ya evaluado ni la fecha fijada de una jornada. Si una jornada empezó en `NORMAL`, ya avisó y después se la pasa hacia atrás a un grupo flexible, sus avisos pueden quedar en dos fechas.
+- La actividad en franco se decide con la fecha de horas (`workShiftOperationalDateKey`), para coincidir con la exclusión de horas; el aviso se agrupa en la fecha fijada. En una noche alternativa fichada después de medianoche pueden ser días distintos.
 - Con un grupo flexible activo, evaluar una fichada consulta las obligaciones de cuatro fechas. Medir el costo durante la sombra.
 
 ### B.7 Dependencias y orden de despliegue
@@ -161,7 +173,7 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 
 El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: las tablas son aditivas y el código anterior funciona con ellas.
 
-`prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades, evaluaciones o pendientes, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
+`prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades, evaluaciones, fechas fijadas o pendientes, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
 
 ### B.8 Activación (pendiente de aprobación expresa)
 
@@ -169,6 +181,7 @@ Nada queda activo al desplegar. Los cambios de modalidad rigen desde mañana o d
 
 1. Verificar en el entorno que los turnos del grupo tienen horario, tolerancias y límites correctos, y que hay una fila de `ShiftTemplateVersion` por turno.
 2. Sombra: `PUT /api/shifts/groups/:id/evaluation-mode` con `{"mode":"NORMAL","shadow":true,"effectiveFrom":"AAAA-MM-DD"}`. No crea alertas ni avisos.
+   La sombra corre después de lo real, en su propia pasada: avance, pendientes y registros separados. Consulta datos y sólo escribe eso. No bloquea jornadas, no fija fechas, no cambia límites ni turnos, y si falla no afecta la evaluación real. Con la sombra activada o desactivada, el resultado productivo es idéntico.
 3. Dejarla al menos un ciclo completo de rotación. Revisar `GET /api/shifts/groups/:id/flexible-evaluations?dateFrom&dateTo`:
    - `onlyCurrent`: avisos que dejarían de enviarse; confirmar que eran cambios de turno.
    - `onlyFlexible`: avisos nuevos; confirmar que corresponden.
@@ -194,6 +207,7 @@ Desactivar: `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y
 | Rollback que borraba historia de turnos | Se niega si no es reconstruible | B.7 |
 
 Cada una tiene pruebas de regresión que fallaban con el código anterior.
+
 ### B.11 Segunda revisión (2026-12-29)
 
 | Hallazgo | Corrección | Sección |
@@ -202,4 +216,14 @@ Cada una tiene pruebas de regresión que fallaban con el código anterior.
 | Extremos en horario sin cobertura quedaban sin hallazgo | Cobertura real; el hueco no se acepta | B.3 |
 | Listado de evaluaciones sin paginar | Página y resumen resueltos en la base | Contrato de API |
 
-Al probar la concurrencia apareció además un choque al crear el punto de control por primera vez con varias instancias (`jobCheckpoint.repository.ts`, `upsert`): ahora es una inserción que tolera el duplicado. Pendiente: una nueva revisión independiente de todo el diff.
+Al probar la concurrencia apareció además un choque al crear el punto de control por primera vez con varias instancias (`jobCheckpoint.repository.ts`, `upsert`): ahora es una inserción que tolera el duplicado.
+
+### B.12 Tercera revisión (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| La falta de ingreso resolvía ausencias flexibles | La fecha flexible se excluía al crear, no al resolver | Un solo filtro para todos los pasos; una fecha evaluada sigue siendo flexible (invariantes 3, 4 y 5) |
+| La sombra le quitaba fichadas a una jornada real | Una única carga mezclaba turnos reales y simulados | Dos vistas, dos pasadas, registros y pendientes separados (invariante 6) |
+| Avisos de una jornada en dos fechas | Los inmediatos calculaban la fecha con el turno adoptado; el diferido, con los posibles | Fecha fijada y compartida (invariantes 1 y 2) |
+
+Pruebas en `clock/flexibleShift.integration.test.ts`, "atribución única". Pendiente: una nueva revisión independiente de todo el diff.
