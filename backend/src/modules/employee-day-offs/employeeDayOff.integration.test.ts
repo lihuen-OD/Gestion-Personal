@@ -351,7 +351,12 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
     console.info(`[lote ${BATCH}] alta ${assignMs} ms · baja ${removeMs} ms`);
 
     // Atómico: una persona fuera del alcance en el lote no deja escrito a nadie.
+    // Se compara con lo que ya había: otras pruebas guardan francos en "hoy", que
+    // puede ser esta misma fecha.
+    const target = m.datetime.argentinaCalendarDate("2026-12-29");
+    const before = await holder.employeeDayOff.findMany({ where: { date: target }, orderBy: { id: "asc" } });
     await expect(m.dayOffs.save({ date: "2026-12-29", employees: [...people.slice(1), employeeId("outside")].map((id) => ({ employeeId: id, dayOff: true, blocks: [] })) }, supervisor)).rejects.toMatchObject({ statusCode: 403 });
-    expect(await holder.employeeDayOff.count({ where: { date: m.datetime.argentinaCalendarDate("2026-12-29") } })).toBe(0);
+    expect(await holder.employeeDayOff.findMany({ where: { date: target }, orderBy: { id: "asc" } })).toEqual(before);
+    expect(await holder.employeeDayOff.count({ where: { date: target, employeeId: { in: [...people, employeeId("outside")] } } })).toBe(0);
   }, 120_000);
 });
