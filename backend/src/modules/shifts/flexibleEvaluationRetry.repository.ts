@@ -3,7 +3,8 @@
  * (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B.4). Separa los reintentos
  * del recorrido por fechas: quien falla o sigue en curso queda anotado acá y el
  * punto de control avanza. Una fila por fecha y persona ("*" = la fecha
- * completa); se borra al resolverse.
+ * completa); se borra al resolverse. Los de la sombra van aparte (`shadow`): no
+ * ocupan el lugar ni el cupo de los reales.
  *
  * Sólo decide CUÁNDO reintentar. Que un reintento no duplique lo garantiza la
  * evaluación misma (bloqueo + registro único), no este registro.
@@ -33,7 +34,7 @@ export type RetryItem = { employeeId: string | null; shiftGroupId: string | null
 
 export const flexibleEvaluationRetryRepository = {
   /** Anota lo que no terminó. Si otra instancia ya lo anotó, queda lo suyo. */
-  async record(dateKey: string, items: RetryItem[], now: Date): Promise<void> {
+  async record(dateKey: string, items: RetryItem[], now: Date, shadow: boolean): Promise<void> {
     if (!items.length) return;
     await prisma.flexibleEvaluationRetry.createMany({
       data: items.map((item) => ({
@@ -42,6 +43,7 @@ export const flexibleEvaluationRetryRepository = {
         target: item.employeeId ?? WHOLE_DATE,
         employeeId: item.employeeId,
         shiftGroupId: item.shiftGroupId,
+        shadow,
         reason: item.reason,
         attemptCount: item.reason === "ERROR" ? 1 : 0,
         nextAttemptAt: new Date(+now + (item.reason === "ERROR" ? retryDelayMs(1) : WAIT_MS)),
@@ -52,15 +54,15 @@ export const flexibleEvaluationRetryRepository = {
   },
 
   /** Quiénes de esa fecha ya están anotados (WHOLE_DATE incluido), en cualquier estado. */
-  async targetsOn(dateKey: string): Promise<Set<string>> {
-    return new Set((await prisma.flexibleEvaluationRetry.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey) }, select: { target: true } })).map((row) => row.target));
+  async targetsOn(dateKey: string, shadow: boolean): Promise<Set<string>> {
+    return new Set((await prisma.flexibleEvaluationRetry.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey), shadow }, select: { target: true } })).map((row) => row.target));
   },
 
   /**
    * Toma los vencidos. El intento se cuenta y se reprograma al tomarlo: si el
    * proceso muere en el medio, el siguiente sale igual y el límite se respeta.
    */
-  claimDue(now: Date, limit: number): Promise<FlexibleEvaluationRetry[]> {
+  claimDue(now: Date, limit: number, shadow: boolean): Promise<FlexibleEvaluationRetry[]> {
     return prisma.$queryRaw<FlexibleEvaluationRetry[]>`
       UPDATE "FlexibleEvaluationRetry" r
       SET "attemptCount" = r."attemptCount" + 1,
@@ -68,7 +70,7 @@ export const flexibleEvaluationRetryRepository = {
           "updatedAt" = ${now}
       WHERE r.id IN (
         SELECT c.id FROM "FlexibleEvaluationRetry" c
-        WHERE c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now}
+        WHERE c.shadow = ${shadow} AND c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now}
         ORDER BY c."nextAttemptAt", c.id
         LIMIT ${limit}
         FOR UPDATE SKIP LOCKED

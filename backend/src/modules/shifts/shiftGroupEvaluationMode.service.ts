@@ -98,7 +98,7 @@ export const shiftGroupEvaluationModeService = {
         orderBy: [{ operationalDate: "asc" }, { id: "asc" }],
         skip: (query.page - 1) * query.take,
         take: query.take,
-        select: { id: true, operationalDate: true, status: true, reason: true, attemptCount: true, nextAttemptAt: true, lastErrorCode: true, createdAt: true, employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } },
+        select: { id: true, operationalDate: true, shadow: true, status: true, reason: true, attemptCount: true, nextAttemptAt: true, lastErrorCode: true, createdAt: true, employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } },
       }),
       prisma.flexibleEvaluationRetry.groupBy({ by: ["status"], where, _count: { _all: true } }),
     ]);

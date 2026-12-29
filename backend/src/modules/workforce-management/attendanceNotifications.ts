@@ -3,6 +3,7 @@ import type { Express } from "express";
 import { argentinaCalendarDate, calendarDateKey } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { employeeAccessWhere } from "../employees/employeeAccess";
+import { flexibleAttendanceDateKey } from "../shifts/flexibleShiftPolicy";
 import { shiftTemplateLikeSelect } from "../shifts/shiftTemplateRef.types";
 import { effectiveShiftTemplate } from "../shifts/templateRulesSnapshot";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
@@ -36,12 +37,14 @@ export type AttendanceIncidentInput = {
   reactivated?: boolean;
 };
 
-export type AttendanceNotificationDb = Pick<PrismaTransactionClient, "systemNotification" | "systemNotificationIncident" | "workShift" | "$queryRaw">;
+export type AttendanceNotificationDb = Pick<PrismaTransactionClient, "systemNotification" | "systemNotificationIncident" | "workShift" | "workShiftAttendanceDate" | "$queryRaw" | "$executeRaw">;
 
 /**
- * Fecha operativa de la jornada, con la misma regla que francos y horas
- * manuales (`workShiftOperationalDateKey`): la noche 23:00–07:00 del 29 es del
- * 29 aunque el hecho ocurra el 30. Usa el turno congelado al ingresar.
+ * Fecha operativa de la jornada: la noche 23:00–07:00 del 29 es del 29 aunque el
+ * hecho ocurra el 30. Si la gobierna la evaluación flexible, la fecha fijada
+ * (workShiftAttendanceDate.ts), la misma que usa la evaluación diferida. Si no,
+ * la regla de francos y horas manuales (`workShiftOperationalDateKey`) con el
+ * turno congelado al ingresar.
  */
 async function resolveOperationalDateKey(journey: AttendanceJourney, db: AttendanceNotificationDb): Promise<string> {
   if ("operationalDateKey" in journey) return journey.operationalDateKey;
@@ -49,6 +52,8 @@ async function resolveOperationalDateKey(journey: AttendanceJourney, db: Attenda
     where: { id: journey.workShiftId },
     select: { startAt: true, scheduledStartAt: true, shiftTemplateId: true, templateRulesSnapshot: true, shiftTemplate: { select: shiftTemplateLikeSelect } },
   });
+  const flexible = await flexibleAttendanceDateKey(journey.employeeId, { id: journey.workShiftId, startAt: shift.startAt }, db);
+  if (flexible) return flexible;
   return workShiftOperationalDateKey(shift.startAt, effectiveShiftTemplate(shift, shift.shiftTemplate), shift.scheduledStartAt);
 }
 

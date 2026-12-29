@@ -2006,6 +2006,7 @@ model WorkShift {
   shiftTemplate            ShiftTemplate?               @relation(fields: [shiftTemplateId], references: [id], onDelete: SetNull)
   shiftAlerts              ShiftAlert[]
   postProcessJobs          ClockPunchPostProcessJob[]
+  attendanceDate           WorkShiftAttendanceDate?
   createdBy                User?                        @relation("WorkShiftCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   reviewedBy               User?                        @relation("WorkShiftReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
 
@@ -2215,8 +2216,22 @@ model FlexibleShiftEvaluation {
 
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
 
-  @@unique([employeeId, operationalDate])
+  // La sombra tiene su propio registro: nunca ocupa el lugar de una evaluación real.
+  @@unique([employeeId, operationalDate, shadow])
   @@index([shiftGroupId, operationalDate])
+}
+
+/// Fecha operativa de una jornada que gobierna la evaluación flexible
+/// (shifts/workShiftAttendanceDate.ts). La fija el primero que la necesita y
+/// todos los demás la leen. No la usan horas, francos ni liquidaciones.
+model WorkShiftAttendanceDate {
+  workShiftId     String   @id
+  operationalDate DateTime @db.Date
+  // Entrada con la que se determinó: si se corrige, la fecha se vuelve a determinar.
+  entryAt         DateTime @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  workShift WorkShift @relation(fields: [workShiftId], references: [id], onDelete: Cascade)
 }
 
 /// Evaluaciones que no se pudieron terminar (flexibleEvaluationRetry.repository.ts).
@@ -2228,6 +2243,7 @@ model FlexibleEvaluationRetry {
   target          String
   employeeId      String?
   shiftGroupId    String?
+  shadow          Boolean  @default(false)
   // PENDIENTE | AGOTADA
   status          String   @default("PENDIENTE")
   // EN_CURSO (espera, no gasta intentos) | ERROR
@@ -2240,8 +2256,8 @@ model FlexibleEvaluationRetry {
 
   employee Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  @@unique([operationalDate, target])
-  @@index([status, nextAttemptAt])
+  @@unique([operationalDate, target, shadow])
+  @@index([shadow, status, nextAttemptAt])
   @@index([shiftGroupId, operationalDate])
 }
 

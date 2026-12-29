@@ -14,11 +14,11 @@
 -- 20261229130000 quedan (PostgreSQL no permite quitarlos y no molestan).
 BEGIN;
 
-LOCK TABLE "ShiftTemplate", "ShiftTemplateVersion", "ShiftGroupEvaluationMode", "FlexibleShiftEvaluation", "FlexibleEvaluationRetry" IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE "ShiftTemplate", "ShiftTemplateVersion", "ShiftGroupEvaluationMode", "FlexibleShiftEvaluation", "WorkShiftAttendanceDate", "FlexibleEvaluationRetry" IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM "ShiftGroupEvaluationMode") OR EXISTS (SELECT 1 FROM "FlexibleShiftEvaluation") OR EXISTS (SELECT 1 FROM "FlexibleEvaluationRetry") THEN
+  IF EXISTS (SELECT 1 FROM "ShiftGroupEvaluationMode") OR EXISTS (SELECT 1 FROM "FlexibleShiftEvaluation") OR EXISTS (SELECT 1 FROM "FlexibleEvaluationRetry") OR EXISTS (SELECT 1 FROM "WorkShiftAttendanceDate") THEN
     RAISE EXCEPTION 'Rollback abortado: hay modalidades de grupo o evaluaciones registradas.';
   END IF;
   -- Reconstruible = una única versión por turno, igual al turno actual.
@@ -36,6 +36,7 @@ END $$;
 DROP TRIGGER "ShiftTemplate_version" ON "ShiftTemplate";
 DROP FUNCTION "record_shift_template_version"();
 DROP TABLE "FlexibleEvaluationRetry";
+DROP TABLE "WorkShiftAttendanceDate";
 DROP TABLE "FlexibleShiftEvaluation";
 DROP TABLE "ShiftTemplateVersion";
 DROP TABLE "ShiftGroupEvaluationMode";

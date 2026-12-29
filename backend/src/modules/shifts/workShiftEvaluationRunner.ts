@@ -478,7 +478,7 @@ export async function escalateBlockChangeMissingExit(employeeId: string, previou
 }
 
 export async function evaluateShiftEntry(employeeId: string, workShiftId: string, actualAt: Date, options: ShiftEvaluationOptions & { rotationEntry?: RotationEntryPayload } = {}) {
-  const flexible = await resolveFlexibleSession(employeeId, actualAt);
+  const flexible = await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: actualAt }, options.db);
   if (options.rotationEntry) {
     if (flexible) await adoptForFlexibleSession(workShiftId, flexible, null, options.db ?? prisma);
     return evaluateRotationEntry(employeeId, workShiftId, actualAt, options.rotationEntry, options, Boolean(flexible));
@@ -814,7 +814,7 @@ export async function evaluateShiftExit(
     // Evaluación flexible: fuera de turno, salida anticipada o tardía y jornada
     // insuficiente dependen del turno trabajado, que se decide después. Jornada
     // extendida y conceptos no dependen de él y se evalúan como siempre.
-    const deferred = Boolean(await resolveFlexibleSession(employeeId, shift.startAt));
+    const deferred = Boolean(await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: shift.startAt }, options.db));
     const punctualityResult = evaluateExitPunctuality({ match, startAt: shift.startAt, actualExitAt: actualAt, scheduledStartAt: blockStartAt });
     const punctuality = withoutEnforceableShift || deferred ? { ...punctualityResult, lateLeave: false, earlyLeave: false } : punctualityResult;
 
