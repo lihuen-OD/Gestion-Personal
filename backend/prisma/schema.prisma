@@ -1113,6 +1113,7 @@ model Employee {
   shiftAlerts               ShiftAlert[]
   inactivityIncidents       AttendanceInactivityIncident[]
   flexibleShiftEvaluations  FlexibleShiftEvaluation[]
+  flexibleEvaluationRetries FlexibleEvaluationRetry[]
   doubleHourAssignments     DoubleHourRuleEmployee[]
   doubleHourExclusions      DoubleHourRuleExcludedEmployee[]
   hourConceptResponsibles   HourConceptResponsibleEmployee[]
@@ -2215,6 +2216,32 @@ model FlexibleShiftEvaluation {
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
 
   @@unique([employeeId, operationalDate])
+  @@index([shiftGroupId, operationalDate])
+}
+
+/// Evaluaciones que no se pudieron terminar (flexibleEvaluationRetry.repository.ts).
+/// La fila se borra al resolverse; AGOTADA espera una decisión.
+model FlexibleEvaluationRetry {
+  id              String   @id @default(uuid())
+  operationalDate DateTime @db.Date
+  // employeeId, o "*" si falló la fecha completa.
+  target          String
+  employeeId      String?
+  shiftGroupId    String?
+  // PENDIENTE | AGOTADA
+  status          String   @default("PENDIENTE")
+  // EN_CURSO (espera, no gasta intentos) | ERROR
+  reason          String
+  attemptCount    Int      @default(0)
+  nextAttemptAt   DateTime @db.Timestamptz(3)
+  lastErrorCode   String?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  employee Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([operationalDate, target])
+  @@index([status, nextAttemptAt])
   @@index([shiftGroupId, operationalDate])
 }
 

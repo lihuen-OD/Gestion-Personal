@@ -59,6 +59,24 @@ CREATE TABLE "FlexibleShiftEvaluation" (
     CONSTRAINT "FlexibleShiftEvaluation_pkey" PRIMARY KEY ("id")
 );
 
+-- CreateTable
+CREATE TABLE "FlexibleEvaluationRetry" (
+    "id" TEXT NOT NULL,
+    "operationalDate" DATE NOT NULL,
+    "target" TEXT NOT NULL,
+    "employeeId" TEXT,
+    "shiftGroupId" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'PENDIENTE',
+    "reason" TEXT NOT NULL,
+    "attemptCount" INTEGER NOT NULL DEFAULT 0,
+    "nextAttemptAt" TIMESTAMPTZ(3) NOT NULL,
+    "lastErrorCode" TEXT,
+    "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "FlexibleEvaluationRetry_pkey" PRIMARY KEY ("id")
+);
+
 -- CreateIndex
 CREATE INDEX "ShiftGroupEvaluationMode_effectiveFrom_idx" ON "ShiftGroupEvaluationMode"("effectiveFrom");
 
@@ -74,6 +92,15 @@ CREATE INDEX "FlexibleShiftEvaluation_shiftGroupId_operationalDate_idx" ON "Flex
 -- CreateIndex
 CREATE UNIQUE INDEX "FlexibleShiftEvaluation_employeeId_operationalDate_key" ON "FlexibleShiftEvaluation"("employeeId", "operationalDate");
 
+-- CreateIndex
+CREATE INDEX "FlexibleEvaluationRetry_status_nextAttemptAt_idx" ON "FlexibleEvaluationRetry"("status", "nextAttemptAt");
+
+-- CreateIndex
+CREATE INDEX "FlexibleEvaluationRetry_shiftGroupId_operationalDate_idx" ON "FlexibleEvaluationRetry"("shiftGroupId", "operationalDate");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "FlexibleEvaluationRetry_operationalDate_target_key" ON "FlexibleEvaluationRetry"("operationalDate", "target");
+
 -- AddForeignKey
 ALTER TABLE "ShiftGroupEvaluationMode" ADD CONSTRAINT "ShiftGroupEvaluationMode_shiftGroupId_fkey" FOREIGN KEY ("shiftGroupId") REFERENCES "ShiftGroup"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
@@ -82,6 +109,9 @@ ALTER TABLE "ShiftGroupEvaluationMode" ADD CONSTRAINT "ShiftGroupEvaluationMode_
 
 -- AddForeignKey
 ALTER TABLE "FlexibleShiftEvaluation" ADD CONSTRAINT "FlexibleShiftEvaluation_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "FlexibleEvaluationRetry" ADD CONSTRAINT "FlexibleEvaluationRetry_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- Historia de plantillas. Trigger (y no código de la aplicación) para que
 -- ninguna vía de escritura quede sin versión. Un alta rige desde ese día

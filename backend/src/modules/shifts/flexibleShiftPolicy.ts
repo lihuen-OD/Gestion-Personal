@@ -111,7 +111,8 @@ type EmployeeDay = { obligations: WorkObligationCandidate[]; flexible: FlexibleD
 /** Obligaciones de una persona en cada fecha cargada. */
 export type EmployeeDays = Map<string, EmployeeDay>;
 
-const evaluatedGroupsOn = (modes: readonly ModeRow[], dateKey: string) => new Map([...evaluationsOn(modes, dateKey)].filter(([, item]) => item.mode === "FLEXIBLE_DIFERIDO" || item.shadow));
+/** Grupos que se evalúan en la fecha: los flexibles y los que están en sombra. */
+export const evaluatedGroupsOn = (modes: readonly ModeRow[], dateKey: string) => new Map([...evaluationsOn(modes, dateKey)].filter(([, item]) => item.mode === "FLEXIBLE_DIFERIDO" || item.shadow));
 
 /** Obligaciones de cada persona en `dateKeys`, con las reglas vigentes en cada fecha. */
 export async function loadEmployeeDays(employeeIds: readonly string[], dateKeys: readonly string[], modes: readonly ModeRow[]): Promise<Map<string, EmployeeDays>> {
