@@ -6,6 +6,7 @@ import { formatMinutes } from "../../shared/datetime/duration";
 import type { z } from "zod";
 import type { rotationEntryPayloadSchema, exitPayloadSchema } from "../clock/clockPunchPostProcess.payload";
 import { resolveFlexibleSession, type FlexibleDay } from "./flexibleShiftPolicy";
+import { shiftOverBeforeExit } from "./flexibleShiftSelection";
 import { isRotationBlockShift } from "./rotationEntry";
 import type { ShiftTemplateLike } from "./shiftTemplateRef.types";
 import { buildTemplateRulesSnapshot, effectiveShiftTemplate } from "./templateRulesSnapshot";
@@ -792,7 +793,21 @@ export async function evaluateShiftExit(
   try {
     const shift = closedShift ?? await (options.db ?? prisma).workShift.findUnique({ where: { id: workShiftId } });
     if (!shift) return;
-    await resolveOpenShiftOverflowAlert(workShiftId, "Resuelta automáticamente: la jornada se cerró con una salida registrada.", options.db);
+    // Evaluación flexible: fuera de turno, salida anticipada o tardía y jornada
+    // insuficiente dependen del turno trabajado, que se decide después. Jornada
+    // extendida y conceptos no dependen de él y se evalúan como siempre.
+    const flexible = await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: shift.startAt }, options.db);
+    const deferred = Boolean(flexible);
+    // R4.4: el fichador la señaló comparando con el turno PROGRAMADO. En una
+    // jornada flexible sólo es un posible olvido si también terminó el turno que
+    // la persona pudo haber empezado: un alternativo completo no lo es.
+    const forgottenExit = flexible && options.rotationExit ? shiftOverBeforeExit(shift.startAt, actualAt, flexible.scheduled, flexible.templates) : null;
+    const rotationExit = flexible && !forgottenExit ? undefined : options.rotationExit;
+    const reviewedForgottenExit = forgottenExit
+      ? (await (options.db ?? prisma).shiftAlert.findFirst({ where: { workShiftId, type: "POSIBLE_OLVIDO_SALIDA", status: { not: "PENDIENTE" } }, select: { id: true } })) !== null
+      : false;
+    // Con un posible olvido vigente, la salida registrada no lo da por aclarado.
+    if (!forgottenExit) await resolveOpenShiftOverflowAlert(workShiftId, "Resuelta automáticamente: la jornada se cerró con una salida registrada.", options.db);
     // Etapa 13B: `resolveMatchForExit` nunca busca contra turnos ajenos — usa
     // exclusivamente `shift.shiftTemplateId`, ya resuelto en el ingreso
     // (Etapa 13A: siempre el turno propio del empleado cuando aplica ese
@@ -812,10 +827,6 @@ export async function evaluateShiftExit(
     const withoutEnforceableShift = legacyTemplate
       ? hasNoEnforceableShift(await loadEntryDayFacts(employeeId, workShiftOperationalDateKey(shift.startAt, legacyTemplate, null)))
       : false;
-    // Evaluación flexible: fuera de turno, salida anticipada o tardía y jornada
-    // insuficiente dependen del turno trabajado, que se decide después. Jornada
-    // extendida y conceptos no dependen de él y se evalúan como siempre.
-    const deferred = Boolean(await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: shift.startAt }, options.db));
     const punctualityResult = evaluateExitPunctuality({ match, startAt: shift.startAt, actualExitAt: actualAt, scheduledStartAt: blockStartAt });
     const punctuality = withoutEnforceableShift || deferred ? { ...punctualityResult, lateLeave: false, earlyLeave: false } : punctualityResult;
 
@@ -863,14 +874,17 @@ export async function evaluateShiftExit(
     // Es una anomalía relevante: UN solo aviso para la situación, el que ya
     // elige la prioridad de salida, con su contexto. Por la condición del
     // disparador siempre corresponde SALIDA_TARDIA; si por configuración no
-    // disparara ninguna, se avisa igual con SALIDA_TARDIA.
-    const rotationExit = options.rotationExit;
-    if (rotationExit && !notifiableWinner) {
+    // disparara ninguna, se avisa igual con SALIDA_TARDIA. En una jornada
+    // flexible no se afirma una salida tardía: es POSIBLE_OLVIDO_SALIDA.
+    if (forgottenExit) {
+      notifiableWinner ??= "POSIBLE_OLVIDO_SALIDA";
+    } else if (rotationExit && !notifiableWinner) {
       fired.SALIDA_TARDIA = true;
       notifiableWinner = "SALIDA_TARDIA";
     }
-    const winnerMessage = rotationExit
-      ? `Registró la salida a las ${hhmm(actualAt)} del turno de las ${hhmm(rotationExit.previousBlock.scheduledStartAt)} a las ${hhmm(rotationExit.previousBlock.scheduledEndAt)}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. Revisá si corresponde a una jornada extendida o a un olvido de salida.`
+    const leftShift = forgottenExit ?? (rotationExit && { startAt: rotationExit.previousBlock.scheduledStartAt, endAt: rotationExit.previousBlock.scheduledEndAt });
+    const winnerMessage = rotationExit && leftShift
+      ? `Registró la salida a las ${hhmm(actualAt)} del turno de las ${hhmm(leftShift.startAt)} a las ${hhmm(leftShift.endAt)}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. Revisá si corresponde a una jornada extendida o a un olvido de salida.`
       : undefined;
     const messageFor = (type: ShiftAlertTypeValue) => (type === notifiableWinner ? winnerMessage : undefined);
 
@@ -892,6 +906,10 @@ export async function evaluateShiftExit(
     }
     if ((!outsideShift && punctuality.lateLeave) || (rotationExit && notifiableWinner === "SALIDA_TARDIA")) {
       await createShiftAlert({ employeeId, workShiftId, type: "SALIDA_TARDIA", actualAt, scheduledAt: punctuality.scheduledExitAt ?? rotationExit?.previousBlock.scheduledEndAt ?? undefined, differenceMinutes: punctuality.differenceMinutes ?? rotationExit?.minutesAfterScheduledEnd ?? null, notify: notifiableWinner === "SALIDA_TARDIA", message: messageFor("SALIDA_TARDIA"), db: options.db });
+    }
+    // Si una persona ya lo revisó con la jornada abierta, no se reabre.
+    if (forgottenExit && !reviewedForgottenExit) {
+      await createShiftAlert({ employeeId, workShiftId, type: "POSIBLE_OLVIDO_SALIDA", actualAt, scheduledAt: forgottenExit.endAt, differenceMinutes: forgottenExit.minutesAfterEnd, notify: notifiableWinner === "POSIBLE_OLVIDO_SALIDA", message: messageFor("POSIBLE_OLVIDO_SALIDA"), db: options.db });
     }
     if (duration.insufficientHours) {
       await createShiftAlert({ employeeId, workShiftId, type: "JORNADA_INSUFICIENTE", actualAt, differenceMinutes: shift.totalMinutes, notify: notifiableWinner === "JORNADA_INSUFICIENTE", message: messageFor("JORNADA_INSUFICIENTE"), db: options.db });

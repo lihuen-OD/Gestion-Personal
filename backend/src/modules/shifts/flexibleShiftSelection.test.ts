@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateFlexibleDay, nearestOccurrence, type ShiftOccurrence } from "./flexibleShiftSelection";
+import { evaluateFlexibleDay, nearestOccurrence, shiftOverBeforeExit, type ShiftOccurrence } from "./flexibleShiftSelection";
 
 const DAY = "2027-01-12";
 /** "07:00", o "+07:00" para el día siguiente. */
@@ -83,5 +83,24 @@ describe("nearestOccurrence — a qué fecha pertenece una entrada", () => {
   const yesterdayNight = { ...N, templateId: "N-1", startAt: new Date(+N.startAt - 86_400_000) };
   it.each([["06:50", "M"], ["10:00", "M"], ["14:50", "T"], ["22:45", "N"], ["+00:20", "N"], ["00:15", "N-1"], ["03:00", "N-1"], ["05:30", "M"]])("%s → %s", (time, expected) => {
     expect(nearestOccurrence(at(time), [yesterdayNight, M, T, N])!.templateId).toBe(expected);
+  });
+});
+
+describe("shiftOverBeforeExit — programado 15–23, con el turno siguiente a las 07:00", () => {
+  it.each<[string, string, string, [string, number] | null]>([
+    ["noche completa: la salida es la de su turno", "22:50", "+07:00", null],
+    ["noche, dentro de la tolerancia de salida", "23:00", "+07:20", null],
+    ["noche, pasada la tolerancia", "23:00", "+07:21", ["N", 21]],
+    ["noche con entrada tarde", "+00:30", "+07:00", null],
+    ["tarde (el programado) hasta la mañana", "15:00", "+06:55", ["T", 475]],
+    ["tarde en horario", "15:00", "23:10", null],
+  ])("%s", (_name, from, to, expected) => {
+    const over = shiftOverBeforeExit(at(from), at(to), T, [M, T, N]);
+    expect(over && [over.code, over.minutesAfterEnd]).toEqual(expected);
+  });
+
+  it("el horario de la convocatoria manda sobre el de la plantilla", () => {
+    const convoked = { ...T, endAt: at("+07:00") };
+    expect(shiftOverBeforeExit(at("15:00"), at("+07:00"), convoked, [M, T, N])).toBeNull();
   });
 });

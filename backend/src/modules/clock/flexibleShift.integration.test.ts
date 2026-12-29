@@ -50,12 +50,12 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
   const template: Record<"M" | "T" | "N" | "ST" | "O", string> = { M: "", T: "", N: "", ST: "", O: "" };
   const person: Record<"rotation" | "fixed" | "normal" | "unscheduled", string> = { rotation: "", fixed: "", normal: "", unscheduled: "" };
 
-  async function punch(employeeId: string, punchType: "IN" | "OUT", instant: Date, process = true) {
+  async function punch(employeeId: string, punchType: "IN" | "OUT", instant: Date, process = true, extra: object = {}) {
     vi.setSystemTime(instant);
     const response = await fetch(`${baseUrl}/clock/photo-punch`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `ClockDevice ${device.id}.${device.secret}` },
-      body: JSON.stringify({ requestId: randomUUID(), employeeId, punchType, photo: PHOTO, faceValidationStatus: "VALID", faceDetectionScore: 0.97 }),
+      body: JSON.stringify({ requestId: randomUUID(), employeeId, punchType, photo: PHOTO, faceValidationStatus: "VALID", faceDetectionScore: 0.97, ...extra }),
     });
     expect({ status: response.status, body: response.status === 201 ? null : await response.json() }).toEqual({ status: 201, body: null });
     if (process) await m.worker.drainClockPunchPostProcess({ employeeIds: [employeeId] });
@@ -227,6 +227,114 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     expect(await messages(person.fixed)).toContain("1 h 15 min después del inicio");
     expect(await alerts(person.fixed)).toEqual([["INGRESO_TARDE", 75]]);
     expect(await messages(person.rotation)).toMatch(/Serían 1 h de tardanza\..*Serían 50 min de salida anticipada\./);
+  });
+
+  describe("salida cerca del turno siguiente de la rotación (sexta revisión)", () => {
+    // D: tarde 15–23. D+1: mañana 07–15. Salir cerca de las 07:00 exige confirmarlo en el fichador.
+    beforeEach(async () => {
+      await holder.shiftRotationBlock.updateMany({ where: { day: { weekday: 2 } }, data: { shiftTemplateId: template.T } });
+    });
+    async function leaveConfirming(from: string, to: string) {
+      await punch(person.rotation, "IN", at(from));
+      const open = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.rotation, status: "ABIERTO" } });
+      await punch(person.rotation, "OUT", at(to), true, { exitConfirmation: { openShiftId: open.id, nextBlockKey: `${person.rotation}|${at("+07:00").toISOString()}` } });
+      const payload = (await holder.clockPunchPostProcessJob.findFirstOrThrow({ where: { workShiftId: open.id, kind: "EXIT" } })).payload;
+      expect(payload).toMatchObject({ rotationExit: { confirmed: true } });
+    }
+    const messages = async () => (await attendanceNotices(holder, { notification: { entityId: person.rotation } }, rrhh)).map((row) => row.message);
+
+    it("alternativo completo (noche 23–07): ninguna alerta, ni al salir ni después", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await leaveConfirming("22:50", "+07:00");
+      expect(await alerts(person.rotation)).toEqual([]);
+      expect(await notices(person.rotation)).toEqual([]);
+      await evaluate();
+      expect(await result(person.rotation)).toMatchObject({ outcome: "TURNO_ALTERNATIVO", scheduledShift: { code: "T" }, detectedShift: { code: "N" } });
+      expect(await notices(person.rotation)).toEqual([]);
+    });
+
+    it("alternativo terminado con su tolerancia vencida: posible olvido respecto de ESE turno, nunca salida tardía", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await leaveConfirming("22:50", "+07:40");
+      expect(await alerts(person.rotation)).toEqual([["POSIBLE_OLVIDO_SALIDA", 40]]);
+      expect(await messages()).toEqual([expect.stringMatching(/07:40 del turno de las 23:00 a las 07:00, cerca de su turno de las 07:00, y confirmó/)]);
+    });
+
+    it("turno original, salida recién al otro día: un único aviso de posible olvido con su contexto, antes y después de evaluar", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await leaveConfirming("15:00", "+06:55");
+      const expected = [["Posible olvido de salida", D]];
+      expect(await alerts(person.rotation)).toEqual([["POSIBLE_OLVIDO_SALIDA", 475]]);
+      expect(await notices(person.rotation)).toEqual(expected);
+      expect(await messages()).toEqual([expect.stringContaining("Revisá si corresponde a una jornada extendida o a un olvido de salida.")]);
+      await evaluate();
+      expect(await result(person.rotation)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+      expect(await notices(person.rotation)).toEqual(expected);
+    });
+
+    it("jornada extendida: un único aviso, con el contexto; el posible olvido queda registrado sin segundo aviso", async () => {
+      await holder.shiftTemplate.update({ where: { id: template.T }, data: { maximumInformativeMinutes: 600 } });
+      await mode("FLEXIBLE_DIFERIDO");
+      await leaveConfirming("15:00", "+06:55");
+      expect((await alerts(person.rotation)).map(([type]) => type).sort()).toEqual(["JORNADA_EXTENDIDA", "POSIBLE_OLVIDO_SALIDA"]);
+      expect(await notices(person.rotation)).toEqual([["Jornada extendida", D]]);
+      expect(await messages()).toEqual([expect.stringContaining("olvido de salida")]);
+    });
+
+    it("posible olvido que una persona ya revisó con la jornada abierta: la salida no lo reabre ni avisa otra vez", async () => {
+      await holder.shiftTemplate.update({ where: { id: template.T }, data: { missingOutAlertAfterMinutes: 30 } });
+      await mode("FLEXIBLE_DIFERIDO");
+      await punch(person.rotation, "IN", at("15:00"));
+      const open = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.rotation } });
+      await m.runner.createShiftAlert({ employeeId: person.rotation, workShiftId: open.id, type: "POSIBLE_OLVIDO_SALIDA", actualAt: at("23:45") });
+      await holder.shiftAlert.updateMany({ data: { status: "DESCARTADA", resolvedAt: at("23:50"), resolutionNote: "Revisada" } });
+      const revision = async () => (await holder.systemNotification.findFirstOrThrow({ where: { entityId: person.rotation, recipientUserId: rrhh } })).revision;
+      const before = await revision();
+      await punch(person.rotation, "OUT", at("+06:55"), true, { exitConfirmation: { openShiftId: open.id, nextBlockKey: `${person.rotation}|${at("+07:00").toISOString()}` } });
+      expect(await holder.shiftAlert.findFirstOrThrow({ where: { type: "POSIBLE_OLVIDO_SALIDA" } })).toMatchObject({ status: "DESCARTADA", resolutionNote: "Revisada" });
+      expect(await holder.shiftAlert.count({ where: { type: "SALIDA_TARDIA" } })).toBe(0);
+      expect(await revision()).toBe(before);
+    });
+
+    it("posible olvido todavía pendiente al salir: sigue pendiente, sin un segundo aviso", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await punch(person.rotation, "IN", at("15:00"));
+      const open = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.rotation } });
+      await m.runner.createShiftAlert({ employeeId: person.rotation, workShiftId: open.id, type: "POSIBLE_OLVIDO_SALIDA", actualAt: at("23:45") });
+      await punch(person.rotation, "OUT", at("+06:55"), true, { exitConfirmation: { openShiftId: open.id, nextBlockKey: `${person.rotation}|${at("+07:00").toISOString()}` } });
+      expect(await holder.shiftAlert.findFirstOrThrow({ where: { type: "POSIBLE_OLVIDO_SALIDA" } })).toMatchObject({ status: "PENDIENTE", resolvedAt: null, resolutionNote: null });
+      expect(await notices(person.rotation)).toEqual([["Posible olvido de salida", D]]);
+      expect((await holder.systemNotification.findFirstOrThrow({ where: { entityId: person.rotation, recipientUserId: rrhh } })).revision).toBe(1);
+    });
+
+    it("salida tardía que no cae cerca de otro turno: sin alerta inmediata (la modalidad no informa salidas tardías)", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.rotation, "15:00", "+00:30");
+      await evaluate();
+      expect(await notices(person.rotation)).toEqual([]);
+    });
+
+    it("sin salida y con ingreso al turno siguiente: la falta de salida se avisa como siempre, una vez", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await punch(person.rotation, "IN", at("15:00"));
+      await punch(person.rotation, "IN", at("+07:00"));
+      expect((await holder.workShift.findMany({ orderBy: { startAt: "asc" } })).map((row) => row.status)).toEqual(["FALTA_SALIDA", "ABIERTO"]);
+      expect(await notices(person.rotation)).toEqual([["Falta registrar la salida", D]]);
+      await evaluate();
+      expect(await notices(person.rotation)).toEqual([["Falta registrar la salida", D]]);
+    });
+
+    it.each([["NORMAL", false], ["sombra", true]] as const)("%s: la salida tardía inmediata, exactamente como siempre", async (_name, shadow) => {
+      if (shadow) await mode("NORMAL", true);
+      await leaveConfirming("22:50", "+07:00");
+      expect(await alerts(person.rotation)).toEqual([["INGRESO_TARDE", 470], ["SALIDA_TARDIA", 480]]);
+      expect((await notices(person.rotation)).map(([title]) => title)).toEqual(expect.arrayContaining(["Salida fuera de tolerancia"]));
+      expect((await messages()).join()).toContain("Registró la salida a las 07:00 del turno de las 15:00 a las 23:00, cerca de su turno de las 07:00, y confirmó en el fichador");
+      if (shadow) {
+        await evaluate();
+        expect(await alerts(person.rotation)).toEqual([["INGRESO_TARDE", 470], ["SALIDA_TARDIA", 480]]);
+      }
+    });
   });
 
   it("sin horario fijo: nunca es candidato ni genera una falsa ausencia", async () => {

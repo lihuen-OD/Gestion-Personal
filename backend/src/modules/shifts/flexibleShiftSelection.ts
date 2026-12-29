@@ -73,6 +73,17 @@ export function nearestOccurrence<T extends Pick<ShiftOccurrence, "startAt" | "t
   return best;
 }
 
+/**
+ * Turno que la entrada empezó, si a la salida ya había terminado con su
+ * tolerancia; null si la salida es compatible con él. No afirma una salida
+ * tardía: sólo que, si la persona hizo ese turno, pudo olvidarse de fichar.
+ */
+export function shiftOverBeforeExit(startAt: Date, exitAt: Date, scheduled: ShiftOccurrence, candidates: readonly ShiftOccurrence[]): (ShiftOccurrence & { minutesAfterEnd: number }) | null {
+  const started = nearestOccurrence(startAt, [scheduled, ...candidates.filter((candidate) => candidate.templateId !== scheduled.templateId)])!;
+  const minutesAfterEnd = minutes(exitAt, started.endAt);
+  return minutesAfterEnd > started.exitToleranceAfterMinutes ? { ...started, minutesAfterEnd } : null;
+}
+
 type ClosedSession = WorkedSession & { endAt: Date };
 type Fit = { occurrence: ShiftOccurrence; first: ClosedSession; last: ClosedSession; late: number; early: number; coverage: number; span: number; deviation: number; entryOk: boolean; exitOk: boolean; complete: boolean };
 
