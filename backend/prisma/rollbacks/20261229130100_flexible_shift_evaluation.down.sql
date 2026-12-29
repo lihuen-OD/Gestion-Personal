@@ -1,17 +1,35 @@
 -- Reversión de 20261229130100_flexible_shift_evaluation
 -- (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B).
 --
--- Aborta sin cambios si algún grupo tuvo una modalidad o hay evaluaciones: es
--- historia de jornadas ya interpretadas. Los valores de enum de
+-- NO es una reversión general: sólo procede si no se pierde información. Aborta
+-- sin cambios si:
+--   1. algún grupo tuvo una modalidad o hay evaluaciones (jornadas ya
+--      interpretadas), o
+--   2. "ShiftTemplateVersion" guarda algo que "ShiftTemplate" no permite
+--      reconstruir: un turno que cambió, se desactivó o se eliminó desde que se
+--      aplicó la migración.
+-- En esos casos no hay reversión segura de esquema: las tablas son aditivas y el
+-- código anterior funciona con ellas presentes, así que se revierte SÓLO el
+-- código. Los valores de enum de
 -- 20261229130000 quedan (PostgreSQL no permite quitarlos y no molestan).
 BEGIN;
 
-LOCK TABLE "ShiftTemplate", "ShiftGroupEvaluationMode", "FlexibleShiftEvaluation" IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE "ShiftTemplate", "ShiftTemplateVersion", "ShiftGroupEvaluationMode", "FlexibleShiftEvaluation" IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM "ShiftGroupEvaluationMode") OR EXISTS (SELECT 1 FROM "FlexibleShiftEvaluation") THEN
     RAISE EXCEPTION 'Rollback abortado: hay modalidades de grupo o evaluaciones registradas.';
+  END IF;
+  -- Reconstruible = una única versión por turno, igual al turno actual.
+  IF EXISTS (
+    SELECT 1 FROM "ShiftTemplateVersion" v
+    LEFT JOIN "ShiftTemplate" t ON t."id" = v."templateId"
+    WHERE t."id" IS NULL
+      OR (v."shiftGroupId", v."code", v."name", v."status", v."scheduleType", v."startTime", v."endTime", v."crossesMidnight", v."entryToleranceBeforeMinutes", v."entryToleranceAfterMinutes", v."exitToleranceBeforeMinutes", v."exitToleranceAfterMinutes", v."absoluteOpenShiftLimitMinutes") IS DISTINCT FROM (t."shiftGroupId", t."code", t."name", t."status", t."scheduleType", t."startTime", t."endTime", t."crossesMidnight", t."entryToleranceBeforeMinutes", t."entryToleranceAfterMinutes", t."exitToleranceBeforeMinutes", t."exitToleranceAfterMinutes", t."absoluteOpenShiftLimitMinutes")
+      OR EXISTS (SELECT 1 FROM "ShiftTemplateVersion" o WHERE o."templateId" = v."templateId" AND o."validFrom" <> v."validFrom")
+  ) THEN
+    RAISE EXCEPTION 'Rollback abortado: hay historia de turnos que no se puede reconstruir (ShiftTemplateVersion). Revertir sólo el código; las tablas son aditivas.';
   END IF;
 END $$;
 
