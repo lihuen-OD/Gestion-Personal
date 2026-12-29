@@ -62,6 +62,20 @@ function isClosureBlockersPreview(value: ClosureBlockersPreview) {
   return Boolean(value && Array.isArray(value.employees) && value.employees.every((group) => typeof group.employee?.id === "string" && Array.isArray(group.blockers)));
 }
 
+/** Un hecho dentro de una notificación agrupada, con su estado vigente. */
+export type AttendanceNotificationIncident = {
+  id: string;
+  type: string;
+  priority: string;
+  title: string;
+  message: string;
+  entityType: string;
+  link?: string | null;
+  eventAt: string;
+  // null: el legajo ya no está en el alcance del usuario (o el origen no existe más).
+  state: { kind: string; status: "PENDIENTE" | "RESUELTA" | "DESCARTADA"; severity: string | null; differenceMinutes: number | null; resolvedAt: string | null; resolutionNote: string | null } | null;
+};
+
 export type SystemNotification = {
   id: string;
   type: string;
@@ -72,11 +86,17 @@ export type SystemNotification = {
   status: "NO_LEIDA" | "LEIDA";
   // Fecha efectiva del hecho de negocio (fijada al crear la notificación,
   // inmutable): la ÚNICA fecha que la pantalla muestra, y la misma con la que
-  // el backend ordena y filtra. `createdAt` es sólo la creación técnica de la
+  // el backend filtra Desde/Hasta; el orden es por última actividad. `createdAt` es sólo la creación técnica de la
   // fila — ver docs/decisions/NOTIFICATIONS_EVENT_ORDER.md.
   eventAt: string;
   createdAt: string;
   entityType?: string | null;
+  // Sólo en las notificaciones de asistencia agrupadas por jornada
+  // (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md).
+  operationalDate?: string | null;
+  lastActivityAt?: string;
+  revision?: number;
+  incidents?: AttendanceNotificationIncident[];
   employee?: { id: string; legajo: string; firstName: string; lastName: string };
 };
 export type SystemNotificationListParams = {
@@ -310,12 +330,14 @@ export const workforceApiService = {
       validate: (value: number) => typeof value === "number" && Number.isFinite(value),
     });
   },
-  readNotification(id: string) {
+  // `revision` = la versión que el usuario estaba viendo: si entró otra
+  // incidencia después, el backend no la marca y responde `count: 0`.
+  readNotification(id: string, revision?: number) {
     // Invalida el cache del badge para que, apenas se marca una notificación
     // como leída, el próximo `unreadNotificationCount()` (disparado por el
     // evento "app:notifications-changed" que ya dispara NotificationsPage)
     // pida el número real en vez de servir el conteo cacheado, ahora viejo.
-    return apiRequest(`/workforce/notifications/${id}/read`, { method: "POST" }).then(async (result) => {
+    return apiRequest<{ data: { count: number } }>(`/workforce/notifications/${id}/read`, { method: "POST", ...(revision === undefined ? {} : { body: JSON.stringify({ revision }) }) }).then(async (result) => {
       await invalidateCacheFamily("notifications", "notification marked as read");
       return result;
     });

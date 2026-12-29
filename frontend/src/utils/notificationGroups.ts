@@ -6,11 +6,15 @@ import { formatCalendarDate } from "./date";
  * Agrupación visual de Notificaciones por empleado y día calendario argentino.
  *
  * Es sólo presentación: opera sobre la lista ya cargada, que es siempre un
- * prefijo exacto del orden del backend (eventAt, createdAt, id DESC —
+ * prefijo exacto del orden del backend (lastActivityAt, createdAt, id DESC —
  * docs/decisions/NOTIFICATIONS_EVENT_ORDER.md). No reordena ni filtra nada:
  * cada grupo conserva el orden del backend y los grupos aparecen en el orden
  * de su notificación más reciente. Un grupo partido entre páginas se completa
  * solo al cargar la siguiente, porque se vuelve a agrupar la lista acumulada.
+ *
+ * Los avisos de asistencia ya llegan agrupados por jornada desde el backend
+ * (`operationalDate`, docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md): cada
+ * uno es su propia tarjeta. Esta agrupación sigue para los avisos anteriores.
  */
 export type NotificationGroup = {
   key: string;
@@ -22,9 +26,9 @@ export type NotificationGroup = {
   unreadCount: number;
 };
 
-/** Día calendario Argentina "AAAA-MM-DD" de la fecha efectiva (`eventAt`). */
+/** Fecha de la jornada en las agrupadas; si no, día calendario Argentina de `eventAt`. */
 export function notificationDayKey(item: SystemNotification): string {
-  return argentinaDateKey(item.eventAt);
+  return item.operationalDate ?? argentinaDateKey(item.eventAt);
 }
 
 // El día de un `dayKey` es un día calendario, no un instante: se lee en UTC
@@ -38,7 +42,7 @@ export function notificationDayLabel(dayKey: string): string {
 }
 
 function groupKeyOf(item: SystemNotification, dayKey: string): string {
-  return item.employee ? `employee:${item.employee.id}:${dayKey}` : `notification:${item.id}`;
+  return item.employee && !item.operationalDate ? `employee:${item.employee.id}:${dayKey}` : `notification:${item.id}`;
 }
 
 export function groupNotifications(items: SystemNotification[]): NotificationGroup[] {
@@ -66,5 +70,6 @@ export function groupNotifications(items: SystemNotification[]): NotificationGro
  */
 export function isGroupPossiblyIncomplete(group: NotificationGroup, loaded: SystemNotification[], hasMore: boolean): boolean {
   const last = loaded.at(-1);
-  return Boolean(hasMore && group.employee && last && notificationDayKey(last) === group.dayKey);
+  if (!hasMore || !last || !group.employee || group.items[0]?.operationalDate) return false;
+  return argentinaDateKey(last.lastActivityAt ?? last.eventAt) === group.dayKey;
 }

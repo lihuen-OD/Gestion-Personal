@@ -8,11 +8,11 @@ import { ErrorState } from "../components/ui/ErrorState";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { FilterPanel } from "../components/ui/FilterPanel";
-import { NOTIFICATIONS_POLL_INTERVAL_MS, NOTIFICATIONS_REFRESH_WINDOW_MAX, workforceApiService, type SystemNotification, type SystemNotificationListMeta, type SystemNotificationListParams } from "../services/api/workforceApiService";
+import { NOTIFICATIONS_POLL_INTERVAL_MS, NOTIFICATIONS_REFRESH_WINDOW_MAX, workforceApiService, type AttendanceNotificationIncident, type SystemNotification, type SystemNotificationListMeta, type SystemNotificationListParams } from "../services/api/workforceApiService";
 import { NoveltyFromContextModal } from "../components/novelties/NoveltyFromContextModal";
 import { buildNoveltyPrefillFromNotification, type NoveltyPrefillContext } from "../utils/noveltyFromAlert";
 import { TOAST_SUCCESS_MS } from "../utils/toast";
-import { formatDateTime, formatInstantDate } from "../utils/date";
+import { formatCalendarDate, formatDateTime, formatInstantDate } from "../utils/date";
 import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange, useDebouncedDateRange } from "../utils/dateRangeFilter";
 import { startVisibleInterval } from "../utils/visibleInterval";
 import { groupNotifications, isGroupPossiblyIncomplete, notificationDayLabel, type NotificationGroup } from "../utils/notificationGroups";
@@ -29,11 +29,11 @@ function filterParams(filters: Filters): SystemNotificationListParams {
 }
 
 // docs/decisions/NOTIFICATIONS_EVENT_ORDER.md: `eventAt` es la única fuente
-// de la fecha visible — la misma con la que el backend ordena y filtra
+// de la fecha visible de cada hecho — la misma con la que el backend filtra
 // Desde/Hasta. Sólo cambia el FORMATO: "sin actividad registrada" es un
 // hecho de día calendario (eventAt = 00:00 Argentina de ese día), mostrar
 // "00:00" sugeriría una hora que no existe.
-function notificationDateLabel(item: SystemNotification): string {
+function notificationDateLabel(item: Pick<SystemNotification, "entityType" | "eventAt">): string {
   return item.entityType === "AttendanceInactivityIncident" ? formatInstantDate(item.eventAt) : formatDateTime(item.eventAt);
 }
 
@@ -41,7 +41,14 @@ function countLabel(count: number, singular: string, plural: string) {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+const INCIDENT_STATUS: Record<NonNullable<AttendanceNotificationIncident["state"]>["status"], { label: string; tone: "warning" | "success" | "neutral" }> = {
+  PENDIENTE: { label: "Pendiente", tone: "warning" },
+  RESUELTA: { label: "Resuelta", tone: "success" },
+  DESCARTADA: { label: "Descartada", tone: "neutral" },
+};
+
 function groupAriaLabel(group: NotificationGroup) {
+  if (group.employee && group.items[0]?.incidents) return `Jornada del ${formatCalendarDate(group.dayKey)} de ${group.employee.lastName}, ${group.employee.firstName}`;
   const day = notificationDayLabel(group.dayKey);
   return group.employee ? `Notificaciones de ${group.employee.lastName}, ${group.employee.firstName} del ${day}` : `Aviso general del ${day}`;
 }
@@ -74,6 +81,28 @@ function NotificationRow({ item, onCreateNovelty, onMarkRead }: NotificationRowP
   </div>;
 }
 
+type IncidentRowProps = {
+  item: SystemNotification;
+  incident: AttendanceNotificationIncident;
+  onCreateNovelty: (context: NoveltyPrefillContext) => void;
+};
+
+/** Un hecho de la jornada: tipo, detalle y estado propios (no hay un estado común). */
+function IncidentRow({ item, incident, onCreateNovelty }: IncidentRowProps) {
+  const { state } = incident;
+  const employee = item.employee;
+  const status = state ? INCIDENT_STATUS[state.status] : undefined;
+  return <li className="notification-row notification-incident">
+    <div className="notification-icon" aria-hidden="true"><Bell size={17}/></div>
+    <div><b>{incident.title}</b><p>{incident.message}</p>{state?.resolutionNote ? <p>{`Resolución: ${state.resolutionNote}`}</p> : null}<small>{notificationDateLabel(incident)}</small></div>
+    <div className="notification-actions">
+      {incident.link ? <Link className="table-icon-action" title="Ver detalle" aria-label={`Ver detalle: ${incident.title}`} to={incident.link}><Eye size={14} /><span>Ver detalle</span></Link> : null}
+      {employee ? <button type="button" className="table-icon-action" title="Crear novedad" aria-label={`Crear novedad: ${incident.title}`} onClick={() => onCreateNovelty(buildNoveltyPrefillFromNotification({ ...item, message: incident.message, employee }))}><FilePlus2 size={14} /><span>Crear novedad</span></button> : null}
+      {status ? <Badge tone={status.tone}>{status.label}</Badge> : null}
+    </div>
+  </li>;
+}
+
 export function NotificationsPage() {
   const [items, setItems] = useState<SystemNotification[]>([]);
   const [meta, setMeta] = useState<SystemNotificationListMeta>(emptyMeta);
@@ -90,7 +119,7 @@ export function NotificationsPage() {
   const [noveltyContext, setNoveltyContext] = useState<NoveltyPrefillContext>();
   const [noveltyNotice, setNoveltyNotice] = useState("");
   // La lista visible es siempre un prefijo exacto del orden del backend
-  // (eventAt, createdAt, id DESC) que termina en `cursorRef` (meta.nextCursor).
+  // (lastActivityAt, createdAt, id DESC) que termina en `cursorRef` (meta.nextCursor).
   // Refs y no estado: el polling y "Cargar más" corren desde closures viejas
   // y necesitan el valor vigente, no el del render en que se crearon.
   const cursorRef = useRef<string | null>(null);
@@ -100,7 +129,9 @@ export function NotificationsPage() {
   const loadingMoreRef = useRef(false);
   // "Leída" es monótono (no existe "marcar como no leída"): una respuesta
   // pedida antes del POST de lectura nunca revierte lo que ya se marcó acá.
-  const readIdsRef = useRef(new Set<string>());
+  // Excepción: una notificación agrupada vuelve a no leída cuando suma una
+  // incidencia, y eso se reconoce por su `revision` mayor a la marcada.
+  const readRevisionsRef = useRef(new Map<string, number>());
   // `markRead` avisa a la campana con "app:notifications-changed"; esta misma
   // página ya actualizó la fila (y el total) en el acto, así que ignora su
   // propio aviso en vez de volver a pedir toda la ventana visible.
@@ -133,7 +164,8 @@ export function NotificationsPage() {
 
   function reconcileReads(fresh: SystemNotification[], statusFilter: StatusFilter) {
     return fresh.flatMap((item) => {
-      if (!readIdsRef.current.has(item.id) || item.status === "LEIDA") return [item];
+      const readRevision = readRevisionsRef.current.get(item.id);
+      if (readRevision === undefined || item.status === "LEIDA" || (item.revision ?? 0) > readRevision) return [item];
       return statusFilter === "NO_LEIDA" ? [] : [{ ...item, status: "LEIDA" as const }];
     });
   }
@@ -229,7 +261,7 @@ export function NotificationsPage() {
     setLoadingMore(true);
     setError("");
     try {
-      // Cursor (eventAt, createdAt, id) de la última fila, mismos filtros:
+      // Cursor (lastActivityAt, createdAt, id) de la última fila, mismos filtros:
       // estable aunque entren notificaciones nuevas o atrasadas entre medio.
       const result = await workforceApiService.notifications({ ...filterParams(queryFilters), after, take: PAGE_SIZE });
       if (generation !== generationRef.current || cursorRef.current !== after) return;
@@ -249,8 +281,14 @@ export function NotificationsPage() {
   const markRead = async (item: SystemNotification) => {
     if (item.status === "LEIDA") return;
     try {
-      await workforceApiService.readNotification(item.id);
-      readIdsRef.current.add(item.id);
+      const result = await (item.incidents ? workforceApiService.readNotification(item.id, item.revision) : workforceApiService.readNotification(item.id));
+      if (item.incidents && result?.data?.count === 0) {
+        // Entró otra incidencia mientras se la miraba: sigue sin leer y se
+        // vuelve a pedir la lista para mostrarla.
+        window.dispatchEvent(new Event("app:notifications-changed"));
+        return;
+      }
+      readRevisionsRef.current.set(item.id, item.revision ?? 0);
       setItems((current) =>
         // Etapa 15M.19C §12: bajo el filtro "No leídas", una fila recién
         // marcada como leída deja de pertenecer a la vista actual — se
@@ -308,6 +346,7 @@ export function NotificationsPage() {
           // hasta que se despliegan (el encabezado ya dice cuántas faltan leer).
           const open = single || expandedGroups.has(group.key);
           const latest = group.items[0]!;
+          const incidents = latest.incidents;
           const detailId = `notification-group-${group.key}`;
           return <article className={`notification-group-card${group.unreadCount ? " has-unread" : ""}`} aria-label={groupAriaLabel(group)} key={group.key}>
             <header className="notification-group-header">
@@ -315,9 +354,13 @@ export function NotificationsPage() {
                 <div className="notification-icon" aria-hidden="true">{employee ? <User size={17} /> : <Bell size={17} />}</div>
                 <div><h3>{employee ? `${employee.lastName}, ${employee.firstName}` : "Aviso general"}</h3><span>{employee ? `Legajo ${employee.legajo}` : "Sin legajo asociado"}</span></div>
               </div>
-              <div className="notification-group-context"><b>{notificationDayLabel(group.dayKey)}</b><span>{countLabel(group.items.length, "notificación", "notificaciones")}</span></div>
+              <div className="notification-group-context">{incidents
+                ? <><b>{`Jornada del ${formatCalendarDate(group.dayKey)}`}</b><span>{countLabel(incidents.length, "incidencia", "incidencias")}</span></>
+                : <><b>{notificationDayLabel(group.dayKey)}</b><span>{countLabel(group.items.length, "notificación", "notificaciones")}</span></>}</div>
               <div className="notification-group-badges">
-                {group.unreadCount ? <Badge tone="warning">{`${group.unreadCount} sin leer`}</Badge> : !single ? <Badge tone="neutral">Todas leídas</Badge> : null}
+                {incidents
+                  ? latest.status === "NO_LEIDA" ? <><Badge tone="warning">Sin leer</Badge><button type="button" className="table-link" onClick={() => void markRead(latest)}><Check size={15}/> Marcar leída</button></> : <Badge tone="neutral">Leída</Badge>
+                  : group.unreadCount ? <Badge tone="warning">{`${group.unreadCount} sin leer`}</Badge> : !single ? <Badge tone="neutral">Todas leídas</Badge> : null}
               </div>
             </header>
             {!single ? <div className="notification-group-summary">
@@ -328,7 +371,8 @@ export function NotificationsPage() {
                 {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<span>{open ? "Ocultar" : `Ver ${countLabel(group.items.length, "notificación", "notificaciones")}`}</span>
               </button>
             </div> : null}
-            {open ? <div className="notification-group-items" id={detailId}>{group.items.map((item) => <NotificationRow key={item.id} item={item} onCreateNovelty={setNoveltyContext} onMarkRead={(target) => void markRead(target)} />)}</div> : null}
+            {incidents ? <ul className="notification-group-items notification-incident-list">{incidents.map((incident) => <IncidentRow key={incident.id} item={latest} incident={incident} onCreateNovelty={setNoveltyContext} />)}</ul>
+              : open ? <div className="notification-group-items" id={detailId}>{group.items.map((item) => <NotificationRow key={item.id} item={item} onCreateNovelty={setNoveltyContext} onMarkRead={(target) => void markRead(target)} />)}</div> : null}
             {isGroupPossiblyIncomplete(group, items, meta.hasMore) ? <p className="notification-group-note">Puede haber más notificaciones de este día. Cargá más para verlas.</p> : null}
           </article>;
         })}</div> : null}

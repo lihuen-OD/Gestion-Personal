@@ -100,3 +100,14 @@ describe("notificationDayLabel", () => {
     expect(notificationDayLabel("2026-09-19")).toBe("Sábado 19/09/2026");
   });
 });
+
+describe("notificaciones agrupadas por jornada en el backend", () => {
+  it("cada una es su propia tarjeta, con la fecha de la jornada, y nunca queda incompleta", () => {
+    const journey = notification("g1", "2026-12-29T03:00:00.000Z", { employee: ana, operationalDate: "2026-12-29", lastActivityAt: "2026-12-30T10:00:00.000Z", incidents: [] });
+    const previous = notification("a1", "2026-12-29T12:00:00.000Z", { employee: ana });
+    const groups = groupNotifications([journey, previous]);
+    expect(groups.map((group) => [group.dayKey, group.items.length])).toEqual([["2026-12-29", 1], ["2026-12-29", 1]]);
+    expect(isGroupPossiblyIncomplete(groups[0]!, [journey, previous], true)).toBe(false);
+    expect(isGroupPossiblyIncomplete(groups[1]!, [journey, previous], true)).toBe(true);
+  });
+});

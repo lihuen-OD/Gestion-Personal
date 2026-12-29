@@ -188,7 +188,7 @@ describe("NotificationsPage — Etapa 9I (paginación real, antes fetch-all take
       items: [buildNotification({ status: "NO_LEIDA" })],
       meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: null },
     });
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Cierres mensuales recibidos");
@@ -216,7 +216,7 @@ describe("NotificationsPage — Etapa 9I (paginación real, antes fetch-all take
       items: [buildNotification({ status: "NO_LEIDA" })],
       meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: null },
     });
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     let bellNotified = 0;
     const onBell = () => { bellNotified += 1; };
     window.addEventListener("app:notifications-changed", onBell);
@@ -314,7 +314,7 @@ describe("NotificationsPage — Etapa 14G.6 (Ver detalle no marca como leída)",
       items: [buildNotification({ status: "NO_LEIDA", link: "/novedades" })],
       meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: null },
     });
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Cierres mensuales recibidos");
@@ -863,7 +863,7 @@ describe("NotificationsPage — Etapa 15M.19C (refresco automático sin F5)", ()
         items: [buildNotification({ id: "A", title: "Notificación A" })],
         meta: { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: "cursor-A" },
       });
-      vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+      vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
       renderPage();
       await screen.findByText("Notificación A");
 
@@ -1160,7 +1160,7 @@ describe("NotificationsPage — caso catch-up 05/10, 04/10, 03/10, 02/10", () =>
 
   it("se ve 05/10, 04/10, 03/10, 02/10 en la carga, tras 'Cargar más', tras el refresco y tras marcar una como leída", async () => {
     vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(page([A, C], true, "cursor-C"));
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     renderPage();
     await screen.findByText("Evento A");
     expect(rowDates()).toEqual(["05/10/2026", "04/10/2026"]);
@@ -1302,7 +1302,7 @@ describe("NotificationsPage — vista agrupada por empleado y día", () => {
 
   it("marcar leída actualiza el encabezado del grupo sin plegarlo", async () => {
     vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, anaExit]));
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("Pérez, Ana");
@@ -1319,7 +1319,7 @@ describe("NotificationsPage — vista agrupada por empleado y día", () => {
   it("con el filtro 'No leídas', marcar leída la saca del grupo y el grupo vacío desaparece", async () => {
     const anaUnread = { ...anaExit, status: "NO_LEIDA" as const };
     vi.mocked(workforceApiService.notifications).mockResolvedValue(list([anaLate, anaUnread, juanExit]));
-    vi.mocked(workforceApiService.readNotification).mockResolvedValue(undefined);
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
     const user = userEvent.setup();
     renderPage();
     await user.selectOptions(screen.getByLabelText("Estado"), "NO_LEIDA");
@@ -1385,5 +1385,65 @@ describe("NotificationsPage — debounce de fechas y pestaña oculta", () => {
     await vi.waitFor(() => expect(workforceApiService.notifications).toHaveBeenCalledTimes(2));
     await vi.advanceTimersByTimeAsync(NOTIFICATIONS_POLL_INTERVAL_MS - 1000);
     expect(workforceApiService.notifications).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("NotificationsPage — asistencia agrupada por jornada (SMART_ATTENDANCE_NOTIFICATIONS.md)", () => {
+  const state = { kind: "INGRESO_TARDE", status: "PENDIENTE" as const, severity: "ADVERTENCIA", differenceMinutes: 60, resolvedAt: null, resolutionNote: null };
+  const late = { id: "i-1", type: "ALERTA_FICHADA", priority: "NORMAL", title: "Ingreso fuera de tolerancia", message: "Ingresó 00:30.", entityType: "ShiftAlert", link: "/turnos/alertas", eventAt: "2026-12-30T03:30:00.000Z", state };
+  const early = { ...late, id: "i-2", title: "Salida anticipada", message: "Salió 06:00.", eventAt: "2026-12-30T09:00:00.000Z", state: { ...state, kind: "SALIDA_ANTICIPADA", status: "RESUELTA" as const, resolutionNote: "Autorizada" } };
+  const journey = (overrides: Partial<SystemNotification> = {}) => buildNotification({ id: "j-1", type: "ASISTENCIA_JORNADA", title: "Novedades de asistencia", message: "", entityType: "Employee", eventAt: "2026-12-29T03:00:00.000Z", lastActivityAt: "2026-12-30T09:00:00.000Z", operationalDate: "2026-12-29", revision: 2, incidents: [late, early], employee: { id: "emp-1", legajo: "101", firstName: "Ana", lastName: "Prueba" }, ...overrides });
+  const meta = { total: 1, page: 1, pageSize: 20, hasMore: false, nextCursor: null };
+  const show = (...pages: SystemNotification[][]) => {
+    const mock = vi.mocked(workforceApiService.notifications).mockReset();
+    pages.forEach((items) => mock.mockResolvedValueOnce({ items, meta }));
+    mock.mockResolvedValue({ items: pages.at(-1)!, meta });
+    render(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    return screen.findByRole("article", { name: "Jornada del 29/12/2026 de Prueba, Ana" });
+  };
+  beforeEach(() => { vi.mocked(workforceApiService.readNotification).mockReset(); });
+
+  it("muestra la fecha de la jornada (no la del 30) y cada incidencia con su propio estado", async () => {
+    const card = await show([journey()]);
+    expect(within(card).getByText("Jornada del 29/12/2026")).toBeInTheDocument();
+    expect(within(card).getByText("2 incidencias")).toBeInTheDocument();
+    const [first, second] = within(card).getAllByRole("listitem");
+    expect(within(first!).getByText("Pendiente")).toBeInTheDocument();
+    expect(within(second!).getByText("Resuelta")).toBeInTheDocument();
+    expect(within(second!).getByText("Resolución: Autorizada")).toBeInTheDocument();
+    expect(within(card).getAllByRole("button", { name: "Marcar leída" })).toHaveLength(1);
+  });
+
+  it("sin acceso al estado vigente: muestra el hecho sin inventar un estado", async () => {
+    const card = await show([journey({ incidents: [{ ...late, state: null }] })]);
+    expect(within(card).getByText("1 incidencia")).toBeInTheDocument();
+    expect(within(card).queryByText("Pendiente")).not.toBeInTheDocument();
+  });
+
+  it("marca como leída la revisión que se estaba viendo; una incidencia posterior la vuelve a mostrar sin leer", async () => {
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
+    const card = await show([journey()], [journey({ revision: 3, incidents: [late, early, { ...late, id: "i-3", title: "Falta registrar la salida" }] })]);
+    await userEvent.click(within(card).getByRole("button", { name: "Marcar leída" }));
+    expect(workforceApiService.readNotification).toHaveBeenCalledWith("j-1", 2);
+    expect(await within(card).findByText("Leída")).toBeInTheDocument();
+    window.dispatchEvent(new Event("app:notifications-changed"));
+    expect(await within(card).findByText("Falta registrar la salida")).toBeInTheDocument();
+    expect(within(card).getByText("Sin leer")).toBeInTheDocument();
+  });
+
+  it("si entró otra incidencia antes de marcar (count 0): sigue sin leer y se actualiza la lista", async () => {
+    vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 0 } });
+    const card = await show([journey({ revision: 1, incidents: [late] })], [journey()]);
+    await userEvent.click(within(card).getByRole("button", { name: "Marcar leída" }));
+    expect(await within(card).findByText("Salida anticipada")).toBeInTheDocument();
+    expect(within(card).getByText("Sin leer")).toBeInTheDocument();
+  });
+
+  it("'Crear novedad' de una incidencia usa la fecha de la jornada y el detalle de ese hecho", async () => {
+    vi.mocked(noveltyTypeApiService.getAll).mockResolvedValue([buildGenericActiveType()]);
+    const card = await show([journey()]);
+    await userEvent.click(within(card).getByRole("button", { name: "Crear novedad: Salida anticipada" }));
+    expect(await screen.findByDisplayValue(/Salió 06:00\./)).toBeInTheDocument();
+    expect(screen.getAllByDisplayValue("2026-12-29").length).toBeGreaterThan(0);
   });
 });
