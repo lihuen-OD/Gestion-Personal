@@ -3,25 +3,29 @@
  * (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B). Corre en el tick de
  * mantenimiento existente; sin grupos configurados es una consulta vacía.
  *
- * Una jornada se evalúa una sola vez, después del último turno posible del grupo
- * más su tolerancia y un margen, y cuando no queda ninguna jornada en curso. El
+ * Una jornada se evalúa después del último turno posible del grupo más su
+ * tolerancia y un margen, y cuando no queda ninguna jornada en curso. El
  * registro (`FlexibleShiftEvaluation`, único por legajo y fecha), las alertas y
- * los avisos se confirman en la misma transacción: un reintento o una segunda
- * instancia no duplica nada. En sombra sólo se escribe el registro.
+ * los avisos se confirman en la misma transacción, con lo leído bajo bloqueo: un
+ * reintento o una segunda instancia no duplica nada. Es definitiva, salvo una
+ * ausencia que quedó obsoleta (`correctStaleAbsences`). En sombra sólo se
+ * escribe el registro.
  */
 import { WorkShiftStatus, type Prisma } from "@prisma/client";
-import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { formatMinutes } from "../../shared/datetime/duration";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
-import { findEmployeeIdsExcludedByNovelty } from "../time-entries/attendanceInactivity.service";
+import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
+import { findEmployeeIdsExcludedByNovelty, inFlightEntryAttempts } from "../time-entries/attendanceInactivity.service";
 import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
-import { evaluateFlexibleDay, FLEXIBLE_THRESHOLDS, nearestOccurrence, type FlexibleDayResult, type FlexibleFinding, type ShiftOccurrence, type WorkedSession } from "./flexibleShiftSelection";
-import { evaluationsOn, flexibleObligations, loadEvaluationModes, loadGroupTemplates, surroundingDateKeys, type FlexibleObligation, type GroupTemplate } from "./flexibleShiftPolicy";
+import { evaluateFlexibleDay, FLEXIBLE_THRESHOLDS, type FlexibleDayResult, type FlexibleFinding, type ShiftOccurrence, type WorkedSession } from "./flexibleShiftSelection";
+import { dateKeysToAssign, DISCARDED_SHIFT_STATUSES, evaluationsOn, flexibleObligations, loadEmployeeDays, loadEvaluationModes, loadGroupTemplates, sessionDateKeys, type EmployeeDays, type FlexibleObligation, type GroupEvaluation, type ModeRow } from "./flexibleShiftPolicy";
+import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveWorkObligationCandidates } from "./workObligation.service";
 import { createShiftAlert } from "./workShiftEvaluationRunner";
 
@@ -29,6 +33,7 @@ export const FLEXIBLE_EVALUATION_JOB_KEY = "flexible-shift-evaluation";
 /** Fechas por tick: una caída larga se recupera en varios. */
 const MAX_DATES_PER_RUN = 7;
 const MINUTE = 60_000;
+const DAY_MS = 24 * 60 * MINUTE;
 
 export type FlexibleRunResult = { evaluated: number; postponed: number; failed: number };
 
@@ -50,11 +55,11 @@ export async function runFlexibleShiftEvaluations(now: Date = new Date()): Promi
   let canAdvance = true;
   for (let count = 0; dateKey <= today && count < MAX_DATES_PER_RUN; dateKey = nextCalendarDateKey(dateKey)) {
     const evaluations = evaluationsOn(modes, dateKey);
-    const groups = new Set([...evaluations].filter(([, item]) => item.mode === "FLEXIBLE_DIFERIDO" || item.shadow).map(([id]) => id));
+    const groups = new Map([...evaluations].filter(([, item]) => item.mode === "FLEXIBLE_DIFERIDO" || item.shadow));
     let complete = true;
     if (groups.size) {
       count += 1;
-      const result = await evaluateDate(dateKey, groups, (groupId) => evaluations.get(groupId)!.mode !== "FLEXIBLE_DIFERIDO", now);
+      const result = await evaluateDate(dateKey, groups, modes, now);
       total.evaluated += result.evaluated;
       total.postponed += result.postponed;
       total.failed += result.failed;
@@ -65,108 +70,176 @@ export async function runFlexibleShiftEvaluations(now: Date = new Date()): Promi
     canAdvance &&= complete && dateKey < today;
     if (canAdvance) await jobCheckpointRepository.advance(FLEXIBLE_EVALUATION_JOB_KEY, dateKey);
   }
-  return total;
+  const corrected = await correctStaleAbsences(modes, now);
+  return { evaluated: total.evaluated + corrected.evaluated, postponed: total.postponed + corrected.postponed, failed: total.failed + corrected.failed };
 }
 
-type ShiftRow = Prisma.WorkShiftGetPayload<{ select: typeof SHIFT_SELECT }>;
-const SHIFT_SELECT = { id: true, employeeId: true, startAt: true, endAt: true, status: true, maxAllowedMinutes: true } as const;
-// Sin valor como jornada trabajada.
-const DISCARDED = new Set<WorkShiftStatus>([WorkShiftStatus.ANULADO, WorkShiftStatus.INVALIDO, WorkShiftStatus.FALTA_INGRESO]);
+type EvaluatedGroups = ReadonlyMap<string, GroupEvaluation>;
 
-async function evaluateDate(dateKey: string, groups: Set<string>, isShadow: (groupId: string) => boolean, now: Date): Promise<FlexibleRunResult & { complete: boolean }> {
+async function evaluateDate(dateKey: string, evaluated: EvaluatedGroups, modes: ModeRow[], now: Date): Promise<FlexibleRunResult & { complete: boolean }> {
   const result = { evaluated: 0, postponed: 0, failed: 0, complete: true };
-  const dateKeys = surroundingDateKeys(dateKey);
-  const templatesByDate = await loadGroupTemplates(groups, dateKeys);
-  const templates = templatesByDate.get(dateKey)!;
-  const due = new Map<string, GroupTemplate[]>();
-  for (const groupId of groups) {
+  const templates = (await loadGroupTemplates(new Set(evaluated.keys()), [dateKey])).get(dateKey)!;
+  const due = new Set<string>();
+  for (const groupId of evaluated.keys()) {
     const own = templates.filter((template) => template.shiftGroupId === groupId);
     if (!own.length) continue;
-    if (evaluationDueAt(own) <= now) due.set(groupId, own);
+    if (evaluationDueAt(own) <= now) due.add(groupId);
     else result.complete = false;
   }
   if (!due.size) return result;
 
-  const date = argentinaCalendarDate(dateKey);
-  const { candidates } = await resolveWorkObligationCandidates(dateKey);
-  const obligations = flexibleObligations(candidates, templates).filter((item) => due.has(item.shiftGroupId));
-  if (!obligations.length) return result;
-  const done = new Set((await prisma.flexibleShiftEvaluation.findMany({ where: { operationalDate: date, employeeId: { in: obligations.map((item) => item.employeeId) } }, select: { employeeId: true } })).map((row) => row.employeeId));
-  const pending = obligations.filter((item) => !done.has(item.employeeId));
-  if (!pending.length) return result;
+  const { candidates } = await resolveWorkObligationCandidates(dateKey, { asOf: true });
+  const obligated = flexibleObligations(candidates, templates).filter((item) => due.has(item.shiftGroupId)).map((item) => item.employeeId);
+  if (!obligated.length) return result;
+  const done = new Set((await prisma.flexibleShiftEvaluation.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey), employeeId: { in: obligated } }, select: { employeeId: true } })).map((row) => row.employeeId));
+  const saved = await evaluateEmployees(dateKey, obligated.filter((employeeId) => !done.has(employeeId)), modes, now);
+  return { ...saved, complete: result.complete && !saved.postponed && !saved.failed };
+}
 
-  const employeeIds = pending.map((item) => item.employeeId);
-  const around = dateKeys.flatMap((key) => templatesByDate.get(key)!);
-  const [shifts, manual] = await Promise.all([
-    prisma.workShift.findMany({
-      where: { employeeId: { in: employeeIds }, startAt: { gte: argentinaDayStart(dateKeys[0]!), lt: new Date(+argentinaDayStart(dateKeys[2]!) + 24 * 60 * MINUTE) } },
-      select: SHIFT_SELECT,
-    }),
-    // Horas cargadas a mano, sin fichada: la persona trabajó, no es una ausencia.
-    prisma.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date, workShiftId: null }, select: { employeeId: true }, distinct: ["employeeId"] }),
-  ]);
-  const withManualHours = new Set(manual.map((row) => row.employeeId));
-
-  for (const obligation of pending) {
-    const own = around.filter((template) => template.shiftGroupId === obligation.shiftGroupId);
-    const ofDate = shifts.filter((shift) => shift.employeeId === obligation.employeeId && !DISCARDED.has(shift.status) && argentinaDateKey(nearestOccurrence(shift.startAt, own)!.startAt) === dateKey);
-    // En curso y dentro de su límite: se espera. Pasado el límite (vencida, o
-    // un régimen que sólo alerta) se evalúa sin salida: nunca indefinidamente.
-    if (ofDate.some((shift) => isInProgress(shift, now))) {
-      result.postponed += 1;
-      result.complete = false;
-      continue;
-    }
+async function evaluateEmployees(dateKey: string, employeeIds: string[], modes: ModeRow[], now: Date): Promise<FlexibleRunResult> {
+  const result: FlexibleRunResult = { evaluated: 0, postponed: 0, failed: 0 };
+  if (!employeeIds.length) return result;
+  const daysByEmployee = await loadEmployeeDays(employeeIds, dateKeysToAssign(previousCalendarDateKey(dateKey), nextCalendarDateKey(dateKey)), modes);
+  for (const employeeId of employeeIds) {
     try {
-      const sessions = ofDate.map((shift) => ({ id: shift.id, startAt: shift.startAt, endAt: shift.endAt }));
-      const saved = await saveEvaluation({ dateKey, obligation, candidates: due.get(obligation.shiftGroupId)!, sessions, shadow: isShadow(obligation.shiftGroupId), manualHours: withManualHours.has(obligation.employeeId) });
-      if (saved) result.evaluated += 1;
+      const outcome = await evaluateEmployeeDay(employeeId, dateKey, daysByEmployee.get(employeeId)!, now);
+      if (outcome === "saved") result.evaluated += 1;
+      if (outcome === "postponed") result.postponed += 1;
     } catch (error) {
       result.failed += 1;
-      result.complete = false;
-      console.error("FLEXIBLE_SHIFT_EVALUATION_FAILED", { severity: "critical", dateKey, employeeId: obligation.employeeId, error: error instanceof Error ? error.message : String(error) });
+      console.error("FLEXIBLE_SHIFT_EVALUATION_FAILED", { severity: "critical", dateKey, employeeId, error: error instanceof Error ? error.message : String(error) });
     }
   }
   return result;
 }
 
-const argentinaDayStart = (dateKey: string) => calendarDayEventAt(dateKey);
+/** Días hacia atrás en los que una ausencia registrada se corrige si aparece actividad. */
+const CORRECTION_DAYS = 7;
+/** Lo escrito poco antes de evaluar pudo confirmarse después: se vuelve a mirar (mayor que cualquier transacción). */
+const COMMIT_MARGIN_MS = 5 * MINUTE;
+
+/**
+ * Una ausencia queda obsoleta si después aparece una jornada u horas cargadas de
+ * esa fecha (la apertura de una jornada no toma el lock del día, y una carga
+ * puede llegar más tarde). Sólo se recalculan las personas con algo escrito
+ * desde su última evaluación. Franco y novedad ya resuelven solos el incidente.
+ */
+async function correctStaleAbsences(modes: ModeRow[], now: Date): Promise<FlexibleRunResult> {
+  const total: FlexibleRunResult = { evaluated: 0, postponed: 0, failed: 0 };
+  const from = argentinaCalendarDate(todayArgentinaDateKey(new Date(+now - CORRECTION_DAYS * DAY_MS)));
+  const rows = await prisma.flexibleShiftEvaluation.findMany({
+    where: { shiftGroupId: { in: [...new Set(modes.map((row) => row.shiftGroupId))] }, operationalDate: { gte: from }, outcome: "SIN_FICHADAS" },
+    select: { employeeId: true, operationalDate: true, evaluatedAt: true },
+    orderBy: [{ operationalDate: "asc" }, { employeeId: "asc" }],
+  });
+  if (!rows.length) return total;
+  const employeeIds = [...new Set(rows.map((row) => row.employeeId))];
+  const since = new Date(Math.min(...rows.map((row) => +row.evaluatedAt)) - COMMIT_MARGIN_MS);
+  const [shifts, manual] = await Promise.all([
+    prisma.workShift.findMany({
+      where: { employeeId: { in: employeeIds }, startAt: { gte: new Date(+from - DAY_MS) }, status: { notIn: DISCARDED_SHIFT_STATUSES }, updatedAt: { gte: since } },
+      select: { employeeId: true, startAt: true, updatedAt: true },
+    }),
+    prisma.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: from }, workShiftId: null, updatedAt: { gte: since } }, select: { employeeId: true, date: true, updatedAt: true } }),
+  ]);
+  const byDate = new Map<string, string[]>();
+  for (const { employeeId, operationalDate, evaluatedAt } of rows) {
+    const dateKey = calendarDateKey(operationalDate);
+    const recent = (item: { employeeId: string; updatedAt: Date }) => item.employeeId === employeeId && +item.updatedAt >= +evaluatedAt - COMMIT_MARGIN_MS;
+    const changed = manual.some((item) => recent(item) && calendarDateKey(item.date) === dateKey)
+      || shifts.some((item) => recent(item) && [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)].includes(argentinaDateKey(item.startAt)));
+    if (changed) byDate.set(dateKey, [...(byDate.get(dateKey) ?? []), employeeId]);
+  }
+  for (const [dateKey, ids] of byDate) {
+    const result = await evaluateEmployees(dateKey, ids, modes, now);
+    total.evaluated += result.evaluated;
+    total.postponed += result.postponed;
+    total.failed += result.failed;
+  }
+  return total;
+}
+
+const SHIFT_SELECT = { id: true, startAt: true, endAt: true, status: true, maxAllowedMinutes: true } as const;
+type ShiftRow = Prisma.WorkShiftGetPayload<{ select: typeof SHIFT_SELECT }>;
 
 function isInProgress(shift: ShiftRow, now: Date) {
   return shift.status === WorkShiftStatus.ABIERTO && !shift.endAt && +now <= +shift.startAt + (shift.maxAllowedMinutes + FLEXIBLE_THRESHOLDS.evaluationMarginMinutes) * MINUTE;
 }
 
-type EvaluationInput = { dateKey: string; obligation: FlexibleObligation; candidates: ShiftOccurrence[]; sessions: WorkedSession[]; shadow: boolean; manualHours: boolean };
-
-async function saveEvaluation({ dateKey, obligation, candidates, sessions, shadow, manualHours }: EvaluationInput): Promise<boolean> {
-  const { employeeId, shiftGroupId, scheduled } = obligation;
+/**
+ * Evalúa una persona y fecha. Todo lo que decide se lee DESPUÉS de tomar los
+ * bloqueos y en la misma transacción que escribe. "skipped": ya estaba evaluada
+ * (o dejó de estar obligada); sólo una ausencia se vuelve a evaluar.
+ */
+async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: EmployeeDays, now: Date): Promise<"saved" | "postponed" | "skipped"> {
+  const day = days.get(dateKey)!.flexible;
+  if (!day) return "skipped";
+  const { shiftGroupId, scheduled, templates, shadow } = day;
   const operationalDate = argentinaCalendarDate(dateKey);
-  const result = evaluateFlexibleDay({ scheduled, candidates, sessions });
   return prisma.$transaction(async (tx) => {
-    // Mismo lock que francos y horas manuales: un franco guardado a la vez o se
-    // ve acá, o su guardado ve el incidente y lo resuelve.
-    await lockEmployeeDays(tx, [{ employeeId, dateKey }]);
+    // Mismos locks y orden (día → cobertura) que francos, horas manuales, salida
+    // y faltas: lo guardado a la vez o se ve acá, o ve lo que se escriba acá. La
+    // fichada no se bloquea: su ingreso se ve como intento en curso, leído antes
+    // que las jornadas, o lo recoge `correctStaleAbsences`.
+    await lockEmployeeDays(tx, [{ employeeId, dateKey }, { employeeId, dateKey: nextCalendarDateKey(dateKey) }]);
+    await lockEmployeeCoverage(tx, [employeeId]);
+    const key = { employeeId_operationalDate: { employeeId, operationalDate } };
+    const existing = await tx.flexibleShiftEvaluation.findUnique({ where: key, select: { outcome: true } });
+    if (existing && existing.outcome !== "SIN_FICHADAS") return "skipped";
+
+    const entryInFlight = (await inFlightEntryAttempts([employeeId], now, tx)).length > 0;
+    const shifts = await tx.workShift.findMany({
+      where: { employeeId, status: { notIn: DISCARDED_SHIFT_STATUSES }, startAt: { gte: new Date(+calendarDayEventAt(dateKey) - 2 * DAY_MS), lt: new Date(+calendarDayEventAt(dateKey) + 2 * DAY_MS) } },
+      select: SHIFT_SELECT,
+      orderBy: [{ startAt: "asc" }, { id: "asc" }],
+    });
+    const dateOf = sessionDateKeys(days, shifts);
+    const ofDate = shifts.filter((shift) => dateOf.get(shift.id) === dateKey);
+    // En curso y dentro de su límite: se espera. Pasado el límite (vencida, o
+    // un régimen que sólo alerta) se evalúa sin salida: nunca indefinidamente.
+    if (ofDate.some((shift) => isInProgress(shift, now))) return "postponed";
+
+    const sessions = ofDate.map(({ id, startAt, endAt }) => ({ id, startAt, endAt }));
+    const result = evaluateFlexibleDay({ scheduled, candidates: templates, sessions });
     let { outcome, findings }: { outcome: string; findings: FlexibleFinding[] } = result;
     if (result.outcome === "SIN_FICHADAS") {
-      const reason = await absenceExemption(tx, employeeId, operationalDate, manualHours);
+      if (entryInFlight) return "postponed";
+      if (day.candidate.defaultConvocation && (await isExcludedFromHoliday(tx, employeeId, dateKey))) return "skipped";
+      const reason = await absenceExemption(tx, employeeId, operationalDate);
       if (reason) [outcome, findings] = [reason, []];
+      if (existing && !reason) {
+        await tx.flexibleShiftEvaluation.update({ where: key, data: { evaluatedAt: new Date() } });
+        return "skipped";
+      }
     }
-    const { count } = await tx.flexibleShiftEvaluation.createMany({
-      data: [{
-        employeeId, shiftGroupId, operationalDate, shadow, outcome,
-        scheduledShift: shiftSnapshot(scheduled),
-        ...(result.detected ? { detectedShift: shiftSnapshot(result.detected) } : {}),
-        findings: json(findings),
-        sessions: json(sessions),
-        ...(shadow ? { currentFindings: json(await currentFindings(tx, employeeId, operationalDate, sessions)) } : {}),
-        thresholds: json(FLEXIBLE_THRESHOLDS),
-      }],
-      skipDuplicates: true,
-    });
-    if (count === 0) return false;
-    if (!shadow) for (const finding of findings) await publish(tx, { dateKey, operationalDate, obligation, result, finding, sessions });
-    return true;
+    const data = {
+      shiftGroupId, shadow, outcome,
+      scheduledShift: shiftSnapshot(scheduled),
+      ...(result.detected ? { detectedShift: shiftSnapshot(result.detected) } : {}),
+      findings: json(findings),
+      sessions: json(sessions),
+      ...(shadow ? { currentFindings: json(await currentFindings(tx, employeeId, operationalDate, sessions)) } : {}),
+      thresholds: json(FLEXIBLE_THRESHOLDS),
+    };
+    if (existing) {
+      await tx.flexibleShiftEvaluation.update({ where: key, data: { ...data, evaluatedAt: new Date() } });
+      // La ausencia ya no corresponde: se resuelve (nunca se borra) si nadie la revisó.
+      if (!shadow) await tx.attendanceInactivityIncident.updateMany({ where: { employeeId, operationalDate, status: "PENDIENTE", reviewedByUserId: null }, data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: ABSENCE_CORRECTED_NOTE } });
+    } else {
+      await tx.flexibleShiftEvaluation.create({ data: { employeeId, operationalDate, ...data } });
+    }
+    if (!shadow) for (const finding of findings) await publish(tx, { dateKey, operationalDate, obligation: day, result, finding, sessions });
+    return "saved";
   }, { timeout: 30_000 });
+}
+
+const ABSENCE_CORRECTED_NOTE = "Resuelto automáticamente: después de evaluar la fecha se registró actividad u horas de esa jornada.";
+
+/** Una exclusión del feriado guardada mientras se evaluaba (la convocatoria expresa prevalece sobre la regla). */
+async function isExcludedFromHoliday(tx: PrismaTransactionClient, employeeId: string, dateKey: string): Promise<boolean> {
+  const rows = await tx.holidayWorkAssignment.findMany({ where: { employeeId, date: argentinaCalendarDate(dateKey), status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES } }, select: { status: true } });
+  if (rows.length) return rows.some((row) => row.status === "EXCLUIDA");
+  return (await loadHolidayRuleExclusions(tx, [dateKey], [employeeId])).size > 0;
 }
 
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -174,8 +247,9 @@ const shiftSnapshot = ({ templateId, code, startTime, endTime, startAt, endAt, e
   json({ templateId, code, startTime, endTime, startAt, endAt, entryToleranceAfterMinutes, exitToleranceBeforeMinutes, exitToleranceAfterMinutes });
 
 /** Por qué no es una ausencia aunque no haya fichadas; null si lo es. */
-async function absenceExemption(tx: PrismaTransactionClient, employeeId: string, date: Date, manualHours: boolean): Promise<string | null> {
-  if (manualHours) return "HORAS_MANUALES";
+async function absenceExemption(tx: PrismaTransactionClient, employeeId: string, date: Date): Promise<string | null> {
+  // Horas cargadas a mano, sin fichada: la persona trabajó.
+  if (await tx.timeEntry.count({ where: { employeeId, date, workShiftId: null } })) return "HORAS_MANUALES";
   if (await tx.employeeDayOff.count({ where: { employeeId, date, ...ACTIVE_DAY_OFF } })) return "FRANCO";
   if ((await findEmployeeIdsExcludedByNovelty([employeeId], date, tx)).size) return "NOVEDAD";
   return null;

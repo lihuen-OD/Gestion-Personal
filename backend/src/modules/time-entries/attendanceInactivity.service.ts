@@ -188,9 +188,9 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pic
  * pasa a FAILED). `startedAt` usa el reloj de la aplicación, el mismo de la
  * fichada y de este chequeo.
  */
-async function inFlightEntryAttempts(employeeIds: string[], asOf: Date) {
+export async function inFlightEntryAttempts(employeeIds: string[], asOf: Date, db: Pick<PrismaTransactionClient, "clockPunchAttempt"> = prisma) {
   if (!employeeIds.length) return [];
-  return prisma.clockPunchAttempt.findMany({
+  return db.clockPunchAttempt.findMany({
     where: { employeeId: { in: employeeIds }, punchType: "INGRESO", status: "PROCESSING", startedAt: { gte: new Date(asOf.getTime() - env.CLOCK_ATTEMPT_PROCESSING_TTL_MS) } },
     select: { employeeId: true, startedAt: true },
   });

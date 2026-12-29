@@ -4,7 +4,7 @@ import { argentinaDateKey, argentinaDateParts, argentinaDayRange, formatArgentin
 import { formatMinutes } from "../../shared/datetime/duration";
 import type { z } from "zod";
 import type { rotationEntryPayloadSchema, exitPayloadSchema } from "../clock/clockPunchPostProcess.payload";
-import { resolveFlexibleSession, type FlexibleSession } from "./flexibleShiftPolicy";
+import { resolveFlexibleSession, type FlexibleDay } from "./flexibleShiftPolicy";
 import { isRotationBlockShift } from "./rotationEntry";
 import type { ShiftTemplateLike } from "./shiftTemplateRef.types";
 import { buildTemplateRulesSnapshot, effectiveShiftTemplate } from "./templateRulesSnapshot";
@@ -591,7 +591,7 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
  * siempre (expireOpenWorkShifts, desde la entrada real); sólo se evita que un
  * turno mal asociado lo adelante. Nunca lo acorta ni toca una jornada cerrada.
  */
-async function relaxOpenShiftLimits(workShiftId: string, flexible: FlexibleSession, db: Pick<PrismaTransactionClient, "workShift">) {
+async function relaxOpenShiftLimits(workShiftId: string, flexible: FlexibleDay, db: Pick<PrismaTransactionClient, "workShift">) {
   const shift = await db.workShift.findUnique({ where: { id: workShiftId }, select: { startAt: true, maxAllowedMinutes: true, shiftTemplateId: true, scheduledStartAt: true, templateRulesSnapshot: true } });
   if (!shift) return;
   const adopted = flexible.templates.find((template) => template.templateId === shift.shiftTemplateId);

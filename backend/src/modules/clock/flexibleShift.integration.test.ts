@@ -27,13 +27,14 @@ const day = (dateKey: string) => new Date(`${dateKey}T00:00:00.000Z`);
 const DUE = "+08:00"; // 23–07 termina 07:00 + 20 de tolerancia + 30 de margen = 07:50.
 
 async function loadModules() {
-  const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, credentials, evaluation, missing, inactivity, monitor, modes] = await Promise.all([
+  const [{ createApp }, { env }, { prisma }, worker, { timeEntriesRepository }, credentials, evaluation, missing, inactivity, monitor, modes, runner, dayLock, { workforceService }] = await Promise.all([
     import("../../app"), import("../../config/env"), import("../../shared/prisma/client"), import("./clockPunchPostProcess.worker"),
     import("../time-entries/timeEntries.repository"), import("../../shared/security/clockDeviceCredentials"), import("../shifts/flexibleShiftEvaluation.service"),
     import("../time-entries/missingEntry.service"), import("../time-entries/attendanceInactivity.service"), import("../shifts/openShiftMonitor.service"),
     import("../shifts/shiftGroupEvaluationMode.service"),
+    import("../shifts/workShiftEvaluationRunner"), import("../employee-day-offs/employeeDayLock"), import("../workforce-management/workforce.service"),
   ]);
-  return { createApp, env, prisma, worker, repo: timeEntriesRepository, credentials, evaluation, missing, inactivity, monitor, modes: modes.shiftGroupEvaluationModeService };
+  return { createApp, env, prisma, worker, repo: timeEntriesRepository, credentials, evaluation, missing, inactivity, monitor, modes: modes.shiftGroupEvaluationModeService, runner, dayLock, workforce: workforceService };
 }
 
 describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", () => {
@@ -48,7 +49,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
   const template: Record<"M" | "T" | "N" | "ST" | "O", string> = { M: "", T: "", N: "", ST: "", O: "" };
   const person: Record<"rotation" | "fixed" | "normal" | "unscheduled", string> = { rotation: "", fixed: "", normal: "", unscheduled: "" };
 
-  async function punch(employeeId: string, punchType: "IN" | "OUT", instant: Date) {
+  async function punch(employeeId: string, punchType: "IN" | "OUT", instant: Date, process = true) {
     vi.setSystemTime(instant);
     const response = await fetch(`${baseUrl}/clock/photo-punch`, {
       method: "POST",
@@ -56,7 +57,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       body: JSON.stringify({ requestId: randomUUID(), employeeId, punchType, photo: PHOTO, faceValidationStatus: "VALID", faceDetectionScore: 0.97 }),
     });
     expect({ status: response.status, body: response.status === 201 ? null : await response.json() }).toEqual({ status: 201, body: null });
-    await m.worker.drainClockPunchPostProcess({ employeeIds: [employeeId] });
+    if (process) await m.worker.drainClockPunchPostProcess({ employeeIds: [employeeId] });
   }
   /** Una jornada fichada; `to` null = sin salida. */
   async function work(employeeId: string, from: string, to: string | null) {
@@ -382,6 +383,237 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     await holder.workShift.update({ where: { id: shift.id }, data: { status: "CERRADO_MANUAL", endAt: at("23:00"), totalMinutes: 480 } });
     await evaluate();
     expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_ALTERNATIVO" });
+  });
+
+  // Regresiones de la revisión adversarial (SMART_ATTENDANCE_NOTIFICATIONS.md §B.10).
+  describe("concurrencia de la ausencia", () => {
+    beforeEach(() => mode("FLEXIBLE_DIFERIDO"));
+    const absences = (employeeId: string, status?: "PENDIENTE") => holder.attendanceInactivityIncident.count({ where: { employeeId, ...(status ? { status } : {}) } });
+    const manualHours = async (db: Pick<PrismaClient, "timeEntry"> = holder) => {
+      const concept = await holder.hourConcept.findFirstOrThrow();
+      await db.timeEntry.create({ data: { employeeId: person.fixed, hourConceptId: concept.id, date: day(D), period: "2026-11", day: 10, hours: 8, totalMinutes: 480 } });
+    };
+    const lateShift = (from: string, to: string, db: Pick<PrismaClient, "workShift"> = holder) => db.workShift.create({ data: { employeeId: person.fixed, startAt: at(from), endAt: at(to), totalMinutes: (+at(to) - +at(from)) / 60_000, status: "PROCESADO" } });
+    const waitForBlockedLock = async () => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const [row] = await holder.$queryRawUnsafe<[{ n: number }]>(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted`);
+        if (row.n) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error("El evaluador no llegó a esperar el bloqueo.");
+    };
+
+    it.each<[string, string, (tx: PrismaClient) => Promise<unknown>]>([
+      ["carga manual", "HORAS_MANUALES", (tx) => manualHours(tx)],
+      ["jornada registrada", "TURNO_ALTERNATIVO", (tx) => lateShift("15:00", "23:00", tx)],
+      ["franco", "FRANCO", (tx) => tx.employeeDayOff.create({ data: { employeeId: person.fixed, date: day(D) } })],
+    ])("%s confirmada entre la lectura y el bloqueo: no hay ausencia", async (_name, outcome, write) => {
+      vi.setSystemTime(at(DUE));
+      let evaluating!: Promise<unknown>;
+      await holder.$transaction(async (tx) => {
+        await m.dayLock.lockEmployeeDays(tx as never, [{ employeeId: person.fixed, dateKey: D }]);
+        evaluating = m.evaluation.runFlexibleShiftEvaluations(at(DUE));
+        void evaluating.catch(() => undefined);
+        await waitForBlockedLock();
+        await write(tx as never);
+      }, { timeout: 15_000 });
+      await evaluating;
+      expect(await result(person.fixed)).toMatchObject({ outcome });
+      expect(await absences(person.fixed)).toBe(0);
+      expect(await notices(person.fixed)).toEqual([]);
+      // La ausencia válida de otra persona no se pierde.
+      expect(await notices(person.rotation)).toEqual([["Posible ausencia", D]]);
+    });
+
+    it("fichada de ingreso en curso: se pospone, y al confirmarse se evalúa con ella", async () => {
+      vi.setSystemTime(at(DUE));
+      const attempt = await holder.clockPunchAttempt.create({ data: { requestId: randomUUID(), employeeId: person.fixed, punchType: "INGRESO", requestHash: "x", startedAt: at(DUE) } });
+      expect(await evaluate()).toMatchObject({ postponed: 1 });
+      expect(await result(person.fixed)).toBeNull();
+      await holder.$transaction([lateShift("15:00", "23:00") as never, holder.clockPunchAttempt.update({ where: { id: attempt.id }, data: { status: "COMPLETED" } })]);
+      await evaluate("+08:01");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_ALTERNATIVO" });
+      expect(await absences(person.fixed)).toBe(0);
+    });
+
+    it("salida real, franco de otra persona y varios evaluadores a la vez: sin deadlocks, ausencias falsas ni duplicados", async () => {
+      const deadlocks = async () => (await holder.$queryRawUnsafe<[{ n: number }]>("SELECT deadlocks::int AS n FROM pg_stat_database WHERE datname = current_database()"))[0].n;
+      const before = await deadlocks();
+      await punch(person.fixed, "IN", at("23:00"));
+      vi.setSystemTime(at(DUE));
+      const evaluators = Array.from({ length: 4 }, () => m.evaluation.runFlexibleShiftEvaluations(at(DUE)));
+      await Promise.all([...evaluators, punch(person.fixed, "OUT", at(DUE)), holder.$transaction(async (tx) => {
+        await m.dayLock.lockEmployeeDays(tx as never, [{ employeeId: person.rotation, dateKey: D }]);
+        await tx.employeeDayOff.create({ data: { employeeId: person.rotation, date: day(D) } });
+      })]);
+      await evaluate("+08:30");
+      expect(await deadlocks()).toBe(before);
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_ALTERNATIVO" });
+      expect(await absences(person.fixed)).toBe(0);
+      expect(await holder.flexibleShiftEvaluation.count({ where: { employeeId: person.fixed, operationalDate: day(D) } })).toBe(1);
+      expect(await absences(person.rotation)).toBeLessThanOrEqual(1);
+    });
+
+    it("horas manuales cargadas después de evaluar: la ausencia se corrige una sola vez", async () => {
+      await evaluate();
+      expect(await absences(person.fixed, "PENDIENTE")).toBe(1);
+      await manualHours();
+      await Promise.all(Array.from({ length: 3 }, () => m.evaluation.runFlexibleShiftEvaluations(at(DUE))));
+      await evaluate("+08:02");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "HORAS_MANUALES", findings: [] });
+      expect(await absences(person.fixed, "PENDIENTE")).toBe(0);
+      expect(await absences(person.fixed)).toBe(1); // resuelta, no borrada
+      expect(await absences(person.rotation, "PENDIENTE")).toBe(1);
+    });
+
+    it("jornada que aparece después de evaluar: resuelve la ausencia y avisa lo que corresponde, sin duplicar", async () => {
+      await evaluate();
+      await lateShift("16:00", "23:00");
+      await evaluate("+08:01");
+      await evaluate("+08:02");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "ALTERNATIVO_INCOMPLETO" });
+      expect(await absences(person.fixed, "PENDIENTE")).toBe(0);
+      expect(await alerts(person.fixed)).toEqual([["POSIBLE_INGRESO_TARDE", 60]]);
+      expect((await notices(person.fixed)).map(([title]) => title).sort()).toEqual(["Posible ausencia", "Posible llegada tarde"]);
+    });
+
+    it("ausencia ya revisada por una persona: no se modifica", async () => {
+      await evaluate();
+      await holder.attendanceInactivityIncident.updateMany({ where: { employeeId: person.fixed }, data: { status: "DESCARTADA", reviewedByUserId: rrhh, reviewNote: "Revisada" } });
+      await manualHours();
+      await evaluate("+08:01");
+      expect(await holder.attendanceInactivityIncident.findFirst({ where: { employeeId: person.fixed } })).toMatchObject({ status: "DESCARTADA", reviewNote: "Revisada" });
+    });
+  });
+
+  describe("versión del turno vigente en la fecha", () => {
+    const LATER = [["cambio de horario", { startTime: "05:00", endTime: "13:00" }], ["desactivación", { status: "INACTIVO" as const }], ["cambio de grupo", {}]] as const;
+    beforeEach(() => mode("FLEXIBLE_DIFERIDO"));
+    const change = async (name: string, id: string, data: object) => holder.shiftTemplate.update({ where: { id }, data: name === "cambio de grupo" ? { shiftGroupId: normalGroupId } : data });
+
+    it.each(LATER)("%s durante una jornada nocturna, turno fijo: se evalúa con las reglas de su fecha", async (name, data) => {
+      await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed }, data: { shiftTemplateId: template.N } });
+      await punch(person.fixed, "IN", at("23:00"));
+      await change(name, template.N, data);
+      await punch(person.fixed, "OUT", at("+07:00"));
+      await evaluate();
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_PROGRAMADO", scheduledShift: { code: "N", startTime: "23:00" } });
+      expect(await alerts(person.fixed)).toEqual([]);
+      expect(await notices(person.fixed)).toEqual([]);
+    });
+
+    it.each(LATER)("%s antes de evaluar: no elimina la obligación pendiente (fijo y rotación)", async (name, data) => {
+      await change(name, template.M, data);
+      await currentChecks("07:11", "+00:30");
+      expect(await notices(person.fixed)).toEqual([]);
+      await evaluate();
+      for (const who of [person.fixed, person.rotation]) {
+        expect(await result(who)).toMatchObject({ outcome: "SIN_FICHADAS", scheduledShift: { code: "M", startTime: "07:00" } });
+        expect(await notices(who)).toEqual([["Posible ausencia", D]]);
+      }
+    });
+
+    it("convocatoria a un feriado con su propio turno: rige ese turno, con las reglas de la fecha", async () => {
+      const rule = await holder.doubleHourRule.create({ data: { name: "Feriado IT", recurrenceType: "FECHA", fromDate: day(D), toDate: day(D), multiplier: 2, kind: "FERIADO", reason: "it" } });
+      await holder.specialHourRuleDate.create({ data: { ruleId: rule.id, date: day(D) } as never });
+      for (const employeeId of [person.fixed, person.rotation]) await holder.holidayWorkAssignment.create({ data: { employeeId, date: day(D), shiftTemplateId: template.T } });
+      await work(person.fixed, "15:00", "23:00");
+      await work(person.rotation, "16:00", "23:00");
+      await holder.shiftTemplate.update({ where: { id: template.T }, data: { startTime: "17:00", endTime: "01:00", crossesMidnight: true } });
+      await evaluate();
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_PROGRAMADO", scheduledShift: { code: "T", startTime: "15:00" } });
+      expect(await alerts(person.rotation)).toEqual([["INGRESO_TARDE", 60]]);
+    });
+
+    it("la app impide reescribir o eliminar un turno que ya rigió", async () => {
+      const actor = { user: { id: rrhh, role: "NIVEL_1_RRHH" }, scope: { all: true } } as never;
+      await expect(m.workforce.removeShiftTemplate(template.M, actor)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(m.workforce.updateShiftTemplate(template.M, { startTime: "06:00" }, actor)).rejects.toMatchObject({ statusCode: 409 });
+    });
+  });
+
+  describe("cada fichada pertenece a una sola jornada", () => {
+    const MON = "2026-11-09";
+    let early: string; // 01–09, otro grupo
+    const monday = (time: string) => new Date(+at(time) - 86_400_000);
+    const sessionsOf = async (dateKey: string) => ((await result(person.fixed, dateKey))?.sessions ?? []) as Array<{ id: string }>;
+    const evaluateBoth = async () => { vi.setSystemTime(at("+08:00")); await m.evaluation.runFlexibleShiftEvaluations(monday("+08:00")); await evaluate("+08:00"); };
+
+    async function changeGroup(mondayTemplate: string, tuesdayMode: "NORMAL" | "FLEXIBLE_DIFERIDO") {
+      const other = await holder.shiftGroup.create({ data: { code: "GB", name: "Grupo B" } });
+      early = (await holder.shiftTemplate.create({ data: { code: "B1", name: "B1", startTime: "01:00", endTime: "09:00", expectedMinutes: 480, entryToleranceBeforeMinutes: 40, entryToleranceAfterMinutes: 10, exitToleranceBeforeMinutes: 20, exitToleranceAfterMinutes: 20, shiftGroupId: other.id } })).id;
+      await holder.shiftTemplateVersion.updateMany({ where: { templateId: early }, data: { validFrom: day("2026-01-01") } });
+      await mode("FLEXIBLE_DIFERIDO", false, MON);
+      await mode(tuesdayMode, false, MON, other.id);
+      await holder.shiftAssignment.deleteMany({ where: { employeeId: person.fixed } });
+      await holder.shiftAssignment.create({ data: { employeeId: person.fixed, shiftTemplateId: mondayTemplate, effectiveFrom: day(MON), effectiveTo: day(MON) } });
+      await holder.shiftAssignment.create({ data: { employeeId: person.fixed, shiftTemplateId: early, effectiveFrom: day(D) } });
+    }
+
+    it("lunes 23–07 en un grupo y martes 01–09 en otro, entrada martes 00:30: justifica sólo el martes", async () => {
+      await changeGroup(template.N, "FLEXIBLE_DIFERIDO");
+      await work(person.fixed, "00:30", "09:00");
+      await evaluateBoth();
+      expect(await result(person.fixed, D)).toMatchObject({ outcome: "TURNO_PROGRAMADO", scheduledShift: { code: "B1" } });
+      expect(await result(person.fixed, MON)).toMatchObject({ outcome: "SIN_FICHADAS", scheduledShift: { code: "N" } });
+      expect(await notices(person.fixed)).toEqual([["Posible ausencia", MON]]);
+    });
+
+    it("trabaja sólo la noche del lunes: justifica sólo el lunes", async () => {
+      await changeGroup(template.N, "FLEXIBLE_DIFERIDO");
+      await punch(person.fixed, "IN", monday("23:00"));
+      await punch(person.fixed, "OUT", at("07:00"));
+      await evaluateBoth();
+      expect(await result(person.fixed, MON)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+      expect(await result(person.fixed, D)).toMatchObject({ outcome: "SIN_FICHADAS" });
+    });
+
+    it("dos jornadas, una por grupo: cada una en su fecha, sin repetirse", async () => {
+      await changeGroup(template.T, "FLEXIBLE_DIFERIDO");
+      await punch(person.fixed, "IN", monday("15:00"));
+      await punch(person.fixed, "OUT", monday("23:00"));
+      await work(person.fixed, "00:55", "09:00");
+      await evaluateBoth();
+      const [first, second] = [await sessionsOf(MON), await sessionsOf(D)];
+      expect([first.length, second.length]).toEqual([1, 1]);
+      expect(first[0]!.id).not.toBe(second[0]!.id);
+      expect(await notices(person.fixed)).toEqual([]);
+    });
+
+    it("el martes está en un grupo NORMAL: la entrada es del martes, con avisos inmediatos, y el lunes queda ausente", async () => {
+      await changeGroup(template.N, "NORMAL");
+      await work(person.fixed, "01:20", "09:00");
+      expect((await alerts(person.fixed)).map(([type]) => type)).toEqual(["INGRESO_TARDE"]);
+      await evaluateBoth();
+      expect(await result(person.fixed, D)).toBeNull();
+      expect(await result(person.fixed, MON)).toMatchObject({ outcome: "SIN_FICHADAS" });
+    });
+
+    it("varias fichadas de una misma noche, con regreso cerca del turno siguiente: una sola jornada", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed }, data: { shiftTemplateId: template.N } });
+      await work(person.fixed, "23:00", "+04:00");
+      await work(person.fixed, "+05:00", "+07:00");
+      await evaluate("+08:00");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+      expect(await sessionsOf(D)).toHaveLength(2);
+      vi.setSystemTime(new Date(+at("+08:00") + 86_400_000));
+      await m.evaluation.runFlexibleShiftEvaluations(new Date(+at("+08:00") + 86_400_000));
+      expect(await result(person.fixed, "2026-11-11")).toMatchObject({ outcome: "SIN_FICHADAS" });
+    });
+
+    it("día con varios bloques después de un día flexible: sus fichadas no justifican el día anterior", async () => {
+      await mode("FLEXIBLE_DIFERIDO", false, MON);
+      const tuesday = await holder.shiftRotationDay.findFirstOrThrow({ where: { weekday: 2 } });
+      const mondayDay = await holder.shiftRotationDay.findFirstOrThrow({ where: { weekday: 1 } });
+      await holder.shiftRotationBlock.updateMany({ where: { dayId: mondayDay.id }, data: { shiftTemplateId: template.N } });
+      await holder.shiftRotationBlock.create({ data: { dayId: tuesday.id, blockIndex: 1, shiftTemplateId: template.T } });
+      await work(person.rotation, "07:02", "15:00");
+      await work(person.rotation, "15:02", "23:00");
+      await evaluateBoth();
+      expect(await result(person.rotation, D)).toBeNull();
+      expect(await result(person.rotation, MON)).toMatchObject({ outcome: "SIN_FICHADAS", sessions: [] });
+    });
   });
 
   describe("historia y configuración", () => {
