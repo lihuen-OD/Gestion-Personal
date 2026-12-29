@@ -50,12 +50,12 @@ Consecuencia: un aviso recuperado por catch-up queda arriba, porque es actividad
 
 Los destinatarios se resuelven por hecho, como antes: cada uno sólo tiene en su notificación las incidencias que le correspondían. El estado vigente se informa sólo si el legajo sigue en el alcance del usuario.
 
-El contenido (incidencias, legajo, nombre y estado) se lee después de la página y **se vuelve a autorizar en su propia sentencia**:
+El contenido (incidencias, legajo, nombre y estado) sale así:
 
-- **Nivel 3 restringido por grupos** (`loadVisibleNotificationContent`): una sola sentencia con el alcance vigente y el mismo predicado que la página. Si el aviso dejó de ser visible entre las dos lecturas, se descarta entero; total, "hay más" y cursor se calculan después, así que tampoco lo cuentan ni lo nombran.
-- **El resto** (`loadAttendanceIncidents`): sólo avisos propios. Conservan lo ya recibido, por la decisión de `NOTIFICATION_SHIFT_GROUP_SCOPE.md`; el estado sí exige alcance.
+- **Nivel 3 restringido por grupos** (`restrictedNotificationPage`): filas, contenido, total y "hay más" salen de **una sola sentencia**, con el alcance vigente. No hay un segundo paso que autorizar ni un aviso que descartar: la respuesta corresponde entera a un instante. Una revocación confirmada antes de esa sentencia ya rige; una posterior rige en el pedido siguiente.
+- **El resto** (`loadAttendanceIncidents`): sólo avisos propios, en una lectura aparte. Conservan lo ya recibido, por la decisión de `NOTIFICATION_SHIFT_GROUP_SCOPE.md`; el estado sí exige alcance.
 
-No se usa una transacción: con lectura confirmada no evita la revocación intermedia, y con una foto fija seguiría mostrando un permiso ya revocado. Una incidencia que entra entre las dos lecturas se muestra si el permiso sigue; marcar como leída con la revisión anterior no la oculta (A.3).
+Una incidencia que entra después de esa lectura no se pierde: marcar como leída con la revisión anterior no la oculta (A.3).
 
 ## B. Evaluación flexible y diferida
 
@@ -106,6 +106,15 @@ Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el mart
 4. Nada calza, dos turnos son indistinguibles o falta cobertura por un hueco → `HORARIO_NO_IDENTIFICADO`.
 
 La cobertura es el tiempo trabajado dentro del turno, sin los huecos entre tramos y sin contar dos veces lo superpuesto. Entrar y salir en horario no alcanza: con 07:00–07:10 y 14:50–15:00 no se reconoce el turno. Debajo del 50 % sólo se acepta el programado si llegó en horario y se fue antes de la mitad (salida anticipada). Un resultado incompleto siempre tiene un hallazgo.
+
+**Qué se afirma en los avisos:**
+
+| Evidencia | Turno | Texto |
+|---|---|---|
+| Entrada y salida del programado | Confirmado | "después del inicio de su turno…" |
+| Entrada y salida de otro turno, incompleto | Probable | "el turno más probable es…; si fuera ese turno…" |
+| Falta la salida (`SALIDA_FALTANTE`) | Hipótesis por la entrada, aunque sea el programado | "falta registrar la salida… no se puede confirmar que lo haya trabajado" |
+| Ninguno calza | No identificado | "sin que se reconozca ningún turno del grupo" |
 
 "Completo" = entrada y salida dentro de las tolerancias del turno detectado. Entrar antes, salir después o trabajar menos horas no avisan por sí solos.
 
@@ -220,7 +229,8 @@ Nada queda activo al desplegar. Los cambios de modalidad rigen desde mañana o d
 
 1. Verificar en el entorno que los turnos del grupo tienen horario, tolerancias y límites correctos, y que hay una fila de `ShiftTemplateVersion` por turno.
 2. Sombra: `PUT /api/shifts/groups/:id/evaluation-mode` con `{"mode":"NORMAL","shadow":true,"effectiveFrom":"AAAA-MM-DD"}`. No crea alertas ni avisos.
-   La sombra corre después de lo real, en su propia pasada: avance, pendientes y registros separados. Consulta datos y sólo escribe eso. No bloquea jornadas, no fija fechas, no cambia límites ni turnos, y si falla no afecta la evaluación real. Con la sombra activada o desactivada, el resultado productivo es idéntico.
+   Compara con las alertas y ausencias de la evaluación de siempre, así que sólo mira fechas que la falta de ingreso **y** la inactividad diaria ya terminaron (sus puntos de control). El resultado de un día aparece al siguiente, desde la 01:00. Si esos procesos están atrasados o fallan, espera; ídem por persona si una fichada no tiene su post-proceso terminado (si se agotó, es un error con reintentos).
+   La sombra corre al final del mantenimiento, en su propia pasada: avance, pendientes y registros separados. Consulta datos y sólo escribe eso. No bloquea jornadas, no fija fechas, no cambia límites ni turnos, y si falla no afecta la evaluación real. Con la sombra activada o desactivada, el resultado productivo es idéntico.
 3. Dejarla al menos un ciclo completo de rotación. Revisar `GET /api/shifts/groups/:id/flexible-evaluations?dateFrom&dateTo`:
    - `onlyCurrent`: avisos que dejarían de enviarse; confirmar que eran cambios de turno.
    - `onlyFlexible`: avisos nuevos; confirmar que corresponden.
@@ -324,7 +334,8 @@ Cumplido el criterio, no se piden más revisiones. La ampliación no vale para o
 |---|---|---|
 | Quinta | Diff completo contra `origin/pre-development` | 2 P1 y 2 P2, corregidos (§B.15) |
 | Sexta | Diff completo contra `origin/pre-development` | 2 P1 y 1 P2, corregidos (§B.16) |
-| Séptima | Diff completo contra `origin/pre-development` | Pendiente |
+| Séptima | Diff completo contra `origin/pre-development` | 3 P2, corregidos (§B.17) |
+| Octava | Diff completo contra `origin/pre-development` | Pendiente |
 
 ### B.15 Quinta revisión: atribución y reintentos (2026-12-29)
 
@@ -354,7 +365,7 @@ Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", c
 | Hallazgo | Causa | Corrección |
 |---|---|---|
 | P1: la salida de rotación reactivaba `SALIDA_TARDIA` | El respaldo de rotación se aplicaba después de excluir las alertas horarias, y con el turno programado | Se decide con el turno que la entrada empezó y nunca afirma una salida tardía (B.4) |
-| P1: las incidencias agrupadas se leían sin volver a autorizar | La segunda consulta sólo usaba los identificadores de la primera | Una sentencia autorizada para todo el contenido (A.4) |
+| P1: las incidencias agrupadas se leían sin volver a autorizar | La segunda consulta sólo usaba los identificadores de la primera | Una sentencia autorizada para todo el contenido (desde §B.17, la misma de la página) |
 | P2: un día partido entre páginas parecía completo | Se comparaba el día del hecho con el de la última actividad como si el orden fuera por hecho | Sólo están completos los días posteriores a la última actividad cargada |
 
 **Por qué alcanza ese criterio.** Lo que falta cargar tiene actividad igual o anterior a la de la última fila, y ningún aviso tiene actividad anterior a su hecho (los previos a la migración la tienen igual; los nuevos, la del momento en que se crean). Mientras el día pueda seguir, la tarjeta lo avisa y no dice "Todas leídas". Las jornadas agrupadas por el backend son una sola notificación y nunca se parten.
@@ -370,3 +381,22 @@ Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", c
 **Costo.** El listado del Nivel 3 restringido pasa a 4 consultas en total (antes, 3 más las del contenido). El resto no suma ninguna.
 
 **Queda igual, a propósito:** el fichador sigue pidiendo confirmar esa salida aunque el alternativo esté completo, porque no conoce la modalidad. No cambia horas ni bloquea.
+
+### B.17 Séptima revisión: sombra, paginación y evidencia (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| P2: la sombra comparaba con datos incompletos | Corría antes de recuperar las fechas atrasadas y su comparación queda fija | Proceso aparte, al final, que no pasa de la última fecha terminada por los dos controles tradicionales (B.8) |
+| P2: una revocación podía cortar la paginación | Página y contenido eran dos lecturas: lo descartado en el medio dejaba la página vacía y sin cursor | Una sola sentencia (A.4) |
+| P2: sin salida se afirmaba el turno alternativo | El texto no distinguía un turno incompleto de una entrada sin salida | El texto depende de la evidencia (B.3). También el de la salida de rotación en modo flexible |
+
+**Por qué puntos de control y no sólo el orden.** El orden dentro de un ciclo no cubre un catch-up que falla, que llega a su tope de fechas o que corre en otra instancia. El punto de control avanza sólo con la fecha terminada, y sirve para los tres casos.
+
+**Por qué una sentencia no debilita §B.16.** Lo que aquella corrección exigía era no leer contenido con una autorización vieja. Ahora autorización y contenido son la misma lectura. Tampoco hay reintentos, así que revocar repetidamente no produce ciclos.
+
+**Límites.**
+
+- Si los controles tradicionales quedan detenidos, la sombra espera sin límite y no lo avisa por sí misma; lo muestran los registros de esos controles.
+- Una corrección hecha después de comparar (horas manuales, una fichada cargada tarde) no rehace la comparación.
+- Un aviso cuyo contenido se envió antes de la revocación no se puede retirar del navegador que ya lo recibió.
+- "No registró la salida del turno de…", en un cambio de turno, es anterior a la feature y nombra el turno **programado**. No se tocó.
