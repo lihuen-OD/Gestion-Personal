@@ -170,7 +170,7 @@ describe.skipIf(!url)("Notificaciones de asistencia agrupadas (PostgreSQL local)
     const work = await shift(art("2026-12-29T08:00"), morning.id);
     await holder.$transaction((tx) => m.dayOff.ensureDayOffActivityAlert(tx as never, work));
     const [item] = await list();
-    await m.workforce.markNotificationRead(item!.id, rrhh);
+    await m.workforce.markNotificationRead(item!.id, rrhh, undefined, item!.revision);
     await holder.$transaction((tx) => m.dayOff.resolveDayOffActivityAlerts(tx as never, [work.id]));
     await holder.$transaction((tx) => m.dayOff.ensureDayOffActivityAlert(tx as never, work));
     expect((await list())[0]).toMatchObject({ id: item!.id, status: "NO_LEIDA", revision: 2, incidents: [{ state: { status: "PENDIENTE" } }] });
@@ -185,6 +185,38 @@ describe.skipIf(!url)("Notificaciones de asistencia agrupadas (PostgreSQL local)
     expect(await m.workforce.unreadNotificationCount(rrhh)).toBe(1);
     // Otro usuario nunca puede marcarla.
     expect(await m.workforce.markNotificationRead(seen!.id, responsible, undefined, 2)).toEqual({ count: 0 });
+  });
+
+  // Los dos caminos de permisos: sin restricción y el Nivel 3 restringido por grupos.
+  it.each(["sin restricción", "restringido por grupo"])("%s: una agrupada exige la revisión vigente; una individual se marca sin ella", async (path) => {
+    let user = rrhh;
+    let scope: { restricted: true; userId: string; dateKey: string } | undefined;
+    if (path !== "sin restricción") {
+      user = (await holder.user.create({ data: { name: "carga", email: "carga@example.com", passwordHash: "x", role: "NIVEL_3_CARGA_HORARIA" } })) as unknown as Express.AuthUser;
+      const group = await holder.shiftGroup.create({ data: { code: "G", name: "Grupo" } });
+      await holder.shiftTemplate.update({ where: { id: morning.id }, data: { shiftGroupId: group.id } });
+      await holder.shiftAssignment.create({ data: { employeeId, shiftTemplateId: morning.id, effectiveFrom: new Date("2026-01-01T00:00:00Z") } });
+      await holder.userSupervisionAssignment.create({ data: { supervisorUserId: responsible.id, supervisedUserId: user.id } });
+      await holder.userShiftGroupScope.createMany({ data: [responsible.id, user.id].map((userId) => ({ userId, shiftGroupId: group.id })) });
+      scope = { restricted: true, userId: user.id, dateKey: "2026-12-29" };
+    }
+    const mark = (id: string, revision?: number) => m.workforce.markNotificationRead(id, user, scope, revision);
+    const record = (entityId: string) => m.grouping.recordAttendanceIncident([user.id], { employeeId, operationalDateKey: "2026-12-29" }, fact(entityId));
+    const grouped = () => holder.systemNotification.findFirstOrThrow({ where: { recipientUserId: user.id, entityType: "Employee" } });
+    await record("a");
+    const { id } = await grouped();
+    expect(await mark(id)).toEqual({ count: 0 });
+    await record("b");
+    expect(await mark(id, 1)).toEqual({ count: 0 });
+    expect(await grouped()).toMatchObject({ status: "NO_LEIDA", revision: 2 });
+    // Dos marcas a la vez con la revisión vigente: queda leída, sin error.
+    await Promise.all([mark(id, 2), mark(id, 2)]);
+    expect((await grouped()).status).toBe("LEIDA");
+    // Marca e incidencia nueva a la vez, en cualquier orden: queda sin leer.
+    await Promise.all([mark(id, 2), record("c")]);
+    expect(await grouped()).toMatchObject({ status: "NO_LEIDA", revision: 3 });
+    const single = await holder.systemNotification.create({ data: { recipientUserId: user.id, type: "AVISO", title: "General", message: "m" } });
+    expect(await mark(single.id)).toEqual({ count: 1 });
   });
 
   it("incidencia en curso (sin confirmar) mientras se marca como leída: la marca espera y no la oculta", async () => {

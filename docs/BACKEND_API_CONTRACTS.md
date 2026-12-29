@@ -2475,7 +2475,7 @@ Cada item trae `id, type, priority, title, message, entityType?, entityId?, link
 
 También trae `operationalDate` (`AAAA-MM-DD` o `null`), `lastActivityAt` y `revision`. Con `operationalDate`, es una **notificación de asistencia agrupada** (`type: "ASISTENCIA_JORNADA"`, `entityType: "Employee"`; docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md): una por destinatario, legajo y jornada, con `incidents: [{ id, type, priority, title, message, entityType, link?, eventAt, state }]` en orden de ocurrencia. `state` es el estado vigente de ese hecho (`{ kind, status: PENDIENTE|RESUELTA|DESCARTADA, severity, differenceMinutes, resolvedAt, resolutionNote }`) o `null` si el legajo ya no está en el alcance del usuario. Desde esta etapa `ALERTA_FICHADA`, `FALTA_SALIDA`, `FALTA_INGRESO` y `SIN_ACTIVIDAD_REGISTRADA` llegan como `incidents[].type`; los avisos anteriores conservan su fila individual.
 
-`POST /notifications/:id/read` acepta `{ revision? }`, la versión que el usuario estaba viendo. Si entró otra incidencia después, no marca y responde `{ data: { count: 0 } }`. Sin `revision`, marca como siempre.
+`POST /notifications/:id/read` acepta `{ revision? }`, la versión que el usuario estaba viendo. En una **agrupada** (`operationalDate` no nulo) es obligatoria: sin ella, o si entró otra incidencia después, no marca y responde `{ data: { count: 0 } }`. Un aviso individual se marca sin `revision`, como siempre.
 
 Sólo para 4 valores de `entityType` llega además un `employee` ya resuelto (`{ id, legajo, firstName, lastName }`, select liviano — nunca el legajo completo):
 

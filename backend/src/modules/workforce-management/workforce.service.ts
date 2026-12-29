@@ -853,17 +853,18 @@ export const workforceService = {
   // restringido sólo puede marcar un aviso que hoy le es visible: alcance
   // vigente y predicado van en el propio UPDATE, así una revocación rige
   // aunque conserve el id o el alcance se haya resuelto antes.
-  // `revision`: la que mostraba la pantalla. Si entró otra incidencia, no marca
-  // nada (count 0): la comparación va en el propio UPDATE, que espera a una
-  // incidencia en curso y la ve.
+  // `revision`: la que mostraba la pantalla, obligatoria en un aviso agrupado
+  // (`operationalDate`). Sin ella, o si entró otra incidencia, no marca nada
+  // (count 0): la condición va en el propio UPDATE, que espera a una incidencia
+  // en curso y la ve. Un aviso individual no cambia: se marca sin revisión.
   async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope, revision?: number): Promise<{ count: number }> {
     const resolvedScope = scope ?? resolveNotificationScope(user);
     const readAt = new Date();
-    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id, revision }, data: { status: "LEIDA", readAt } });
+    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id, ...(revision === undefined ? { operationalDate: null } : { revision }) }, data: { status: "LEIDA", readAt } });
     const count = await prisma.$executeRaw`
       ${notificationScopeCte(resolvedScope)}
       UPDATE "SystemNotification" n SET status = 'LEIDA'::"NotificationStatus", "readAt" = ${readAt.toISOString()}::timestamptz
-      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id}${revision === undefined ? Prisma.empty : Prisma.sql` AND n.revision = ${revision}`} AND ${notificationVisibleSql()}`;
+      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id}${revision === undefined ? Prisma.sql` AND n."operationalDate" IS NULL` : Prisma.sql` AND n.revision = ${revision}`} AND ${notificationVisibleSql()}`;
     return { count };
   },
   /**
