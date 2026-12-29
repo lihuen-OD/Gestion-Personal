@@ -44,7 +44,7 @@ Entran `ALERTA_FICHADA`, `FALTA_SALIDA`, `FALTA_INGRESO` y `SIN_ACTIVIDAD_REGIST
 
 Consecuencia: un aviso recuperado por catch-up queda arriba, porque es actividad nueva; la tarjeta destaca "Jornada del dd/mm/aaaa". Antes quedaba en su lugar cronológico.
 
-**Marcar como leída** recibe la `revision` que se estaba viendo. Si entró otra incidencia, no marca nada (`count: 0`) y la pantalla se actualiza.
+**Marcar como leída** exige la `revision` que se estaba viendo. Sin ella, o si entró otra incidencia, no marca nada (`count: 0`) y la pantalla se actualiza. La condición va en el mismo `UPDATE`, en los dos caminos de permisos. Los avisos individuales (sin `operationalDate`) se marcan sin revisión, como siempre.
 
 ### A.4 Permisos
 
@@ -68,7 +68,14 @@ Para grupos donde es habitual que una persona haga un turno distinto del program
 
 La del legajo que ese día tiene **una sola** obligación, con horario, de un turno cuyo grupo está en `FLEXIBLE_DIFERIDO`. Siguen en la evaluación de siempre: turnos `SIN_HORARIO_FIJO` (tampoco son candidatos), días con varios bloques, francos, feriados sin convocatoria y todo grupo en `NORMAL`.
 
-Fecha de la jornada: la del turno del grupo cuyo inicio queda más cerca de la entrada (llegar antes pesa el doble que llegar tarde). 23–07 es del día en que empezó. Se usa el mismo criterio al ingresar, al salir y al evaluar.
+**Reglas de la fecha.** La obligación se resuelve con las reglas de turno vigentes ese día (`shiftTemplateAsOf.ts` sobre `ShiftTemplateVersion`): horario, tolerancias, estado y grupo, en turnos fijos, rotaciones, excepciones y convocatorias con turno propio. Cambiar o desactivar un turno después no reinterpreta la jornada ni elimina la obligación. `NORMAL` sigue leyendo la plantilla actual.
+
+**Cada jornada pertenece a una sola fecha** (`sessionDateKeys`). 23–07 es del día en que empezó. Única regla al ingresar, al salir y al evaluar:
+
+1. Se comparan los turnos posibles de la fecha de la entrada y las dos vecinas, sean del grupo que sean: en una fecha flexible, los de su grupo; en las demás, lo programado y los turnos de los grupos vecinos. Gana el de inicio más cercano (llegar antes pesa el doble que llegar tarde).
+2. Si la persona salió y volvió antes de que terminara el turno de su entrada anterior, la nueva entrada va con ella, salvo que esté en horario para un turno de otra fecha.
+
+Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el martes 00:30 es del martes; el lunes queda como posible ausencia.
 
 ### B.3 Decisión (`flexibleShiftSelection.ts`)
 
@@ -99,13 +106,19 @@ En el mantenimiento existente, después del fin más tardío de los turnos del g
 
 Mientras tanto no se generan ingreso tarde o anticipado, salida anticipada o tardía, fuera de turno, jornada insuficiente ni falta de ingreso. **Siguen inmediatos** jornada extendida, conceptos, falta de salida, actividad en franco y problemas de configuración.
 
-La evaluación es única: una corrección manual posterior no la rehace; la alerta se resuelve como cualquier otra.
+**Concurrencia.** Jornadas, horas manuales, franco, novedad y exclusión de feriado se leen después de bloquear la jornada (día → cobertura, el orden de francos y faltas), en la transacción que escribe. El lock de fichada no se toma, porque haría fallar un ingreso real: si hay un ingreso en curso, la ausencia se pospone.
+
+**Ausencias obsoletas.** Durante 7 días, si aparece una jornada u horas de una fecha evaluada como `SIN_FICHADAS`, se recalcula: la ausencia pendiente pasa a resuelta con una nota (no se borra) y se avisa lo que corresponda. Lo que revisó una persona no se toca. `evaluatedAt` es la última evaluación.
+
+Cualquier otro resultado es definitivo: una corrección manual posterior no lo rehace; la alerta se resuelve como cualquier otra.
 
 ### B.5 Horas y vencimientos
 
 No se modifican horas, turno asignado, rotación, conceptos, cierres ni exportaciones: la jornada guarda lo mismo que en `NORMAL`.
 
-`openShiftMonitor` y `expireOpenWorkShifts` no cambiaron: el límite se cuenta desde la entrada real. Única diferencia, sólo en jornadas flexibles abiertas cuya entrada **no** coincide con el turno adoptado: el límite es el mayor entre los turnos posibles y el que ya tenía, y no se avisa olvido de salida por el fin programado. Así un turno mal asociado con límite corto no la vence antes. Nunca acorta un límite ni toca una jornada cerrada.
+`openShiftMonitor` y `expireOpenWorkShifts` no cambiaron: el límite se cuenta desde la entrada real. Única diferencia, sólo en jornadas flexibles abiertas cuya entrada **no** coincide con el turno adoptado: el límite es el mayor entre el que tenía **antes de adoptar**, el del turno y los de los turnos posibles, y no se avisa olvido de salida por el fin programado. Así un turno mal asociado con límite corto no la vence antes. En horario de su turno rige el límite de ese turno, como en `NORMAL`.
+
+Adopción y límite se escriben juntos y sólo si la jornada sigue abierta; si ya cerró, se registra el turno y el límite no cambia.
 
 Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidamente.
 
@@ -120,6 +133,11 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 - Los días con varios bloques no son flexibles.
 - La modalidad se administra por API; no hay pantalla.
 - En sombra, las alertas actuales se comparan por tipo, no por minutos.
+- Sólo una ausencia se recalcula sola (7 días). Anular una fichada o completar una salida después de evaluar no rehace el resultado.
+- La historia de turnos empieza el día de la migración: para fechas anteriores se usa la plantilla actual.
+- La aplicación no permite eliminar un turno que ya rigió. Borrarlo por SQL elimina en cascada sus asignaciones y, con ellas, la obligación.
+- Las asignaciones y rotaciones usan su propia vigencia: corregirlas hacia atrás sí cambia lo que falta evaluar.
+- Con un grupo flexible activo, evaluar una fichada consulta las obligaciones de cuatro fechas. Medir el costo durante la sombra.
 
 ### B.7 Dependencias y orden de despliegue
 
@@ -127,7 +145,9 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 2. Backend: requiere las tres.
 3. Frontend: requiere el backend nuevo para ver las incidencias agrupadas.
 
-El fichador no cambia. Reversión: primero frontend y backend, después `prisma/rollbacks/20261229130100…` y `20261229120000…`; ambos abortan si ya hay datos nuevos. Los valores de enum quedan.
+El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: las tablas son aditivas y el código anterior funciona con ellas.
+
+`prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades o evaluaciones, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
 
 ### B.8 Activación (pendiente de aprobación expresa)
 
@@ -146,4 +166,17 @@ Desactivar: `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y
 
 ### B.9 Pruebas
 
-`flexibleShiftSelection.test.ts` (reglas) y `clock/flexibleShift.integration.test.ts` (fichadas reales por la app contra PostgreSQL, `FLEXIBLE_SHIFT_IT_DATABASE_URL`).
+`flexibleShiftSelection.test.ts` (reglas) y `clock/flexibleShift.integration.test.ts` (fichadas reales por la app contra PostgreSQL, `FLEXIBLE_SHIFT_IT_DATABASE_URL`). `shifts/flexibleShiftEvaluation.migration.integration.test.ts` cubre la migración y su reversión (`FLEXIBLE_SHIFT_MIGRATION_IT_DATABASE_URL`).
+
+### B.10 Revisión adversarial (2026-12-29)
+
+| Hallazgo | Corrección | Sección |
+|---|---|---|
+| Ausencia falsa por leer antes de bloquear | Lectura bajo bloqueo y corrección de ausencias obsoletas | B.4 |
+| Obligación resuelta con la plantilla actual | Reglas vigentes en la fecha | B.2 |
+| Una fichada justificaba dos fechas | Una sola fecha por jornada | B.2 |
+| Límite original perdido al adoptar el turno | Una escritura condicionada, con el límite previo | B.5 |
+| Agrupada marcada como leída sin revisión | Revisión obligatoria en el `UPDATE` | A.3 |
+| Rollback que borraba historia de turnos | Se niega si no es reconstruible | B.7 |
+
+Cada una tiene pruebas de regresión que fallaban con el código anterior. Pendiente: una segunda revisión independiente de todo el diff.
