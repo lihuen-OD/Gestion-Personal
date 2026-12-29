@@ -11,7 +11,7 @@ import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { argentinaDateKey, argentinaDayRange, calendarDateKey, humanizePeriodEs, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./employeeNotificationRecipients";
-import { loadAttendanceIncidents, loadVisibleNotificationContent, notificationJourneyDateKey, type NotificationContent } from "./attendanceNotifications";
+import { collectNotificationContent, loadAttendanceIncidents, notificationJourneyDateKey, VISIBLE_CONTENT_ORDER_SQL, visibleContentColumnsSql, visibleContentJoinsSql, type NotificationContent, type NotificationContentRow } from "./attendanceNotifications";
 import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
@@ -27,7 +27,7 @@ import { reinterpretSpecialHours, type RuleCalendar, type SpecialHourReinterpret
 import { lockNoveltyCoverageGlobally } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, describeNoveltyCoverageRecalculation, recalculateNoveltyCoverage } from "../novelties/noveltyCoverageRecalculation";
 import { describeReinterpretation, reinterpretationMetadata } from "./specialHourReinterpretationSummary";
-import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
+import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_AFTER_LAST_OF_PAGE_SQL, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
 import { assertClockPunchPostProcessSettled } from "../clock/clockPunchPostProcess.guard";
 import { computeExpectedMinutes } from "../shifts/shiftTemplateTime";
 import { assertShiftGroupAssignable, describeShiftGroup } from "../shifts/shiftGroup.service";
@@ -500,37 +500,51 @@ async function receivedNotificationContent(notifications: SystemNotification[], 
 
 /**
  * La misma página para el Nivel 3 restringido: mismos filtros, orden, cursor y
- * paginación (notificationListing.ts), con el predicado de visibilidad dentro
- * de cada sentencia, junto con el alcance VIGENTE (`notificationScopeCte`).
- * Devuelve las filas completas desde la misma sentencia que las autoriza.
+ * paginación (notificationListing.ts), con el predicado de visibilidad y el
+ * alcance VIGENTE (`notificationScopeCte`).
  *
- * El contenido se lee después y se autoriza otra vez: una fila cuyo permiso se
- * revocó entre medio se descarta entera. Total, "hay más" y cursor se calculan
- * al final, sobre lo que quedó: no cuentan ni nombran lo descartado.
- * 4 consultas en total, sin otras para el legajo, las incidencias o su estado.
+ * UNA sola sentencia trae filas, contenido, total y "hay más": todo se juzga con
+ * los permisos del mismo instante. Así no hay un hueco entre elegir los avisos y
+ * leer su contenido en el que una revocación deje la página vacía o sin cursor,
+ * ni hace falta volver a consultar.
  */
 async function restrictedNotificationPage(query: ListNotificationsQuery, recipientUserId: string, scope: RestrictedNotificationScope): Promise<NotificationPage> {
-  const scopeCte = notificationScopeCte(scope);
   const visible = Prisma.sql`${notificationFilterSql({ recipientUserId, status: query.status, dateFrom: query.dateFrom, dateTo: query.dateTo })} AND ${notificationVisibleSql()}`;
   const position = query.after ? afterNotificationCursorSql(query.after) : query.through ? throughNotificationCursorSql(query.through) : undefined;
   const skip = position ? 0 : (query.page - 1) * query.take;
-  const rows = await prisma.$queryRaw<SystemNotification[]>`
-      ${scopeCte}
-      SELECT n.id, n."recipientUserId", n.type, n.priority, n.title, n.message, n."entityType", n."entityId", n.link,
-             n.status::text AS status, n."readAt", n."eventAt", n."createdAt", n."operationalDate", n."lastActivityAt", n.revision
-      FROM "SystemNotification" n
+  const requested = query.through ?? query.after;
+  const existsAfter = (after: Prisma.Sql) => Prisma.sql`EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${after})`;
+  // Con `meta` a la izquierda siempre vuelve al menos una fila: el total también en una página vacía.
+  const rows = await prisma.$queryRaw<Array<{ total: number; hasMore: boolean } & ((SystemNotification & NotificationContentRow) | { id: null })>>`
+    ${notificationScopeCte(scope)},
+    page AS (
+      SELECT n.* FROM "SystemNotification" n
       WHERE ${visible}${position ? Prisma.sql` AND ${position}` : Prisma.empty}
       ${NOTIFICATION_ORDER_BY_SQL}
-      OFFSET ${skip} LIMIT ${query.take}`;
-  const content = await loadVisibleNotificationContent(rows.map((row) => row.id), recipientUserId, scope);
-  const notifications = rows.filter((row) => content.has(row.id));
-  const boundary = notifications.at(-1) ?? query.through ?? query.after;
-  const [[counted], [more]] = await Promise.all([
-    prisma.$queryRaw<Array<{ total: number }>>`${scopeCte} SELECT count(*)::int AS total FROM "SystemNotification" n WHERE ${visible}`,
-    boundary ? prisma.$queryRaw<Array<{ found: boolean }>>`${scopeCte} SELECT EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${afterNotificationCursorSql(boundary)}) AS found` : [],
-  ]);
-  return { notifications, total: counted?.total ?? 0, hasMore: more?.found ?? false, boundary, contentOf: (row) => content.get(row.id) ?? {} };
+      OFFSET ${skip} LIMIT ${query.take}
+    ),
+    meta AS (
+      SELECT (SELECT count(*)::int FROM "SystemNotification" n WHERE ${visible}) AS total,
+             CASE WHEN EXISTS (SELECT 1 FROM page) THEN ${existsAfter(NOTIFICATION_AFTER_LAST_OF_PAGE_SQL)}
+                  ELSE ${requested ? existsAfter(afterNotificationCursorSql(requested)) : Prisma.sql`false`} END AS "hasMore"
+    )
+    SELECT meta.total, meta."hasMore",
+           p.id, p."recipientUserId", p.type, p.priority, p.title, p.message, p."entityType", p."entityId", p.link,
+           p.status::text AS status, p."readAt", p."eventAt", p."createdAt", p."operationalDate", p."lastActivityAt", p.revision,
+           ${visibleContentColumnsSql}
+    FROM meta LEFT JOIN page p ON true
+    ${visibleContentJoinsSql}
+    ORDER BY p."lastActivityAt" DESC, p."createdAt" DESC, p.id DESC, ${VISIBLE_CONTENT_ORDER_SQL}`;
+  const { total, hasMore } = rows[0]!;
+  const found = rows.filter((row): row is typeof row & SystemNotification & NotificationContentRow => row.id !== null);
+  const content = collectNotificationContent(found);
+  const notifications = [...new Map(found.map((row) => [row.id, toNotification(row)])).values()];
+  return { notifications, total, hasMore, boundary: notifications.at(-1) ?? requested, contentOf: (row) => content.get(row.id) ?? {} };
 }
+
+/** Sólo las columnas del aviso, sin las del contenido unido. */
+const toNotification = ({ id, recipientUserId, type, priority, title, message, entityType, entityId, link, status, readAt, eventAt, createdAt, operationalDate, lastActivityAt, revision }: SystemNotification): SystemNotification =>
+  ({ id, recipientUserId, type, priority, title, message, entityType, entityId, link, status, readAt, eventAt, createdAt, operationalDate, lastActivityAt, revision });
 
 export const workforceService = {
   async closures(period: string, user: Express.AuthUser) {

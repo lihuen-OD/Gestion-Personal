@@ -7,8 +7,7 @@ import { flexibleAttendanceDateKey } from "../shifts/flexibleShiftPolicy";
 import { shiftTemplateLikeSelect } from "../shifts/shiftTemplateRef.types";
 import { effectiveShiftTemplate } from "../shifts/templateRulesSnapshot";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
-import { calendarDayEventAt, notificationFilterSql } from "./notificationListing";
-import { notificationScopeCte, notificationVisibleSql, type RestrictedNotificationScope } from "./notificationVisibility";
+import { calendarDayEventAt } from "./notificationListing";
 
 /**
  * Notificación agrupada de asistencia (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md):
@@ -146,7 +145,7 @@ const missingExitStatus = (shift: Pick<ReviewRow, "status" | "reviewStatus">) =>
 /**
  * Hechos de las notificaciones agrupadas de la página, en orden de ocurrencia,
  * con su estado vigente. Para quien no tiene restricción por grupos
- * (`loadVisibleNotificationContent` es el del Nivel 3 restringido): sólo de
+ * (el Nivel 3 restringido usa `visibleContentJoinsSql`): sólo de
  * avisos propios, y el estado sólo si el legajo sigue en su alcance; el aviso
  * que ya recibió no cambia. Se lee DESPUÉS de las filas: puede traer un hecho
  * más nuevo que `revision`, nunca uno menos.
@@ -177,55 +176,55 @@ export async function loadAttendanceIncidents(notifications: ReadonlyArray<Pick<
 export type NotificationEmployee = { id: string; legajo: string; firstName: string; lastName: string };
 export type NotificationContent = { employee: NotificationEmployee | undefined; incidents: AttendanceIncidentView[] };
 
-type ContentRow = {
-  notificationId: string;
+/** Columnas de `visibleContentColumnsSql`: el legajo del aviso y, por fila, una de sus incidencias con su estado. */
+export type NotificationContentRow = {
   employeeId: string | null; legajo: string; firstName: string; lastName: string;
-  id: string | null; type: string; priority: string; title: string; message: string; entityType: string; link: string | null; eventAt: Date;
+  incidentId: string | null; incidentType: string; incidentPriority: string; incidentTitle: string; incidentMessage: string; incidentEntityType: string; incidentLink: string | null; incidentEventAt: Date;
   alertType: string | null; alertStatus: AttendanceIncidentState["status"]; severity: string | null; differenceMinutes: number | null; resolvedAt: Date | null; resolutionNote: string | null;
   shiftStatus: string | null; shiftReviewStatus: AttendanceIncidentState["status"]; shiftReviewedAt: Date | null; shiftReviewNote: string | null;
   inactivityStatus: AttendanceIncidentState["status"] | null; inactivityReviewedAt: Date | null; inactivityReviewNote: string | null;
 };
 
-/**
+/*
  * Todo lo que el listado agrega a las filas de un Nivel 3 restringido (legajo,
- * incidencias y su estado), en UNA sentencia que vuelve a autorizar cada aviso
- * con el alcance vigente. Un id ausente del resultado dejó de ser visible desde
- * que se leyó la página: no se devuelve nada de él, ni la fila.
+ * incidencias y su estado), para unir DENTRO de la sentencia que autoriza la
+ * página: `p` es una fila ya autorizada por `notificationVisibleSql` y
+ * `notification_scope`, el alcance de esa misma sentencia. Nunca en una consulta
+ * aparte sólo con los ids.
  */
-export async function loadVisibleNotificationContent(ids: readonly string[], recipientUserId: string, scope: RestrictedNotificationScope): Promise<Map<string, NotificationContent>> {
+export const visibleContentColumnsSql = Prisma.sql`
+  emp.id AS "employeeId", emp.legajo, emp."firstName", emp."lastName",
+  i.id AS "incidentId", i.type AS "incidentType", i.priority AS "incidentPriority", i.title AS "incidentTitle", i.message AS "incidentMessage", i."entityType" AS "incidentEntityType", i.link AS "incidentLink", i."eventAt" AS "incidentEventAt",
+  a.type::text AS "alertType", a.status::text AS "alertStatus", a.severity::text AS severity, a."differenceMinutes", a."resolvedAt", a."resolutionNote",
+  w.status::text AS "shiftStatus", w."reviewStatus"::text AS "shiftReviewStatus", w."reviewedAt" AS "shiftReviewedAt", w."reviewNote" AS "shiftReviewNote",
+  x.status::text AS "inactivityStatus", x."reviewedAt" AS "inactivityReviewedAt", x."reviewNote" AS "inactivityReviewNote"`;
+export const visibleContentJoinsSql = Prisma.sql`
+  LEFT JOIN "Employee" emp ON emp.id = CASE p."entityType"
+    WHEN 'Employee' THEN p."entityId"
+    WHEN 'ShiftAlert' THEN (SELECT e."employeeId" FROM "ShiftAlert" e WHERE e.id = p."entityId")
+    WHEN 'WorkShift' THEN (SELECT e."employeeId" FROM "WorkShift" e WHERE e.id = p."entityId")
+    WHEN 'AttendanceInactivityIncident' THEN (SELECT e."employeeId" FROM "AttendanceInactivityIncident" e WHERE e.id = p."entityId")
+  END
+  LEFT JOIN "SystemNotificationIncident" i ON i."notificationId" = p.id
+  LEFT JOIN "ShiftAlert" a ON i."entityType" = 'ShiftAlert' AND a.id = i."entityId" AND a."employeeId" IN (SELECT id FROM notification_scope)
+  LEFT JOIN "WorkShift" w ON i."entityType" = 'WorkShift' AND w.id = i."entityId" AND w."employeeId" IN (SELECT id FROM notification_scope)
+  LEFT JOIN "AttendanceInactivityIncident" x ON i."entityType" = 'AttendanceInactivityIncident' AND x.id = i."entityId" AND x."employeeId" IN (SELECT id FROM notification_scope)`;
+export const VISIBLE_CONTENT_ORDER_SQL = Prisma.sql`i."eventAt", i."createdAt", i.id`;
+
+/** Contenido de cada aviso, por id. `rows`: en orden de ocurrencia dentro de cada uno. */
+export function collectNotificationContent(rows: ReadonlyArray<NotificationContentRow & { id: string }>): Map<string, NotificationContent> {
   const result = new Map<string, NotificationContent>();
-  if (!ids.length) return result;
-  const rows = await prisma.$queryRaw<ContentRow[]>`
-    ${notificationScopeCte(scope)}
-    SELECT n.id AS "notificationId", emp.id AS "employeeId", emp.legajo, emp."firstName", emp."lastName",
-           i.id, i.type, i.priority, i.title, i.message, i."entityType", i.link, i."eventAt",
-           a.type::text AS "alertType", a.status::text AS "alertStatus", a.severity::text AS severity, a."differenceMinutes", a."resolvedAt", a."resolutionNote",
-           w.status::text AS "shiftStatus", w."reviewStatus"::text AS "shiftReviewStatus", w."reviewedAt" AS "shiftReviewedAt", w."reviewNote" AS "shiftReviewNote",
-           x.status::text AS "inactivityStatus", x."reviewedAt" AS "inactivityReviewedAt", x."reviewNote" AS "inactivityReviewNote"
-    FROM "SystemNotification" n
-    LEFT JOIN "Employee" emp ON emp.id = CASE n."entityType"
-      WHEN 'Employee' THEN n."entityId"
-      WHEN 'ShiftAlert' THEN (SELECT e."employeeId" FROM "ShiftAlert" e WHERE e.id = n."entityId")
-      WHEN 'WorkShift' THEN (SELECT e."employeeId" FROM "WorkShift" e WHERE e.id = n."entityId")
-      WHEN 'AttendanceInactivityIncident' THEN (SELECT e."employeeId" FROM "AttendanceInactivityIncident" e WHERE e.id = n."entityId")
-    END
-    LEFT JOIN "SystemNotificationIncident" i ON i."notificationId" = n.id
-    LEFT JOIN "ShiftAlert" a ON i."entityType" = 'ShiftAlert' AND a.id = i."entityId" AND a."employeeId" IN (SELECT id FROM notification_scope)
-    LEFT JOIN "WorkShift" w ON i."entityType" = 'WorkShift' AND w.id = i."entityId" AND w."employeeId" IN (SELECT id FROM notification_scope)
-    LEFT JOIN "AttendanceInactivityIncident" x ON i."entityType" = 'AttendanceInactivityIncident' AND x.id = i."entityId" AND x."employeeId" IN (SELECT id FROM notification_scope)
-    WHERE n.id IN (${Prisma.join(ids)}) AND ${notificationFilterSql({ recipientUserId })} AND ${notificationVisibleSql()}
-    ORDER BY i."eventAt", i."createdAt", i.id`;
   for (const row of rows) {
     const { employeeId, legajo, firstName, lastName } = row;
-    const content = result.get(row.notificationId) ?? { employee: employeeId ? { id: employeeId, legajo, firstName, lastName } : undefined, incidents: [] };
-    result.set(row.notificationId, content);
-    if (!row.id) continue;
-    const { id, type, priority, title, message, entityType, link, eventAt } = row;
+    const content = result.get(row.id) ?? { employee: employeeId ? { id: employeeId, legajo, firstName, lastName } : undefined, incidents: [] };
+    result.set(row.id, content);
+    if (!row.incidentId) continue;
+    const type = row.incidentType;
     const state = row.alertType !== null ? alertState({ ...row, type: row.alertType, status: row.alertStatus })
       : row.shiftStatus !== null ? reviewState(type, missingExitStatus({ status: row.shiftStatus, reviewStatus: row.shiftReviewStatus }), { reviewedAt: row.shiftReviewedAt, reviewNote: row.shiftReviewNote })
       : row.inactivityStatus !== null ? reviewState(type, row.inactivityStatus, { reviewedAt: row.inactivityReviewedAt, reviewNote: row.inactivityReviewNote })
       : null;
-    content.incidents.push({ id, type, priority, title, message, entityType, link, eventAt, state });
+    content.incidents.push({ id: row.incidentId, type, priority: row.incidentPriority, title: row.incidentTitle, message: row.incidentMessage, entityType: row.incidentEntityType, link: row.incidentLink, eventAt: row.incidentEventAt, state });
   }
   return result;
 }

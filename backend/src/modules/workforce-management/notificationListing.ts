@@ -84,6 +84,9 @@ export function afterNotificationCursorSql(cursor: NotificationCursor): Prisma.S
   return Prisma.sql`${orderKey} < ${cursorKey(cursor)}`;
 }
 
+/** Ídem, después de la última fila de la página (`page`, un CTE de la misma sentencia). */
+export const NOTIFICATION_AFTER_LAST_OF_PAGE_SQL = Prisma.sql`${orderKey} < (SELECT last."lastActivityAt", last."createdAt", last.id FROM page last ORDER BY last."lastActivityAt", last."createdAt", last.id LIMIT 1)`;
+
 /** Complemento de `afterNotificationCursorSql`: equivale a `throughNotificationCursor`. */
 export function throughNotificationCursorSql(cursor: NotificationCursor): Prisma.Sql {
   return Prisma.sql`${orderKey} >= ${cursorKey(cursor)}`;
