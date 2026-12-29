@@ -1069,7 +1069,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 // resuelven en la DB. Para probar la SEMÁNTICA (no sólo la forma de la query),
 // `useNotificationTable` evalúa en memoria el mismo subconjunto de where/orderBy
 // de Prisma que usa el servicio sobre una tabla de filas fijas.
-type NotificationTableRow = { id: string; recipientUserId: string; status: "NO_LEIDA" | "LEIDA"; eventAt: Date; createdAt: Date; entityType: string | null; entityId: string | null };
+type NotificationTableRow = { id: string; recipientUserId: string; status: "NO_LEIDA" | "LEIDA"; eventAt: Date; lastActivityAt: Date; operationalDate: Date | null; revision: number; createdAt: Date; entityType: string | null; entityId: string | null };
 
 function compareValues(left: unknown, right: unknown) {
   const a = left instanceof Date ? left.getTime() : (left as string | number);
@@ -1115,7 +1115,7 @@ function notificationId(n: number) {
 }
 
 function notificationRow(n: number, overrides: Partial<NotificationTableRow> & { eventAt: Date; createdAt?: Date }): NotificationTableRow {
-  return { id: notificationId(n), recipientUserId: "user-1", status: "NO_LEIDA", entityType: null, entityId: null, createdAt: overrides.eventAt, ...overrides };
+  return { id: notificationId(n), recipientUserId: "user-1", status: "NO_LEIDA", entityType: null, entityId: null, createdAt: overrides.eventAt, lastActivityAt: overrides.eventAt, operationalDate: null, revision: 1, ...overrides };
 }
 
 // 00:00 Argentina de un día — mismo valor que persiste un incidente (fecha calendario).
@@ -1143,10 +1143,10 @@ describe("workforceService.notifications — Etapa 9I + 14G.6 (paginación serve
     expect(mockedPrisma.systemNotification.count).toHaveBeenCalledWith({ where: { recipientUserId: "user-1" } });
   });
 
-  it("ordena en la DB por eventAt DESC, createdAt DESC, id DESC", async () => {
+  it("ordena en la DB por lastActivityAt DESC, createdAt DESC, id DESC", async () => {
     await workforceService.notifications(query(), user);
 
-    expect(mockedPrisma.systemNotification.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ eventAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] }));
+    expect(mockedPrisma.systemNotification.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ lastActivityAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] }));
   });
 
   it("page/take (compatibilidad, sin cursor) — page 3 con take 10 pide skip:20 take:10", async () => {
@@ -1204,7 +1204,7 @@ describe("workforceService.notifications — Etapa 9I + 14G.6 (paginación serve
   });
 });
 
-describe("workforceService.notifications — orden por fecha efectiva (eventAt), no por creación de la fila", () => {
+describe("workforceService.notifications — avisos previos a la agrupación: conservan su orden por fecha efectiva (lastActivityAt = eventAt)", () => {
   it("caso fundamental: A(05/10) creada primero y B(02/10)/C(04/10)/D(03/10) recuperadas después por catch-up → 05, 04, 03, 02", async () => {
     useNotificationTable([
       notificationRow(1, { eventAt: arDay("2026-10-05"), createdAt: arInstant("2026-10-05", "08:00") }), // A

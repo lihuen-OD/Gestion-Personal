@@ -19,7 +19,8 @@ import type { Scheduled } from "./shiftTemplateTime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
-import { notifyUsers, workforceService } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { workforceService } from "../workforce-management/workforce.service";
 import { checkMissingExpectedEntries } from "../time-entries/missingEntry.service";
 import { findEmployeeIdsWithMatchingEntryEvidence } from "../time-entries/attendanceInactivity.service";
 import { resolveWorkObligationCandidates } from "./workObligation.service";
@@ -38,6 +39,12 @@ import {
 } from "./workShiftEvaluation.service";
 import { toTemplateRef } from "./workShiftEvaluationRunner";
 
+// Los chequeos periódicos pasan su transacción: se registra una fila por destinatario.
+vi.mock("../workforce-management/attendanceNotifications", () => ({
+  recordAttendanceIncident: vi.fn(async (recipients: string[], _journey: unknown, incident: object, tx?: { systemNotification?: { createMany: (args: unknown) => unknown } }) => {
+    if (recipients.length) await tx?.systemNotification?.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...incident })) });
+  }),
+}));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     clockPunchAttempt: { findMany: vi.fn(async () => []) }, // R4.9C.2 O2: sin fichadas en curso
@@ -67,7 +74,6 @@ vi.mock("../../shared/prisma/client", () => ({
 
 vi.mock("../workforce-management/workforce.service", () => ({
   attendanceRecipients: vi.fn().mockResolvedValue([]),
-  notifyUsers: vi.fn().mockResolvedValue(undefined),
   workforceService: { holidayDatesInRange: vi.fn() },
 }));
 
@@ -324,7 +330,7 @@ describe("A1 — turno fijo Oficina (L–V 06:30–15:00, 510 min, tolerancias 1
     await evaluateShiftEntry(EMPLOYEE, "shift-1", art(SATURDAY, "06:30"));
     expect(adoptedTemplate()).toBeNull();
     expect(alertTypes()).toEqual(["TRABAJO_NO_PROGRAMADO"]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("salida: usa las tolerancias de salida del turno adoptado (±15 sobre 15:00)", async () => {
@@ -401,7 +407,7 @@ describe("A2 — feriado sin convocatoria", () => {
     await evaluateShiftEntry(EMPLOYEE, "shift-1", art(MONDAY, "06:35"));
     expect(adoptedTemplate()?.shiftTemplateId).toBe("oficina");
     expect(alertTypes()).toEqual(["TRABAJO_NO_PROGRAMADO"]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 });
 
@@ -834,7 +840,7 @@ describe("R1.1-A — trabajo sin turno programado (Juanjo: fijo L–V 07:00–15
     expect(adoptedTemplate()).toBeNull();
     expect(upserted()).toEqual([expect.objectContaining({ type: "TRABAJO_NO_PROGRAMADO", severity: "INFO", status: "RESUELTA" })]);
     expect((upserted()[0] as { resolutionNote?: string }).resolutionNote).toMatch(/^Informativa: trabajo sin turno programado el sábado 07\/11\/2026 \(día no incluido en su turno asignado\)\. No requiere revisión\.$/);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -846,7 +852,7 @@ describe("R1.1-A — trabajo sin turno programado (Juanjo: fijo L–V 07:00–15
     givenRegime(kind, kind === "TURNO_OBLIGATORIO" ? alertOnOutOfShift : undefined);
     await evaluateShiftEntry(EMPLOYEE, "shift-sat", art(PLANTA_SATURDAY, "07:00"));
     expect(alertTypes()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("salida de la jornada sin plantilla: sin puntualidad ni FUERA_DE_TURNO; JORNADA_EXTENDIDA sólo por encima del default de 600 min; nunca JORNADA_INSUFICIENTE", async () => {

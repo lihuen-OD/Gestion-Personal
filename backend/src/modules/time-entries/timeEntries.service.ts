@@ -22,7 +22,8 @@ import { enqueueClockPunchPostProcess, entryPostProcess, exitPostProcess, rollov
 import { clockPunchMetric, measureClockPunchPhase } from "../../shared/observability/clockPunchTelemetry";
 import { ClockPunchCooldownConflict, clockPunchCooldownError, clockPunchCooldownGuard } from "./clockPunchCooldown";
 import { failedAttemptClockGuidance, failedAttemptRetryAfterSeconds } from "./clockAttemptErrorMeta";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident, type AttendanceNotificationDb } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import type { RecipientsReader } from "../workforce-management/employeeNotificationRecipients";
 import { evaluateShiftExit, notifyClassificationAlerts, flagOpenShiftOverflowForReview } from "../shifts/workShiftEvaluationRunner";
 import { blockDiagnosis, isBlockChangeFromUnblockedShift, isRotationBlockShift, classifyRotationEntry, classifyRotationExit, entryDiagnosis, noEffectiveRotationDiagnosis, type EffectiveRotationEntryClassification, type OpenBlockShift, type RotationEntryClassification, type RotationExitClassification } from "../shifts/rotationEntry";
@@ -1017,7 +1018,7 @@ function clockPostProcessWriter(employeeId: string, request: ClockPunchPostProce
 // TIME_RESPONSIBLE en el día Argentina de inicio de la jornada).
 // PERF-5D: el post-proceso durable del rollover pasa `db` (su transacción) y
 // `rethrow` (un fallo reintenta el paso en vez de quedar sólo logueado).
-export async function notifyMissingExit(employeeId: string, workShiftId: string, startAt: Date, options: { db?: Pick<PrismaTransactionClient, "systemNotification"> & RecipientsReader; rethrow?: boolean; message?: string } = {}) {
+export async function notifyMissingExit(employeeId: string, workShiftId: string, startAt: Date, options: { db?: AttendanceNotificationDb & RecipientsReader; rethrow?: boolean; message?: string } = {}) {
   // Etapa 10E: best-effort — un fallo acá (ej. problema transitorio de DB)
   // no debe tirar abajo una fichada/rollover que ya se confirmó. El otro
   // llamador (clockPunchMaintenance.ts, cron) ya tenía su propio try/catch
@@ -1025,7 +1026,7 @@ export async function notifyMissingExit(employeeId: string, workShiftId: string,
   // (F0 del fichador standalone retiró los caminos legacy sin foto
   // clockInResolved/clockIn, que también lo llamaban.)
   try {
-    await notifyUsers(await attendanceRecipients(employeeId, startAt, options.db), {
+    await recordAttendanceIncident(await attendanceRecipients(employeeId, startAt, options.db), { employeeId, workShiftId }, {
       type: "FALTA_SALIDA",
       title: "Falta registrar la salida",
       // R4.4: el cambio de bloque explica la situación concreta.

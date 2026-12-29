@@ -9,6 +9,7 @@
  * PROPIA con el schema de este commit (migraciones aplicadas desde cero, nunca `db push`). VACÍA
  * la base al empezar. Nunca usa el DATABASE_URL del .env y verifica `current_database()`.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { PLANTA_ANCHOR, PLANTA_CREWS, PLANTA_EMPLOYEES, PLANTA_TEMPLATES, plantaDays } from "../shifts/plantaRotation.fixture";
@@ -50,7 +51,7 @@ describe.skipIf(!url)("R4.3b — asistencia por bloque de rotación contra Postg
     holder.attendanceInactivityIncident.findMany({ where: { employeeId, operationalDate: day(dateKey) }, orderBy: [{ scheduledStartAt: "asc" }] });
   const noticesOf = async (employeeId: string, dateKey?: string) => {
     const incidents = await holder.attendanceInactivityIncident.findMany({ where: { employeeId, ...(dateKey ? { operationalDate: day(dateKey) } : {}) }, select: { id: true } });
-    return holder.systemNotification.findMany({ where: { entityType: "AttendanceInactivityIncident", entityId: { in: incidents.map((incident) => incident.id) } } });
+    return attendanceNotices(holder, { entityType: "AttendanceInactivityIncident", entityId: { in: incidents.map((incident) => incident.id) } });
   };
   const punchIn = (employeeId: string, timestamp: Date) => holder.attendancePunch.create({ data: { employeeId, type: "INGRESO", timestamp } });
   const starts = (rows: Array<{ scheduledStartAt: Date | null }>) => rows.map((row) => row.scheduledStartAt?.toISOString() ?? null);

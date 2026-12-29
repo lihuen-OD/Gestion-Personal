@@ -14,6 +14,7 @@ import { effectiveBlocksAround, resolveRotationObligations, type RotationObligat
 import type { LoadedRotationTemplate } from "../shifts/rotationPlan.loader";
 import type { ExpectedBlock } from "../shifts/rotationPlan";
 import { isRestorable, loadCurrentHolidayIncidents, reopenIncidents, restorableIncidents, type HolidayIncident } from "./holidayIncidents";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
 
@@ -274,7 +275,7 @@ export const INACTIVITY_CANDIDATE_SELECT = {
  * bloque). R4.3b (§25.5): por incidente, una transacción que PRIMERO reclama
  * el aviso con un único UPDATE … WHERE notifiedAt IS NULL (y sigue PENDIENTE:
  * una exclusión o franco posterior ya lo resolvió) y sólo si lo ganó
- * crea las filas `SystemNotification` — se confirman juntos o ninguno. Dos
+ * registra el hecho en la notificación de la jornada — se confirman juntos o ninguno. Dos
  * ejecuciones concurrentes nunca avisan dos veces; un fallo antes de confirmar
  * deja `notifiedAt` en NULL y el próximo tick/catch-up lo reintenta.
  * Garantía limitada a los registros internos `SystemNotification`: este flujo
@@ -301,21 +302,16 @@ export async function claimAndNotifyInactivityIncidents<I extends { id: string; 
       const claim = await tx.attendanceInactivityIncident.updateMany({ where: { id: incident.id, notifiedAt: null, status: "PENDIENTE" }, data: { notifiedAt: new Date() } });
       if (claim.count !== 1) return;
       claimed = true;
-      if (recipients.length) {
-        await tx.systemNotification.createMany({
-          data: recipients.map((recipientUserId) => ({
-            recipientUserId,
-            type,
-            priority: "ALTA" as const,
-            title,
-            message: buildMessage(incident),
-            entityType: "AttendanceInactivityIncident",
-            entityId: incident.id,
-            eventAt: calendarDayEventAt(dateKey),
-            link: `/asistencia?observationDate=${dateKey}`,
-          })),
-        });
-      }
+      await recordAttendanceIncident(recipients, { employeeId: incident.employeeId, operationalDateKey: dateKey }, {
+        type,
+        priority: "ALTA",
+        title,
+        message: buildMessage(incident),
+        entityType: "AttendanceInactivityIncident",
+        entityId: incident.id,
+        eventAt: calendarDayEventAt(dateKey),
+        link: `/asistencia?observationDate=${dateKey}`,
+      }, tx);
     });
     if (claimed) notified += recipients.length;
   }

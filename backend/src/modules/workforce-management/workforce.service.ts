@@ -11,6 +11,7 @@ import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { argentinaDateKey, argentinaDayRange, calendarDateKey, humanizePeriodEs, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./employeeNotificationRecipients";
+import { loadAttendanceIncidents, notificationJourneyDateKey } from "./attendanceNotifications";
 import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
@@ -65,6 +66,8 @@ async function ensureVisible(employeeIds: string[], user: Express.AuthUser) {
 // la DB usa el mismo instante que createdAt (docs/decisions/NOTIFICATIONS_EVENT_ORDER.md).
 // `db`: PERF-5D — el post-proceso de una fichada la escribe en la transacción
 // de su paso (efectos + marca del paso juntos); el resto usa el cliente global.
+// Los hechos de asistencia de un legajo no pasan por acá: se agrupan por
+// jornada con `recordAttendanceIncident` (attendanceNotifications.ts).
 export async function notifyUsers(userIds: string[], input: { type: string; title: string; message: string; entityType?: string; entityId?: string; link?: string; priority?: string; eventAt?: Date }, db: Pick<PrismaTransactionClient, "systemNotification"> = prisma) {
   const recipients = Array.from(new Set(userIds.filter(Boolean)));
   if (!recipients.length) return;
@@ -483,7 +486,7 @@ async function restrictedNotificationPage(query: ListNotificationsQuery, recipie
     prisma.$queryRaw<SystemNotification[]>`
       ${scopeCte}
       SELECT n.id, n."recipientUserId", n.type, n.priority, n.title, n.message, n."entityType", n."entityId", n.link,
-             n.status::text AS status, n."readAt", n."eventAt", n."createdAt"
+             n.status::text AS status, n."readAt", n."eventAt", n."createdAt", n."operationalDate", n."lastActivityAt", n.revision
       FROM "SystemNotification" n
       WHERE ${visible}${position ? Prisma.sql` AND ${position}` : Prisma.empty}
       ${NOTIFICATION_ORDER_BY_SQL}
@@ -822,7 +825,9 @@ export const workforceService = {
     const employeeByIncident = new Map(incidents.map((incident) => [incident.id, incident.employee]));
     // La fecha a mostrar es `eventAt` de la propia fila (fijada al crearla);
     // la entidad de origen sólo aporta el empleado, nunca la fecha.
-    const items = notifications.map((item) => {
+    const incidentsByGroup = await loadAttendanceIncidents(notifications, user);
+    const items = notifications.map((row) => {
+      const item = { ...row, operationalDate: notificationJourneyDateKey(row), ...(row.operationalDate ? { incidents: incidentsByGroup.get(row.id) ?? [] } : {}) };
       if (!item.entityId) return item;
       if (item.entityType === "ShiftAlert") return { ...item, employee: employeeByAlert.get(item.entityId) };
       if (item.entityType === "WorkShift") return { ...item, employee: employeeByShift.get(item.entityId) };
@@ -848,14 +853,17 @@ export const workforceService = {
   // restringido sólo puede marcar un aviso que hoy le es visible: alcance
   // vigente y predicado van en el propio UPDATE, así una revocación rige
   // aunque conserve el id o el alcance se haya resuelto antes.
-  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope): Promise<{ count: number }> {
+  // `revision`: la que mostraba la pantalla. Si entró otra incidencia, no marca
+  // nada (count 0): la comparación va en el propio UPDATE, que espera a una
+  // incidencia en curso y la ve.
+  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope, revision?: number): Promise<{ count: number }> {
     const resolvedScope = scope ?? resolveNotificationScope(user);
     const readAt = new Date();
-    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt } });
+    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id, revision }, data: { status: "LEIDA", readAt } });
     const count = await prisma.$executeRaw`
       ${notificationScopeCte(resolvedScope)}
       UPDATE "SystemNotification" n SET status = 'LEIDA'::"NotificationStatus", "readAt" = ${readAt.toISOString()}::timestamptz
-      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id} AND ${notificationVisibleSql()}`;
+      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id}${revision === undefined ? Prisma.empty : Prisma.sql` AND n.revision = ${revision}`} AND ${notificationVisibleSql()}`;
     return { count };
   },
   /**

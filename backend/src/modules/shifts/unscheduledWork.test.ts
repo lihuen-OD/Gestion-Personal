@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
-import { notifyUsers, workforceService } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { workforceService } from "../workforce-management/workforce.service";
 import { classifyFixedEntry, hasVigentEnabledAssignment, loadEntryDayFacts, unscheduledWorkNote } from "./unscheduledWork";
 import { evaluateShiftEntry, evaluateShiftExit } from "./workShiftEvaluationRunner";
 
@@ -10,6 +11,7 @@ import { evaluateShiftEntry, evaluateShiftExit } from "./workShiftEvaluationRunn
  * Juanjo: fijo L–V 07:00–15:00, sin rotación. Calendario 2026-11: sábado 07,
  * domingo 08, lunes 09 (feriado en los casos que lo dicen).
  */
+vi.mock("../workforce-management/attendanceNotifications", () => ({ recordAttendanceIncident: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     shiftAssignment: { findMany: vi.fn(), findUnique: vi.fn() },
@@ -28,7 +30,6 @@ vi.mock("../../shared/prisma/client", () => ({
 
 vi.mock("../workforce-management/workforce.service", () => ({
   attendanceRecipients: vi.fn().mockResolvedValue([]),
-  notifyUsers: vi.fn().mockResolvedValue(undefined),
   workforceService: { holidayDatesInRange: vi.fn() },
 }));
 
@@ -199,7 +200,7 @@ describe("Juanjo (fijo L–V) — fines de semana", () => {
       update: {},
     })]);
     expect(upserts()[0].create).not.toHaveProperty("resolvedByUserId");
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("reintento del paso: el mismo upsert vacío (nunca reabre ni avisa)", async () => {
@@ -208,7 +209,7 @@ describe("Juanjo (fijo L–V) — fines de semana", () => {
     await evaluateShiftEntry(EMPLOYEE, "shift-sat", art(SATURDAY, "08:00"));
     expect(upserts()).toHaveLength(2);
     expect(upserts().every((call) => Object.keys(call.update).length === 0)).toBe(true);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("sábado con franco: ninguna alerta en la entrada (el paso de francos deja sólo ACTIVIDAD_EN_FRANCO; antes eran dos avisos)", async () => {
@@ -216,7 +217,7 @@ describe("Juanjo (fijo L–V) — fines de semana", () => {
     givenDayOff(SATURDAY);
     await evaluateShiftEntry(EMPLOYEE, "shift-sat", art(SATURDAY, "08:00"));
     expect(upserts()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("salida del sábado sin plantilla: sin alertas de turno; JORNADA_EXTENDIDA sigue siendo una anomalía propia", async () => {
@@ -231,7 +232,7 @@ describe("Juanjo (fijo L–V) — fines de semana", () => {
     givenJuanjo([], []);
     await evaluateShiftEntry(EMPLOYEE, "shift-sat", art(SATURDAY, "08:00"));
     expect(alertTypes()).toEqual(["TURNO_NO_IDENTIFICADO"]);
-    expect(notifyUsers).toHaveBeenCalledTimes(1);
+    expect(recordAttendanceIncident).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -243,7 +244,7 @@ describe("Juanjo (fijo L–V) — fines de semana", () => {
     db.employeeWorkRegime.findFirst.mockResolvedValue({ workRegime });
     await evaluateShiftEntry(EMPLOYEE, "shift-sat", art(SATURDAY, "08:00"));
     expect(upserts()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 });
 
@@ -253,7 +254,7 @@ describe("Juanjo (fijo L–V) — feriados y francos en día hábil", () => {
     await evaluateShiftEntry(EMPLOYEE, "shift-mon", art(MONDAY, "07:25"));
     expect(adopted()).toMatchObject({ shiftTemplateId: DAY.id });
     expect(alertTypes()).toEqual(["INGRESO_TARDE"]);
-    expect(notifyUsers).toHaveBeenCalledTimes(1);
+    expect(recordAttendanceIncident).toHaveBeenCalledTimes(1);
   });
 
   it("feriado no convocado: adopta su turno (fecha operativa y límites) pero sin puntualidad; informativa, sin aviso", async () => {
@@ -263,7 +264,7 @@ describe("Juanjo (fijo L–V) — feriados y francos en día hábil", () => {
     expect(adopted()).toMatchObject({ shiftTemplateId: DAY.id, maxAllowedMinutes: 1200 });
     expect(alertTypes()).toEqual(["TRABAJO_NO_PROGRAMADO"]);
     expect(upserts()[0].create.resolutionNote).toContain("feriado sin convocatoria");
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("feriado convocado: su turno habitual con puntualidad, como siempre (P8)", async () => {
@@ -280,7 +281,7 @@ describe("Juanjo (fijo L–V) — feriados y francos en día hábil", () => {
     await evaluateShiftEntry(EMPLOYEE, "shift-mon", art(MONDAY, "07:25"));
     expect(adopted()).toMatchObject({ shiftTemplateId: DAY.id });
     expect(upserts()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("salida en feriado no convocado: sin salida anticipada ni jornada insuficiente; JORNADA_EXTENDIDA sí", async () => {
@@ -348,15 +349,15 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
     await entry({ kind: "UNSCHEDULED", reason: "REST" });
     expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "ACTIVIDAD_EN_FRANCO", severity: "INFO" }) })]);
     expect(upserts().some((call) => call.create.type === "TRABAJO_NO_PROGRAMADO")).toBe(false);
-    expect(notifyUsers).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(notifyUsers).mock.calls[0]![1]).toMatchObject({ message: expect.stringContaining("se contabilizan normalmente y no requieren aprobación") });
+    expect(recordAttendanceIncident).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordAttendanceIncident).mock.calls[0]![2]).toMatchObject({ message: expect.stringContaining("se contabilizan normalmente y no requieren aprobación") });
   });
 
   it("UNSCHEDULED REST con la alerta ya creada (reintento, o resuelta por una persona): no la toca ni vuelve a avisar", async () => {
     db.shiftAlert.findUnique.mockResolvedValue({ id: "alert-1" });
     await entry({ kind: "UNSCHEDULED", reason: "REST" });
     expect(upserts()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("UNSCHEDULED REST con alertOnOutOfShift=false: el franco de rotación igual alerta (no es una alerta de turno)", async () => {
@@ -371,7 +372,7 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
   ])("UNSCHEDULED %s → TRABAJO_NO_PROGRAMADO informativo, sin aviso", async (reason, text) => {
     await entry({ kind: "UNSCHEDULED", reason });
     expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "TRABAJO_NO_PROGRAMADO", status: "RESUELTA", resolutionNote: expect.stringContaining(text) }), update: {} })]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("UNSCHEDULED de régimen SIN_TURNO, o con alertOnOutOfShift=false: ninguna fila", async () => {
@@ -385,13 +386,13 @@ describe("miembro de rotación — clasificación congelada en la fichada", () =
     await entry({ kind: "DAY_OFF", planIssue: { kind: "CONFLICT", planReason: "OVERLAPPING_BLOCKS", detail: [] } });
     await entry({ kind: "CONVOKED_WITHOUT_SCHEDULE" });
     expect(upserts()).toEqual([]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("OUTSIDE_WINDOW → INGRESO_FUERA_DE_VENTANA (ADVERTENCIA) con su aviso inmediato; nunca TURNO_NO_IDENTIFICADO", async () => {
     await entry({ kind: "OUTSIDE_WINDOW", nearestBlock: block, minutesBefore: 330 });
     expect(upserts()).toEqual([expect.objectContaining({ create: expect.objectContaining({ type: "INGRESO_FUERA_DE_VENTANA", severity: "ADVERTENCIA", differenceMinutes: -330 }) })]);
-    expect(notifyUsers).toHaveBeenCalledTimes(1);
-    expect((notifyUsers as unknown as Mock).mock.calls[0]![1]).toMatchObject({ title: "Ingreso fuera del horario del turno" });
+    expect(recordAttendanceIncident).toHaveBeenCalledTimes(1);
+    expect((recordAttendanceIncident as unknown as Mock).mock.calls[0]![2]).toMatchObject({ title: "Ingreso fuera del horario del turno" });
   });
 });

@@ -6,7 +6,8 @@ import type { rotationEntryPayloadSchema, exitPayloadSchema } from "../clock/clo
 import { isRotationBlockShift } from "./rotationEntry";
 import type { ShiftTemplateLike } from "./shiftTemplateRef.types";
 import { buildTemplateRulesSnapshot, effectiveShiftTemplate } from "./templateRulesSnapshot";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import { resolveActiveWorkRegime, shouldSuppressMissingShiftAlert } from "../work-regimes/workRegimes.service";
 import { classifyFixedEntry, hasNoEnforceableShift, hasVigentEnabledAssignment, loadConvocationTemplateId, loadEntryDayFacts, unscheduledWorkNote, type UnscheduledWorkReason } from "./unscheduledWork";
 import {
@@ -195,6 +196,8 @@ export async function createShiftAlert(input: {
   notify?: boolean;
   /** R4.4: texto del aviso para esta instancia (contexto de la situación). Sin él, el texto fijo del tipo. */
   message?: string;
+  /** La alerta estaba resuelta y el hecho volvió a darse: la jornada vuelve a quedar sin leer. */
+  reactivated?: boolean;
   db?: PrismaTransactionClient;
 }) {
   // El override solo existe para casos puntuales que ya tienen su propia
@@ -208,7 +211,7 @@ export async function createShiftAlert(input: {
     update: { actualAt: input.actualAt, scheduledAt: input.scheduledAt, differenceMinutes: input.differenceMinutes ?? undefined, severity, status: "PENDIENTE" },
   });
   if (input.notify === false) return alert;
-  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, type: input.type, actualAt: input.actualAt }, input.db, input.message);
+  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, workShiftId: input.workShiftId, type: input.type, actualAt: input.actualAt, reactivated: input.reactivated }, input.db, input.message);
   return alert;
 }
 
@@ -228,7 +231,7 @@ export async function createShiftAlertIfAbsent(input: { employeeId: string; work
   });
   if (inserted.count === 0) return null;
   const alert = await prisma.shiftAlert.findUniqueOrThrow({ where: { workShiftId_type: { workShiftId: input.workShiftId, type: input.type } } });
-  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, type: input.type, actualAt: input.actualAt });
+  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, workShiftId: input.workShiftId, type: input.type, actualAt: input.actualAt });
   return alert;
 }
 
@@ -238,14 +241,14 @@ export async function createShiftAlertIfAbsent(input: { employeeId: string; work
  * `notify=false` (la salida con horas manuales, MANUAL_HOURS_VS_CLOCK_PUNCH.md)
  * lo manda después desde el post-proceso durable.
  */
-export async function notifyShiftAlert(alert: { id: string; employeeId: string; type: ShiftAlertTypeValue; actualAt: Date }, db?: PrismaTransactionClient, message?: string) {
+export async function notifyShiftAlert(alert: { id: string; employeeId: string; workShiftId: string; type: ShiftAlertTypeValue; actualAt: Date; reactivated?: boolean }, db?: PrismaTransactionClient, message?: string) {
   // Etapa 10E: la notificación es best-effort — un fallo acá (ej. un
   // problema transitorio de DB al insertar SystemNotification) nunca debe
   // tirar abajo la fichada real que ya se confirmó, ni impedir que la alerta
   // ya persistida quede registrada. Mismo criterio ya usado para
   // resolveOpenShiftOverflowAlert (Etapa 10B).
   try {
-    await notifyUsers(await attendanceRecipients(alert.employeeId, alert.actualAt, db), {
+    await recordAttendanceIncident(await attendanceRecipients(alert.employeeId, alert.actualAt, db), { employeeId: alert.employeeId, workShiftId: alert.workShiftId }, {
       type: "ALERTA_FICHADA",
       title: labelByAlertType[alert.type],
       message: message ?? messageByAlertType[alert.type] ?? DEFAULT_ALERT_NOTIFICATION_MESSAGE,
@@ -255,7 +258,8 @@ export async function notifyShiftAlert(alert: { id: string; employeeId: string; 
       eventAt: alert.actualAt,
       link: linkByAlertType[alert.type] ?? "/asistencia",
       priority: "ALTA",
-    }, db ?? prisma);
+      reactivated: alert.reactivated,
+    }, db);
   } catch (error) {
     // PERF-5D: dentro de una transacción el fallo ya la abortó; se propaga y
     // el paso entero (alerta + aviso) se reintenta junto.

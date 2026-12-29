@@ -2455,11 +2455,15 @@ Al confirmar se crea una plantilla `ACTIVO` que copia grupo, tolerancias, límit
 - `after?=<cursor>` (página siguiente) o `through?=<cursor>` (ventana visible hasta esa fila inclusive), excluyentes.
 - `page?` (compatibilidad, sólo sin cursor) y `take?` (default 20, máximo 100).
 
-Orden: `eventAt DESC, createdAt DESC, id DESC`. El cursor es el `meta.nextCursor` de una respuesta anterior (`"<eventAt>_<createdAt>_<id>"`). Respuesta: `{ data, meta: { total, page, pageSize, hasMore, nextCursor } }`.
+Orden: `lastActivityAt DESC, createdAt DESC, id DESC`. El cursor es el `meta.nextCursor` de una respuesta anterior (`"<lastActivityAt>_<createdAt>_<id>"`). Respuesta: `{ data, meta: { total, page, pageSize, hasMore, nextCursor } }`.
 
 Cada item trae `id, type, priority, title, message, entityType?, entityId?, link?, status, eventAt, createdAt`:
-- `eventAt` es la fecha efectiva del hecho (inmutable, fijada al crear la notificación). Es la que se muestra, ordena y filtra.
+- `eventAt` es la fecha efectiva del hecho (inmutable, fijada al crear la notificación). Es la que se muestra y filtra.
 - `createdAt` es solo la creación técnica de la fila. Reemplaza al `eventDate` derivado de 15M.19E.
+
+También trae `operationalDate` (`AAAA-MM-DD` o `null`), `lastActivityAt` y `revision`. Con `operationalDate`, es una **notificación de asistencia agrupada** (`type: "ASISTENCIA_JORNADA"`, `entityType: "Employee"`; docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md): una por destinatario, legajo y jornada, con `incidents: [{ id, type, priority, title, message, entityType, link?, eventAt, state }]` en orden de ocurrencia. `state` es el estado vigente de ese hecho (`{ kind, status: PENDIENTE|RESUELTA|DESCARTADA, severity, differenceMinutes, resolvedAt, resolutionNote }`) o `null` si el legajo ya no está en el alcance del usuario. Desde esta etapa `ALERTA_FICHADA`, `FALTA_SALIDA`, `FALTA_INGRESO` y `SIN_ACTIVIDAD_REGISTRADA` llegan como `incidents[].type`; los avisos anteriores conservan su fila individual.
+
+`POST /notifications/:id/read` acepta `{ revision? }`, la versión que el usuario estaba viendo. Si entró otra incidencia después, no marca y responde `{ data: { count: 0 } }`. Sin `revision`, marca como siempre.
 
 Sólo para 4 valores de `entityType` llega además un `employee` ya resuelto (`{ id, legajo, firstName, lastName }`, select liviano — nunca el legajo completo):
 
@@ -2478,7 +2482,7 @@ El resto de `entityType` (cierres, correcciones, novedades pendientes) no trae `
 - **Responsables directos:** usuarios `NIVEL_2_SUPERVISION` `ACTIVO` con un `EmployeeAssignment` `TIME_RESPONSIBLE` vigente sobre el legajo. Vigente = mismo criterio que el alcance (`activeTimeResponsibleWhere` en `employeeAccess.ts`): `status` nulo/`ACTIVO`/`Activo`, `effectiveFrom` nulo o ≤ fecha, `effectiveTo` nulo o ≥ fecha (inclusivos).
 - **Nivel 3 heredados:** por cada responsable directo, los usuarios `NIVEL_3_CARGA_HORARIA` `ACTIVO` que ese Nivel 2 supervisa (`UserSupervisionAssignment`). Roles y estados de ambos lados se verifican al resolver: una relación desfasada no concede el aviso. `EmployeeAssignment.role` nunca se usa. Un Nivel 3 **restringido por grupos de turnos** (R8) sólo recibe el aviso si el legajo está en su alcance en la fecha del hecho (`employeeAccessWhereOnDate`); nunca hereda todo el Nivel 2 (desde 2026-12-17, `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`).
 
-Cada usuario recibe una sola fila por evento aunque llegue por varias vías. La vigencia se evalúa en la fecha del hecho, no en la de procesamiento: `ShiftAlert.actualAt` (alertas), inicio de la jornada (`FALTA_SALIDA`) y fecha operativa del incidente (`FALTA_INGRESO` / `SIN_ACTIVIDAD_REGISTRADA`). El cambio aplica a eventos nuevos: no hay backfill de notificaciones anteriores. Fuente única: `backend/src/modules/workforce-management/employeeNotificationRecipients.ts` (resolución en batch, a lo sumo 3 consultas por lote). El resto de las notificaciones (`NOVEDAD_PENDIENTE`, `CIERRE_MENSUAL`, `CORRECCION_HORARIA`) siguen siendo sólo para RRHH.
+Cada usuario recibe cada hecho una sola vez aunque llegue por varias vías. La vigencia se evalúa en la fecha del hecho, no en la de procesamiento: `ShiftAlert.actualAt` (alertas), inicio de la jornada (`FALTA_SALIDA`) y fecha operativa del incidente (`FALTA_INGRESO` / `SIN_ACTIVIDAD_REGISTRADA`). El cambio aplica a eventos nuevos: no hay backfill de notificaciones anteriores. Fuente única: `backend/src/modules/workforce-management/employeeNotificationRecipients.ts` (resolución en batch, a lo sumo 3 consultas por lote). El resto de las notificaciones (`NOVEDAD_PENDIENTE`, `CIERRE_MENSUAL`, `CORRECCION_HORARIA`) siguen siendo sólo para RRHH.
 
 **Lectura para el Nivel 3 restringido (desde 2026-12-17).** `GET /notifications`, `GET /notifications-unread-count` y `POST /notifications/:id/read` sólo devuelven, cuentan o marcan avisos de legajos en su alcance **vigente**, más los avisos generales. Un aviso de legajo sin referencia válida se oculta. El alcance se evalúa dentro de cada sentencia SQL. Para estos usuarios el listado no usa la caché de backend. Las filas históricas no se borran. Mismo contrato y formato de respuesta; Nivel 1, Nivel 2 y Nivel 3 sin restricción no cambian. Detalle: `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`.
 

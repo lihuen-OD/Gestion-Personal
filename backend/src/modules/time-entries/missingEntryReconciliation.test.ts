@@ -19,6 +19,12 @@ import { checkMissingEntriesForElapsedDate, checkMissingExpectedEntries } from "
  * para atravesar la lógica real de assignment -> obligación -> deadline ->
  * evidencia específica -> incidente -> SystemNotification.
  */
+// Cada hecho avisado queda como una fila por destinatario: agruparlas se prueba en attendanceNotifications.integration.test.ts.
+vi.mock("../workforce-management/attendanceNotifications", () => ({
+  recordAttendanceIncident: async (recipients: string[], _journey: unknown, incident: Record<string, unknown>, tx: { systemNotification: { createMany: (args: unknown) => unknown } }) => {
+    if (recipients.length) await tx.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...incident })) });
+  },
+}));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
     clockPunchAttempt: { findMany: vi.fn(async () => []) },

@@ -19,6 +19,7 @@
  * schema de este commit. VACÍA la base antes de cada caso. Nunca usa el DATABASE_URL del .env y
  * verifica `current_database()`.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
@@ -211,16 +212,16 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
       holder.workShift.findMany({ where: { employeeId }, select: { id: true } }),
     ]);
     const entityIds = [...alerts, ...incidents, ...shifts].map((row) => row.id);
-    return holder.systemNotification.findMany({ where: { entityId: { in: entityIds }, ...(recipientUserId ? { recipientUserId } : {}) }, orderBy: { createdAt: "asc" } });
+    return attendanceNotices(holder, { entityId: { in: entityIds } }, recipientUserId);
   }
   /** Avisos sobre esas jornadas o sus alertas (los ticks generan faltas legítimas de otros días/personas). */
   async function noticesOnShifts(workShiftIds: string[]) {
     const alertIds = (await holder.shiftAlert.findMany({ where: { workShiftId: { in: workShiftIds } }, select: { id: true } })).map((row) => row.id);
-    return holder.systemNotification.findMany({ where: { entityId: { in: [...workShiftIds, ...alertIds] } } });
+    return attendanceNotices(holder, { entityId: { in: [...workShiftIds, ...alertIds] } });
   }
   const titlesAbout = async (person: string, recipientUserId?: string) => (await noticesAbout(person, recipientUserId)).map((notice) => notice.title);
-  const notices = () => holder.systemNotification.findMany({ orderBy: { createdAt: "asc" } });
-  const noticesFor = (recipientUserId: string) => holder.systemNotification.findMany({ where: { recipientUserId }, orderBy: { createdAt: "asc" } });
+  const notices = () => attendanceNotices(holder);
+  const noticesFor = (recipientUserId: string) => attendanceNotices(holder, {}, recipientUserId);
   const incidentsOf = (person: string, dateKey?: string) => holder.attendanceInactivityIncident.findMany({ where: { employeeId: id(person), ...(dateKey ? { operationalDate: day(dateKey) } : {}) }, orderBy: [{ operationalDate: "asc" }, { scheduledStartAt: "asc" }] });
   const hashRows = async (sql: string) => createHash("sha256").update(JSON.stringify(await holder.$queryRawUnsafe(sql))).digest("hex");
 
@@ -873,7 +874,7 @@ describe.skipIf(!url)("R4.9C.2 — simulación integral de Planta contra Postgre
     expect(await minutesOf(rest!.id)).toBe(270);
     expect((await alertsOf(rest!.id)).map((alert) => [alert.type, alert.severity, alert.status])).toEqual([["ACTIVIDAD_EN_FRANCO", "INFO", "PENDIENTE"]]);
     const restAlertIds = (await alertsOf(rest!.id)).map((alert) => alert.id);
-    const restNotices = await holder.systemNotification.findMany({ where: { entityId: { in: restAlertIds } }, select: { recipientUserId: true } });
+    const restNotices = await attendanceNotices(holder, { entityId: { in: restAlertIds } });
     expect(restNotices.length).toBeGreaterThan(0);
     expect(new Set(restNotices.map((notice) => notice.recipientUserId)).size).toBe(restNotices.length);
   });

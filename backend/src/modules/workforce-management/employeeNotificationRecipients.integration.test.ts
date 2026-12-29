@@ -10,6 +10,7 @@
  * (migraciones aplicadas, nunca `db push`). VACÍA la base al empezar. Nunca usa
  * el DATABASE_URL del .env y verifica `current_database()`.
  */
+import { attendanceNotices } from "./attendanceNotices.fixture";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -58,7 +59,7 @@ describe.skipIf(!url)("Destinatarios de notificaciones del legajo contra Postgre
 
   /** Filas de SystemNotification de una entidad: destinatarios (por nombre) y cuenta total. */
   async function notices(entityId: string) {
-    const rows = await holder.systemNotification.findMany({ where: { entityId }, select: { recipientUserId: true, type: true } });
+    const rows = await attendanceNotices(holder, { entityId });
     return { recipients: names(rows.map((row) => row.recipientUserId)), count: rows.length, types: Array.from(new Set(rows.map((row) => row.type))) };
   }
 
@@ -202,7 +203,7 @@ describe.skipIf(!url)("Destinatarios de notificaciones del legajo contra Postgre
 
       // Frontend: la pantalla Notificaciones lista por recipientUserId = usuario autenticado.
       const listed = await m.workforce.notifications({ page: 1, take: 50 } as never, { id: user.joaquin!, role: N3 } as Express.AuthUser);
-      expect(listed.items.some((item) => item.entityId === alert.id)).toBe(true);
+      expect(listed.items).toContainEqual(expect.objectContaining({ operationalDate: "2026-11-17", employee: expect.objectContaining({ id: employee.OFICINA }), incidents: [expect.objectContaining({ state: expect.objectContaining({ kind: "INGRESO_TARDE", status: "PENDIENTE" }) })] }));
     });
 
     it("ACTIVIDAD_EN_FRANCO: hereda el Nivel 3 y un reintento del paso no duplica", async () => {
