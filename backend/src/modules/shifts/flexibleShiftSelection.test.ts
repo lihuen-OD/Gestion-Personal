@@ -29,7 +29,15 @@ describe("evaluateFlexibleDay — programado 07–15 en un grupo 07–15 / 15–
     ["sin fichadas: posible ausencia", [], ["SIN_FICHADAS", null, [["POSIBLE_AUSENCIA", null]]]],
     ["06–16: adelanto y salida tardía no se informan", [["06:00", "16:00"]], ["TURNO_PROGRAMADO", "M", []]],
     ["07–11 y 12–15: dos tramos de un turno", [["07:00", "11:00"], ["12:00", "15:00"]], ["TURNO_PROGRAMADO", "M", []]],
-    ["07–07:30 y 14:30–15: extremos en horario, casi nada trabajado", [["07:00", "07:30"], ["14:30", "15:00"]], ["PROGRAMADO_INCOMPLETO", "M", []]],
+    ["07–07:30 y 14:30–15: extremos en horario, casi nada trabajado", [["07:00", "07:30"], ["14:30", "15:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 60]]]],
+    ["07–07:10 y 14:50–15: ídem, 20 minutos", [["07:00", "07:10"], ["14:50", "15:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 20]]]],
+    ["tres tramos cortos: el hueco tampoco se tapa sumando tramos", [["07:00", "07:30"], ["11:00", "11:30"], ["14:30", "15:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 90]]]],
+    ["07–07:10 y 14–14:20: no se reduce a 40 min de salida anticipada", [["07:00", "07:10"], ["14:00", "14:20"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 30]]]],
+    ["tramos superpuestos: el mismo tiempo no cuenta dos veces", [["07:00", "08:00"], ["07:00", "08:00"], ["07:00", "08:00"], ["07:00", "08:00"], ["14:50", "15:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 70]]]],
+    ["07–09 y nada más: salida anticipada confirmada", [["07:00", "09:00"]], ["PROGRAMADO_INCOMPLETO", "M", [["SALIDA_ANTICIPADA", 360]]]],
+    ["justo el umbral (4 h en dos tramos): programado", [["07:00", "09:00"], ["13:00", "15:00"]], ["TURNO_PROGRAMADO", "M", []]],
+    ["un minuto por debajo del umbral", [["07:00", "09:00"], ["13:01", "15:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 239]]]],
+    ["15–15:10 y 22:50–23: tampoco reconoce un alternativo", [["15:00", "15:10"], ["22:50", "23:00"]], ["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 20]]]],
     ["15:00 sin salida: turno tarde, sin tardanza", [["15:00", null]], ["SALIDA_FALTANTE", "T", []]],
     ["16:00 sin salida: nunca una tardanza confirmada", [["16:00", null]], ["SALIDA_FALTANTE", "T", [["POSIBLE_INGRESO_TARDE", 60]]]],
     ["08:00 sin salida: posible, no confirmada", [["08:00", null]], ["SALIDA_FALTANTE", "M", [["POSIBLE_INGRESO_TARDE", 60]]]],
@@ -53,6 +61,21 @@ describe("evaluateFlexibleDay — programado 07–15 en un grupo 07–15 / 15–
   it("programado de noche y trabajado de mañana: mismo criterio", () => {
     expect(run([["07:00", "15:00"]], { scheduled: N })).toEqual(["TURNO_ALTERNATIVO", "M", []]);
     expect(run([["23:40", "+07:00"]], { scheduled: N })).toEqual(["PROGRAMADO_INCOMPLETO", "N", [["INGRESO_TARDE", 40]]]);
+  });
+
+  it("noche con hueco que cruza la medianoche: la cobertura manda igual", () => {
+    expect(run([["23:00", "23:10"], ["+06:50", "+07:00"]], { scheduled: N })).toEqual(["HORARIO_NO_IDENTIFICADO", null, [["HORARIO_NO_IDENTIFICADO", 20]]]);
+    expect(run([["23:00", "+01:30"], ["+05:00", "+07:00"]], { scheduled: N })).toEqual(["TURNO_PROGRAMADO", "N", []]);
+  });
+
+  it("ninguna combinación de tramos cerrados termina incompleta y sin hallazgos", () => {
+    const times = ["06:50", "07:00", "07:10", "09:00", "11:00", "13:00", "14:50", "15:00", "15:10", "18:00", "22:50", "23:00", "+01:00", "+06:50", "+07:00"];
+    for (let a = 0; a < times.length; a += 1) for (let b = a + 1; b < times.length; b += 1) for (let c = b; c < times.length; c += 1) for (let d = c + 1; d < times.length; d += 1) {
+      for (const scheduled of [M, N]) {
+        const [outcome, , findings] = run([[times[a]!, times[b]!], [times[c]!, times[d]!]], { scheduled });
+        if (!["TURNO_PROGRAMADO", "TURNO_ALTERNATIVO"].includes(outcome as string)) expect({ worked: [a, b, c, d].map((i) => times[i]), findings }).not.toMatchObject({ findings: [] });
+      }
+    }
   });
 });
 

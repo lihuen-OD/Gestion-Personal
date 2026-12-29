@@ -74,21 +74,38 @@ export function nearestOccurrence<T extends Pick<ShiftOccurrence, "startAt" | "t
 }
 
 type ClosedSession = WorkedSession & { endAt: Date };
-type Fit = { occurrence: ShiftOccurrence; first: ClosedSession; last: ClosedSession; late: number; early: number; coverage: number; deviation: number; entryOk: boolean; exitOk: boolean; complete: boolean };
+type Fit = { occurrence: ShiftOccurrence; first: ClosedSession; last: ClosedSession; late: number; early: number; coverage: number; span: number; deviation: number; entryOk: boolean; exitOk: boolean; complete: boolean };
 
-/** Cómo calza lo trabajado (uno o más tramos) en un turno; null si no lo toca. */
+/** Tiempo trabajado, dentro de `within` si se indica. `sessions` por inicio; lo superpuesto cuenta una vez. */
+function workedMs(sessions: readonly ClosedSession[], within?: ShiftOccurrence): number {
+  let total = 0;
+  let counted = within ? +within.startAt : -Infinity;
+  for (const { startAt, endAt } of sessions) {
+    const end = Math.min(+endAt, within ? +within.endAt : Infinity);
+    total += Math.max(0, end - Math.max(+startAt, counted));
+    counted = Math.max(counted, end);
+  }
+  return total;
+}
+
+/**
+ * Cómo calza lo trabajado (uno o más tramos) en un turno; null si no lo toca.
+ * `coverage`: parte del turno trabajada; `span`: parte entre la primera entrada
+ * y la última salida, huecos incluidos.
+ */
 function fit(occurrence: ShiftOccurrence, sessions: readonly ClosedSession[], thresholds: FlexibleThresholds): Fit | null {
   const overlapping = sessions.filter((session) => session.startAt < occurrence.endAt && session.endAt > occurrence.startAt);
   if (!overlapping.length) return null;
   const first = overlapping[0]!;
   const last = overlapping.reduce((latest, session) => (session.endAt > latest.endAt ? session : latest));
-  const worked = overlapping.reduce((sum, session) => sum + Math.min(+session.endAt, +occurrence.endAt) - Math.max(+session.startAt, +occurrence.startAt), 0);
-  const coverage = worked / (+occurrence.endAt - +occurrence.startAt);
+  const length = +occurrence.endAt - +occurrence.startAt;
+  const coverage = workedMs(overlapping, occurrence) / length;
+  const span = (Math.min(+last.endAt, +occurrence.endAt) - Math.max(+first.startAt, +occurrence.startAt)) / length;
   const late = minutes(first.startAt, occurrence.startAt);
   const early = minutes(occurrence.endAt, last.endAt);
   const entryOk = late <= occurrence.entryToleranceAfterMinutes;
   const exitOk = early <= occurrence.exitToleranceBeforeMinutes;
-  return { occurrence, first, last, late, early, coverage, deviation: Math.abs(late) + Math.abs(early), entryOk, exitOk, complete: entryOk && exitOk && coverage >= thresholds.minimumCoverage };
+  return { occurrence, first, last, late, early, coverage, span, deviation: Math.abs(late) + Math.abs(early), entryOk, exitOk, complete: entryOk && exitOk && coverage >= thresholds.minimumCoverage };
 }
 
 function deviations(match: Fit, inferred: boolean): FlexibleFinding[] {
@@ -105,7 +122,7 @@ function deviations(match: Fit, inferred: boolean): FlexibleFinding[] {
  *    tardanza del programado: riesgo aceptado);
  * 3. el incompleto más cercano; ante diferencias chicas, el programado. Sólo
  *    respecto del programado se afirma una tardanza o salida anticipada;
- * 4. si nada calza o dos alternativos son indistinguibles, horario no identificado.
+ * 4. si nada calza, falta cobertura por un hueco o dos alternativos son indistinguibles, horario no identificado.
  */
 export function evaluateFlexibleDay(input: { scheduled: ShiftOccurrence; candidates: readonly ShiftOccurrence[]; sessions: readonly WorkedSession[]; thresholds?: FlexibleThresholds }): FlexibleDayResult {
   const thresholds = input.thresholds ?? FLEXIBLE_THRESHOLDS;
@@ -129,8 +146,12 @@ export function evaluateFlexibleDay(input: { scheduled: ShiftOccurrence; candida
 
   const within = (item: Fit) => item.coverage >= thresholds.minimumCoverage && Math.abs(item.late) <= thresholds.maximumDeviationMinutes && Math.abs(item.early) <= thresholds.maximumDeviationMinutes;
   // El programado tiene evidencia propia (la asignación): alcanza con un
-  // extremo en horario, aunque el otro se aleje más que el máximo.
-  const onTime = own && own.entryOk && own.late >= -thresholds.maximumDeviationMinutes;
+  // extremo en horario, aunque el otro se aleje más que el máximo. Con menos
+  // cobertura que el mínimo, sólo si lo que falta es el final (llegó y se fue
+  // temprano). Si falta por un hueco entre tramos, los extremos no alcanzan para
+  // reconocer el turno: una tardanza o salida anticipada no lo explicaría.
+  const leftEarly = own && own.span < thresholds.minimumCoverage && !own.exitOk;
+  const onTime = own && own.entryOk && own.late >= -thresholds.maximumDeviationMinutes && (own.coverage >= thresholds.minimumCoverage || leftEarly);
   const leftOnTime = own && own.exitOk && own.early >= -thresholds.maximumDeviationMinutes && own.coverage >= thresholds.minimumCoverage;
   const ownPlausible = own && (within(own) || onTime || leftOnTime) ? own : null;
   const [best, second] = fits.filter(within).sort(byDeviation);
@@ -141,8 +162,7 @@ export function evaluateFlexibleDay(input: { scheduled: ShiftOccurrence; candida
   if (best && (!second || second.deviation - best.deviation > thresholds.ambiguityMinutes)) {
     return { outcome: "ALTERNATIVO_INCOMPLETO", detected: best.occurrence, findings: deviations(best, true) };
   }
-  const last = closed[closed.length - 1]!;
-  return { outcome: "HORARIO_NO_IDENTIFICADO", detected: null, findings: [{ type: "HORARIO_NO_IDENTIFICADO", sessionId: closed[0]!.id, scheduledAt: scheduled.startAt, actualAt: closed[0]!.startAt, minutes: minutes(last.endAt, closed[0]!.startAt) }] };
+  return { outcome: "HORARIO_NO_IDENTIFICADO", detected: null, findings: [{ type: "HORARIO_NO_IDENTIFICADO", sessionId: closed[0]!.id, scheduledAt: scheduled.startAt, actualAt: closed[0]!.startAt, minutes: Math.round(workedMs(closed) / 60_000) }] };
 }
 
 /**
