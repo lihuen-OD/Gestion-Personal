@@ -285,7 +285,7 @@ describe.skipIf(!url)("Destinatarios de notificaciones del legajo contra Postgre
     let entitySeq = 0;
 
     /** Aviso propio de la prueba, ligado a una jornada nueva del legajo (o general si no hay legajo). */
-    async function notice(recipient: string, employeeKey: string | null, data: { eventAt?: Date; status?: "LEIDA" | "NO_LEIDA" } = {}) {
+    async function notice(recipient: string, employeeKey: string | null, data: { eventAt?: Date; lastActivityAt?: Date; status?: "LEIDA" | "NO_LEIDA" } = {}) {
       if (!employeeKey) return holder.systemNotification.create({ data: { recipientUserId: user[recipient]!, type: "AVISO", title: "t", message: "m", ...data } });
       entitySeq += 1;
       const shift = await clockShift(employeeKey, new Date(Date.UTC(2026, 9, 1, 12, entitySeq)));
@@ -582,6 +582,94 @@ describe.skipIf(!url)("Destinatarios de notificaciones del legajo contra Postgre
           expect((await holder.systemNotification.findUniqueOrThrow({ where: { id: own.id } })).status).toBe("NO_LEIDA");
         });
       }
+
+      // Sexta revisión: la revocación cae DESPUÉS de autorizar la página y antes de leer su contenido.
+      /** Corre `action` una vez, justo después de la sentencia que lee la página. */
+      async function listInterleaving(key: string, action: () => Promise<unknown>, query: Record<string, unknown> = page()) {
+        const reader = await authUser(key);
+        const scope = m.visibility.resolveNotificationScope(reader);
+        const original = m.prisma.$queryRaw.bind(m.prisma);
+        let done = false;
+        const spy = vi.spyOn(m.prisma, "$queryRaw").mockImplementation((async (...args: Parameters<typeof original>) => {
+          const sql = (args[0] as { strings?: readonly string[] }).strings?.join("?") ?? String(args[0]);
+          const rows = await original(...args);
+          if (!done && sql.includes("OFFSET")) { done = true; await action(); }
+          return rows;
+        }) as never);
+        try {
+          return await m.workforce.notifications(query as never, reader, scope);
+        } finally {
+          spy.mockRestore();
+          expect(done).toBe(true);
+        }
+      }
+      /** Aviso agrupado de G_GRANJA para `granja`, con su alerta y su nota de resolución. */
+      async function groupedNotice(title: string, eventAt = new Date("2026-11-10T11:00:00.000Z")) {
+        await holder.systemNotification.deleteMany({ where: { type: "ASISTENCIA_JORNADA", entityId: employee.G_GRANJA!, operationalDate: day("2026-11-10") } });
+        const work = await clockShift("G_GRANJA", eventAt);
+        const alert = await holder.shiftAlert.create({ data: { employeeId: employee.G_GRANJA!, workShiftId: work.id, type: "INGRESO_TARDE", actualAt: eventAt, status: "RESUELTA", resolutionNote: `nota ${title}` } });
+        return holder.systemNotification.create({
+          data: {
+            recipientUserId: user.granja!, type: "ASISTENCIA_JORNADA", title: "Novedades de asistencia", message: "m", entityType: "Employee", entityId: employee.G_GRANJA!, eventAt,
+            operationalDate: day("2026-11-10"),
+            incidents: { create: [{ type: "ALERTA_FICHADA", title, message: `mensaje ${title}`, link: `/secreto/${title}`, entityType: "ShiftAlert", entityId: alert.id, eventAt }] },
+          },
+        });
+      }
+
+      for (const [label, revoke] of revocations) {
+        it(`revocación (${label}) entre la página y su contenido: ni incidencias, ni nombre, ni legajo, ni identificadores`, async () => {
+          const grouped = await groupedNotice("PRIVADA");
+          const single = await notice("granja", "G_GRANJA");
+          const general = await notice("granja", null);
+          const before = JSON.stringify(await m.workforce.notifications(page(), await authUser("granja")));
+          for (const text of ["PRIVADA", "nota PRIVADA", grouped.id, single.id, "G_GRANJA"]) expect(before).toContain(text);
+          const listed = await listInterleaving("granja", revoke);
+          const body = JSON.stringify(listed);
+          for (const text of ["PRIVADA", "secreto", grouped.id, single.id, employee.G_GRANJA!, `"G_GRANJA"`]) expect(body).not.toContain(text);
+          expect(listed.meta.total).toBe(listed.items.length);
+          if (label !== "Nivel 3 desactivado") expect(listed.items.map((item) => item.id)).toContain(general.id);
+        });
+      }
+
+      it("revocación entre la página y su contenido: el cursor no nombra lo que se ocultó y la paginación sigue sin perder nada", async () => {
+        const at = (minute: number) => new Date(Date.UTC(2027, 0, 5, 12, minute));
+        const top = await notice("granja", null, { lastActivityAt: at(9) });
+        const hidden = await notice("granja", "G_GRANJA", { lastActivityAt: at(8) });
+        const next = await notice("granja", null, { lastActivityAt: at(7) });
+        const first = await listInterleaving("granja", revocations[0]![1], { page: 1, take: 2 });
+        expect(first.items.map((item) => item.id)).toEqual([top.id]);
+        expect(first.meta.hasMore).toBe(true);
+        expect(first.meta.nextCursor).not.toContain(hidden.id);
+        const { parseNotificationCursor } = await import("./notificationListing");
+        const second = await m.workforce.notifications({ page: 1, take: 1, after: parseNotificationCursor(first.meta.nextCursor!)! } as never, await authUser("granja"));
+        expect(second.items.map((item) => item.id)).toEqual([next.id]);
+      });
+
+      it("incidencia nueva entre la página y su contenido: se ve si el permiso sigue; si además se revocó, no", async () => {
+        const grouped = await groupedNotice("PRIMERA");
+        const add = (title: string) => holder.systemNotificationIncident.create({ data: { notificationId: grouped.id, type: "ALERTA_FICHADA", title, message: title, entityType: "ShiftAlert", entityId: title, eventAt: new Date("2026-11-10T12:00:00.000Z") } });
+        const visible = await listInterleaving("granja", () => add("SEGUNDA"));
+        expect((visible.items.find((item) => item.id === grouped.id) as unknown as { incidents: Array<{ title: string }> }).incidents.map((incident) => incident.title)).toEqual(["PRIMERA", "SEGUNDA"]);
+        const revoked = await listInterleaving("granja", async () => { await add("TERCERA"); await revocations[0]![1](); });
+        expect(JSON.stringify(revoked)).not.toMatch(/PRIMERA|SEGUNDA|TERCERA/);
+      });
+
+      it("destinatario: el contenido se relee sólo de los avisos propios, también sin restricción por grupos", async () => {
+        for (const key of ["granja", "libreN3", "planta"]) {
+          const grouped = await groupedNotice(`DE_${key}`);
+          await holder.systemNotification.update({ where: { id: grouped.id }, data: { recipientUserId: user[key]! } });
+          const giveAway = () => holder.systemNotification.update({ where: { id: grouped.id }, data: { recipientUserId: user.rrhh! } });
+          if (key === "granja") expect(JSON.stringify(await listInterleaving(key, giveAway))).not.toContain(`DE_${key}`);
+          else {
+            const original = m.prisma.systemNotification.count;
+            m.prisma.systemNotification.count = (async (...args: Parameters<typeof original>) => { const total = await original(...args); await giveAway(); return total; }) as never;
+            try { expect(JSON.stringify(await m.workforce.notifications(page(), await authUser(key)))).not.toContain(`DE_${key}`); }
+            finally { m.prisma.systemNotification.count = original; }
+          }
+          await holder.systemNotification.delete({ where: { id: grouped.id } });
+        }
+      });
 
       it("marcar como leído: fuera de alcance no; tras recuperar el grupo, sí; nunca la fila de otro destinatario; N3 sin restricción sin cambios", async () => {
         const own = await notice("granja", "G_GRANJA");

@@ -7,7 +7,8 @@ import { flexibleAttendanceDateKey } from "../shifts/flexibleShiftPolicy";
 import { shiftTemplateLikeSelect } from "../shifts/shiftTemplateRef.types";
 import { effectiveShiftTemplate } from "../shifts/templateRulesSnapshot";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
-import { calendarDayEventAt } from "./notificationListing";
+import { calendarDayEventAt, notificationFilterSql } from "./notificationListing";
+import { notificationScopeCte, notificationVisibleSql, type RestrictedNotificationScope } from "./notificationVisibility";
 
 /**
  * Notificación agrupada de asistencia (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md):
@@ -133,17 +134,28 @@ export type AttendanceIncidentState = {
 
 export type AttendanceIncidentView = Pick<SystemNotificationIncident, "id" | "type" | "priority" | "title" | "message" | "entityType" | "link" | "eventAt"> & { state: AttendanceIncidentState | null };
 
+type StateSource = Omit<AttendanceIncidentState, "kind">;
+type AlertStateRow = { type: string } & StateSource;
+type ReviewRow = { status: string; reviewStatus: AttendanceIncidentState["status"]; reviewedAt: Date | null; reviewNote: string | null };
+
+const alertState = ({ type, status, severity, differenceMinutes, resolvedAt, resolutionNote }: AlertStateRow): AttendanceIncidentState => ({ kind: type, status, severity, differenceMinutes, resolvedAt, resolutionNote });
+const reviewState = (kind: string, status: AttendanceIncidentState["status"], row: Pick<ReviewRow, "reviewedAt" | "reviewNote">): AttendanceIncidentState => ({ kind, status, severity: null, differenceMinutes: null, resolvedAt: row.reviewedAt, resolutionNote: row.reviewNote });
+/** Falta de salida: deja de estar pendiente al revisarla o al completar la jornada. */
+const missingExitStatus = (shift: Pick<ReviewRow, "status" | "reviewStatus">) => (shift.reviewStatus === "PENDIENTE" && shift.status !== "FALTA_SALIDA" ? "RESUELTA" : shift.reviewStatus);
+
 /**
  * Hechos de las notificaciones agrupadas de la página, en orden de ocurrencia,
- * con su estado vigente. El estado sólo se informa si el legajo sigue en el
- * alcance del usuario; el aviso que ya recibió no cambia. Se lee DESPUÉS de las
- * filas: puede traer un hecho más nuevo que `revision`, nunca uno menos.
+ * con su estado vigente. Para quien no tiene restricción por grupos
+ * (`loadVisibleNotificationContent` es el del Nivel 3 restringido): sólo de
+ * avisos propios, y el estado sólo si el legajo sigue en su alcance; el aviso
+ * que ya recibió no cambia. Se lee DESPUÉS de las filas: puede traer un hecho
+ * más nuevo que `revision`, nunca uno menos.
  */
 export async function loadAttendanceIncidents(notifications: ReadonlyArray<Pick<SystemNotification, "id" | "operationalDate">>, user: Express.AuthUser): Promise<Map<string, AttendanceIncidentView[]>> {
   const groupIds = notifications.filter((item) => item.operationalDate).map((item) => item.id);
   const result = new Map<string, AttendanceIncidentView[]>(groupIds.map((id) => [id, []]));
   if (!groupIds.length) return result;
-  const rows = await prisma.systemNotificationIncident.findMany({ where: { notificationId: { in: groupIds } }, orderBy: [{ eventAt: "asc" }, { createdAt: "asc" }, { id: "asc" }] });
+  const rows = await prisma.systemNotificationIncident.findMany({ where: { notificationId: { in: groupIds }, notification: { recipientUserId: user.id } }, orderBy: [{ eventAt: "asc" }, { createdAt: "asc" }, { id: "asc" }] });
   const idsOf = (entityType: string) => [...new Set(rows.filter((row) => row.entityType === entityType).map((row) => row.entityId))];
   const employee = employeeAccessWhere(user);
   const [alertIds, shiftIds, inactivityIds] = [idsOf("ShiftAlert"), idsOf("WorkShift"), idsOf("AttendanceInactivityIncident")];
@@ -152,19 +164,68 @@ export async function loadAttendanceIncidents(notifications: ReadonlyArray<Pick<
     shiftIds.length ? prisma.workShift.findMany({ where: { id: { in: shiftIds }, employee }, select: { id: true, status: true, reviewStatus: true, reviewedAt: true, reviewNote: true } }) : [],
     inactivityIds.length ? prisma.attendanceInactivityIncident.findMany({ where: { id: { in: inactivityIds }, employee }, select: { id: true, status: true, reviewedAt: true, reviewNote: true } }) : [],
   ]);
-  const states = new Map<string, Omit<AttendanceIncidentState, "kind"> & { kind?: string }>();
-  for (const { id, type, ...alert } of alerts) states.set(`ShiftAlert|${id}`, { kind: type, ...alert });
-  for (const shift of shifts) {
-    // Falta de salida: deja de estar pendiente al revisarla o al completar la jornada.
-    const status = shift.reviewStatus === "PENDIENTE" && shift.status !== "FALTA_SALIDA" ? "RESUELTA" : shift.reviewStatus;
-    states.set(`WorkShift|${shift.id}`, { status, severity: null, differenceMinutes: null, resolvedAt: shift.reviewedAt, resolutionNote: shift.reviewNote });
-  }
-  for (const incident of inactivity) {
-    states.set(`AttendanceInactivityIncident|${incident.id}`, { status: incident.status, severity: null, differenceMinutes: null, resolvedAt: incident.reviewedAt, resolutionNote: incident.reviewNote });
-  }
+  const states = new Map<string, (kind: string) => AttendanceIncidentState>();
+  for (const alert of alerts) states.set(`ShiftAlert|${alert.id}`, () => alertState(alert));
+  for (const shift of shifts) states.set(`WorkShift|${shift.id}`, (kind) => reviewState(kind, missingExitStatus(shift), shift));
+  for (const incident of inactivity) states.set(`AttendanceInactivityIncident|${incident.id}`, (kind) => reviewState(kind, incident.status, incident));
   for (const { id, notificationId, type, priority, title, message, entityType, entityId, link, eventAt } of rows) {
-    const state = states.get(`${entityType}|${entityId}`);
-    result.get(notificationId)!.push({ id, type, priority, title, message, entityType, link, eventAt, state: state ? { ...state, kind: state.kind ?? type } : null });
+    result.get(notificationId)!.push({ id, type, priority, title, message, entityType, link, eventAt, state: states.get(`${entityType}|${entityId}`)?.(type) ?? null });
+  }
+  return result;
+}
+
+export type NotificationEmployee = { id: string; legajo: string; firstName: string; lastName: string };
+export type NotificationContent = { employee: NotificationEmployee | undefined; incidents: AttendanceIncidentView[] };
+
+type ContentRow = {
+  notificationId: string;
+  employeeId: string | null; legajo: string; firstName: string; lastName: string;
+  id: string | null; type: string; priority: string; title: string; message: string; entityType: string; link: string | null; eventAt: Date;
+  alertType: string | null; alertStatus: AttendanceIncidentState["status"]; severity: string | null; differenceMinutes: number | null; resolvedAt: Date | null; resolutionNote: string | null;
+  shiftStatus: string | null; shiftReviewStatus: AttendanceIncidentState["status"]; shiftReviewedAt: Date | null; shiftReviewNote: string | null;
+  inactivityStatus: AttendanceIncidentState["status"] | null; inactivityReviewedAt: Date | null; inactivityReviewNote: string | null;
+};
+
+/**
+ * Todo lo que el listado agrega a las filas de un Nivel 3 restringido (legajo,
+ * incidencias y su estado), en UNA sentencia que vuelve a autorizar cada aviso
+ * con el alcance vigente. Un id ausente del resultado dejó de ser visible desde
+ * que se leyó la página: no se devuelve nada de él, ni la fila.
+ */
+export async function loadVisibleNotificationContent(ids: readonly string[], recipientUserId: string, scope: RestrictedNotificationScope): Promise<Map<string, NotificationContent>> {
+  const result = new Map<string, NotificationContent>();
+  if (!ids.length) return result;
+  const rows = await prisma.$queryRaw<ContentRow[]>`
+    ${notificationScopeCte(scope)}
+    SELECT n.id AS "notificationId", emp.id AS "employeeId", emp.legajo, emp."firstName", emp."lastName",
+           i.id, i.type, i.priority, i.title, i.message, i."entityType", i.link, i."eventAt",
+           a.type::text AS "alertType", a.status::text AS "alertStatus", a.severity::text AS severity, a."differenceMinutes", a."resolvedAt", a."resolutionNote",
+           w.status::text AS "shiftStatus", w."reviewStatus"::text AS "shiftReviewStatus", w."reviewedAt" AS "shiftReviewedAt", w."reviewNote" AS "shiftReviewNote",
+           x.status::text AS "inactivityStatus", x."reviewedAt" AS "inactivityReviewedAt", x."reviewNote" AS "inactivityReviewNote"
+    FROM "SystemNotification" n
+    LEFT JOIN "Employee" emp ON emp.id = CASE n."entityType"
+      WHEN 'Employee' THEN n."entityId"
+      WHEN 'ShiftAlert' THEN (SELECT e."employeeId" FROM "ShiftAlert" e WHERE e.id = n."entityId")
+      WHEN 'WorkShift' THEN (SELECT e."employeeId" FROM "WorkShift" e WHERE e.id = n."entityId")
+      WHEN 'AttendanceInactivityIncident' THEN (SELECT e."employeeId" FROM "AttendanceInactivityIncident" e WHERE e.id = n."entityId")
+    END
+    LEFT JOIN "SystemNotificationIncident" i ON i."notificationId" = n.id
+    LEFT JOIN "ShiftAlert" a ON i."entityType" = 'ShiftAlert' AND a.id = i."entityId" AND a."employeeId" IN (SELECT id FROM notification_scope)
+    LEFT JOIN "WorkShift" w ON i."entityType" = 'WorkShift' AND w.id = i."entityId" AND w."employeeId" IN (SELECT id FROM notification_scope)
+    LEFT JOIN "AttendanceInactivityIncident" x ON i."entityType" = 'AttendanceInactivityIncident' AND x.id = i."entityId" AND x."employeeId" IN (SELECT id FROM notification_scope)
+    WHERE n.id IN (${Prisma.join(ids)}) AND ${notificationFilterSql({ recipientUserId })} AND ${notificationVisibleSql()}
+    ORDER BY i."eventAt", i."createdAt", i.id`;
+  for (const row of rows) {
+    const { employeeId, legajo, firstName, lastName } = row;
+    const content = result.get(row.notificationId) ?? { employee: employeeId ? { id: employeeId, legajo, firstName, lastName } : undefined, incidents: [] };
+    result.set(row.notificationId, content);
+    if (!row.id) continue;
+    const { id, type, priority, title, message, entityType, link, eventAt } = row;
+    const state = row.alertType !== null ? alertState({ ...row, type: row.alertType, status: row.alertStatus })
+      : row.shiftStatus !== null ? reviewState(type, missingExitStatus({ status: row.shiftStatus, reviewStatus: row.shiftReviewStatus }), { reviewedAt: row.shiftReviewedAt, reviewNote: row.shiftReviewNote })
+      : row.inactivityStatus !== null ? reviewState(type, row.inactivityStatus, { reviewedAt: row.inactivityReviewedAt, reviewNote: row.inactivityReviewNote })
+      : null;
+    content.incidents.push({ id, type, priority, title, message, entityType, link, eventAt, state });
   }
   return result;
 }
