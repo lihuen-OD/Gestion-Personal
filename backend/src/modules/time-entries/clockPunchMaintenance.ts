@@ -5,6 +5,7 @@ import { storageFilesRepository } from "../../shared/storage/storageFiles.reposi
 import { runAttendanceInactivityCatchUp } from "./attendanceInactivityScheduler";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
 import { runMissingEntryCatchUp } from "./missingEntryScheduler";
+import { runFlexibleShiftEvaluations } from "../shifts/flexibleShiftEvaluation.service";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
 import { clockDevicesService } from "../clock-devices/clockDevices.service";
 import { processStorageArchiveBatch } from "../../shared/storage/storageArchive.worker";
@@ -63,6 +64,18 @@ async function runMaintenanceTick() {
       }
     } catch (error) {
       console.error("MISSING_EXPECTED_ENTRY_CHECK_FAILED", {
+        severity: "critical",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    // Evaluación diferida de los grupos flexibles o en sombra
+    // (SMART_ATTENDANCE_NOTIFICATIONS.md §B). Después de vencer jornadas abiertas.
+    try {
+      const flexible = await withTransferScope("flexibleShiftEvaluations", () => runFlexibleShiftEvaluations(new Date(now)));
+      if (flexible.evaluated > 0 || flexible.failed > 0) console.info("FLEXIBLE_SHIFT_EVALUATED", flexible);
+    } catch (error) {
+      console.error("FLEXIBLE_SHIFT_EVALUATION_RUN_FAILED", {
         severity: "critical",
         error: error instanceof Error ? error.message : String(error),
       });

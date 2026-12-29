@@ -13,6 +13,8 @@ vi.mock("../workforce-management/attendanceNotifications", () => ({
 }));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     employee: { findMany: vi.fn() },
     attendancePunch: { findMany: vi.fn() },
     workShift: { findMany: vi.fn() },
@@ -221,7 +223,7 @@ describe("detectAttendanceInactivity — Etapa 15M.19B (universo de candidatos p
 
   it("no toca ninguna tabla de liquidación (el mock de Prisma sólo expone los modelos de asistencia/inactividad)", () => {
     expect(Object.keys(mockedPrisma).sort()).toEqual(
-      ["$transaction", "attendanceInactivityIncident", "attendancePunch", "employee", "employeeAssignment", "novelty", "timeEntry", "user", "userSupervisionAssignment", "workShift"].sort(),
+      ["$transaction", "attendanceInactivityIncident", "attendancePunch", "employee", "employeeAssignment", "novelty", "shiftGroupEvaluationMode", "timeEntry", "user", "userSupervisionAssignment", "workShift"].sort(),
     );
   });
 

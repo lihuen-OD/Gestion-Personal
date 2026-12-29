@@ -17,6 +17,8 @@ import { buildTemplateRulesSnapshot } from "./templateRulesSnapshot";
 vi.mock("../workforce-management/attendanceNotifications", () => ({ recordAttendanceIncident: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     shiftAssignment: { findMany: vi.fn(), findUnique: vi.fn() },
     shiftTemplate: { findMany: vi.fn(), findUnique: vi.fn() },
     workShift: { update: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn() },

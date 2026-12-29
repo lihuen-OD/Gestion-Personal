@@ -28,6 +28,7 @@ vi.mock("./attendanceInactivityScheduler", () => ({ runAttendanceInactivityCatch
 vi.mock("./missingEntry.service", () => ({ checkMissingExpectedEntries: vi.fn().mockResolvedValue({ candidates: 0, due: 0, created: 0, resolved: 0 }) }));
 vi.mock("./missingEntryScheduler", () => ({ runMissingEntryCatchUp: vi.fn().mockResolvedValue({ detectedTotal: 0, ranDates: [], bootstrapped: false }) }));
 vi.mock("../shifts/openShiftMonitor.service", () => ({ checkMissingOutRisk: vi.fn().mockResolvedValue({ checked: 0, created: 0 }) }));
+vi.mock("../shifts/flexibleShiftEvaluation.service", () => ({ runFlexibleShiftEvaluations: vi.fn().mockResolvedValue({ evaluated: 0, postponed: 0, failed: 0 }) }));
 vi.mock("../clock-devices/clockDevices.service", () => ({ clockDevicesService: { cleanupStalePending: vi.fn().mockResolvedValue({ deleted: 0 }) } }));
 vi.mock("../../shared/storage/storageArchive.worker", () => ({ processStorageArchiveBatch: vi.fn().mockResolvedValue(undefined) }));
 

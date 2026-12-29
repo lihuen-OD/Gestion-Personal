@@ -6,6 +6,7 @@ import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.re
 import { argentinaCalendarDate, argentinaDateParts, argentinaDayRange, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
+import { employeesWithFlexibleDay } from "../shifts/flexibleShiftPolicy";
 import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
 import { isStillObligated, loadHolidayObligations, type HolidayObligations } from "../shifts/holidayObligation";
 import { closestOccurrence } from "../shifts/workShiftEvaluation.service";
@@ -463,7 +464,9 @@ export async function detectAttendanceInactivity(dateKey: string): Promise<{ dat
   // SIN_ACTIVIDAD_REGISTRADA. Se excluye desde el principio, así el resultado
   // no depende del orden en que corran este proceso y el de falta de ingreso.
   const blockObligated = new Set(allCandidates.filter((candidate) => candidate.block).map((candidate) => candidate.employeeId));
-  const obligationCandidates = blockObligated.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId)) : allCandidates;
+  // Evaluación flexible: registra ella la posible ausencia (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+  const flexible = await employeesWithFlexibleDay(allCandidates, dateKey);
+  const obligationCandidates = blockObligated.size || flexible.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId) && !flexible.has(candidate.employeeId)) : allCandidates;
   // Convocados al feriado sin turno (§20): obligación de día sin horario; la
   // única alerta posible es ésta, al terminar el día. Lo mismo para un turno sin
   // horario fijo con control de ausencia diaria.

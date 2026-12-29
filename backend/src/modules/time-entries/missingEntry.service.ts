@@ -4,6 +4,7 @@ import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { resolveRotationBlockCandidates, resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
+import { employeesWithFlexibleDay } from "../shifts/flexibleShiftPolicy";
 import { resolveRotationObligations } from "../shifts/rotationObligation.service";
 import { isStillObligated, loadHolidayObligations } from "../shifts/holidayObligation";
 import { lateEntryThresholdMs } from "../shifts/workShiftEvaluation.service";
@@ -378,9 +379,17 @@ export async function checkMissingExpectedEntries(now: Date = new Date()): Promi
   const fixedCandidates = candidates.filter((candidate) => !isBlockCandidate(candidate));
   const blockCandidates = [...yesterdayTail, ...candidates.filter(isBlockCandidate)];
 
-  const due = fixedCandidates.filter((candidate) => isToleranceExpired(candidate, now));
+  // Grupos en evaluación flexible: la ausencia se decide al final de la jornada
+  // (SMART_ATTENDANCE_NOTIFICATIONS.md §B), no al vencer la tolerancia.
+  const [flexibleToday, flexibleYesterday] = await Promise.all([
+    employeesWithFlexibleDay(candidates, dateKey),
+    employeesWithFlexibleDay(yesterdayTail.length ? yesterdayCandidates : [], previousCalendarDateKey(dateKey)),
+  ]);
+  const isDeferred = (candidate: WorkObligationCandidate) => (candidate.block && candidate.block.operationalDate !== dateKey ? flexibleYesterday : flexibleToday).has(candidate.employeeId);
+
+  const due = fixedCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !isDeferred(candidate));
   const created = await createMissingEntryIncidents(dateKey, due, now);
-  const blockDue = blockCandidates.filter((candidate) => isToleranceExpired(candidate, now));
+  const blockDue = blockCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !isDeferred(candidate));
   const blockOutcome = await createMissingBlockIncidents(blockDue, now);
   reportAttendanceHistoryConflicts(blockOutcome.reconciliationRequired);
 
@@ -420,11 +429,12 @@ export async function checkMissingEntriesForElapsedDate(
   if (!candidates.length) return { created: 0, resolved: 0 };
   const fixedCandidates = candidates.filter((candidate) => !isBlockCandidate(candidate));
   const blockCandidates = candidates.filter(isBlockCandidate);
-  const created = await createMissingEntryIncidents(dateKey, fixedCandidates, now);
+  const flexible = await employeesWithFlexibleDay(candidates, dateKey);
+  const created = await createMissingEntryIncidents(dateKey, fixedCandidates.filter((candidate) => !flexible.has(candidate.employeeId)), now);
   // R4.3b: aun en una fecha elapsada, sólo bloques efectivamente vencidos
   // (uno que empieza cerca de la medianoche con tolerancia larga lo toma el
   // tick intradía del día siguiente).
-  const blockOutcome = await createMissingBlockIncidents(blockCandidates.filter((candidate) => isToleranceExpired(candidate, now)), now);
+  const blockOutcome = await createMissingBlockIncidents(blockCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !flexible.has(candidate.employeeId)), now);
   reportAttendanceHistoryConflicts(blockOutcome.reconciliationRequired);
   const resolved = (await resolvePendingMissingEntries(dateKey, fixedCandidates)) + (await resolvePendingBlockIncidents(blockCandidates));
   return {
