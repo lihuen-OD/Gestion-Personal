@@ -48,7 +48,14 @@ Consecuencia: un aviso recuperado por catch-up queda arriba, porque es actividad
 
 ### A.4 Permisos
 
-Los destinatarios se resuelven por hecho, como antes: cada uno sólo tiene en su notificación las incidencias que le correspondían. El estado vigente se informa sólo si el legajo sigue en el alcance del usuario (`employeeAccessWhere`).
+Los destinatarios se resuelven por hecho, como antes: cada uno sólo tiene en su notificación las incidencias que le correspondían. El estado vigente se informa sólo si el legajo sigue en el alcance del usuario.
+
+El contenido (incidencias, legajo, nombre y estado) se lee después de la página y **se vuelve a autorizar en su propia sentencia**:
+
+- **Nivel 3 restringido por grupos** (`loadVisibleNotificationContent`): una sola sentencia con el alcance vigente y el mismo predicado que la página. Si el aviso dejó de ser visible entre las dos lecturas, se descarta entero; total, "hay más" y cursor se calculan después, así que tampoco lo cuentan ni lo nombran.
+- **El resto** (`loadAttendanceIncidents`): sólo avisos propios. Conservan lo ya recibido, por la decisión de `NOTIFICATION_SHIFT_GROUP_SCOPE.md`; el estado sí exige alcance.
+
+No se usa una transacción: con lectura confirmada no evita la revocación intermedia, y con una foto fija seguiría mostrando un permiso ya revocado. Una incidencia que entra entre las dos lecturas se muestra si el permiso sigue; marcar como leída con la revisión anterior no la oculta (A.3).
 
 ## B. Evaluación flexible y diferida
 
@@ -149,6 +156,15 @@ Estados de la fila. "Reclamada" no es un valor de `status`: es `PENDIENTE` con e
 `GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje. Los logs tampoco lo llevan (`shared/errors/errorCode.ts`): un error de PostgreSQL incluye la fila rechazada, con nombre, legajo y texto del aviso. Se registran el código y el SQLSTATE.
 
 Mientras tanto no se generan ingreso tarde o anticipado, salida anticipada o tardía, fuera de turno, jornada insuficiente ni falta de ingreso. **Siguen inmediatos** jornada extendida, conceptos, falta de salida, actividad en franco y problemas de configuración.
+
+**Salida cerca del turno siguiente (rotación).** El fichador la señala comparando con el turno programado. En una jornada flexible se compara con el turno que la entrada empezó (el más cercano de los posibles, B.2):
+
+| La salida | Qué se registra |
+|---|---|
+| Está dentro de ese turno o su tolerancia (alternativo completo) | Nada |
+| Llegó después | `POSIBLE_OLVIDO_SALIDA` con el contexto, nunca `SALIDA_TARDIA`. Un solo aviso: si además hay jornada extendida o concepto no habilitado, avisa esa |
+
+Si el posible olvido ya estaba pendiente, sigue pendiente sin otro aviso; si una persona ya lo revisó, no se reabre. En `NORMAL` y en sombra sigue siendo `SALIDA_TARDIA`.
 
 **Concurrencia.** Jornadas, horas manuales, franco, novedad y exclusión de feriado se leen después de bloquear la jornada (día → cobertura, el orden de francos y faltas), en la transacción que escribe. El lock de fichada no se toma, porque haría fallar un ingreso real: si hay un ingreso en curso, la ausencia se pospone.
 
@@ -307,7 +323,8 @@ Cumplido el criterio, no se piden más revisiones. La ampliación no vale para o
 | Revisión | Alcance | Estado |
 |---|---|---|
 | Quinta | Diff completo contra `origin/pre-development` | 2 P1 y 2 P2, corregidos (§B.15) |
-| Sexta | Diff completo contra `origin/pre-development` | Pendiente |
+| Sexta | Diff completo contra `origin/pre-development` | 2 P1 y 1 P2, corregidos (§B.16) |
+| Séptima | Diff completo contra `origin/pre-development` | Pendiente |
 
 ### B.15 Quinta revisión: atribución y reintentos (2026-12-29)
 
@@ -331,3 +348,25 @@ La auditoría de los dos subsistemas encontró además, ya corregido:
 **Costo.** Sin grupos flexibles: una lectura más, de una tabla vacía, por chequeo con fichadas. Con ellos, sólo se atribuyen las fichadas que coinciden con una obligación y cuyo ingreso no se evaluó; turnos y obligaciones se cargan en lote.
 
 Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", con 3.000 combinaciones en las que resolver al fichar y al evaluar da lo mismo) y `flexibleShift.integration.test.ts` ("reingresos entre dos noches", "fichada confirmada cuyo post-proceso no corrió", "reclamos superpuestos e interrupciones").
+
+### B.16 Sexta revisión: alertas inmediatas, permisos y páginas (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| P1: la salida de rotación reactivaba `SALIDA_TARDIA` | El respaldo de rotación se aplicaba después de excluir las alertas horarias, y con el turno programado | Se decide con el turno que la entrada empezó y nunca afirma una salida tardía (B.4) |
+| P1: las incidencias agrupadas se leían sin volver a autorizar | La segunda consulta sólo usaba los identificadores de la primera | Una sentencia autorizada para todo el contenido (A.4) |
+| P2: un día partido entre páginas parecía completo | Se comparaba el día del hecho con el de la última actividad como si el orden fuera por hecho | Sólo están completos los días posteriores a la última actividad cargada |
+
+**Por qué alcanza ese criterio.** Lo que falta cargar tiene actividad igual o anterior a la de la última fila, y ningún aviso tiene actividad anterior a su hecho (los previos a la migración la tienen igual; los nuevos, la del momento en que se crean). Mientras el día pueda seguir, la tarjeta lo avisa y no dice "Todas leídas". Las jornadas agrupadas por el backend son una sola notificación y nunca se parten.
+
+**Auditoría focalizada.**
+
+| Qué se buscó | Resultado |
+|---|---|
+| Otros respaldos que salteen la evaluación diferida | Ninguno. Se revisaron todos los que crean alertas: ingreso con y sin bloque, cambio de bloque, salida, riesgo de olvido, vencimiento, franco y horas manuales. Quedan inmediatas sólo las de B.4 |
+| Consultas secundarias con identificadores ya autorizados | El mismo problema tenían el nombre y el legajo de **todos** los avisos del listado, y el estado de las incidencias, que usaba los grupos leídos al autenticar. Corregido en la misma sentencia. Las evaluaciones flexibles y sus pendientes son sólo de RRHH |
+| Agrupaciones y contadores | "Todas leídas" podía ser falso en un día partido. Total, campana y "hay más" se cuentan en la base; "grupos visibles" ya dice que es lo cargado |
+
+**Costo.** El listado del Nivel 3 restringido pasa a 4 consultas en total (antes, 3 más las del contenido). El resto no suma ninguna.
+
+**Queda igual, a propósito:** el fichador sigue pidiendo confirmar esa salida aunque el alternativo esté completo, porque no conoce la modalidad. No cambia horas ni bloquea.
