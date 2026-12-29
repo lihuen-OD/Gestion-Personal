@@ -864,3 +864,19 @@ describe("ShiftAlertsPage — debounce del filtro Desde/Hasta", () => {
     expect(getAll().mock.calls.length).toBe(callsBefore + 1);
   });
 });
+
+// Evaluación flexible (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+describe("ShiftAlertsPage — evaluación flexible", () => {
+  it.each([
+    ["POSIBLE_INGRESO_TARDE", "Posible llegada tarde"],
+    ["POSIBLE_SALIDA_ANTICIPADA", "Posible salida anticipada"],
+    ["HORARIO_NO_IDENTIFICADO", "Horario no identificado"],
+  ] as const)("%s se muestra con su nombre, nunca con el código", async (type, label) => {
+    vi.mocked(shiftAlertApiService.getAll).mockResolvedValue({ data: [buildAlert({ type, status: "PENDIENTE" })], meta: { total: 1, pageSize: 20, hasMore: false, nextBefore: null } });
+
+    renderPage();
+
+    expect((await screen.findAllByText(label)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(type)).not.toBeInTheDocument();
+  });
+});

@@ -49,6 +49,10 @@ const TYPE_LABELS: Record<ShiftAlertType, string> = {
   // R4.5: informativa (llega ya resuelta), nunca un incumplimiento.
   TRABAJO_NO_PROGRAMADO: "Trabajo no programado",
   INGRESO_FUERA_DE_VENTANA: "Ingreso fuera del horario del turno",
+  // Evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B): posibles, no confirmadas.
+  POSIBLE_INGRESO_TARDE: "Posible llegada tarde",
+  POSIBLE_SALIDA_ANTICIPADA: "Posible salida anticipada",
+  HORARIO_NO_IDENTIFICADO: "Horario no identificado",
 };
 
 // R4.5 (SHIFT_ROTATION_AUDIT_PLAN.md §25.7): clasificaciones informativas. Se
@@ -129,9 +133,12 @@ const GROUP_MAIN_ALERT_PRIORITY: ShiftAlertType[] = [
   "JORNADA_INSUFICIENTE",
   "SEGMENTO_SIN_CLASIFICAR",
   "TURNO_NO_IDENTIFICADO",
+  "HORARIO_NO_IDENTIFICADO",
+  "POSIBLE_SALIDA_ANTICIPADA",
   "INGRESO_FUERA_DE_VENTANA",
   "SHIFT_NOT_ENABLED_FOR_EMPLOYEE",
   "INGRESO_TARDE",
+  "POSIBLE_INGRESO_TARDE",
   "INGRESO_ANTICIPADO",
   "DESCANSO_INSUFICIENTE",
   "POSSIBLE_SHIFT_CONFIGURATION_MISSING",
