@@ -1,4 +1,5 @@
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { isInactivityCheckDue, previousOperationalDateKey } from "./attendanceInactivity.service";
 import { buildPendingDateKeys } from "./attendanceInactivityScheduler";
@@ -100,7 +101,7 @@ export async function runMissingEntryCatchUp(reference: Date = new Date()): Prom
       console.error("MISSING_ENTRY_CATCHUP_DATE_FAILED", {
         severity: "critical",
         dateKey,
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
       return { ranDates, detectedTotal, bootstrapped, failedDate: dateKey };
     }

@@ -1,5 +1,6 @@
 import type { WorkShift } from "@prisma/client";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
+import { errorCode } from "../../shared/errors/errorCode";
 import { argentinaDateKey, argentinaDateParts, argentinaDayRange, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
 import { formatMinutes } from "../../shared/datetime/duration";
 import type { z } from "zod";
@@ -283,7 +284,7 @@ export async function notifyShiftAlert(alert: { id: string; employeeId: string; 
       severity: "warning",
       shiftAlertId: alert.id,
       type: alert.type,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -911,7 +912,7 @@ export async function evaluateShiftExit(
       severity: "critical",
       employeeId,
       workShiftId,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }

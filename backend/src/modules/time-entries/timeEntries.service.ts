@@ -3,6 +3,7 @@ import { loadNoveltyCoverageForAccounting } from "../novelties/noveltyCoverageAc
 import { createHash } from "node:crypto";
 import { Prisma, type AttendanceInactivityIncident, type HourConceptKind, type WorkShift, type WorkShiftSource } from "@prisma/client";
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { AppError } from "../../shared/errors/AppError";
@@ -106,7 +107,7 @@ async function evaluateShiftExitSafely(...args: Parameters<typeof evaluateShiftE
       severity: "critical",
       employeeId: args[0],
       workShiftId: args[1],
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -1042,7 +1043,7 @@ export async function notifyMissingExit(employeeId: string, workShiftId: string,
     console.error("MISSING_EXIT_NOTIFY_FAILED", {
       severity: "warning",
       workShiftId,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -1337,7 +1338,7 @@ export const timeEntriesService = {
     // cierre dejó la jornada observada con su alerta; el aviso sale acá (sin
     // post-proceso en el cierre manual). Best-effort: nunca revierte el cierre.
     await notifyManualHoursConflict(created.workShift.id).catch((error: unknown) => {
-      console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, error: error instanceof Error ? error.message : String(error) });
+      console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, code: errorCode(error) });
     });
 
     await auditService.register({
@@ -1463,7 +1464,7 @@ export const timeEntriesService = {
       // alta dejó la jornada observada con su revisión; el aviso sale acá,
       // igual que en el cierre manual. Best-effort: nunca revierte el alta.
       await notifyManualHoursConflict(created.workShift.id).catch((error: unknown) => {
-        console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, error: error instanceof Error ? error.message : String(error) });
+        console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, code: errorCode(error) });
       });
 
       await auditService.register({

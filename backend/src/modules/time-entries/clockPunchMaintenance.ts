@@ -1,4 +1,5 @@
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import { timeEntriesRepository } from "./timeEntries.repository";
 import { notifyMissingExit } from "./timeEntries.service";
 import { storageFilesRepository } from "../../shared/storage/storageFiles.repository";
@@ -38,7 +39,7 @@ async function runMaintenanceTick() {
           console.error("CLOCK_WORK_SHIFT_NOTIFY_FAILED", {
             severity: "critical",
             workShiftId: item.workShiftId,
-            error: error instanceof Error ? error.message : String(error),
+            code: errorCode(error),
           });
         }
       }
@@ -48,7 +49,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("CLOCK_MISSING_OUT_RISK_CHECK_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -65,7 +66,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("MISSING_EXPECTED_ENTRY_CHECK_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -77,7 +78,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("FLEXIBLE_SHIFT_EVALUATION_RUN_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -133,7 +134,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("ATTENDANCE_INACTIVITY_CATCHUP_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -148,7 +149,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("MISSING_ENTRY_CATCHUP_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
