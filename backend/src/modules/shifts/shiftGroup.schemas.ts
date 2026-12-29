@@ -41,13 +41,19 @@ export const setEvaluationModeSchema = z
   .object({ mode: z.enum(["NORMAL", "FLEXIBLE_DIFERIDO"]), shadow: z.boolean().default(false), effectiveFrom: dateKey })
   .refine((value) => value.mode === "NORMAL" || !value.shadow, { message: "La prueba en sombra sólo corresponde a la modalidad normal", path: ["shadow"] });
 
+/** Una fila por persona y día: `take` acotado. */
+const pagination = { page: z.coerce.number().int().min(1).max(100_000).default(1), take: z.coerce.number().int().min(1).max(100).default(50) };
+
+export const pendingEvaluationsQuerySchema = z.object(pagination);
+
 export const flexibleEvaluationsQuerySchema = z
-  .object({ dateFrom: dateKey, dateTo: dateKey })
+  .object({ dateFrom: dateKey, dateTo: dateKey, ...pagination })
   .refine((value) => value.dateFrom <= value.dateTo, { message: "La fecha «Desde» no puede ser posterior a «Hasta»", path: ["dateFrom"] })
   .refine((value) => value.dateFrom > value.dateTo || calendarDaysBetweenKeys(value.dateFrom, value.dateTo) <= 31, { message: "Elegí un rango de hasta 31 días", path: ["dateTo"] });
 
 export type SetEvaluationModeInput = z.infer<typeof setEvaluationModeSchema>;
 export type FlexibleEvaluationsQuery = z.infer<typeof flexibleEvaluationsQuerySchema>;
+export type PendingEvaluationsQuery = z.infer<typeof pendingEvaluationsQuerySchema>;
 export type CreateShiftGroupInput = z.infer<typeof createShiftGroupSchema>;
 export type UpdateShiftGroupInput = z.infer<typeof updateShiftGroupSchema>;
 export type ListShiftGroupsQuery = z.infer<typeof listShiftGroupsQuerySchema>;

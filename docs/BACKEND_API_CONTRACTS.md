@@ -2288,7 +2288,9 @@ Todas las rutas requieren `requireAuth`.
 | DELETE | `/groups/:id` | RRHH | Eliminar un grupo sin plantillas ni rotaciones |
 | GET | `/groups/:id/evaluation-mode` | RRHH | Modalidad de evaluación vigente y su historia |
 | PUT | `/groups/:id/evaluation-mode` | RRHH | Definir la modalidad desde una fecha futura |
-| GET | `/groups/:id/flexible-evaluations` | RRHH | Resultados de la evaluación flexible o en sombra (`dateFrom`, `dateTo`, hasta 31 días) |
+| GET | `/groups/:id/flexible-evaluations` | RRHH | Resultados de la evaluación flexible o en sombra (`dateFrom`, `dateTo`, hasta 31 días; `page`, `take`) |
+| GET | `/groups/:id/flexible-evaluations/pending` | RRHH | Evaluaciones sin terminar (`page`, `take`) |
+| POST | `/groups/:id/flexible-evaluations/pending/retry` | RRHH | Reintentar ya lo que falló, agotado incluido |
 
 #### Evaluación flexible por grupo
 
@@ -2296,7 +2298,9 @@ Fuente: `docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md` §B.
 
 - `PUT` recibe `{ mode: "NORMAL" | "FLEXIBLE_DIFERIDO", shadow: boolean, effectiveFrom: "AAAA-MM-DD" }`. `shadow` sólo con `NORMAL`. `effectiveFrom` hoy o anterior → `400 SHIFT_GROUP_MODE_NOT_FUTURE`. Repetir la fecha reemplaza el cambio programado.
 - `GET`/`PUT` devuelven `{ current: { mode, shadow, effectiveFrom }, history: [...] }`. Sin configuración: `NORMAL`, `effectiveFrom: null`.
-- `flexible-evaluations` devuelve `{ summary: { total, outcomes, comparison }, items }`. `comparison` (sólo filas en sombra): `bothNotify`, `onlyCurrent`, `onlyFlexible`, `noneNotifies`.
+- `flexible-evaluations` devuelve `{ summary: { total, outcomes, comparison }, items, meta: { total, page, pageSize, hasMore } }`. `page` desde 1; `take` 1–100 (50 por defecto). `summary` es de **todo el rango**, no de la página. `comparison` (sólo filas en sombra): `bothNotify`, `onlyCurrent`, `onlyFlexible`, `noneNotifies`. Orden: fecha descendente, legajo, `id`. `scheduledShift` y `detectedShift` traen sólo `{ code, startTime, endTime }`; los umbrales no se devuelven.
+- `…/pending` devuelve `{ summary: { PENDIENTE?, AGOTADA? }, items, meta }`. Cada ítem: `{ id, operationalDate, scope: "EMPLEADO" | "FECHA", status: "PENDIENTE" | "AGOTADA", reason: "EN_CURSO" | "ERROR", attemptCount, nextAttemptAt, lastErrorCode, createdAt, employee | null }`. Una fecha completa (`FECHA`) aparece en todos los grupos.
+- `…/pending/retry` devuelve `{ count }` y queda auditado. No toca las que están en curso.
 - Valores nuevos de `type` en `/alerts` (aditivos): `POSIBLE_INGRESO_TARDE`, `POSIBLE_SALIDA_ANTICIPADA`, `HORARIO_NO_IDENTIFICADO`. Sólo los crean grupos en `FLEXIBLE_DIFERIDO`.
 
 #### Filtros del listado de alertas (`GET /alerts`)

@@ -12,7 +12,7 @@ import { listShiftAlertsQuerySchema, resolveShiftAlertSchema } from "./shiftAler
 import { holidayWorkAssignmentController } from "./holidayWorkAssignment.controller";
 import { holidayDatesQuerySchema, holidayWorkAssignmentsByDateQuerySchema, holidayWorkCandidatesQuerySchema, saveHolidayWorkAssignmentsSchema } from "./holidayWorkAssignment.schemas";
 import { shiftGroupController } from "./shiftGroup.controller";
-import { createShiftGroupSchema, flexibleEvaluationsQuerySchema, listShiftGroupsQuerySchema, setEvaluationModeSchema, updateShiftGroupSchema } from "./shiftGroup.schemas";
+import { createShiftGroupSchema, flexibleEvaluationsQuerySchema, pendingEvaluationsQuerySchema, listShiftGroupsQuerySchema, setEvaluationModeSchema, updateShiftGroupSchema } from "./shiftGroup.schemas";
 import { shiftRotationController as rc } from "./shiftRotation.controller";
 import {
   addMembersSchema,
@@ -80,6 +80,8 @@ shiftsRouter.patch("/groups/:id", requireAnyRole([roles.rrhh]), validateBody(upd
 shiftsRouter.get("/groups/:id/evaluation-mode", requireAnyRole([roles.rrhh]), asyncHandler(shiftGroupController.evaluationMode));
 shiftsRouter.put("/groups/:id/evaluation-mode", requireAnyRole([roles.rrhh]), validateBody(setEvaluationModeSchema), asyncHandler(shiftGroupController.setEvaluationMode));
 shiftsRouter.get("/groups/:id/flexible-evaluations", requireAnyRole([roles.rrhh]), validateQuery(flexibleEvaluationsQuerySchema), asyncHandler(shiftGroupController.flexibleEvaluations));
+shiftsRouter.get("/groups/:id/flexible-evaluations/pending", requireAnyRole([roles.rrhh]), validateQuery(pendingEvaluationsQuerySchema), asyncHandler(shiftGroupController.pendingEvaluations));
+shiftsRouter.post("/groups/:id/flexible-evaluations/pending/retry", requireAnyRole([roles.rrhh]), asyncHandler(shiftGroupController.retryPendingEvaluations));
 shiftsRouter.delete("/groups/:id", requireAnyRole([roles.rrhh]), asyncHandler(shiftGroupController.remove));
 
 // R4.6 (docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §25.9): administración de

@@ -12,7 +12,7 @@ import { AppError } from "../../shared/errors/AppError";
 import { prisma } from "../../shared/prisma/client";
 import { auditService, type AuditContext } from "../audit/audit.service";
 import { describeShiftGroup } from "./shiftGroup.service";
-import type { FlexibleEvaluationsQuery, SetEvaluationModeInput } from "./shiftGroup.schemas";
+import type { FlexibleEvaluationsQuery, PendingEvaluationsQuery, SetEvaluationModeInput } from "./shiftGroup.schemas";
 
 const describeMode = (item: { mode: string; shadow: boolean }) => (item.mode === "FLEXIBLE_DIFERIDO" ? "flexible diferida" : item.shadow ? "normal, con prueba en sombra de la flexible" : "normal");
 
@@ -49,23 +49,88 @@ export const shiftGroupEvaluationModeService = {
     return this.get(groupId);
   },
 
-  /** Resultados de un rango, con la comparación contra la evaluación vigente en las de sombra. */
+  /**
+   * Resultados de un rango, paginados en la base. El resumen (con la comparación
+   * contra la evaluación vigente en las de sombra) es de todo el rango, no de la
+   * página. De los turnos sólo viaja lo que identifica; el registro completo
+   * (umbrales, tolerancias) queda en la tabla.
+   */
   async evaluations(groupId: string, query: FlexibleEvaluationsQuery) {
     await findGroup(groupId);
-    const rows = await prisma.flexibleShiftEvaluation.findMany({
-      where: { shiftGroupId: groupId, operationalDate: { gte: argentinaCalendarDate(query.dateFrom), lte: argentinaCalendarDate(query.dateTo) } },
-      orderBy: [{ operationalDate: "desc" }, { employee: { legajo: "asc" } }],
-      select: { id: true, operationalDate: true, shadow: true, outcome: true, scheduledShift: true, detectedShift: true, findings: true, sessions: true, currentFindings: true, thresholds: true, evaluatedAt: true, employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } },
-    });
+    const [from, to] = [argentinaCalendarDate(query.dateFrom), argentinaCalendarDate(query.dateTo)];
+    const [rows, groups] = await Promise.all([
+      prisma.flexibleShiftEvaluation.findMany({
+        where: { shiftGroupId: groupId, operationalDate: { gte: from, lte: to } },
+        // Legajo no alcanza como desempate: `id` hace el orden total.
+        orderBy: [{ operationalDate: "desc" }, { employee: { legajo: "asc" } }, { id: "asc" }],
+        skip: (query.page - 1) * query.take,
+        take: query.take,
+        select: { id: true, operationalDate: true, shadow: true, outcome: true, scheduledShift: true, detectedShift: true, findings: true, sessions: true, currentFindings: true, evaluatedAt: true, employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } },
+      }),
+      prisma.$queryRaw<Array<{ outcome: string; shadow: boolean; current: boolean; flexible: boolean; count: number }>>`
+        SELECT outcome, shadow, COALESCE("currentFindings", '[]'::jsonb) <> '[]'::jsonb AS current, findings <> '[]'::jsonb AS flexible, count(*)::int AS count
+        FROM "FlexibleShiftEvaluation"
+        WHERE "shiftGroupId" = ${groupId} AND "operationalDate" BETWEEN ${query.dateFrom}::date AND ${query.dateTo}::date
+        GROUP BY 1, 2, 3, 4`,
+    ]);
     const outcomes: Record<string, number> = {};
     const comparison = { bothNotify: 0, onlyCurrent: 0, onlyFlexible: 0, noneNotifies: 0 };
-    for (const row of rows) {
-      outcomes[row.outcome] = (outcomes[row.outcome] ?? 0) + 1;
-      if (!row.shadow) continue;
-      const current = Array.isArray(row.currentFindings) && row.currentFindings.length > 0;
-      const flexible = Array.isArray(row.findings) && row.findings.length > 0;
-      comparison[current && flexible ? "bothNotify" : current ? "onlyCurrent" : flexible ? "onlyFlexible" : "noneNotifies"] += 1;
+    let total = 0;
+    for (const { outcome, shadow, current, flexible, count } of groups) {
+      total += count;
+      outcomes[outcome] = (outcomes[outcome] ?? 0) + count;
+      if (shadow) comparison[current && flexible ? "bothNotify" : current ? "onlyCurrent" : flexible ? "onlyFlexible" : "noneNotifies"] += count;
     }
-    return { summary: { total: rows.length, outcomes, comparison }, items: rows.map((row) => ({ ...row, operationalDate: calendarDateKey(row.operationalDate) })) };
+    return {
+      summary: { total, outcomes, comparison },
+      items: rows.map((row) => ({ ...row, operationalDate: calendarDateKey(row.operationalDate), scheduledShift: shiftSummary(row.scheduledShift), detectedShift: shiftSummary(row.detectedShift) })),
+      meta: pageMeta(total, query),
+    };
+  },
+
+  /** Evaluaciones sin terminar del grupo, más las fechas completas que fallaron (afectan a todos los grupos). */
+  async pendingEvaluations(groupId: string, query: PendingEvaluationsQuery) {
+    await findGroup(groupId);
+    const where = pendingOf(groupId);
+    const [rows, statuses] = await Promise.all([
+      prisma.flexibleEvaluationRetry.findMany({
+        where,
+        orderBy: [{ operationalDate: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.take,
+        take: query.take,
+        select: { id: true, operationalDate: true, status: true, reason: true, attemptCount: true, nextAttemptAt: true, lastErrorCode: true, createdAt: true, employee: { select: { id: true, legajo: true, firstName: true, lastName: true } } },
+      }),
+      prisma.flexibleEvaluationRetry.groupBy({ by: ["status"], where, _count: { _all: true } }),
+    ]);
+    const summary = Object.fromEntries(statuses.map((row) => [row.status, row._count._all])) as Record<string, number>;
+    return {
+      summary,
+      items: rows.map((row) => ({ ...row, scope: row.employee ? ("EMPLEADO" as const) : ("FECHA" as const), operationalDate: calendarDateKey(row.operationalDate) })),
+      meta: pageMeta(statuses.reduce((sum, row) => sum + row._count._all, 0), query),
+    };
+  },
+
+  /** Vuelve a intentar ya lo que falló, agotado incluido (después de corregir la causa). */
+  async retryPendingEvaluations(groupId: string, audit?: AuditContext): Promise<{ count: number }> {
+    const group = await findGroup(groupId);
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.flexibleEvaluationRetry.updateMany({ where: { ...pendingOf(groupId), reason: "ERROR" }, data: { status: "PENDIENTE", attemptCount: 0, nextAttemptAt: new Date() } });
+      if (count) {
+        await auditService.registerWithin(tx, {
+          ...audit, action: "UPDATE", entity: "ShiftGroup", entityId: groupId,
+          description: `Se pidió reintentar ${count} ${count === 1 ? "evaluación flexible pendiente" : "evaluaciones flexibles pendientes"} del grupo de turnos ${describeShiftGroup(group)}.`,
+        });
+      }
+      return { count };
+    });
   },
 };
+
+const pendingOf = (groupId: string) => ({ OR: [{ shiftGroupId: groupId }, { employeeId: null }] }) satisfies Prisma.FlexibleEvaluationRetryWhereInput;
+const pageMeta = (total: number, { page, take }: { page: number; take: number }) => ({ total, page, pageSize: take, hasMore: page * take < total });
+
+function shiftSummary(value: Prisma.JsonValue) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { code, startTime, endTime } = value;
+  return { code, startTime, endTime };
+}
