@@ -55,7 +55,7 @@ export type FlexibleRunResult = { evaluated: number; postponed: number; failed: 
  * vencimientos se miden con la hora de cada escritura, porque recorrer fechas
  * atrasadas puede demorar más que un reclamo.
  */
-type Pass = { shadow: boolean; modes: ModeRow[]; now: Date; /** Sólo la sombra: última fecha con lo tradicional terminado. */ completeThrough?: string };
+type Pass = { shadow: boolean; modes: ModeRow[]; now: Date; /** Sólo la sombra: última fecha con lo tradicional terminado. */ completeThrough?: string; /** Sólo un reintento: se llama antes de cada persona para conservar el reclamo. */ keepClaim?: () => Promise<void> };
 const groupsOn = ({ shadow, modes }: Pass, dateKey: string) => (shadow ? shadowGroupsOn : flexibleGroupsOn)(modes, dateKey);
 
 /** Desde cuándo puede evaluarse una fecha: el fin más tardío de los turnos posibles, su tolerancia y el margen. */
@@ -160,7 +160,9 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
   // correría mientras se evalúan las otras, y otra instancia lo tomaría de nuevo.
   let rows: FlexibleEvaluationRetry[];
   for (let left = MAX_RETRIES_PER_RUN; left > 0 && (rows = await flexibleEvaluationRetryRepository.claimDue(new Date(), left, pass.shadow)).length; left -= rows.length) {
-    const dateKey = calendarDateKey(rows[0]!.operationalDate);
+    const claimed = rows;
+    const dateKey = calendarDateKey(claimed[0]!.operationalDate);
+    const working: Pass = { ...pass, keepClaim: () => flexibleEvaluationRetryRepository.renew(claimed, new Date()) };
     const last: FailedRetry[] = [];
     const failed = async (row: FlexibleEvaluationRetry, error: unknown) => {
       total.failed += 1;
@@ -169,7 +171,7 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
     };
     for (const row of rows.filter((item) => item.target === WHOLE_DATE)) {
       try {
-        const result = await evaluateDate(dateKey, await flexibleEvaluationRetryRepository.targetsOn(dateKey, pass.shadow), pass);
+        const result = await evaluateDate(dateKey, await flexibleEvaluationRetryRepository.targetsOn(dateKey, pass.shadow), working);
         total.evaluated += result.evaluated;
         total.postponed += result.postponed;
         total.failed += result.failed;
@@ -180,7 +182,7 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
       }
     }
     const people = new Map(rows.flatMap((row) => (row.employeeId ? [[row.employeeId, row] as const] : [])));
-    const outcomes = await evaluateEmployees(dateKey, [...people.keys()], pass);
+    const outcomes = await evaluateEmployees(dateKey, [...people.keys()], working);
     const rowsOf = (...kinds: string[]) => outcomes.filter((item) => kinds.includes(item.outcome)).map((item) => people.get(item.employeeId)!);
     const waiting = rowsOf("postponed");
     total.evaluated += rowsOf("saved").length;
@@ -291,6 +293,7 @@ async function evaluateEmployees(dateKey: string, employeeIds: string[], pass: P
   const outcomes: EmployeeOutcome[] = [];
   for (const employeeId of employeeIds) {
     try {
+      await pass.keepClaim?.();
       const days = (batch ?? (await load([employeeId]))).get(employeeId)!;
       outcomes.push({ employeeId, outcome: await evaluateEmployeeDay(employeeId, dateKey, days, pass) });
     } catch (error) {

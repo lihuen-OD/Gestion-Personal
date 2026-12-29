@@ -28,6 +28,8 @@ const MAX_BACKOFF_MINUTES = 12 * 60;
 const WAIT_MS = MINUTE;
 /** Mínimo que dura un reclamo: más que un intento lento, para que nadie lo repita mientras trabaja. */
 const CLAIM_LEASE_MINUTES = 10;
+/** Con menos que esto por delante, quien sigue trabajando lo renueva. Sobra para una persona: su transacción se corta a los 30 s. */
+const CLAIM_RENEW_BELOW_MS = (CLAIM_LEASE_MINUTES / 2) * MINUTE;
 /** El proceso murió con el último intento tomado, sin llegar a registrar un error. */
 const INTERRUPTED = "INTENTO_INTERRUMPIDO";
 
@@ -87,6 +89,19 @@ export const flexibleEvaluationRetryRepository = {
         FOR UPDATE SKIP LOCKED
       )
       RETURNING r.*`;
+  },
+
+  /**
+   * El proceso sigue trabajando estas filas: si a alguna le queda poco reclamo, lo
+   * extiende (y lo anota en `rows`, para poder cerrarla). No revive uno perdido:
+   * lo que otro tomó o RRHH reinició no cambia. Si el proceso muere, vence igual.
+   */
+  async renew(rows: ClaimedRetry[], now: Date): Promise<void> {
+    const expiring = rows.filter((row) => +row.nextAttemptAt - +now < CLAIM_RENEW_BELOW_MS);
+    if (!expiring.length) return;
+    const nextAttemptAt = new Date(+now + CLAIM_LEASE_MINUTES * MINUTE);
+    const kept = new Set((await prisma.flexibleEvaluationRetry.updateManyAndReturn({ where: { OR: expiring.map(stillClaimed) }, data: { nextAttemptAt }, select: { id: true } })).map((row) => row.id));
+    for (const row of expiring) if (kept.has(row.id)) row.nextAttemptAt = nextAttemptAt;
   },
 
   /**

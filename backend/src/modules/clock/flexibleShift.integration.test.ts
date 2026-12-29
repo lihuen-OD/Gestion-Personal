@@ -1437,6 +1437,95 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
           expect(await holder.flexibleShiftEvaluation.count({ where: { employeeId: person.fixed } })).toBe(2);
         });
 
+        describe("una sola fecha demora más que el reclamo (dos personas, 6 min cada una)", () => {
+          type Transaction = (...args: unknown[]) => Promise<unknown>;
+          /** Cada evaluación de una persona demora 6 min; `afterLast` corre al terminar la segunda, antes de cerrar los pendientes. */
+          const slowPeople = async (afterLast: () => Promise<unknown>, run: () => Promise<unknown>) => {
+            const original = m.prisma.$transaction.bind(m.prisma) as Transaction;
+            let calls = 0;
+            const spy = vi.spyOn(m.prisma, "$transaction").mockImplementation((async (...args: unknown[]) => {
+              const call = (calls += 1);
+              const own = call === 2 || call === 3; // la primera es la que agota interrumpidos
+              try { return await original(...args); } finally {
+                if (own) advance(6);
+                if (call === 3) await afterLast();
+              }
+            }) as never);
+            try { await run(); } finally { spy.mockRestore(); }
+            expect(calls).toBeGreaterThanOrEqual(3);
+          };
+          const error = { reason: "ERROR" as const, error: new Error() };
+          const annotate = async (kind: "personas" | "fecha completa") => {
+            const items = kind === "personas"
+              ? [person.fixed, person.rotation].map((employeeId) => ({ employeeId, shiftGroupId: groupId, ...error }))
+              : [{ employeeId: null, shiftGroupId: null, ...error }];
+            await (await repo()).record(D, items, at("05:00"), false);
+          };
+          const states = async () => (await pending()).map((item) => [item.status, item.attemptCount]);
+
+          it.each([["personas", 2], ["fecha completa", 1]] as const)("%s: el segundo evaluador no gasta intentos ni duplica avisos", async (kind, rows) => {
+            await annotate(kind);
+            let seen: unknown;
+            await slowPeople(async () => { await m.evaluation.runFlexibleShiftEvaluations(new Date()); seen = await states(); }, () => runAfter(0));
+            expect(seen).toEqual(Array.from({ length: rows }, () => ["PENDIENTE", 2]));
+            expect(await pending()).toEqual([]);
+            for (const who of [person.fixed, person.rotation]) expect(await notices(who)).toEqual([["Posible ausencia", D]]);
+          });
+
+          it("si las dos fallan, cuenta un solo intento y el siguiente se programa desde que terminó", async () => {
+            await annotate("personas");
+            await holder.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION it_break() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'falla IT'; END $$`);
+            await holder.$executeRawUnsafe(`CREATE OR REPLACE TRIGGER it_break BEFORE INSERT ON "FlexibleShiftEvaluation" FOR EACH ROW EXECUTE FUNCTION it_break()`);
+            await slowPeople(() => m.evaluation.runFlexibleShiftEvaluations(new Date()), () => runAfter(0));
+            expect((await pending()).map((item) => [item.status, item.attemptCount, (+item.nextAttemptAt - Date.now()) / 60_000])).toEqual([["PENDIENTE", 2, 2], ["PENDIENTE", 2, 2]]);
+          });
+
+          it("si el primero muere a mitad de camino, otro lo recupera al vencer el reclamo renovado, con un intento más", async () => {
+            await annotate("personas");
+            const delegate = m.prisma.flexibleEvaluationRetry as unknown as Record<string, unknown>;
+            const original = delegate.deleteMany;
+            delegate.deleteMany = () => Promise.reject(new Error("caída IT"));
+            try { await slowPeople(async () => undefined, () => runAfter(0).catch(() => undefined)); } finally { delegate.deleteMany = original; }
+            await m.evaluation.runFlexibleShiftEvaluations(new Date());
+            expect(await states()).toEqual([["PENDIENTE", 2], ["PENDIENTE", 2]]); // el reclamo todavía vale
+            advance(11);
+            await Promise.all([1, 2].map(() => m.evaluation.runFlexibleShiftEvaluations(new Date())));
+            expect(await pending()).toEqual([]);
+            for (const who of [person.fixed, person.rotation]) expect(await notices(who)).toHaveLength(1);
+          });
+
+          it("último intento: ni se agota mientras trabaja ni hay intento 31", async () => {
+            await annotate("personas");
+            await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29 } });
+            // Un reclamo del último intento dura 12 h: se lo deja con 10 min, como si ya hubiera pasado casi todo.
+            const retries = await repo();
+            const claimDue = retries.claimDue.bind(retries);
+            const short = vi.spyOn(retries, "claimDue").mockImplementationOnce(async (...args) => {
+              const rows = await claimDue(...args);
+              const nextAttemptAt = new Date(Date.now() + 10 * 60_000);
+              await holder.flexibleEvaluationRetry.updateMany({ data: { nextAttemptAt } });
+              return rows.map((item) => ({ ...item, nextAttemptAt }));
+            });
+            let seen: unknown;
+            try { await slowPeople(async () => { await m.evaluation.runFlexibleShiftEvaluations(new Date()); seen = await states(); }, () => runAfter(0)); } finally { short.mockRestore(); }
+            expect(seen).toEqual([["PENDIENTE", 30], ["PENDIENTE", 30]]);
+            expect(await pending()).toEqual([]);
+            expect(await exhaustedNotices()).toHaveLength(0);
+          });
+
+          it("RRHH reinicia mientras trabaja: renovar no pisa el reinicio", async () => {
+            await annotate("personas");
+            const { flexibleEvaluationRetryRepository: retries } = await import("../shifts/flexibleEvaluationRetry.repository");
+            vi.setSystemTime(at("08:00"));
+            const claimed = await retries.claimDue(new Date(), 10, false);
+            await m.modes.retryPendingEvaluations(groupId, { userId: rrhh });
+            const restarted = await pending();
+            advance(6);
+            await retries.renew(claimed, new Date());
+            expect(await pending()).toEqual(restarted);
+          });
+        });
+
         it("cada fecha se toma aparte, empezando por la que más espera", async () => {
           const retries = await repo();
           const who = (employeeId: string) => ({ employeeId, shiftGroupId: groupId, reason: "ERROR" as const, error: new Error() });
