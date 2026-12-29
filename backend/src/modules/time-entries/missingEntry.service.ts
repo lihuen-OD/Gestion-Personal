@@ -106,15 +106,16 @@ async function resolvePendingMissingEntries(dateKey: string, candidates: WorkObl
   const toResolve = pending.filter((incident) => hasEntryEvidence.has(incident.employeeId)).map((incident) => incident.id);
   if (!toResolve.length) return 0;
 
-  await prisma.attendanceInactivityIncident.updateMany({
-    where: { id: { in: toResolve } },
+  // Sigue PENDIENTE: RRHH pudo revisarlo entre la lectura y esta escritura.
+  const { count } = await prisma.attendanceInactivityIncident.updateMany({
+    where: { id: { in: toResolve }, status: "PENDIENTE" },
     data: {
       status: "RESUELTA",
       reviewedAt: new Date(),
       reviewNote: ENTRY_RESOLVED_NOTE,
     },
   });
-  return toResolve.length;
+  return count;
 }
 
 /**

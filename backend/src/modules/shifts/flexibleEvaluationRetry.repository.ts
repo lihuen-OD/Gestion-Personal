@@ -12,7 +12,8 @@
 import { randomUUID } from "node:crypto";
 import type { FlexibleEvaluationRetry } from "@prisma/client";
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
-import { prisma } from "../../shared/prisma/client";
+import { errorCode } from "../../shared/errors/errorCode";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 
 export const WHOLE_DATE = "*";
 const MINUTE = 60_000;
@@ -23,12 +24,6 @@ const MAX_BACKOFF_MINUTES = 12 * 60;
 const WAIT_MS = MINUTE;
 
 export const retryDelayMs = (attempt: number) => Math.min(2 ** Math.min(attempt - 1, 20), MAX_BACKOFF_MINUTES) * MINUTE;
-
-/** Código, nunca el mensaje: puede traer datos de la persona. */
-export function retryErrorCode(error: unknown): string {
-  const code = (error as { code?: unknown } | null)?.code;
-  return (typeof code === "string" && code ? code : error instanceof Error ? error.name : "UNKNOWN").slice(0, 100);
-}
 
 export type RetryItem = { employeeId: string | null; shiftGroupId: string | null } & ({ reason: "EN_CURSO" } | { reason: "ERROR"; error: unknown });
 
@@ -47,7 +42,7 @@ export const flexibleEvaluationRetryRepository = {
         reason: item.reason,
         attemptCount: item.reason === "ERROR" ? 1 : 0,
         nextAttemptAt: new Date(+now + (item.reason === "ERROR" ? retryDelayMs(1) : WAIT_MS)),
-        lastErrorCode: item.reason === "ERROR" ? retryErrorCode(item.error) : null,
+        lastErrorCode: item.reason === "ERROR" ? errorCode(item.error) : null,
       })),
       skipDuplicates: true,
     });
@@ -83,14 +78,22 @@ export const flexibleEvaluationRetryRepository = {
   },
 
   /** Sigue en curso: esperar no gasta intentos (lo acota el límite de la jornada). */
-  async wait(ids: string[], now: Date): Promise<void> {
-    if (ids.length) await prisma.flexibleEvaluationRetry.updateMany({ where: { id: { in: ids } }, data: { reason: "EN_CURSO", lastErrorCode: null, attemptCount: { decrement: 1 }, nextAttemptAt: new Date(+now + WAIT_MS) } });
+  async wait(rows: readonly ClaimedRetry[], now: Date): Promise<void> {
+    if (rows.length) await prisma.flexibleEvaluationRetry.updateMany({ where: { OR: rows.map(stillClaimed) }, data: { reason: "EN_CURSO", lastErrorCode: null, attemptCount: { decrement: 1 }, nextAttemptAt: new Date(+now + WAIT_MS) } });
   },
 
-  /** Volvió a fallar. Devuelve si se agotaron los intentos. */
-  async fail(row: Pick<FlexibleEvaluationRetry, "id" | "attemptCount">, error: unknown): Promise<boolean> {
-    const exhausted = row.attemptCount >= MAX_RETRY_ATTEMPTS;
-    await prisma.flexibleEvaluationRetry.updateMany({ where: { id: row.id }, data: { reason: "ERROR", lastErrorCode: retryErrorCode(error), ...(exhausted ? { status: "AGOTADA" } : {}) } });
-    return exhausted;
+  /** Volvió a fallar. Devuelve cuántas pasaron a agotadas: las que tenían ese intento como último. */
+  async fail(row: ClaimedRetry, error: unknown, db: Pick<PrismaTransactionClient, "flexibleEvaluationRetry"> = prisma): Promise<number> {
+    const exhausted = isLastAttempt(row);
+    const { count } = await db.flexibleEvaluationRetry.updateMany({ where: stillClaimed(row), data: { reason: "ERROR", lastErrorCode: errorCode(error), ...(exhausted ? { status: "AGOTADA" } : {}) } });
+    return exhausted ? count : 0;
   },
 };
+
+export type ClaimedRetry = Pick<FlexibleEvaluationRetry, "id" | "attemptCount">;
+export const isLastAttempt = ({ attemptCount }: ClaimedRetry) => attemptCount >= MAX_RETRY_ATTEMPTS;
+/**
+ * El intento que tomó este proceso. Si mientras tanto RRHH pidió reintentar o lo
+ * tomó otra instancia, el resultado viejo no pisa lo nuevo.
+ */
+const stillClaimed = ({ id, attemptCount }: ClaimedRetry) => ({ id, attemptCount, status: "PENDIENTE" as const });

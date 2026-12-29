@@ -427,7 +427,8 @@ export async function restoreIncidentsWithObligation(tx: PrismaTransactionClient
  * Reabre, de las filas restituibles, sólo las que siguen siendo una ausencia:
  * la inactividad diaria exige cero actividad en el día; la falta de ingreso, que
  * no haya un ingreso de ese turno o bloque. Una novedad vigente justifica ambas
- * (`justified`).
+ * (`justified`). Si la fecha la decidió la evaluación flexible, vale su
+ * resultado: acá no se ve un turno alternativo.
  */
 async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, restorable: HolidayIncident[]): Promise<{ restored: Set<string>; justified: Set<string> }> {
   if (!restorable.length) return { restored: new Set(), justified: new Set() };
@@ -440,8 +441,10 @@ async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, res
   const active = await findEmployeeIdsWithActivityEvidence(daily, ranges, tx);
   const entered = await findEmployeeIdsWithMatchingEntryEvidence(fixed.map((row) => ({ ...row, template: { startTime: formatArgentinaTime(row.scheduledStartAt) } })), tx);
   const satisfied = await findSatisfiedBlockObligationKeys(scheduled.filter((row) => rotation.has(row.employeeId)), tx);
+  const evaluated = new Map((await tx.flexibleShiftEvaluation.findMany({ where: { employeeId: { in: restorable.map((row) => row.employeeId) }, operationalDate: ranges.operationalDate, shadow: false }, select: { employeeId: true, outcome: true } })).map((row) => [row.employeeId, row.outcome]));
   const absent = restorable.filter((row) => {
     if (justified.has(row.employeeId)) return false;
+    if (evaluated.has(row.employeeId)) return evaluated.get(row.employeeId) === "SIN_FICHADAS";
     if (!row.scheduledStartAt) return !active.has(row.employeeId);
     return rotation.has(row.employeeId) ? !satisfied.has(`${row.employeeId}|${row.scheduledStartAt.toISOString()}`) : !entered.has(row.employeeId);
   });
@@ -477,12 +480,14 @@ export async function detectAttendanceInactivity(dateKey: string): Promise<{ dat
   // no depende del orden en que corran este proceso y el de falta de ingreso.
   const blockObligated = new Set(allCandidates.filter((candidate) => candidate.block).map((candidate) => candidate.employeeId));
   // Evaluación flexible: registra ella la posible ausencia (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
-  const flexible = await employeesWithFlexibleDay(allCandidates, dateKey);
-  const obligationCandidates = blockObligated.size || flexible.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId) && !flexible.has(candidate.employeeId)) : allCandidates;
+  // Vale para los tres orígenes de la obligación: un turno que perdió el horario
+  // después de la fecha no la saca de la evaluación que la gobernaba.
+  const flexible = await employeesWithFlexibleDay(allCandidates, dateKey, [...convokedWithoutSchedule, ...unscheduledWithDailyControl]);
+  const obligationCandidates = blockObligated.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId)) : allCandidates;
   // Convocados al feriado sin turno (§20): obligación de día sin horario; la
   // única alerta posible es ésta, al terminar el día. Lo mismo para un turno sin
   // horario fijo con control de ausencia diaria.
-  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule, ...unscheduledWithDailyControl])];
+  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule, ...unscheduledWithDailyControl])].filter((employeeId) => !flexible.has(employeeId));
   if (!obligationEmployeeIds.length) return { date: dateKey, detected: 0, notified: 0 };
 
   const [hasEvidence, excludedByNovelty] = await Promise.all([

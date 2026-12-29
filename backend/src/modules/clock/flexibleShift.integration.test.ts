@@ -618,7 +618,9 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
   });
 
   // Segunda revisión (SMART_ATTENDANCE_NOTIFICATIONS.md §B.11).
-  describe("evaluaciones pendientes y reintentos", () => {
+  // Recorren muchos días: con la máquina cargada superan los 5 s por defecto, y una
+  // prueba vencida sigue corriendo sobre la base de la siguiente.
+  describe("evaluaciones pendientes y reintentos", { timeout: 30_000 }, () => {
     const keyOf = (offset: number) => new Date(+day(D) + offset * 86_400_000).toISOString().slice(0, 10);
     /** Corre el evaluador a las 08:00 (+ minutos) del día siguiente a D + offset. */
     const runAfter = async (offset: number, minutes = 0) => {
@@ -1055,6 +1057,191 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       const after = await m.modes.set(groupId, { mode: "FLEXIBLE_DIFERIDO", shadow: false, effectiveFrom: "2026-11-11" }, { userId: rrhh });
       expect(after).toMatchObject({ current: { mode: "NORMAL" }, history: [{ mode: "FLEXIBLE_DIFERIDO", effectiveFrom: "2026-11-11" }] });
       expect(await holder.auditLog.count({ where: { entity: "ShiftGroup", entityId: groupId } })).toBe(1);
+    });
+  });
+
+  // Estabilización final (SMART_ATTENDANCE_NOTIFICATIONS.md §B.13).
+  describe("estabilización: control diario, logs, escrituras concurrentes y reintentos agotados", () => {
+    const incidents = async (employeeId: string) => (await holder.attendanceInactivityIncident.findMany({ where: { employeeId }, orderBy: [{ operationalDate: "asc" }, { scheduledStartAt: "asc" }] })).map((row) => [row.operationalDate.toISOString().slice(0, 10), row.status]);
+    /** El turno deja de tener horario; `controlsDailyAbsence`: exige actividad en el día. */
+    const removeSchedule = (id: string, controlsDailyAbsence: boolean) => holder.shiftTemplate.update({ where: { id }, data: { scheduleType: "SIN_HORARIO_FIJO", startTime: null, endTime: null, crossesMidnight: false, controlsDailyAbsence, expectedMinutes: null, entryToleranceBeforeMinutes: 0, entryToleranceAfterMinutes: 0, exitToleranceBeforeMinutes: 0, exitToleranceAfterMinutes: 0 } });
+    const holiday = async (employeeId: string) => {
+      const rule = await holder.doubleHourRule.create({ data: { name: "Feriado IT", recurrenceType: "FECHA", fromDate: day(D), toDate: day(D), multiplier: 2, kind: "FERIADO", reason: "it" } });
+      await holder.specialHourRuleDate.create({ data: { ruleId: rule.id, date: day(D) } as never });
+      await holder.holidayWorkAssignment.create({ data: { employeeId, date: day(D) } });
+    };
+    /** El control diario corre a las 00:05, antes que la evaluación flexible, y otra vez después. */
+    const daily = async (time: string) => { vi.setSystemTime(at(time)); return m.inactivity.detectAttendanceInactivity(D); };
+
+    describe("control diario sin horario", () => {
+      beforeEach(() => mode("FLEXIBLE_DIFERIDO"));
+
+      it.each([["pasa a control diario sin horario", false], ["convocatoria a feriado que queda sin horario", true]])("%s: la fecha sigue siendo de la evaluación flexible", async (_name, convoked) => {
+        if (convoked) await holiday(person.fixed);
+        await removeSchedule(template.M, !convoked);
+        await daily("+00:05");
+        expect(await incidents(person.fixed)).toEqual([]);
+        // Trabajó el turno de la noche, con el ingreso pasada la medianoche.
+        await work(person.fixed, "+00:20", "+07:00");
+        await evaluate();
+        expect(await result(person.fixed)).toMatchObject({ outcome: "ALTERNATIVO_INCOMPLETO" });
+        await daily("+09:00");
+        expect(await incidents(person.fixed)).toEqual([]);
+        expect(await notices(person.fixed)).toEqual([["Posible llegada tarde", D]]);
+      });
+
+      it("ausencia real: una sola incidencia, de la evaluación flexible, aunque el control diario se repita", async () => {
+        await removeSchedule(template.M, true);
+        await daily("+00:05");
+        await evaluate();
+        await daily("+09:00");
+        await daily("+09:05");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await notices(person.fixed)).toEqual([["Posible ausencia", D]]);
+      });
+
+      it("fecha ya evaluada: una asignación posterior a control diario no la vuelve a juzgar", async () => {
+        await work(person.fixed, "+00:20", "+07:00");
+        await evaluate();
+        await holder.shiftTemplate.update({ where: { id: template.ST }, data: { controlsDailyAbsence: true } });
+        await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed }, data: { shiftTemplateId: template.ST } });
+        await daily("+09:00");
+        expect(await incidents(person.fixed)).toEqual([]);
+      });
+
+      it("lo que nunca fue flexible conserva su control diario: S/T del grupo, NORMAL que pierde el horario y convocado sin turno", async () => {
+        await holder.shiftTemplate.update({ where: { id: template.ST }, data: { controlsDailyAbsence: true } });
+        await removeSchedule(template.O, true);
+        await daily("+00:05");
+        for (const who of [person.unscheduled, person.normal]) expect(await notices(who)).toEqual([["Sin actividad registrada", D]]);
+        await holder.attendanceInactivityIncident.deleteMany();
+        await holder.shiftAssignment.deleteMany({ where: { employeeId: person.normal } });
+        await holiday(person.normal);
+        await daily("+00:10");
+        expect(await incidents(person.normal)).toEqual([[D, "PENDIENTE"]]);
+      });
+    });
+
+    it("feriado: al devolver la obligación no se reabre una ausencia que la evaluación flexible descartó", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await evaluate();
+      expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+      const { HOLIDAY_RELEASED_NOTE } = await import("../shifts/holidayObligation");
+      await holder.attendanceInactivityIncident.updateMany({ where: { employeeId: person.fixed }, data: { status: "RESUELTA", reviewNote: HOLIDAY_RELEASED_NOTE } });
+      const restore = () => m.prisma.$transaction((tx) => m.inactivity.restoreIncidentsWithObligation(tx, D, new Map([[person.fixed, [at("07:00")]]])));
+      // Trabajó el turno de la noche: la ausencia ya no corresponde.
+      await holder.workShift.create({ data: { employeeId: person.fixed, startAt: at("+00:20"), endAt: at("+07:00"), totalMinutes: 400, status: "PROCESADO" } });
+      await evaluate("+08:05");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "ALTERNATIVO_INCOMPLETO" });
+      await restore();
+      expect(await incidents(person.fixed)).toEqual([[D, "RESUELTA"]]);
+      // Si sigue siendo una ausencia, sí vuelve.
+      await holder.flexibleShiftEvaluation.updateMany({ where: { employeeId: person.fixed }, data: { outcome: "SIN_FICHADAS" } });
+      await restore();
+      expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+    });
+
+    it("NORMAL: la resolución automática no pisa la decisión de RRHH tomada mientras corría", async () => {
+      await currentChecks("07:11");
+      await work(person.normal, "08:00", "15:00");
+      const original = m.prisma.attendanceInactivityIncident.updateMany;
+      m.prisma.attendanceInactivityIncident.updateMany = (async (args: never) => {
+        await holder.attendanceInactivityIncident.updateMany({ where: { employeeId: person.normal }, data: { status: "DESCARTADA", reviewedByUserId: rrhh, reviewNote: "Avisó" } });
+        return original.call(m.prisma.attendanceInactivityIncident, args);
+      }) as never;
+      try { await currentChecks("15:01"); } finally { m.prisma.attendanceInactivityIncident.updateMany = original; }
+      expect(await holder.attendanceInactivityIncident.findFirst({ where: { employeeId: person.normal } })).toMatchObject({ status: "DESCARTADA", reviewNote: "Avisó", reviewedByUserId: rrhh });
+    });
+
+    describe("fallos: logs y avisos", () => {
+      const PRIVATE = /Prueba|fixed|rotation|FX-|no registra fichadas|Posible ausencia/;
+      const logged = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((call) => JSON.stringify(call, (_key, value) => (value instanceof Error ? `${value.name} ${value.message}` : value)));
+      let spy: ReturnType<typeof vi.spyOn>;
+      beforeEach(() => { spy = vi.spyOn(console, "error").mockImplementation(() => undefined); });
+      afterEach(async () => {
+        spy.mockRestore();
+        await holder.$executeRawUnsafe(`ALTER TABLE "SystemNotificationIncident" DROP CONSTRAINT IF EXISTS it_fail`);
+        await holder.$executeRawUnsafe(`DROP TRIGGER IF EXISTS it_leak ON "FlexibleShiftEvaluation"`);
+      });
+      /** La base rechaza el aviso y su error incluye la fila entera (nombre, legajo y texto). */
+      const rejectNotices = () => holder.$executeRawUnsafe(`ALTER TABLE "SystemNotificationIncident" ADD CONSTRAINT it_fail CHECK (title = '') NOT VALID`);
+
+      it("la publicación de una ausencia falla: el log sólo tiene códigos, fecha e identificador técnico", async () => {
+        await mode("FLEXIBLE_DIFERIDO");
+        await rejectNotices();
+        expect(await evaluate()).toMatchObject({ failed: 2 });
+        const lines = logged(spy);
+        expect(lines).toHaveLength(2);
+        for (const line of lines) {
+          expect(line).toContain("FLEXIBLE_SHIFT_EVALUATION_FAILED");
+          expect(line).toContain(D);
+          expect(line).toContain("23514"); // qué restricción falló sigue siendo diagnosticable
+          expect(line).not.toMatch(PRIVATE);
+        }
+        expect((await holder.flexibleEvaluationRetry.findMany()).map((row) => row.lastErrorCode).join()).not.toMatch(PRIVATE);
+      });
+
+      it("sombra: ídem", async () => {
+        await mode("NORMAL", true);
+        await holder.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION it_leak() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Prueba fixed, legajo FX-2'; END $$`);
+        await holder.$executeRawUnsafe(`CREATE OR REPLACE TRIGGER it_leak BEFORE INSERT ON "FlexibleShiftEvaluation" FOR EACH ROW EXECUTE FUNCTION it_leak()`);
+        await evaluate();
+        expect(logged(spy).length).toBeGreaterThan(0);
+        for (const line of logged(spy)) expect(line).not.toMatch(PRIVATE);
+        spy.mockClear();
+        const original = m.prisma.flexibleShiftEvaluation.findMany;
+        m.prisma.flexibleShiftEvaluation.findMany = (() => Promise.reject(new Error("Prueba fixed, legajo FX-2"))) as never;
+        try { await evaluate("+08:10"); } finally { m.prisma.flexibleShiftEvaluation.findMany = original; }
+        expect(logged(spy).join()).toContain("FLEXIBLE_SHIFT_SHADOW_RUN_FAILED");
+        expect(logged(spy).join()).not.toMatch(PRIVATE);
+      });
+
+      it("alerta inmediata y falta de salida que no se pudieron avisar: ídem", async () => {
+        await work(person.normal, "07:00", null);
+        await rejectNotices();
+        const shift = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.normal } });
+        await m.runner.createShiftAlert({ employeeId: person.normal, workShiftId: shift.id, type: "INGRESO_TARDE", actualAt: shift.startAt, differenceMinutes: 60 });
+        await m.timeEntries.notifyMissingExit(person.normal, shift.id, shift.startAt);
+        const lines = logged(spy);
+        expect(lines.join()).toMatch(/SHIFT_ALERT_NOTIFY_FAILED.*MISSING_EXIT_NOTIFY_FAILED/);
+        for (const line of lines) expect(line).not.toMatch(/Failing row|fuera de tolerancia|Falta de salida|Prueba/);
+      });
+
+      it("reintentos agotados: RRHH recibe un único aviso por fecha, sin nombres; la sombra no avisa", async () => {
+        await mode("FLEXIBLE_DIFERIDO");
+        await rejectNotices();
+        await evaluate();
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29, nextAttemptAt: at("05:00") } });
+        await Promise.all([evaluate("+08:10"), evaluate("+08:10")]);
+        expect((await holder.flexibleEvaluationRetry.findMany()).map((row) => row.status)).toEqual(["AGOTADA", "AGOTADA"]);
+        const own = await holder.systemNotification.findMany({ where: { type: "EVALUACION_NO_COMPLETADA" } });
+        expect(own.reduce((sum, row) => sum + Number(/^(\d+)/.exec(row.message)?.[1]), 0)).toBe(2);
+        expect(own.every((row) => row.recipientUserId === rrhh && row.status === "NO_LEIDA" && row.operationalDate === null)).toBe(true);
+        expect(JSON.stringify(own)).not.toMatch(/Prueba|FX-/);
+        const before = own.length;
+        await evaluate("+08:20");
+        expect(await holder.systemNotification.count({ where: { type: "EVALUACION_NO_COMPLETADA" } })).toBe(before);
+
+        await holder.flexibleEvaluationRetry.updateMany({ data: { shadow: true, status: "PENDIENTE", attemptCount: 29, nextAttemptAt: at("05:00") } });
+        await holder.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION it_leak() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'x'; END $$`);
+        await holder.$executeRawUnsafe(`CREATE OR REPLACE TRIGGER it_leak BEFORE INSERT ON "FlexibleShiftEvaluation" FOR EACH ROW EXECUTE FUNCTION it_leak()`);
+        await holder.shiftGroupEvaluationMode.updateMany({ data: { mode: "NORMAL", shadow: true } });
+        await evaluate("+08:30");
+        expect((await holder.flexibleEvaluationRetry.findMany({ where: { shadow: true } })).map((row) => row.status)).toContain("AGOTADA");
+        expect(await holder.systemNotification.count({ where: { type: "EVALUACION_NO_COMPLETADA" } })).toBe(before);
+      });
+    });
+
+    it("un reintento pedido por RRHH mientras se intentaba no queda pisado por el resultado viejo", async () => {
+      const { flexibleEvaluationRetryRepository: retries, MAX_RETRY_ATTEMPTS } = await import("../shifts/flexibleEvaluationRetry.repository");
+      const now = at("12:00");
+      await retries.record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "ERROR", error: new Error() }, { employeeId: person.rotation, shiftGroupId: groupId, reason: "ERROR", error: new Error() }], at("05:00"), false);
+      await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: MAX_RETRY_ATTEMPTS - 1 } });
+      const rows = await retries.claimDue(now, 10, false);
+      await m.modes.retryPendingEvaluations(groupId, { userId: rrhh });
+      await retries.fail(rows[0]!, new Error());
+      await retries.wait([rows[1]!], now);
+      expect((await holder.flexibleEvaluationRetry.findMany()).map((row) => [row.status, row.attemptCount, row.reason])).toEqual([["PENDIENTE", 0, "ERROR"], ["PENDIENTE", 0, "ERROR"]]);
     });
   });
 });

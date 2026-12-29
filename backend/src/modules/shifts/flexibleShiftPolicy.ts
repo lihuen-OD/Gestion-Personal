@@ -91,16 +91,30 @@ export function flexibleObligations(candidates: readonly WorkObligationCandidate
  * de falta de ingreso e inactividad no la crean NI la resuelven. Si algún turno
  * cambió después de la fecha, decide con las reglas de entonces, igual que la
  * evaluación. Una fecha ya evaluada sigue siendo suya aunque después cambie la
- * asignación. La sombra no cuenta.
+ * asignación. La sombra no cuenta. `withoutSchedule`: obligados que hoy no tienen
+ * horario; pudieron tenerlo en la fecha, así que se deciden igual que el resto.
  */
-export async function employeesWithFlexibleDay(candidates: readonly WorkObligationCandidate[], dateKey: string): Promise<Set<string>> {
-  if (!candidates.length) return new Set();
+export async function employeesWithFlexibleDay(candidates: readonly WorkObligationCandidate[], dateKey: string, withoutSchedule: readonly string[] = []): Promise<Set<string>> {
+  const employeeIds = [...new Set([...candidates.map((item) => item.employeeId), ...withoutSchedule])];
+  if (!employeeIds.length) return new Set();
   const groups = flexibleGroupsOn(await loadEvaluationModes(), dateKey);
   if (!groups.size) return new Set();
   const [templates, changed] = await Promise.all([loadGroupTemplates(groups, [dateKey]), loadTemplatesAsOf(dateKey)]);
-  const effective = changed ? (await resolveWorkObligationCandidates(dateKey, { employeeIds: [...new Set(candidates.map((item) => item.employeeId))], asOf: true })).candidates : candidates;
-  const evaluated = await prisma.flexibleShiftEvaluation.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey), shadow: false, employeeId: { in: [...new Set(candidates.map((item) => item.employeeId))] } }, select: { employeeId: true } });
+  const effective = changed ? (await resolveWorkObligationCandidates(dateKey, { employeeIds, asOf: true })).candidates : candidates;
+  const evaluated = await prisma.flexibleShiftEvaluation.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey), shadow: false, employeeId: { in: employeeIds } }, select: { employeeId: true } });
   return new Set([...flexibleObligations(effective, templates.get(dateKey)!), ...evaluated].map((item) => item.employeeId));
+}
+
+/** Filas de cada persona, en su orden: un solo recorrido, en vez de filtrar todas por cada una. */
+export function groupByEmployee<T extends { employeeId: string }>(rows: readonly T[]): Map<string, T[]> {
+  const result = new Map<string, T[]>();
+  for (const row of rows) {
+    const { employeeId } = row;
+    const own = result.get(employeeId);
+    if (own) own.push(row);
+    else result.set(employeeId, [row]);
+  }
+  return result;
 }
 
 const surroundingDateKeys = (dateKey: string) => [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)];
@@ -133,13 +147,14 @@ export async function loadEmployeeDays(employeeIds: readonly string[], dateKeys:
     const groups = groupsOn(dateKey);
     const groupTemplates = templatesByDate.get(dateKey)!;
     const { candidates } = await resolveWorkObligationCandidates(dateKey, { employeeIds: [...employeeIds], asOf: true });
+    const obligationsOf = groupByEmployee(candidates);
     const flexible = new Map(flexibleObligations(candidates, groupTemplates.filter((template) => groups.has(template.shiftGroupId))).map((item) => [item.employeeId, item]));
     for (const employeeId of employeeIds) {
       const current = flexible.get(employeeId);
       const past = evaluatedObligation(employeeId, evaluated.get(`${employeeId}|${dateKey}`), groupTemplates);
       const own = past && !(current?.scheduled.templateId === past.scheduled.templateId && +current.scheduled.startAt === +past.scheduled.startAt) ? past : current;
       result.get(employeeId)!.set(dateKey, {
-        obligations: own && own === past ? [past.candidate] : candidates.filter((candidate) => candidate.employeeId === employeeId),
+        obligations: own && own === past ? [past.candidate] : obligationsOf.get(employeeId) ?? [],
         flexible: own ? { ...own, dateKey, templates: groupTemplates.filter((template) => template.shiftGroupId === own.shiftGroupId) } : null,
         groupTemplates,
       });

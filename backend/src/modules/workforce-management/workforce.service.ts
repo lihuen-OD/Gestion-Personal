@@ -74,9 +74,9 @@ export async function notifyUsers(userIds: string[], input: { type: string; titl
   await db.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...input })) });
 }
 
-export async function notifyRrhh(input: Parameters<typeof notifyUsers>[1]) {
-  const users = await prisma.user.findMany({ where: { role: "NIVEL_1_RRHH", status: "ACTIVO" }, select: { id: true } });
-  await notifyUsers(users.map((item) => item.id), input);
+export async function notifyRrhh(input: Parameters<typeof notifyUsers>[1], db: Pick<PrismaTransactionClient, "systemNotification" | "user"> = prisma) {
+  const users = await db.user.findMany({ where: { role: "NIVEL_1_RRHH", status: "ACTIVO" }, select: { id: true } });
+  await notifyUsers(users.map((item) => item.id), input, db);
 }
 
 /**

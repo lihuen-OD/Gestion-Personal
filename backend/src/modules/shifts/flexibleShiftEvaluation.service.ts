@@ -17,6 +17,7 @@
 import { WorkShiftStatus, type FlexibleEvaluationRetry, type Prisma } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { formatMinutes } from "../../shared/datetime/duration";
+import { errorCode } from "../../shared/errors/errorCode";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
@@ -26,9 +27,10 @@ import { findEmployeeIdsExcludedByNovelty, inFlightEntryAttempts } from "../time
 import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
-import { flexibleEvaluationRetryRepository, WHOLE_DATE, type RetryItem } from "./flexibleEvaluationRetry.repository";
+import { notifyRrhh } from "../workforce-management/workforce.service";
+import { flexibleEvaluationRetryRepository, isLastAttempt, WHOLE_DATE, type RetryItem } from "./flexibleEvaluationRetry.repository";
 import { evaluateFlexibleDay, FLEXIBLE_THRESHOLDS, type FlexibleDayResult, type FlexibleFinding, type ShiftOccurrence, type WorkedSession } from "./flexibleShiftSelection";
-import { dateKeysToAssign, DISCARDED_SHIFT_STATUSES, flexibleGroupsOn, flexibleObligations, loadEmployeeDays, loadEvaluationModes, loadGroupTemplates, sessionDateKeys, shadowGroupsOn, type EmployeeDays, type FlexibleObligation, type ModeRow } from "./flexibleShiftPolicy";
+import { dateKeysToAssign, DISCARDED_SHIFT_STATUSES, flexibleGroupsOn, flexibleObligations, groupByEmployee, loadEmployeeDays, loadEvaluationModes, loadGroupTemplates, sessionDateKeys, shadowGroupsOn, type EmployeeDays, type FlexibleObligation, type ModeRow } from "./flexibleShiftPolicy";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveWorkObligationCandidates } from "./workObligation.service";
 import { pinAttendanceDate, pinnedAttendanceDates } from "./workShiftAttendanceDate";
@@ -65,7 +67,7 @@ export async function runFlexibleShiftEvaluations(now: Date = new Date()): Promi
   try {
     await runPass({ shadow: true, modes, now });
   } catch (error) {
-    console.error("FLEXIBLE_SHIFT_SHADOW_RUN_FAILED", { severity: "warning", error: error instanceof Error ? error.message : String(error) });
+    console.error("FLEXIBLE_SHIFT_SHADOW_RUN_FAILED", { severity: "warning", code: errorCode(error) });
   }
   return total;
 }
@@ -130,19 +132,20 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
     const dateKey = calendarDateKey(row.operationalDate);
     byDate.set(dateKey, [...(byDate.get(dateKey) ?? []), row]);
   }
-  const failed = async (row: FlexibleEvaluationRetry, error: unknown) => {
-    total.failed += 1;
-    const exhausted = await flexibleEvaluationRetryRepository.fail(row, error);
-    if (exhausted) console.error("FLEXIBLE_SHIFT_EVALUATION_EXHAUSTED", { severity: "critical", dateKey: calendarDateKey(row.operationalDate), employeeId: row.employeeId, attemptCount: row.attemptCount });
-  };
   for (const [dateKey, rows] of [...byDate].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const last: FailedRetry[] = [];
+    const failed = async (row: FlexibleEvaluationRetry, error: unknown) => {
+      total.failed += 1;
+      if (isLastAttempt(row)) last.push({ row, error });
+      else await flexibleEvaluationRetryRepository.fail(row, error);
+    };
     for (const row of rows.filter((item) => item.target === WHOLE_DATE)) {
       try {
         const result = await evaluateDate(dateKey, await flexibleEvaluationRetryRepository.targetsOn(dateKey, pass.shadow), pass);
         total.evaluated += result.evaluated;
         total.postponed += result.postponed;
         total.failed += result.failed;
-        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row.id]) : flexibleEvaluationRetryRepository.wait([row.id], pass.now));
+        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row.id]) : flexibleEvaluationRetryRepository.wait([row], pass.now));
       } catch (error) {
         logFailure(dateKey, null, error);
         await failed(row, error);
@@ -150,20 +153,53 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
     }
     const people = new Map(rows.flatMap((row) => (row.employeeId ? [[row.employeeId, row] as const] : [])));
     const outcomes = await evaluateEmployees(dateKey, [...people.keys()], pass);
-    const idsOf = (...kinds: string[]) => outcomes.filter((item) => kinds.includes(item.outcome)).map((item) => people.get(item.employeeId)!.id);
-    const waiting = idsOf("postponed");
-    total.evaluated += idsOf("saved").length;
+    const rowsOf = (...kinds: string[]) => outcomes.filter((item) => kinds.includes(item.outcome)).map((item) => people.get(item.employeeId)!);
+    const waiting = rowsOf("postponed");
+    total.evaluated += rowsOf("saved").length;
     total.postponed += waiting.length;
     // "skipped": otra instancia ya la evaluó, o dejó de corresponder.
-    await flexibleEvaluationRetryRepository.resolve(idsOf("saved", "skipped"));
+    await flexibleEvaluationRetryRepository.resolve(rowsOf("saved", "skipped").map((row) => row.id));
     await flexibleEvaluationRetryRepository.wait(waiting, pass.now);
     for (const item of outcomes) if (item.outcome === "failed") await failed(people.get(item.employeeId)!, item.error);
+    if (last.length) await exhaust(dateKey, last, pass);
   }
   return total;
 }
 
+type FailedRetry = { row: FlexibleEvaluationRetry; error: unknown };
+
+/**
+ * Se agotaron los intentos: ningún proceso vuelve sobre esas jornadas hasta que
+ * alguien lo pida, así que RRHH recibe un aviso por fecha. Se confirma junto con
+ * el cambio de estado: ni se pierde ni se repite. La sombra sólo queda en el log.
+ */
+async function exhaust(dateKey: string, failures: readonly FailedRetry[], pass: Pass): Promise<void> {
+  const exhausted = await prisma.$transaction(async (tx) => {
+    const rows: FlexibleEvaluationRetry[] = [];
+    for (const { row, error } of failures) if (await flexibleEvaluationRetryRepository.fail(row, error, tx)) rows.push(row);
+    if (rows.length && !pass.shadow) await notifyRrhh(exhaustedNotice(dateKey, rows), tx);
+    return rows;
+  });
+  for (const row of exhausted) console.error("FLEXIBLE_SHIFT_EVALUATION_EXHAUSTED", { severity: "critical", dateKey, employeeId: row.employeeId, attemptCount: row.attemptCount, shadow: pass.shadow });
+}
+
+function exhaustedNotice(dateKey: string, rows: readonly FlexibleEvaluationRetry[]) {
+  const date = formatArgentinaDate(dateKey);
+  const people = rows.filter((row) => row.employeeId).length;
+  const what = people === rows.length
+    ? `${people} ${people === 1 ? "jornada" : "jornadas"} del ${date} no se ${people === 1 ? "pudo" : "pudieron"} evaluar`
+    : `La asistencia de los grupos con evaluación diferida del ${date} no se pudo evaluar`;
+  return {
+    type: "EVALUACION_NO_COMPLETADA",
+    title: "Evaluación de asistencia sin completar",
+    message: `${what} después de varios intentos: puede haber tardanzas o ausencias sin avisar. Revisá la asistencia de esa fecha y pedí a sistemas que reintente la evaluación.`,
+    priority: "ALTA",
+    link: `/asistencia?observationDate=${dateKey}`,
+  };
+}
+
 function logFailure(dateKey: string, employeeId: string | null, error: unknown) {
-  console.error("FLEXIBLE_SHIFT_EVALUATION_FAILED", { severity: "critical", dateKey, employeeId, error: error instanceof Error ? error.message : String(error) });
+  console.error("FLEXIBLE_SHIFT_EVALUATION_FAILED", { severity: "critical", dateKey, employeeId, code: errorCode(error) });
 }
 
 /** Evalúa a los obligados de una fecha que nadie evaluó ni anotó (`recorded`: los lleva el reintento). `allDue`: ya terminaron todos los grupos. */
@@ -250,15 +286,7 @@ async function correctStaleAbsences(pass: Pass): Promise<FlexibleRunResult> {
     }),
     prisma.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: from }, workShiftId: null, updatedAt: { gte: since } }, select: { employeeId: true, date: true, updatedAt: true } }),
   ]);
-  const byDate = new Map<string, Map<string, string>>();
-  for (const { employeeId, shiftGroupId, operationalDate, evaluatedAt } of rows) {
-    const dateKey = calendarDateKey(operationalDate);
-    const recent = (item: { employeeId: string; updatedAt: Date }) => item.employeeId === employeeId && +item.updatedAt >= +evaluatedAt - COMMIT_MARGIN_MS;
-    const changed = manual.some((item) => recent(item) && calendarDateKey(item.date) === dateKey)
-      || shifts.some((item) => recent(item) && [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)].includes(argentinaDateKey(item.startAt)));
-    if (changed) byDate.set(dateKey, new Map([...(byDate.get(dateKey) ?? []), [employeeId, shiftGroupId]]));
-  }
-  for (const [dateKey, groupOf] of byDate) {
+  for (const [dateKey, groupOf] of staleAbsences(rows, shifts, manual)) {
     // Lo ya anotado lo lleva el reintento, con su espera.
     for (const target of await flexibleEvaluationRetryRepository.targetsOn(dateKey, pass.shadow)) groupOf.delete(target);
     const result = await evaluateAndRecord(dateKey, groupOf, pass);
@@ -267,6 +295,24 @@ async function correctStaleAbsences(pass: Pass): Promise<FlexibleRunResult> {
     total.failed += result.failed;
   }
   return total;
+}
+
+type AbsenceRow = { employeeId: string; shiftGroupId: string; operationalDate: Date; evaluatedAt: Date };
+
+/** De las ausencias evaluadas, las que tienen algo escrito después cerca de su fecha: fecha → persona → grupo. */
+export function staleAbsences(rows: readonly AbsenceRow[], shifts: ReadonlyArray<{ employeeId: string; startAt: Date; updatedAt: Date }>, manual: ReadonlyArray<{ employeeId: string; date: Date; updatedAt: Date }>): Map<string, Map<string, string>> {
+  const [shiftsOf, manualOf] = [groupByEmployee(shifts), groupByEmployee(manual)];
+  const byDate = new Map<string, Map<string, string>>();
+  for (const { employeeId, shiftGroupId, operationalDate, evaluatedAt } of rows) {
+    const dateKey = calendarDateKey(operationalDate);
+    const recent = (item: { updatedAt: Date }) => +item.updatedAt >= +evaluatedAt - COMMIT_MARGIN_MS;
+    const changed = manualOf.get(employeeId)?.some((item) => recent(item) && calendarDateKey(item.date) === dateKey)
+      || shiftsOf.get(employeeId)?.some((item) => recent(item) && [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)].includes(argentinaDateKey(item.startAt)));
+    if (!changed) continue;
+    const people = byDate.get(dateKey) ?? new Map<string, string>();
+    byDate.set(dateKey, people.set(employeeId, shiftGroupId));
+  }
+  return byDate;
 }
 
 const SHIFT_SELECT = { id: true, startAt: true, endAt: true, status: true, maxAllowedMinutes: true } as const;
