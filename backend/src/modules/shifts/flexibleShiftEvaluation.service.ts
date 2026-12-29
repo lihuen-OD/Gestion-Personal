@@ -11,6 +11,7 @@
  */
 import { WorkShiftStatus, type Prisma } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDateKey, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { formatMinutes } from "../../shared/datetime/duration";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
@@ -196,13 +197,14 @@ const range = (shift: ShiftOccurrence) => `${shift.code} (${shift.startTime} a $
 function messageFor(finding: FlexibleFinding, scheduled: ShiftOccurrence, detected: ShiftOccurrence | null, sessions: readonly WorkedSession[]): string {
   const time = finding.actualAt ? formatArgentinaTime(finding.actualAt) : "";
   const inferred = detected ? `Por el horario trabajado corresponde al turno ${range(detected)}; tenía programado ${range(scheduled)}.` : "";
+  const duration = formatMinutes(finding.minutes ?? 0);
   switch (finding.type) {
-    case "INGRESO_TARDE": return `Ingresó a las ${time}, ${finding.minutes} min después del inicio de su turno ${range(scheduled)}.`;
-    case "SALIDA_ANTICIPADA": return `Salió a las ${time}, ${finding.minutes} min antes del fin de su turno ${range(scheduled)}.`;
+    case "INGRESO_TARDE": return `Ingresó a las ${time}, ${duration} después del inicio de su turno ${range(scheduled)}.`;
+    case "SALIDA_ANTICIPADA": return `Salió a las ${time}, ${duration} antes del fin de su turno ${range(scheduled)}.`;
     case "POSIBLE_INGRESO_TARDE": return detected?.templateId === scheduled.templateId
-      ? `Ingresó a las ${time}, ${finding.minutes} min después del inicio de su turno ${range(scheduled)}. Falta la salida: el turno trabajado no se pudo confirmar.`
-      : `Ingresó a las ${time}. ${inferred} Serían ${finding.minutes} min de tardanza.`;
-    case "POSIBLE_SALIDA_ANTICIPADA": return `Salió a las ${time}. ${inferred} Serían ${finding.minutes} min de salida anticipada.`;
+      ? `Ingresó a las ${time}, ${duration} después del inicio de su turno ${range(scheduled)}. Falta la salida: el turno trabajado no se pudo confirmar.`
+      : `Ingresó a las ${time}. ${inferred} Serían ${duration} de tardanza.`;
+    case "POSIBLE_SALIDA_ANTICIPADA": return `Salió a las ${time}. ${inferred} Serían ${duration} de salida anticipada.`;
     case "HORARIO_NO_IDENTIFICADO": return `Trabajó ${sessions.map((session) => `de ${formatArgentinaTime(session.startAt)} a ${session.endAt ? formatArgentinaTime(session.endAt) : "sin salida"}`).join(" y ")}, sin coincidir con ningún turno del grupo. Tenía programado ${range(scheduled)}. Las horas registradas no se modificaron.`;
     case "POSIBLE_AUSENCIA": return "";
   }

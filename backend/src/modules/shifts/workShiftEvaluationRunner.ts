@@ -1,6 +1,7 @@
 import type { WorkShift } from "@prisma/client";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { argentinaDateKey, argentinaDateParts, argentinaDayRange, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
+import { formatMinutes } from "../../shared/datetime/duration";
 import type { z } from "zod";
 import type { rotationEntryPayloadSchema, exitPayloadSchema } from "../clock/clockPunchPostProcess.payload";
 import { resolveFlexibleSession, type FlexibleSession } from "./flexibleShiftPolicy";
@@ -432,8 +433,8 @@ async function evaluateRotationEntry(employeeId: string, workShiftId: string, ac
     // D3: posible ingreso muy anticipado — requiere revisión, no se suprime;
     // no se clasifica como trabajo no programado ni como ausencia.
     const minutesBefore = entry.minutesBefore ?? 0;
-    const message = `La persona ingresó ${minutesBefore} min antes de su turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera del horario en que se toma como ingreso a ese turno. Revisá si fue un ingreso muy anticipado o trabajo no programado.`;
-    await db.workShift.update({ where: { id: workShiftId }, data: { observation: `Ingreso ${minutesBefore} min antes del turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera de la ventana de asignación; requiere revisión.` } });
+    const message = `La persona ingresó ${formatMinutes(minutesBefore)} antes de su turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera del horario en que se toma como ingreso a ese turno. Revisá si fue un ingreso muy anticipado o trabajo no programado.`;
+    await db.workShift.update({ where: { id: workShiftId }, data: { observation: `Ingreso ${formatMinutes(minutesBefore)} antes del turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera de la ventana de asignación; requiere revisión.` } });
     // R4.5: tipo propio (antes TURNO_NO_IDENTIFICADO); mismo aviso inmediato (D3).
     await createShiftAlert({ employeeId, workShiftId, type: "INGRESO_FUERA_DE_VENTANA", actualAt, scheduledAt: entry.nearestBlock.scheduledStartAt, differenceMinutes: -minutesBefore, message, db: options.db });
     return;

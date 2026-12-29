@@ -216,6 +216,17 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     expect(await result(person.normal)).toBeNull();
   });
 
+  it("los avisos muestran la duración en horas y minutos; la alerta conserva los minutos", async () => {
+    await mode("FLEXIBLE_DIFERIDO");
+    await work(person.fixed, "08:15", "15:00");
+    await work(person.rotation, "16:00", "22:10");
+    await evaluate();
+    const messages = async (employeeId: string) => (await attendanceNotices(holder, { notification: { entityId: employeeId } }, rrhh)).map((row) => row.message).join(" | ");
+    expect(await messages(person.fixed)).toContain("1 h 15 min después del inicio");
+    expect(await alerts(person.fixed)).toEqual([["INGRESO_TARDE", 75]]);
+    expect(await messages(person.rotation)).toMatch(/Serían 1 h de tardanza\..*Serían 50 min de salida anticipada\./);
+  });
+
   it("sin horario fijo: nunca es candidato ni genera una falsa ausencia", async () => {
     await mode("FLEXIBLE_DIFERIDO");
     await work(person.unscheduled, "10:00", "16:00");

@@ -109,6 +109,10 @@ No se modifican horas, turno asignado, rotación, conceptos, cierres ni exportac
 
 Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidamente.
 
+### Duraciones en pantalla
+
+`50 min`, `1 h`, `1 h 15 min`, `2 h`: sin decimales ni redondeo. Se usa `formatMinutes` (backend, textos de avisos) y `formatDurationMinutes` (frontend, diferencias en Alertas de turnos). Los datos y la API siguen en minutos. Los avisos ya guardados conservan su texto.
+
 ### B.6 Limitaciones conocidas
 
 - Un turno alternativo completo tapa una tardanza real del programado si ambos se superponen. Riesgo aceptado.

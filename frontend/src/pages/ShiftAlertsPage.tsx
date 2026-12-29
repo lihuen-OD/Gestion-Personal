@@ -13,6 +13,7 @@ import { ErrorState } from "../components/ui/ErrorState";
 import { shiftAlertApiService, type ShiftAlert, type ShiftAlertSeverity, type ShiftAlertStatus, type ShiftAlertType } from "../services/api/shiftAlertApiService";
 import { useDebouncedValue } from "../utils/useDebouncedValue";
 import { formatDateTime } from "../utils/date";
+import { formatDurationMinutes } from "../utils/hours";
 import { argentinaDateKey } from "../utils/argentinaDateKey";
 import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange, useDebouncedDateRange } from "../utils/dateRangeFilter";
 
@@ -99,9 +100,9 @@ const LEGACY_ALERT_TYPES = new Set<ShiftAlertType>([
 function differenceLabel(alert: ShiftAlert) {
   if (alert.differenceMinutes === null || alert.differenceMinutes === undefined) return "-";
   const abs = Math.abs(alert.differenceMinutes);
-  const hours = Math.floor(abs / 60);
-  const minutes = abs % 60;
-  const label = hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+  // formatDurationMinutes muestra "0 h" en Carga de horas; una diferencia nula son minutos.
+  if (!abs) return "0 min";
+  const label = formatDurationMinutes(abs);
   return alert.differenceMinutes >= 0 ? `+${label}` : `-${label}`;
 }
 

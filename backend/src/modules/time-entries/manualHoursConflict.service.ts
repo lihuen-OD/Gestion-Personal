@@ -1,5 +1,6 @@
 import type { ApprovalStatus, Prisma } from "@prisma/client";
 import { argentinaCalendarDate, argentinaDayRange, calendarDateKey, formatArgentinaDate, nextCalendarDateKey, periodCalendarBounds, periodFromCalendarDate, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { formatMinutes } from "../../shared/datetime/duration";
 import { AppError } from "../../shared/errors/AppError";
 import { employeePeriodKey, findProtectedClosurePeriods, ProtectedClosurePeriodError } from "../../shared/monthlyClosure/closurePeriodGuard";
 import { prisma } from "../../shared/prisma/client";
@@ -57,13 +58,6 @@ export type ManualHoursConflictView = {
 };
 
 const minutesOf = (row: Pick<NormalEntryRow, "hours">) => Math.round(Number(row.hours) * 60);
-
-export function formatMinutes(minutes: number) {
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  if (!hours) return `${rest} min`;
-  return rest ? `${hours} h ${rest} min` : `${hours} h`;
-}
 
 type ShiftDays = {
   operationalDateKey: string;
