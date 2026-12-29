@@ -72,19 +72,21 @@ La del legajo que ese día tiene **una sola** obligación, con horario, de un tu
 
 **Reglas de la fecha.** La obligación se resuelve con las reglas de turno vigentes ese día (`shiftTemplateAsOf.ts` sobre `ShiftTemplateVersion`): horario, tolerancias, estado y grupo, en turnos fijos, rotaciones, excepciones y convocatorias con turno propio. Cambiar o desactivar un turno después no reinterpreta la jornada ni elimina la obligación. `NORMAL` sigue leyendo la plantilla actual.
 
-**Cada jornada pertenece a una sola fecha** (`sessionDateKeys`). 23–07 es del día en que empezó. Única regla al ingresar, al salir y al evaluar:
+**Cada jornada pertenece a una sola fecha** (`sessionDateKeys`). 23–07 es del día en que empezó. Única regla al ingresar, al salir, al evaluar y al buscar evidencia en los chequeos de siempre. Las entradas se recorren en orden y cada una depende sólo de la **inmediata anterior**, ya resuelta:
 
 1. Se comparan los turnos posibles de la fecha de la entrada y las dos vecinas, sean del grupo que sean: en una fecha flexible, los de su grupo; en las demás, lo programado y los turnos de los grupos vecinos. Gana el de inicio más cercano (llegar antes pesa el doble que llegar tarde).
-2. Si la persona salió y volvió antes de que terminara el turno de su entrada anterior, la nueva entrada va con ella, salvo que esté en horario para un turno de otra fecha.
+2. Si la persona salió y volvió antes de que terminara el turno de su entrada anterior —el de la fecha a la que quedó asignada—, la nueva entrada va con ella, salvo que esté en horario para un turno de otra fecha.
 
-Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el martes 00:30 es del martes; el lunes queda como posible ausencia.
+Por eso, una vez empezada la jornada siguiente no se vuelve a la anterior.
+
+Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el martes 00:30 es del martes; el lunes queda como posible ausencia. Con entradas lunes 23:00, martes 01:00 y martes 03:00, la última es del martes.
 
 **Invariantes de atribución.** Todo productor nuevo tiene que respetarlos:
 
-1. **Una fecha por jornada, fijada.** El primero que la necesita (normalmente, la evaluación del ingreso) la guarda en `WorkShiftAttendanceDate`; los demás la leen, en paralelo o días después. Cambiar asignación, grupo o turno no la mueve. Sólo se vuelve a determinar si se corrige la hora de entrada; los avisos ya enviados quedan donde estaban.
+1. **Una fecha por jornada, fijada.** El primero que la necesita (normalmente, la evaluación del ingreso) la guarda en `WorkShiftAttendanceDate`; los demás la leen, en paralelo o días después. Nadie espera al post-proceso de la fichada: si está demorado, agotado o el proceso se reinició, quien la necesita la resuelve con la misma regla (`flexibleAttendanceDates`) y la deja fijada. La evaluación diferida fija también las jornadas vecinas que descartó. Cambiar asignación, grupo o turno no la mueve. Sólo se vuelve a determinar si se corrige la hora de entrada; los avisos ya enviados quedan donde estaban.
 2. **La misma fecha en todos los avisos**: alertas inmediatas, falta de salida, olvido de salida, tardanza, salida anticipada, evaluación diferida, reintentos y evaluaciones agotadas. Quien avisa por `workShiftId` no calcula la fecha: la resuelve `recordAttendanceIncident`.
 3. **Cada ausencia tiene un solo dueño.** Si la fecha es flexible, o ya se evaluó como tal, sólo la evaluación flexible la crea o la corrige por actividad. Falta de ingreso (intradiario, cola de ayer y fechas transcurridas) e inactividad la excluyen de **todos** sus pasos, no sólo del alta. Francos, novedades, feriados y la revisión de una persona siguen actuando sobre el incidente.
-4. **Una entrada no justifica dos fechas.** La de una jornada fijada en una fecha tampoco es evidencia de ingreso para un turno `NORMAL` de otra.
+4. **Una entrada no justifica dos fechas.** La de una jornada fijada en una fecha tampoco es evidencia de ingreso para un turno `NORMAL` de otra, ni actividad del día en el control diario (tampoco su salida ni sus horas).
 5. **Una fecha evaluada conserva su obligación.** Al corregirla se usan el turno y el grupo con los que se evaluó, no la asignación actual.
 6. **La sombra no participa.** Lo productivo carga sólo grupos en `FLEXIBLE_DIFERIDO`; uno en sombra es para él un grupo `NORMAL` más (§B.8).
 7. **`NORMAL` y las horas no cambian.** Una jornada `NORMAL` no tiene fecha fijada y usa `workShiftOperationalDateKey`. Francos, horas manuales y liquidaciones usan siempre esa regla, también en jornadas flexibles.
@@ -121,10 +123,27 @@ En el mantenimiento existente, después del fin más tardío de los turnos del g
 
 **Pendientes y reintentos.** El recorrido por fechas nunca espera a una persona. Lo que falla o sigue en curso se anota en `FlexibleEvaluationRetry` **antes** de avanzar el punto de control, así no frena a nadie ni se pierde en un reinicio. Si falla la fecha completa, se anota la fecha (`target = "*"`).
 
+Estados de la fila. "Reclamada" no es un valor de `status`: es `PENDIENTE` con el vencimiento del reclamo en `nextAttemptAt`.
+
+| Desde | Suceso | Hasta | Condición y efecto |
+|---|---|---|---|
+| — | No terminó (error o en curso) | `PENDIENTE` | Una fila por fecha y persona; si ya existe, queda la existente. Error: intento 1. En curso: 0 |
+| `PENDIENTE` vencida | La toma un proceso (`claimDue`) | Reclamada | Sólo con menos de 30 intentos. Suma uno en la misma escritura; vence en la espera que corresponda, mínimo 10 min |
+| Reclamada | Evaluada, o ya no corresponde (`resolve`) | Se borra | Reclamo vigente |
+| Reclamada | Sigue en curso (`wait`) | `PENDIENTE`, a 1 min | Reclamo vigente. Devuelve el intento |
+| Reclamada | Falla (`fail`) y quedan intentos | `PENDIENTE`, a la espera que corresponda | Reclamo vigente |
+| Reclamada | Falla el intento 30 | `AGOTADA` | Reclamo vigente. Aviso a RRHH en la misma transacción |
+| Reclamada | El proceso muere, con intentos | `PENDIENTE` vencida | Al vencer el reclamo, sola |
+| Reclamada | El proceso muere en el intento 30 (`exhaustInterrupted`) | `AGOTADA` | A las 12 h, cuando vence el reclamo. Ídem aviso |
+| `AGOTADA` | Termina tarde el proceso que la había tomado | Se borra | Nadie la reinició: la evaluación quedó hecha |
+| `PENDIENTE` por error o `AGOTADA` | RRHH pide reintentar | `PENDIENTE`, ya, 0 intentos | Auditado. Invalida cualquier reclamo anterior |
+
+**Reclamo vigente** = mismo `attemptCount` y mismo `nextAttemptAt` que al tomarla, en la condición de la escritura. El número solo no alcanza: vuelve a 0 con un reinicio y baja al esperar.
+
 - Un error se reintenta a 1 min, 2, 4… hasta cada 12 h, con un máximo de 30 intentos (más de 10 días). Después queda `AGOTADA` hasta que se pida reintentar por API, con un log crítico y un aviso a RRHH por fecha (`EVALUACION_NO_COMPLETADA`, sin nombres), confirmado en la misma transacción. La sombra sólo deja el log.
-- Terminar o posponer un intento exige que siga siendo el que se tomó: no pisa un reintento pedido mientras tanto.
+- Cerrar, posponer o dar por fallido un intento exige el reclamo vigente: un resultado viejo no pisa ni borra lo nuevo.
 - Una jornada en curso se mira en cada tick y no gasta intentos: la acota su propio límite.
-- El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo. Hasta 100 por corrida, por orden de vencimiento.
+- El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo ni un intento 31. Hasta 100 por corrida, por orden de vencimiento.
 - No duplicar depende de la evaluación (bloqueo y registro único), no de este registro.
 
 `GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje. Los logs tampoco lo llevan (`shared/errors/errorCode.ts`): un error de PostgreSQL incluye la fila rechazada, con nombre, legajo y texto del aviso. Se registran el código y el SQLSTATE.
@@ -164,6 +183,9 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 - La aplicación no permite eliminar un turno que ya rigió. Borrarlo por SQL elimina en cascada sus asignaciones y, con ellas, la obligación.
 - Las asignaciones y rotaciones usan su propia vigencia: corregirlas hacia atrás sí cambia lo que falta evaluar, no lo ya evaluado ni la fecha fijada de una jornada. Si una jornada empezó en `NORMAL`, ya avisó y después se la pasa hacia atrás a un grupo flexible, sus avisos pueden quedar en dos fechas.
 - La actividad en franco se decide con la fecha de horas (`workShiftOperationalDateKey`), para coincidir con la exclusión de horas; el aviso se agrupa en la fecha fijada. En una noche alternativa fichada después de medianoche pueden ser días distintos.
+- Quien vuelve tarde a su turno siguiente mientras el anterior no terminó (lunes 23–07, sale, y entra el martes 01:15 a un 01–09 con 10 min de tolerancia) cuenta como regreso a la noche del lunes: el martes queda con falta de ingreso, que RRHH revisa.
+- Un reclamo cortado se reintenta a los 10 min o más; en el último intento, RRHH recibe el aviso hasta 12 h después.
+- Si falla la lectura necesaria para atribuir una fichada, el chequeo de ese tick falla y se repite; no decide a ciegas.
 - Con un grupo flexible activo, evaluar una fichada consulta las obligaciones de cuatro fechas. Medir el costo durante la sombra.
 
 ### B.7 Dependencias y orden de despliegue
@@ -284,4 +306,28 @@ Cumplido el criterio, no se piden más revisiones. La ampliación no vale para o
 
 | Revisión | Alcance | Estado |
 |---|---|---|
-| Quinta | Diff completo contra `origin/pre-development` | Pendiente |
+| Quinta | Diff completo contra `origin/pre-development` | 2 P1 y 2 P2, corregidos (§B.15) |
+| Sexta | Diff completo contra `origin/pre-development` | Pendiente |
+
+### B.15 Quinta revisión: atribución y reintentos (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| P1: reingreso nocturno en la jornada anterior equivocada | Se tomaba la primera entrada compatible, y su turno más cercano en vez del asignado | Recorrido en orden: sólo cuenta la inmediata anterior, con su fecha y su turno ya resueltos (B.2) |
+| P1: una fichada sin post-proceso justificaba otra fecha | Sin fecha fijada se suponía `NORMAL` | Los chequeos la resuelven con la regla común y la fijan (B.2, invariante 1) |
+| P2: un reintento viejo borraba uno nuevo | El borrado sólo miraba el `id` | Todas las escrituras exigen el reclamo vigente (B.4) |
+| P2: caída en el último intento → intento 31 | El límite sólo se aplicaba al registrar el fallo | Se aplica al tomar la fila; el reclamo vencido pasa a `AGOTADA` con su aviso (B.4) |
+
+La auditoría de los dos subsistemas encontró además, ya corregido:
+
+- El número de intento se repite después de un reinicio manual o de una espera: un reclamo viejo podía pasar por vigente.
+- Los primeros reclamos vencían en 1 min: otra instancia podía repetir un intento lento. Ahora duran al menos 10.
+- La evaluación diferida no fijaba las jornadas vecinas que descartaba: un cambio de asignación anterior a su post-proceso podía moverlas a la fecha ya evaluada como ausencia.
+- El control diario contaba como actividad del día la de una noche flexible de la fecha anterior.
+- La lectura de turnos con la misma vigencia no tenía un orden fijo.
+
+**Por qué se resuelve y no se pospone.** Posponer exigiría recordar cada caso (el punto de control de una fecha transcurrida no vuelve atrás) y un post-proceso agotado lo dejaría esperando para siempre. Resolver usa la misma regla y el mismo registro único, así que el orden entre el chequeo y el post-proceso no cambia el resultado.
+
+**Costo.** Sin grupos flexibles: una lectura más, de una tabla vacía, por chequeo con fichadas. Con ellos, sólo se atribuyen las fichadas que coinciden con una obligación y cuyo ingreso no se evaluó; turnos y obligaciones se cargan en lote.
+
+Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", con 3.000 combinaciones en las que resolver al fichar y al evaluar da lo mismo) y `flexibleShift.integration.test.ts` ("reingresos entre dos noches", "fichada confirmada cuyo post-proceso no corrió", "reclamos superpuestos e interrupciones").
