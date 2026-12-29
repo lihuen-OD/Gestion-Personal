@@ -6,7 +6,7 @@ import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.re
 import { argentinaCalendarDate, argentinaDateKey, argentinaDateParts, argentinaDayRange, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
-import { employeesWithFlexibleDay } from "../shifts/flexibleShiftPolicy";
+import { DISCARDED_SHIFT_STATUSES, employeesWithFlexibleDay, flexibleAttendanceDates, hasFlexibleDatesAround } from "../shifts/flexibleShiftPolicy";
 import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
 import { isStillObligated, loadHolidayObligations, type HolidayObligations } from "../shifts/holidayObligation";
 import { closestOccurrence } from "../shifts/workShiftEvaluation.service";
@@ -45,7 +45,7 @@ export type OperationalDateRanges = ReturnType<typeof operationalDateRanges>;
 
 /** Lo que necesita la evidencia precisa de una obligación de ingreso. */
 type EntryObligation = Pick<WorkObligationCandidate, "employeeId" | "scheduledStartAt"> & { template: Pick<WorkObligationCandidate["template"], "startTime"> };
-type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShift" | "timeEntry">;
+type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShift" | "timeEntry" | "clockPunchPostProcessJob" | "workShiftAttendanceDate" | "$executeRaw">;
 
 /**
  * Etapa 15M.19B: qué cuenta como "evidencia de actividad" para un conjunto
@@ -58,27 +58,52 @@ type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShi
  * (resuelto por ShiftAssignment, no por Employee). Misma semántica de
  * siempre: fichada, jornada iniciada o carga horaria manual/automática
  * cualquiera cuenta como "hubo actividad" — no distingue tipo ni fuente.
+ * Única excepción: lo de una jornada flexible que pertenece a otra fecha, que ya
+ * justifica aquélla (SMART_ATTENDANCE_NOTIFICATIONS.md §B.2).
  */
 export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[], ranges: OperationalDateRanges, db: EvidenceReader = prisma): Promise<Set<string>> {
-  if (!employeeIds.length) return new Set();
+  const active = await employeesWithActivity(employeeIds, ranges, [], db);
+  const dateKey = calendarDateKey(ranges.operationalDate);
+  if (!active.size || !(await hasFlexibleDatesAround(dateKey))) return active;
+  const shifts = await db.workShift.findMany({
+    where: { employeeId: { in: [...active] }, startAt: { gte: new Date(+ranges.localStart - 24 * 60 * 60 * 1000), lt: ranges.localEnd }, status: { notIn: DISCARDED_SHIFT_STATUSES } },
+    select: { id: true, employeeId: true, startAt: true },
+  });
+  const dateOf = await flexibleAttendanceDates(shifts, db);
+  const foreign = shifts.filter(({ id }) => (dateOf.get(id) ?? dateKey) !== dateKey);
+  if (!foreign.length) return active;
+  const affected = new Set(foreign.map((shift) => shift.employeeId));
+  const own = await employeesWithActivity([...affected], ranges, foreign.map((shift) => shift.id), db);
+  return new Set([...active].filter((employeeId) => !affected.has(employeeId) || own.has(employeeId)));
+}
+
+/** Con alguna fichada, jornada u horas en el día, sin contar las de `exceptShiftIds`. */
+async function employeesWithActivity(employeeIds: string[], ranges: OperationalDateRanges, exceptShiftIds: string[], db: EvidenceReader): Promise<Set<string>> {
+  const [notIn, inExcepted] = [{ notIn: exceptShiftIds }, { some: { id: { in: exceptShiftIds } } }];
+  const excepting = exceptShiftIds.length > 0;
   const [punches, workShifts, timeEntries] = await Promise.all([
-    db.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    db.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    db.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate } }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd }, ...(excepting ? { NOT: { OR: [{ startWorkShifts: inExcepted }, { endWorkShifts: inExcepted }] } } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd }, ...(excepting ? { id: notIn } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate }, ...(excepting ? { OR: [{ workShiftId: null }, { workShiftId: notIn }] } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
   ]);
   return new Set([...punches, ...workShifts, ...timeEntries].map((row) => row.employeeId));
 }
 
-const ENTRY_PUNCH_SELECT = { employeeId: true, timestamp: true, startWorkShifts: { select: { startAt: true, attendanceDate: { select: { operationalDate: true, entryAt: true } } } } } as const;
+const ENTRY_PUNCH_SELECT = { employeeId: true, timestamp: true, startWorkShifts: { select: { id: true, startAt: true } } } as const;
 type EntryPunch = Prisma.AttendancePunchGetPayload<{ select: typeof ENTRY_PUNCH_SELECT }>;
+type EntryEvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "clockPunchPostProcessJob" | "workShiftAttendanceDate" | "$executeRaw">;
 
 /**
- * El ingreso abrió una jornada que la evaluación flexible ya asignó a otra fecha
- * (workShiftAttendanceDate.ts): no es evidencia de ésta. Las jornadas NORMAL no
- * tienen fecha fijada y siguen igual.
+ * De los ingresos que coinciden con una obligación de `dateKey`, los que la
+ * justifican: se descarta el que abrió una jornada flexible de otra fecha, aunque
+ * su post-proceso no haya corrido (`flexibleAttendanceDates`). NORMAL sigue igual.
  */
-const belongsToAnotherDate = (punch: EntryPunch, dateKey: string) =>
-  (punch.startWorkShifts ?? []).some(({ startAt, attendanceDate }) => attendanceDate && +attendanceDate.entryAt === +startAt && calendarDateKey(attendanceDate.operationalDate) !== dateKey);
+async function withoutEntriesOfOtherDates<T extends { punch: EntryPunch; dateKey: string }>(matches: readonly T[], db: EntryEvidenceReader): Promise<T[]> {
+  const shifts = new Map(matches.flatMap(({ punch }) => (punch.startWorkShifts ?? []).map((shift) => [shift.id, { ...shift, employeeId: punch.employeeId }])));
+  if (!shifts.size) return [...matches];
+  const dateOf = await flexibleAttendanceDates([...shifts.values()], db);
+  return matches.filter(({ punch, dateKey }) => (punch.startWorkShifts ?? []).every(({ id }) => (dateOf.get(id) ?? dateKey) === dateKey));
+}
 
 /**
  * Etapa 15M.19F (docs/decisions/MISSING_ENTRY_CROSS_MIDNIGHT_RECONCILIATION_15M19F.md):
@@ -115,7 +140,7 @@ const belongsToAnotherDate = (punch: EntryPunch, dateKey: string) =>
  *   (ShiftAlert), un sistema totalmente independiente que esta función no
  *   toca.
  */
-export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: EntryObligation[], db: Pick<PrismaTransactionClient, "attendancePunch"> = prisma): Promise<Set<string>> {
+export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: EntryObligation[], db: EntryEvidenceReader = prisma): Promise<Set<string>> {
   if (!candidates.length) return new Set();
   const employeeIds = candidates.map((candidate) => candidate.employeeId);
   const times = candidates.map((candidate) => candidate.scheduledStartAt.getTime());
@@ -135,17 +160,10 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: Entry
     punchesByEmployee.set(punch.employeeId, list);
   }
 
-  const matched = new Set<string>();
-  for (const candidate of candidates) {
-    const own = punchesByEmployee.get(candidate.employeeId);
-    if (!own?.length) continue;
-    const dateKey = argentinaDateKey(candidate.scheduledStartAt);
-    const satisfiesThisObligation = own.some(
-      (punch) => !belongsToAnotherDate(punch, dateKey) && closestOccurrence(punch.timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime(),
-    );
-    if (satisfiesThisObligation) matched.add(candidate.employeeId);
-  }
-  return matched;
+  const matches = candidates.flatMap((candidate) => (punchesByEmployee.get(candidate.employeeId) ?? [])
+    .filter((punch) => closestOccurrence(punch.timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime())
+    .map((punch) => ({ punch, dateKey: argentinaDateKey(candidate.scheduledStartAt) })));
+  return new Set((await withoutEntriesOfOtherDates(matches, db)).map(({ punch }) => punch.employeeId));
 }
 
 /**
@@ -160,7 +178,7 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: Entry
  * Devuelve las `obligationKey` con evidencia. Asignar no es puntualidad
  * (eso es R4.4). Consultas: resolución efectiva en lote + una de fichadas.
  */
-export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pick<ExpectedBlock<LoadedRotationTemplate>, "employeeId" | "operationalDate">>, db: Pick<PrismaTransactionClient, "attendancePunch"> & RotationObligationReader = prisma): Promise<Set<string>> {
+export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pick<ExpectedBlock<LoadedRotationTemplate>, "employeeId" | "operationalDate">>, db: EntryEvidenceReader & RotationObligationReader = prisma): Promise<Set<string>> {
   const satisfied = new Set<string>();
   if (!blocks.length) return satisfied;
   const employeeIds = [...new Set(blocks.map((block) => block.employeeId))];
@@ -179,11 +197,11 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pic
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
     select: ENTRY_PUNCH_SELECT,
   });
-  for (const punch of punches) {
+  const matches = punches.flatMap((punch) => {
     const assignment = assignInstantToBlock(punch.timestamp, candidatesByEmployee.get(punch.employeeId) ?? []);
-    if (assignment.kind === "ASSIGNED" && !belongsToAnotherDate(punch, assignment.block.operationalDate)) satisfied.add(assignment.block.obligationKey);
-  }
-  return satisfied;
+    return assignment.kind === "ASSIGNED" ? [{ punch, dateKey: assignment.block.operationalDate, obligationKey: assignment.block.obligationKey }] : [];
+  });
+  return new Set((await withoutEntriesOfOtherDates(matches, db)).map((match) => match.obligationKey));
 }
 
 /**

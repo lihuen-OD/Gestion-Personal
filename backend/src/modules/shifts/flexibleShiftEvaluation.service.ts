@@ -353,10 +353,18 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
       orderBy: [{ startAt: "asc" }, { id: "asc" }],
     });
     // La fecha ya fijada prevalece; la que falte se fija acá, igual que haría un
-    // aviso inmediato. Si otro productor la fijó recién en otra fecha, se relee.
-    const dateOf = sessionDateKeys(days, shifts, shadow ? undefined : await pinnedAttendanceDates(shifts, tx));
+    // aviso inmediato: la de esta jornada y la de las vecinas que quedaron afuera,
+    // porque este resultado depende de ambas. Si otro productor la fijó recién en
+    // otra fecha, se relee.
+    const pinned = shadow ? new Map<string, string>() : await pinnedAttendanceDates(shifts, tx);
+    const dateOf = sessionDateKeys(days, shifts, pinned);
     const ofDate = shifts.filter((shift) => dateOf.get(shift.id) === dateKey);
-    if (!shadow) for (const shift of ofDate) if ((await pinAttendanceDate(shift, dateKey, tx)) !== dateKey) return "postponed";
+    const around = [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)];
+    for (const shift of shadow ? [] : shifts) {
+      const key = dateOf.get(shift.id);
+      if (!key || pinned.has(shift.id) || !around.includes(key) || !days.get(key)?.flexible) continue;
+      if ((await pinAttendanceDate(shift, key, tx)) !== key) return "postponed";
+    }
     // En curso y dentro de su límite: se espera. Pasado el límite (vencida, o
     // un régimen que sólo alerta) se evalúa sin salida: nunca indefinidamente.
     if (ofDate.some((shift) => isInProgress(shift, now))) return "postponed";

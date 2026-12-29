@@ -615,6 +615,194 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       expect(await result(person.rotation, D)).toBeNull();
       expect(await result(person.rotation, MON)).toMatchObject({ outcome: "SIN_FICHADAS", sessions: [] });
     });
+
+    // Quinta revisión (SMART_ATTENDANCE_NOTIFICATIONS.md §B.15).
+    const incidents = async (employeeId: string) => (await holder.attendanceInactivityIncident.findMany({ where: { employeeId }, orderBy: { operationalDate: "asc" } })).map((row) => [row.operationalDate.toISOString().slice(0, 10), row.status]);
+    const pinned = async (employeeId: string) => (await holder.workShift.findMany({ where: { employeeId }, include: { attendanceDate: true }, orderBy: { startAt: "asc" } })).map((row) => row.attendanceDate?.operationalDate.toISOString().slice(0, 10) ?? null);
+    const drain = () => m.worker.drainClockPunchPostProcess({ employeeIds: [person.fixed, person.rotation] });
+
+    describe("reingresos entre dos noches", () => {
+      it.each([["al ingresar", true], ["recién al evaluar", false]])("lunes 23–07 y martes 01–09, tres tramos (fecha resuelta %s): el de las 03:00 es del martes y las horas no cambian", async (_name, process) => {
+        const night = async () => {
+          for (const [type, instant] of [["IN", monday("23:00")], ["OUT", at("00:50")], ["IN", at("01:00")], ["OUT", at("02:30")], ["IN", at("03:00")], ["OUT", at("09:00")]] as const) await punch(person.fixed, type, instant, process);
+        };
+        await changeGroup(template.N, "FLEXIBLE_DIFERIDO");
+        await night();
+        await evaluateBoth();
+        const shifts = await holder.workShift.findMany({ where: { employeeId: person.fixed }, orderBy: { startAt: "asc" } });
+        expect(shifts).toHaveLength(3);
+        expect((await sessionsOf(MON)).map((row) => row.id)).toEqual([shifts[0]!.id]);
+        expect((await sessionsOf(D)).map((row) => row.id)).toEqual([shifts[1]!.id, shifts[2]!.id]);
+        expect(await pinned(person.fixed)).toEqual([MON, D, D]);
+        expect(await result(person.fixed, D)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+        await drain();
+        expect(await pinned(person.fixed)).toEqual([MON, D, D]);
+        const flexible = await hours(person.fixed);
+
+        vi.setSystemTime(at("05:00"));
+        await seed();
+        await changeGroup(template.N, "NORMAL");
+        await holder.shiftGroupEvaluationMode.deleteMany();
+        await night();
+        await drain();
+        // Sin modalidades: mismas jornadas, minutos y grilla (los turnos se recrean con otro id).
+        const minutes = ({ shifts: rows, entries, breakdowns }: Awaited<ReturnType<typeof hours>>) => ({ shifts: rows.map((row) => row.slice(0, 4)), entries, breakdowns });
+        expect(minutes(await hours(person.fixed))).toEqual(minutes(flexible));
+      });
+    });
+
+    describe("fichada confirmada cuyo post-proceso no corrió", () => {
+      /** Rotación: lunes 23–07 del grupo flexible, martes 01–09 de un grupo NORMAL. */
+      const rotationNights = async () => {
+        await changeGroup(template.N, "NORMAL");
+        const [mondayDay, tuesday] = await Promise.all([1, 2].map((weekday) => holder.shiftRotationDay.findFirstOrThrow({ where: { weekday } })));
+        await holder.shiftRotationBlock.updateMany({ where: { dayId: mondayDay!.id }, data: { shiftTemplateId: template.N } });
+        await holder.shiftRotationBlock.updateMany({ where: { dayId: tuesday!.id }, data: { shiftTemplateId: early } });
+      };
+
+      it("turno fijo: la entrada del lunes 23:00 no justifica el 01–09 del martes, ni antes ni después de atribuirla", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        await currentChecks("01:11");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await pinned(person.fixed)).toEqual([MON]);
+        await drain();
+        await currentChecks("01:12");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await notices(person.fixed)).toEqual([["Falta de ingreso", D]]);
+      });
+
+      it("turno fijo, fecha transcurrida y post-proceso agotado (FAILED): la ausencia se registra igual", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        await punch(person.fixed, "OUT", at("07:00"), false);
+        await holder.clockPunchPostProcessJob.updateMany({ data: { status: "FAILED", attemptCount: 12 } });
+        vi.setSystemTime(at("+01:00"));
+        await m.missing.checkMissingEntriesForElapsedDate(D, at("+01:00"));
+        await m.missing.checkMissingEntriesForElapsedDate(D, at("+01:01"));
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+      });
+
+      it("bloque de rotación: un reingreso de la noche del lunes no justifica el bloque del martes", async () => {
+        await rotationNights();
+        await punch(person.rotation, "IN", monday("23:00"), false);
+        await punch(person.rotation, "OUT", at("02:00"), false);
+        await punch(person.rotation, "IN", at("02:30"), false);
+        await currentChecks("02:35");
+        expect(await incidents(person.rotation)).toEqual([[D, "PENDIENTE"]]);
+        await drain();
+        await currentChecks("02:40");
+        expect(await incidents(person.rotation)).toEqual([[D, "PENDIENTE"]]);
+        expect(await pinned(person.rotation)).toEqual([MON, MON]);
+      });
+
+      it("sin falsas ausencias: la entrada que sí es del martes lo justifica sin esperar al post-proceso", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await punch(person.fixed, "IN", at("00:55"), false);
+        await currentChecks("01:11", "01:30");
+        expect(await incidents(person.fixed)).toEqual([]);
+        expect(await pinned(person.fixed)).toEqual([null]);
+        await drain();
+        await currentChecks("01:40");
+        expect(await incidents(person.fixed)).toEqual([]);
+      });
+
+      it("una falta ya registrada no se resuelve con una fichada pendiente de otra fecha; sí con la propia", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await currentChecks("01:11");
+        // La fichada de la noche se sincronizó tarde.
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        await punch(person.fixed, "OUT", at("00:50"), false);
+        await currentChecks("01:13");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        await punch(person.fixed, "IN", at("01:08"), false);
+        await currentChecks("01:16");
+        expect(await incidents(person.fixed)).toEqual([[D, "RESUELTA"]]);
+      });
+
+      it("control diario: la noche fijada en el lunes no es actividad del martes sin horario", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await holder.shiftTemplate.update({ where: { id: template.ST }, data: { controlsDailyAbsence: true, shiftGroupId: normalGroupId } });
+        await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed, effectiveFrom: day(D) }, data: { shiftTemplateId: template.ST } });
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        await punch(person.fixed, "OUT", at("07:00"), false);
+        vi.setSystemTime(at("+00:05"));
+        await m.inactivity.detectAttendanceInactivity(D);
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        // Con actividad propia del martes, no hay incidencia.
+        await holder.attendanceInactivityIncident.deleteMany();
+        await punch(person.fixed, "IN", at("16:00"), false);
+        await m.inactivity.detectAttendanceInactivity(D);
+        expect(await incidents(person.fixed)).toEqual([]);
+      });
+
+      it("intercalación: el post-proceso fija la fecha mientras corre el control; queda una sola y el control usa ésa", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        const shift = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.fixed } });
+        let check: Promise<void> | undefined;
+        await holder.$transaction(async (tx) => {
+          await tx.workShiftAttendanceDate.create({ data: { workShiftId: shift.id, operationalDate: day(MON), entryAt: shift.startAt } });
+          check = currentChecks("01:11");
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          expect(await holder.attendanceInactivityIncident.count({ where: { employeeId: person.fixed } })).toBe(0);
+        });
+        await check;
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await pinned(person.fixed)).toEqual([MON]);
+      });
+
+      it("varios controles y el post-proceso a la vez: una fecha, una falta, un aviso", async () => {
+        await changeGroup(template.N, "NORMAL");
+        await punch(person.fixed, "IN", monday("23:00"), false);
+        vi.setSystemTime(at("01:11"));
+        await Promise.all([drain(), ...Array.from({ length: 4 }, () => m.missing.checkMissingExpectedEntries(at("01:11")))]);
+        expect(await pinned(person.fixed)).toEqual([MON]);
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await notices(person.fixed)).toEqual([["Falta de ingreso", D]]);
+      });
+
+      it("la evaluación diferida deja fijada la jornada vecina que descartó: un cambio posterior no se la devuelve", async () => {
+        await changeGroup(template.N, "FLEXIBLE_DIFERIDO");
+        await punch(person.fixed, "IN", at("00:40"), false);
+        await punch(person.fixed, "OUT", at("09:00"), false);
+        vi.setSystemTime(monday("+08:00"));
+        await m.evaluation.runFlexibleShiftEvaluations(monday("+08:00"));
+        vi.setSystemTime(at("09:01"));
+        expect(await result(person.fixed, MON)).toMatchObject({ outcome: "SIN_FICHADAS" });
+        await holder.shiftAssignment.deleteMany({ where: { employeeId: person.fixed, effectiveFrom: day(D) } });
+        await drain();
+        expect(await pinned(person.fixed)).toEqual([D]);
+      });
+
+      it("con el post-proceso hecho no vuelve a resolver las NORMAL; sin grupos flexibles sólo mira que no los haya", async () => {
+        await changeGroup(template.N, "NORMAL");
+        const spies = { modes: vi.spyOn(m.prisma.shiftGroupEvaluationMode, "findMany"), versions: vi.spyOn(m.prisma.shiftTemplateVersion, "findMany"), pins: vi.spyOn(m.prisma.workShiftAttendanceDate, "findMany") };
+        const evidence = async () => {
+          for (const spy of Object.values(spies)) spy.mockClear();
+          await m.inactivity.findEmployeeIdsWithMatchingEntryEvidence([{ employeeId: person.normal, scheduledStartAt: at("07:00"), template: { startTime: "07:00" } }]);
+          return Object.values(spies).map((spy) => spy.mock.calls.length);
+        };
+        try {
+          await punch(person.normal, "IN", at("07:01"));
+          expect(await evidence()).toEqual([1, 0, 1]);
+          // Pendientes de atribuir: los turnos se cargan una vez, sean cuantas personas sean.
+          await punch(person.fixed, "IN", monday("23:00"), false);
+          await punch(person.rotation, "IN", monday("23:00"), false);
+          const candidates = [person.fixed, person.rotation].map((employeeId) => ({ employeeId, scheduledStartAt: at("01:00"), template: { startTime: "01:00" } }));
+          const loads = async (items: typeof candidates) => { await holder.workShiftAttendanceDate.deleteMany(); spies.versions.mockClear(); await m.inactivity.findEmployeeIdsWithMatchingEntryEvidence(items); return spies.versions.mock.calls.length; };
+          const one = await loads(candidates.slice(0, 1));
+          expect(one).toBeGreaterThan(0);
+          expect(await loads(candidates)).toBe(one);
+          await holder.shiftGroupEvaluationMode.deleteMany();
+          await punch(person.normal, "OUT", at("15:00"), false);
+          await holder.clockPunchPostProcessJob.updateMany({ data: { stepsCompleted: [], status: "PENDING" } });
+          const [modes, versions] = await evidence();
+          expect([modes, versions]).toEqual([1, 0]);
+          expect(await pinned(person.normal)).toEqual([null]);
+        } finally { for (const spy of Object.values(spies)) spy.mockRestore(); }
+      });
+    });
   });
 
   // Segunda revisión (SMART_ATTENDANCE_NOTIFICATIONS.md §B.11).

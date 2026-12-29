@@ -4,7 +4,8 @@
  * esa fecha para avisos, evaluación, reintentos y evidencia de ingreso.
  *
  * La determina `sessionDateKeys` y queda fija la primera vez que alguien la
- * necesita (normalmente, al evaluar el ingreso): un cambio posterior de
+ * necesita (normalmente, al evaluar el ingreso; si está demorado, el chequeo que
+ * la necesite antes): un cambio posterior de
  * asignación, grupo o turno no la mueve. Sólo se vuelve a determinar si se
  * corrige la hora de entrada. Una jornada NORMAL, o de un grupo en sombra, no
  * tiene fila: sigue con `workShiftOperationalDateKey`. Horas, francos y
@@ -12,6 +13,9 @@
  */
 import { calendarDateKey } from "../../shared/datetime/argentinaTime";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
+
+/** Paso del post-proceso de una fichada que evalúa el ingreso y, si la jornada es flexible, fija su fecha. */
+export const ENTRY_EVALUATION_STEP = "entry-evaluation";
 
 type Entry = { id: string; startAt: Date };
 

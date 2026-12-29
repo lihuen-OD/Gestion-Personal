@@ -9,6 +9,7 @@ import { evaluateWorkShiftDayOff } from "../employee-day-offs/employeeDayOffActi
 import { clearEmployeeTimeGridCache } from "../employees/employees.controller";
 import { clearShiftAlertReadCaches } from "../shifts/shiftAlert.cache";
 import { escalateBlockChangeMissingExit, evaluateShiftEntry, evaluateShiftExit, resolveOpenShiftOverflowAlert } from "../shifts/workShiftEvaluationRunner";
+import { ENTRY_EVALUATION_STEP } from "../shifts/workShiftAttendanceDate";
 import { argentinaDateParts } from "../../shared/datetime/argentinaTime";
 import { clearTimeEntriesReadCaches } from "../time-entries/timeEntries.cache";
 import { ROLLOVER_OVERFLOW_RESOLUTION_NOTE } from "../time-entries/timeEntries.repository";
@@ -51,7 +52,7 @@ const STEP_TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 export const POSTPROCESS_STEPS = {
   overflowResolution: "overflow-resolution",
   missingExitNotice: "missing-exit-notice",
-  entryEvaluation: "entry-evaluation",
+  entryEvaluation: ENTRY_EVALUATION_STEP,
   // docs/decisions/EMPLOYEE_DAY_OFF.md §9: jornada en un día de franco → alerta
   // ACTIVIDAD_EN_FRANCO. Después de entry-evaluation (que adopta el turno que
   // define la fecha operativa).
