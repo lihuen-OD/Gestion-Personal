@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { NotificationsPage } from "./NotificationsPage";
@@ -1445,5 +1445,138 @@ describe("NotificationsPage — asistencia agrupada por jornada (SMART_ATTENDANC
     await userEvent.click(within(card).getByRole("button", { name: "Crear novedad: Salida anticipada" }));
     expect(await screen.findByDisplayValue(/Salió 06:00\./)).toBeInTheDocument();
     expect(screen.getAllByDisplayValue("2026-12-29").length).toBeGreaterThan(0);
+  });
+
+  // Estabilización final (§B.13): respuestas que llegan fuera de orden.
+  describe("respuestas fuera de orden", () => {
+    const third = { ...late, id: "i-3", title: "Falta registrar la salida" };
+    const newer = (overrides: Partial<SystemNotification> = {}) => journey({ revision: 3, incidents: [late, early, third], ...overrides });
+    const general = (id: string, overrides: Partial<SystemNotification> = {}) => buildNotification({ id, title: `Aviso ${id}`, eventAt: { A: "2026-12-20", B: "2026-12-19", C: "2026-12-18" }[id] + "T12:00:00.000Z", ...overrides });
+    const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { promise, resolve }; };
+    type Page = Awaited<ReturnType<typeof workforceApiService.notifications>>;
+    type Read = Awaited<ReturnType<typeof workforceApiService.readNotification>>;
+    const page = (items: SystemNotification[], total = items.length, extra: Partial<Page["meta"]> = {}): Page => ({ items, meta: { ...meta, total, ...extra } });
+    const changed = () => act(async () => { window.dispatchEvent(new Event("app:notifications-changed")); });
+    const settle = <T,>(request: { resolve: (value: T) => void }, value: T) => act(async () => { request.resolve(value); await Promise.resolve(); });
+    const list = () => vi.mocked(workforceApiService.notifications);
+    async function open(first: Page) {
+      list().mockReset().mockResolvedValue(first);
+      render(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+      await waitFor(() => expect(document.querySelector(".notification-group-card")).not.toBeNull());
+    }
+    /** Pone "No leídas" con esa primera página. */
+    async function unreadOnly(first: Page) {
+      await open(first);
+      const calls = list().mock.calls.length;
+      await userEvent.selectOptions(screen.getByLabelText("Estado"), "NO_LEIDA");
+      await waitFor(() => expect(list().mock.calls.length).toBeGreaterThan(calls));
+    }
+    const card = () => screen.findByRole("article", { name: "Jornada del 29/12/2026 de Prueba, Ana" });
+    const read = (scope: HTMLElement = document.body) => userEvent.click(within(scope).getAllByRole("button", { name: /Marcar leída/ })[0]!);
+
+    it.each(["Todas", "No leídas"])("%s: una lectura de la revisión 2 que responde tarde no oculta la incidencia nueva ni la descuenta", async (filter) => {
+      const request = deferred<Read>();
+      vi.mocked(workforceApiService.readNotification).mockReturnValueOnce(request.promise);
+      await (filter === "Todas" ? open(page([journey()])) : unreadOnly(page([journey()])));
+      await read(await card());
+      list().mockResolvedValue(page([newer()]));
+      await changed();
+      expect(await screen.findByText("Falta registrar la salida")).toBeInTheDocument();
+      await settle(request, { data: { count: 1 } });
+      expect(within(await card()).getByText("Sin leer")).toBeInTheDocument();
+      expect(screen.getByText(filter === "Todas" ? /^1 notificaciones ·/ : /^1 sin leer ·/)).toBeInTheDocument();
+    });
+
+    it("No leídas: si un refresco ya la había quitado, la lectura no descuenta otra vez", async () => {
+      const request = deferred<Read>();
+      vi.mocked(workforceApiService.readNotification).mockReturnValueOnce(request.promise);
+      await unreadOnly(page([general("A"), general("B")]));
+      await read();
+      list().mockResolvedValue(page([general("B")]));
+      await changed();
+      await waitFor(() => expect(screen.queryByText("Aviso A")).not.toBeInTheDocument());
+      await settle(request, { data: { count: 1 } });
+      expect(screen.getByText(/^1 sin leer ·/)).toBeInTheDocument();
+    });
+
+    it("No leídas: un refresco pedido antes de la lectura no la vuelve a contar", async () => {
+      vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
+      await unreadOnly(page([general("A"), general("B")]));
+      const refresh = deferred<Page>();
+      list().mockReturnValueOnce(refresh.promise);
+      await changed();
+      await read();
+      await waitFor(() => expect(screen.queryByText("Aviso A")).not.toBeInTheDocument());
+      await settle(refresh, page([general("A"), general("B")]));
+      expect(screen.queryByText("Aviso A")).not.toBeInTheDocument();
+      expect(screen.getByText(/^1 sin leer ·/)).toBeInTheDocument();
+    });
+
+    it("cambiar el filtro con la lectura en vuelo: se aplica con el filtro vigente", async () => {
+      const request = deferred<Read>();
+      vi.mocked(workforceApiService.readNotification).mockReturnValueOnce(request.promise);
+      await unreadOnly(page([general("A"), general("B")]));
+      await read();
+      const calls = list().mock.calls.length;
+      await userEvent.selectOptions(screen.getByLabelText("Estado"), "");
+      await waitFor(() => expect(list().mock.calls.length).toBeGreaterThan(calls));
+      expect(await screen.findByText(/^2 notificaciones ·/)).toBeInTheDocument();
+      await settle(request, { data: { count: 1 } });
+      expect(screen.getByText("Aviso A")).toBeInTheDocument();
+      expect(screen.getByText("Leída")).toBeInTheDocument();
+      expect(screen.getByText(/^2 notificaciones ·/)).toBeInTheDocument();
+    });
+
+    it("la carga inicial que responde después de un refresco no pisa lo más nuevo", async () => {
+      const first = deferred<Page>();
+      list().mockReset().mockReturnValueOnce(first.promise).mockResolvedValue(page([newer()]));
+      render(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+      await changed();
+      await settle(first, page([journey()]));
+      expect(await screen.findByText("Falta registrar la salida")).toBeInTheDocument();
+    });
+
+    it("una respuesta con una revisión anterior a la mostrada no la hace retroceder", async () => {
+      await open(page([newer()]));
+      list().mockResolvedValue(page([journey()]));
+      await changed();
+      expect(screen.getByText("Falta registrar la salida")).toBeInTheDocument();
+    });
+
+    it("un cambio avisado con un refresco en vuelo se vuelve a pedir al terminar", async () => {
+      await open(page([journey()]));
+      const refresh = deferred<Page>();
+      list().mockReturnValueOnce(refresh.promise).mockResolvedValue(page([newer()]));
+      await changed();
+      await changed();
+      await settle(refresh, page([journey()]));
+      expect(await screen.findByText("Falta registrar la salida")).toBeInTheDocument();
+    });
+
+    it("leer durante 'Cargar más': la página agregada no repone la leída ni deja mal el total", async () => {
+      vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
+      await unreadOnly(page([general("A"), general("B")], 3, { hasMore: true, nextCursor: "c1" }));
+      await screen.findByText("Aviso A");
+      const more = deferred<Page>();
+      list().mockReturnValueOnce(more.promise).mockResolvedValue(page([general("B"), general("C")], 2, { nextCursor: "c2" }));
+      await userEvent.click(screen.getByRole("button", { name: /Cargar/ }));
+      await read();
+      await waitFor(() => expect(screen.queryByText("Aviso A")).not.toBeInTheDocument());
+      await settle(more, page([general("C")], 3, { nextCursor: "c2" }));
+      expect(await screen.findByText("Aviso C")).toBeInTheDocument();
+      expect(await screen.findByText(/^2 sin leer ·/)).toBeInTheDocument();
+      expect(screen.queryByText("Aviso A")).not.toBeInTheDocument();
+    });
+
+    it("avisos individuales anteriores: se marcan sin revisión, se descuentan una vez y no vuelven", async () => {
+      vi.mocked(workforceApiService.readNotification).mockResolvedValue({ data: { count: 1 } });
+      await unreadOnly(page([general("A"), general("B")]));
+      await read();
+      expect(workforceApiService.readNotification).toHaveBeenCalledWith("A");
+      await waitFor(() => expect(screen.getByText(/^1 sin leer ·/)).toBeInTheDocument());
+      await changed();
+      expect(screen.queryByText("Aviso A")).not.toBeInTheDocument();
+      expect(screen.getByText(/^1 sin leer ·/)).toBeInTheDocument();
+    });
   });
 });

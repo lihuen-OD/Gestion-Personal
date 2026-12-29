@@ -103,6 +103,9 @@ function IncidentRow({ item, incident, onCreateNovelty }: IncidentRowProps) {
   </li>;
 }
 
+/** Las individuales no tienen revisión propia: no cambian después de creadas. */
+const revisionOf = (item: Pick<SystemNotification, "revision">) => item.revision ?? 0;
+
 export function NotificationsPage() {
   const [items, setItems] = useState<SystemNotification[]>([]);
   const [meta, setMeta] = useState<SystemNotificationListMeta>(emptyMeta);
@@ -132,6 +135,18 @@ export function NotificationsPage() {
   // Excepción: una notificación agrupada vuelve a no leída cuando suma una
   // incidencia, y eso se reconoce por su `revision` mayor a la marcada.
   const readRevisionsRef = useRef(new Map<string, number>());
+  // Lo mostrado y el filtro vigentes, para decidir con ellos (y no con los del
+  // render que originó el pedido) cuando llega una respuesta.
+  const itemsRef = useRef<SystemNotification[]>([]);
+  const statusFilterRef = useRef<StatusFilter>("");
+  statusFilterRef.current = filters.status;
+  // Las respuestas de la lista pueden llegar en otro orden que los pedidos:
+  // sólo se aplica una pedida después de la última aplicada.
+  const requestRef = useRef(0);
+  const appliedRef = useRef(0);
+  // Un cambio avisado mientras había otro pedido en vuelo, que quizás no lo vio.
+  const refreshQueuedRef = useRef(false);
+  const refreshRef = useRef<() => void>(() => undefined);
   // `markRead` avisa a la campana con "app:notifications-changed"; esta misma
   // página ya actualizó la fila (y el total) en el acto, así que ignora su
   // propio aviso en vez de volver a pedir toda la ventana visible.
@@ -157,17 +172,32 @@ export function NotificationsPage() {
   const queryFilters: Filters = { status: filters.status, ...queryRange };
   const queryInvalidRange = isInvalidDateRange(queryRange.dateFrom, queryRange.dateTo);
 
+  function commitItems(next: SystemNotification[]) {
+    itemsRef.current = next;
+    setItems(next);
+  }
+
   function commitMeta(next: SystemNotificationListMeta) {
     cursorRef.current = next.nextCursor;
     setMeta(next);
   }
 
-  function reconcileReads(fresh: SystemNotification[], statusFilter: StatusFilter) {
-    return fresh.flatMap((item) => {
-      const readRevision = readRevisionsRef.current.get(item.id);
-      if (readRevision === undefined || item.status === "LEIDA" || (item.revision ?? 0) > readRevision) return [item];
-      return statusFilter === "NO_LEIDA" ? [] : [{ ...item, status: "LEIDA" as const }];
+  /**
+   * Una respuesta de la lista contra lo que ya se sabe acá: no revierte una
+   * lectura ni reemplaza una revisión por otra anterior. Lo que por eso ya no
+   * corresponde al filtro se quita y se descuenta del total que la contaba.
+   */
+  function reconcile(result: { items: SystemNotification[]; meta: SystemNotificationListMeta }) {
+    const statusFilter = statusFilterRef.current;
+    const shown = new Map(itemsRef.current.map((item) => [item.id, item]));
+    const rows = result.items.flatMap((fresh) => {
+      const current = shown.get(fresh.id);
+      const latest = current && revisionOf(current) > revisionOf(fresh) ? current : fresh;
+      const isRead = revisionOf(latest) <= (readRevisionsRef.current.get(latest.id) ?? -1);
+      const item = isRead && latest.status !== "LEIDA" ? { ...latest, status: "LEIDA" as const } : latest;
+      return item !== fresh && statusFilter && item.status !== statusFilter ? [] : [item];
     });
+    return { rows, meta: { ...result.meta, total: Math.max(0, result.meta.total - (result.items.length - rows.length)) } };
   }
 
   useEffect(() => {
@@ -181,23 +211,27 @@ export function NotificationsPage() {
     setMeta((current) => ({ ...current, hasMore: false, nextCursor: null }));
     setError("");
     if (queryInvalidRange) {
-      setItems([]);
+      commitItems([]);
       setMeta(emptyMeta);
       setStatus("success");
       return () => { mounted = false; };
     }
     if (!items.length) setStatus("loading");
     const params = filterParams(queryFilters);
+    const request = ++requestRef.current;
     workforceApiService
       .notifications({ ...params, page: 1, take: PAGE_SIZE })
       .then((result) => {
         if (!mounted) return;
-        setItems(reconcileReads(result.items, filters.status));
-        commitMeta(result.meta);
         setStatus("success");
+        if (request < appliedRef.current) return;
+        appliedRef.current = request;
+        const next = reconcile(result);
+        commitItems(next.rows);
+        commitMeta(next.meta);
       })
       .catch(() => {
-        if (!mounted) return;
+        if (!mounted || request < appliedRef.current) return;
         setError("No se pudieron cargar las notificaciones.");
         setStatus("error");
       });
@@ -218,22 +252,35 @@ export function NotificationsPage() {
     function refreshSilently() {
       if (loadingMoreRef.current || refreshing) return;
       refreshing = true;
+      refreshQueuedRef.current = false;
       const through = cursorRef.current;
+      const sequence = ++requestRef.current;
       const request = through
         ? workforceApiService.notifications({ ...params, through, take: NOTIFICATIONS_REFRESH_WINDOW_MAX })
         : workforceApiService.notifications({ ...params, page: 1, take: PAGE_SIZE });
       request
         .then((result) => {
           // La ventana cambió mientras tanto ("Cargar más", otro refresco o filtros).
-          if (!mounted || generation !== generationRef.current || cursorRef.current !== through) return;
-          setItems(reconcileReads(result.items, filters.status));
-          commitMeta(result.meta);
+          if (!mounted || generation !== generationRef.current || cursorRef.current !== through || sequence < appliedRef.current) return;
+          appliedRef.current = sequence;
+          const next = reconcile(result);
+          commitItems(next.rows);
+          commitMeta(next.meta);
+          setStatus((current) => (current === "loading" ? "success" : current));
         })
         .catch(() => undefined)
-        .finally(() => { refreshing = false; });
+        .finally(() => {
+          refreshing = false;
+          if (mounted && refreshQueuedRef.current) refreshSilently();
+        });
     }
+    refreshRef.current = refreshSilently;
+    // A diferencia del foco, avisa un cambio concreto: si hay un pedido en vuelo
+    // (que pudo salir antes del cambio), se vuelve a pedir cuando termine.
     function onNotificationsChanged() {
-      if (!ownNotifyRef.current) refreshSilently();
+      if (ownNotifyRef.current) return;
+      refreshQueuedRef.current = true;
+      refreshSilently();
     }
 
     // Con la pestaña oculta no se consulta; al volver, refresca en el acto.
@@ -257,6 +304,7 @@ export function NotificationsPage() {
     const after = cursorRef.current;
     if (!meta.hasMore || loadingMoreRef.current || !after) return;
     const generation = generationRef.current;
+    const readsBefore = readRevisionsRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setError("");
@@ -265,16 +313,18 @@ export function NotificationsPage() {
       // estable aunque entren notificaciones nuevas o atrasadas entre medio.
       const result = await workforceApiService.notifications({ ...filterParams(queryFilters), after, take: PAGE_SIZE });
       if (generation !== generationRef.current || cursorRef.current !== after) return;
-      setItems((current) => {
-        const existingIds = new Set(current.map((row) => row.id));
-        return [...current, ...reconcileReads(result.items, filters.status).filter((row) => !existingIds.has(row.id))];
-      });
-      commitMeta(result.meta);
+      const next = reconcile(result);
+      const existingIds = new Set(itemsRef.current.map((row) => row.id));
+      commitItems([...itemsRef.current, ...next.rows.filter((row) => !existingIds.has(row.id))]);
+      commitMeta(next.meta);
+      // Se leyó algo mientras tanto: este total puede no haberlo visto.
+      if (readsBefore !== readRevisionsRef.current) refreshQueuedRef.current = true;
     } catch {
       setError("No se pudieron cargar las notificaciones.");
     } finally {
       loadingMoreRef.current = false;
       setLoadingMore(false);
+      if (refreshQueuedRef.current) refreshRef.current();
     }
   };
 
@@ -288,18 +338,23 @@ export function NotificationsPage() {
         window.dispatchEvent(new Event("app:notifications-changed"));
         return;
       }
-      readRevisionsRef.current.set(item.id, item.revision ?? 0);
-      setItems((current) =>
+      const revision = Math.max(revisionOf(item), readRevisionsRef.current.get(item.id) ?? 0);
+      readRevisionsRef.current = new Map(readRevisionsRef.current).set(item.id, revision);
+      // Mientras se confirmaba pudo llegar una incidencia nueva (otra revisión,
+      // sigue sin leer) o un refresco que ya la había quitado y descontado.
+      const current = itemsRef.current.find((row) => row.id === item.id);
+      if (current && current.status === "NO_LEIDA" && revisionOf(current) <= revision) {
         // Etapa 15M.19C §12: bajo el filtro "No leídas", una fila recién
         // marcada como leída deja de pertenecer a la vista actual — se
         // quita de inmediato en vez de quedar visible con el badge "Leída"
         // hasta el próximo refresco. El cursor no cambia: sigue marcando el
         // mismo punto del orden aunque esa fila ya no se vea.
-        filters.status === "NO_LEIDA"
-          ? current.filter((row) => row.id !== item.id)
-          : current.map((row) => (row.id === item.id ? { ...row, status: "LEIDA" } : row)),
-      );
-      if (filters.status === "NO_LEIDA") setMeta((current) => ({ ...current, total: Math.max(0, current.total - 1) }));
+        const unreadOnly = statusFilterRef.current === "NO_LEIDA";
+        commitItems(unreadOnly
+          ? itemsRef.current.filter((row) => row.id !== item.id)
+          : itemsRef.current.map((row) => (row.id === item.id ? { ...row, status: "LEIDA" } : row)));
+        if (unreadOnly) setMeta((value) => ({ ...value, total: Math.max(0, value.total - 1) }));
+      }
       ownNotifyRef.current = true;
       try {
         window.dispatchEvent(new Event("app:notifications-changed"));

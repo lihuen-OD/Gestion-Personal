@@ -72,7 +72,17 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [location.pathname]);
   useEffect(() => {
     let mounted = true;
-    const load = () => workforceApiService.unreadNotificationCount().then((count) => { if (mounted) setUnreadNotifications(count); }).catch(() => undefined);
+    // Una respuesta pedida antes que la última aplicada no la pisa.
+    let requested = 0;
+    let applied = 0;
+    const load = () => {
+      const request = ++requested;
+      return workforceApiService.unreadNotificationCount().then((count) => {
+        if (!mounted || request < applied) return;
+        applied = request;
+        setUnreadNotifications(count);
+      }).catch(() => undefined);
+    };
     void load();
     // Con la pestaña oculta la campana no consulta; al volver, refresca en el acto.
     const stopPolling = startVisibleInterval(() => void load(), NOTIFICATIONS_POLL_INTERVAL_MS);
