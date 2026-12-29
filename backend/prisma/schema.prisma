@@ -2054,11 +2054,50 @@ model SystemNotification {
   eventAt         DateTime           @default(now()) @db.Timestamptz(3)
   // Cuándo se creó la fila técnica: tie-breaker, auditoría y diagnóstico de catch-up.
   createdAt       DateTime           @default(now()) @db.Timestamptz(3)
+  // Notificación AGRUPADA de asistencia (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md):
+  // una por destinatario, legajo (entityType = "Employee") y jornada operativa;
+  // sus hechos están en `incidents`. Null = aviso individual (general o previo).
+  operationalDate DateTime?          @db.Date
+  // Última incidencia agregada: orden del listado. Una resolución, un reproceso
+  // o un cambio de texto no la mueven.
+  lastActivityAt  DateTime           @default(now()) @db.Timestamptz(3)
+  // Sube con cada incidencia nueva. "Marcar leída" informa la que vio el
+  // usuario: si entró otra entre medio, no la oculta.
+  revision        Int                @default(1)
   recipient       User               @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Cascade)
 
+  incidents SystemNotificationIncident[]
+
+  @@unique([recipientUserId, entityType, entityId, operationalDate])
   @@index([recipientUserId, status, createdAt])
   @@index([recipientUserId, status, eventAt])
   @@index([recipientUserId, eventAt])
+  @@index([recipientUserId, status, lastActivityAt])
+  @@index([recipientUserId, lastActivityAt])
+}
+
+// Hecho individual de una notificación agrupada de asistencia. Guarda lo que se
+// avisó; el estado, la gravedad y la resolución se leen siempre de la entidad
+// de origen (ShiftAlert, WorkShift, AttendanceInactivityIncident).
+model SystemNotificationIncident {
+  id             String   @id @default(uuid())
+  notificationId String
+  type           String
+  priority       String   @default("NORMAL")
+  title          String
+  message        String
+  entityType     String
+  entityId       String
+  link           String?
+  // Instante del hecho, fijado al registrarlo (NOTIFICATIONS_EVENT_ORDER.md).
+  eventAt        DateTime @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  notification SystemNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@unique([notificationId, entityType, entityId])
+  @@index([entityType, entityId])
 }
 
 // Lugar / ámbito operativo principal de los turnos (Planta, Granja, Oficina,
