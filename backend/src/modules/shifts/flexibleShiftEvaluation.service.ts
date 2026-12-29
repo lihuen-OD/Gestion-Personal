@@ -48,7 +48,13 @@ const DAY_MS = 24 * 60 * MINUTE;
 
 export type FlexibleRunResult = { evaluated: number; postponed: number; failed: number };
 
-/** Una corrida es de las evaluaciones reales o de la sombra; nunca de ambas. */
+/**
+ * Una corrida es de las evaluaciones reales o de la sombra; nunca de ambas.
+ * `now` es la referencia de TODA la corrida: decide qué fechas terminaron y qué
+ * jornadas siguen en curso. Los reintentos no la usan: reclamos, esperas y
+ * vencimientos se miden con la hora de cada escritura, porque recorrer fechas
+ * atrasadas puede demorar más que un reclamo.
+ */
 type Pass = { shadow: boolean; modes: ModeRow[]; now: Date; /** Sólo la sombra: última fecha con lo tradicional terminado. */ completeThrough?: string };
 const groupsOn = ({ shadow, modes }: Pass, dateKey: string) => (shadow ? shadowGroupsOn : flexibleGroupsOn)(modes, dateKey);
 
@@ -103,7 +109,8 @@ async function runPass(pass: Pass): Promise<FlexibleRunResult> {
 
   add(await walkDates(calendarDateKey(first.effectiveFrom), pass));
   add(await retryPending(pass));
-  add(await correctStaleAbsences(pass));
+  // Una comparación en sombra ya hecha no se corrige: es la foto de lo que habría avisado cada evaluación.
+  if (!pass.shadow) add(await correctStaleAbsences(pass));
   return total;
 }
 
@@ -132,7 +139,7 @@ async function walkDates(firstDate: string, pass: Pass): Promise<FlexibleRunResu
         } catch (error) {
           total.failed += 1;
           logFailure(dateKey, null, error);
-          await flexibleEvaluationRetryRepository.record(dateKey, [{ employeeId: null, shiftGroupId: null, reason: "ERROR", error }], pass.now, pass.shadow);
+          await flexibleEvaluationRetryRepository.record(dateKey, [{ employeeId: null, shiftGroupId: null, reason: "ERROR", error }], new Date(), pass.shadow);
         }
       }
     }
@@ -148,13 +155,17 @@ const MAX_RETRIES_PER_RUN = 100;
 async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
   const total: FlexibleRunResult = { evaluated: 0, postponed: 0, failed: 0 };
   // Un último intento interrumpido no se repite ni queda tomado para siempre.
-  await exhaust(pass, (tx) => flexibleEvaluationRetryRepository.exhaustInterrupted(pass.now, MAX_RETRIES_PER_RUN, pass.shadow, tx));
-  for (const [dateKey, rows] of byOperationalDate(await flexibleEvaluationRetryRepository.claimDue(pass.now, MAX_RETRIES_PER_RUN, pass.shadow))) {
+  await exhaust(pass, (tx) => flexibleEvaluationRetryRepository.exhaustInterrupted(new Date(), MAX_RETRIES_PER_RUN, pass.shadow, tx));
+  // Se reclama de a una fecha y recién al trabajarla: un reclamo tomado antes
+  // correría mientras se evalúan las otras, y otra instancia lo tomaría de nuevo.
+  let rows: FlexibleEvaluationRetry[];
+  for (let left = MAX_RETRIES_PER_RUN; left > 0 && (rows = await flexibleEvaluationRetryRepository.claimDue(new Date(), left, pass.shadow)).length; left -= rows.length) {
+    const dateKey = calendarDateKey(rows[0]!.operationalDate);
     const last: FailedRetry[] = [];
     const failed = async (row: FlexibleEvaluationRetry, error: unknown) => {
       total.failed += 1;
       if (isLastAttempt(row)) last.push({ row, error });
-      else await flexibleEvaluationRetryRepository.fail(row, error, pass.now);
+      else await flexibleEvaluationRetryRepository.fail(row, error, new Date());
     };
     for (const row of rows.filter((item) => item.target === WHOLE_DATE)) {
       try {
@@ -162,7 +173,7 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
         total.evaluated += result.evaluated;
         total.postponed += result.postponed;
         total.failed += result.failed;
-        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row]) : flexibleEvaluationRetryRepository.wait([row], pass.now));
+        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row]) : flexibleEvaluationRetryRepository.wait([row], new Date()));
       } catch (error) {
         logFailure(dateKey, null, error);
         await failed(row, error);
@@ -176,12 +187,12 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
     total.postponed += waiting.length;
     // "skipped": otra instancia ya la evaluó, o dejó de corresponder.
     await flexibleEvaluationRetryRepository.resolve(rowsOf("saved", "skipped"));
-    await flexibleEvaluationRetryRepository.wait(waiting, pass.now);
+    await flexibleEvaluationRetryRepository.wait(waiting, new Date());
     for (const item of outcomes) if (item.outcome === "failed") await failed(people.get(item.employeeId)!, item.error);
     if (last.length) {
       await exhaust(pass, async (tx) => {
         const exhausted: FlexibleEvaluationRetry[] = [];
-        for (const { row, error } of last) if (await flexibleEvaluationRetryRepository.fail(row, error, pass.now, tx)) exhausted.push(row);
+        for (const { row, error } of last) if (await flexibleEvaluationRetryRepository.fail(row, error, new Date(), tx)) exhausted.push(row);
         return exhausted;
       });
     }
@@ -263,7 +274,7 @@ async function evaluateAndRecord(dateKey: string, groupOf: ReadonlyMap<string, s
     const who = { employeeId: item.employeeId, shiftGroupId: groupOf.get(item.employeeId)! };
     return item.outcome === "failed" ? [{ ...who, reason: "ERROR", error: item.error }] : item.outcome === "postponed" ? [{ ...who, reason: "EN_CURSO" }] : [];
   });
-  await flexibleEvaluationRetryRepository.record(dateKey, unfinished, pass.now, pass.shadow);
+  await flexibleEvaluationRetryRepository.record(dateKey, unfinished, new Date(), pass.shadow);
   const count = (outcome: string) => outcomes.filter((item) => item.outcome === outcome).length;
   return { evaluated: count("saved"), postponed: count("postponed"), failed: count("failed") };
 }
@@ -358,7 +369,8 @@ function isInProgress(shift: ShiftRow, now: Date) {
 /**
  * Evalúa una persona y fecha. Todo lo que decide se lee DESPUÉS de tomar los
  * bloqueos y en la misma transacción que escribe. "skipped": ya estaba evaluada
- * (o dejó de estar obligada); sólo una ausencia se vuelve a evaluar.
+ * (o dejó de estar obligada); sólo una ausencia real se vuelve a evaluar. Una
+ * fila en sombra nunca se reescribe, sea cual sea su resultado.
  */
 async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: EmployeeDays, pass: Pass): Promise<"saved" | "postponed" | "skipped"> {
   const day = days.get(dateKey)!.flexible;
@@ -377,7 +389,7 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     }
     const key = { employeeId_operationalDate_shadow: { employeeId, operationalDate, shadow } };
     const existing = await tx.flexibleShiftEvaluation.findUnique({ where: key, select: { outcome: true } });
-    if (existing && existing.outcome !== "SIN_FICHADAS") return "skipped";
+    if (existing && (shadow || existing.outcome !== "SIN_FICHADAS")) return "skipped";
 
     const entryInFlight = (await inFlightEntryAttempts([employeeId], now, tx)).length > 0;
     const shifts = await tx.workShift.findMany({
@@ -429,7 +441,7 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     if (existing) {
       await tx.flexibleShiftEvaluation.update({ where: key, data: { ...data, evaluatedAt: new Date() } });
       // La ausencia ya no corresponde: se resuelve (nunca se borra) si nadie la revisó.
-      if (!shadow) await tx.attendanceInactivityIncident.updateMany({ where: { employeeId, operationalDate, status: "PENDIENTE", reviewedByUserId: null }, data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: ABSENCE_CORRECTED_NOTE } });
+      await tx.attendanceInactivityIncident.updateMany({ where: { employeeId, operationalDate, status: "PENDIENTE", reviewedByUserId: null }, data: { status: "RESUELTA", reviewedAt: new Date(), reviewNote: ABSENCE_CORRECTED_NOTE } });
     } else {
       await tx.flexibleShiftEvaluation.createMany({ data: [{ employeeId, operationalDate, ...data }], skipDuplicates: shadow });
     }

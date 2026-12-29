@@ -481,6 +481,50 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     });
   });
 
+  describe("sombra: una comparación hecha no se reescribe (octava revisión)", { timeout: 30_000 }, () => {
+    const rows = () => holder.flexibleShiftEvaluation.findMany({ where: { shadow: true }, orderBy: [{ operationalDate: "asc" }, { employeeId: "asc" }] });
+    const comparison = async () => (await m.modes.evaluations(groupId, { dateFrom: D, dateTo: D, page: 1, take: 50 })).summary;
+    const manualHours = async () => {
+      const concept = await holder.hourConcept.findFirstOrThrow();
+      await holder.timeEntry.create({ data: { employeeId: person.fixed, hourConceptId: concept.id, date: day(D), period: "2026-11", day: 10, hours: 8, totalMinutes: 480 } });
+    };
+    const lateShift = (from: string, to: string) => holder.workShift.create({ data: { employeeId: person.fixed, startAt: at(from), endAt: at(to), totalMinutes: (+at(to) - +at(from)) / 60_000, status: "PROCESADO" } });
+    beforeEach(async () => {
+      await mode("NORMAL", true);
+      await currentChecks("+08:00");
+      await evaluate();
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ["horas manuales", manualHours],
+      ["fichada tardía del turno programado", () => lateShift("07:00", "15:00")],
+      ["fichada tardía de otro turno, incompleta", () => lateShift("16:00", "23:00")],
+      ["fichada tardía nocturna", () => lateShift("23:00", "+07:00")],
+    ])("%s después de comparar: la fila y los indicadores quedan como estaban", async (_name, change) => {
+      const [original, summary] = [await rows(), await comparison()];
+      expect(original.map((row) => row.outcome)).toEqual(["SIN_FICHADAS", "SIN_FICHADAS"]);
+      vi.setSystemTime(at("+08:01"));
+      await change();
+      await evaluate("+08:02");
+      await evaluate("+09:00");
+      expect((await rows()).filter((row) => row.operationalDate.getTime() === day(D).getTime())).toEqual(original);
+      expect(await comparison()).toEqual(summary);
+      expect(await holder.flexibleEvaluationRetry.count()).toBe(0);
+    });
+
+    it("reintentos (de la persona y de la fecha completa) con la comparación ya hecha: se cierran sin tocarla", async () => {
+      const original = await rows();
+      const { flexibleEvaluationRetryRepository: retries } = await import("../shifts/flexibleEvaluationRetry.repository");
+      vi.setSystemTime(at("+08:01"));
+      await manualHours();
+      await retries.record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "ERROR", error: new Error() }, { employeeId: null, shiftGroupId: null, reason: "ERROR", error: new Error() }], at("+08:01"), true);
+      vi.setSystemTime(at("+09:00"));
+      await Promise.all(Array.from({ length: 3 }, () => evaluateAt(at("+09:00"))));
+      expect(await rows()).toEqual(original);
+      expect(await holder.flexibleEvaluationRetry.count()).toBe(0);
+    });
+  });
+
   describe("sin salida no se afirma qué turno se hizo (séptima revisión)", () => {
     const lateMessage = async (employeeId: string) => (await attendanceNotices(holder, { title: "Posible llegada tarde", notification: { entityId: employeeId } }, rrhh)).map((row) => row.message);
     beforeEach(() => mode("FLEXIBLE_DIFERIDO"));
@@ -1309,6 +1353,100 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
         expect(await exhaustedNotices()).toHaveLength(1);
       });
 
+      // Octava revisión: la corrida empezó hace rato, pero el reclamo se toma ahora.
+      describe("mantenimiento demorado", () => {
+        const advance = (minutes: number) => vi.setSystemTime(new Date(Date.now() + minutes * 60_000));
+        /** Corre la fecha siguiente a D; recorrerla demora `minutes`, y recién después se reintenta lo de D. */
+        const slowRun = async (minutes: number) => {
+          const delegate = m.prisma.flexibleEvaluationRetry as unknown as Record<string, (args: never) => unknown>;
+          const original = delegate.findMany!;
+          let done = false;
+          delegate.findMany = (args: never) => { if (!done) { done = true; advance(minutes); } return original.call(delegate, args); };
+          try { return await runAfter(1); } finally { delegate.findMany = original; }
+        };
+
+        it.each([["un intento más", 1, 15], ["el último intento", 29, 13 * 60]])("dos evaluadores, %s: el segundo no toma ni agota lo que el primero está trabajando", async (_name, attemptCount, minutes) => {
+          await failOnce();
+          await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount } });
+          await before("deleteMany", async () => {
+            const claimed = (await row())!;
+            expect(claimed).toMatchObject({ status: "PENDIENTE", attemptCount: attemptCount + 1 });
+            expect(+claimed.nextAttemptAt).toBeGreaterThan(Date.now());
+            await m.evaluation.runFlexibleShiftEvaluations(new Date());
+            expect(await row()).toEqual(claimed);
+          }, () => slowRun(minutes));
+          expect(await pending()).toEqual([]);
+          expect(await exhaustedNotices()).toHaveLength(0);
+          expect(await result(person.fixed)).toMatchObject({ outcome: "SIN_FICHADAS" });
+          expect((await notices(person.fixed)).filter(([, date]) => date === D)).toHaveLength(1);
+        });
+
+        it("fallo, espera y primer registro: la próxima vez se cuenta desde que terminó, no desde que empezó la corrida", async () => {
+          await failOnce();
+          await breakFor(person.fixed);
+          await slowRun(15);
+          const rows = (await pending()).filter((item) => item.employeeId === person.fixed);
+          expect(rows.map((item) => [item.operationalDate.toISOString().slice(0, 10), item.attemptCount, (+item.nextAttemptAt - Date.now()) / 60_000])).toEqual([[D, 2, 2], [keyOf(1), 1, 1]]);
+          await repair();
+          await holder.flexibleEvaluationRetry.deleteMany();
+          await holder.flexibleShiftEvaluation.deleteMany();
+          await work(person.fixed, "23:00", null);
+          await holder.workShift.updateMany({ data: { maxAllowedMinutes: 10 * 1440 } });
+          await (await repo()).record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "EN_CURSO" }], at("05:00"), false);
+          await holder.jobCheckpoint.deleteMany();
+          await slowRun(15);
+          expect(await row()).toMatchObject({ reason: "EN_CURSO", attemptCount: 0, nextAttemptAt: new Date(Date.now() + 60_000) });
+        });
+
+        it("último intento que falla: AGOTADA una vez, con un aviso", async () => {
+          await failOnce();
+          await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29 } });
+          await breakFor(person.fixed);
+          // El otro evaluador corre apenas el primero tomó el reclamo.
+          const original = m.prisma.$queryRaw.bind(m.prisma) as (...args: unknown[]) => Promise<unknown>;
+          let claims = 0;
+          let rival: Awaited<ReturnType<typeof row>>;
+          const spy = vi.spyOn(m.prisma, "$queryRaw").mockImplementation((async (...args: unknown[]) => {
+            const taken = await original(...args);
+            if ((args[0] as TemplateStringsArray).join("").includes(`"attemptCount" + 1`) && (claims += 1) === 1) {
+              await m.evaluation.runFlexibleShiftEvaluations(new Date());
+              rival = await row();
+            }
+            return taken;
+          }) as never);
+          try { await slowRun(13 * 60); } finally { spy.mockRestore(); }
+          expect(claims).toBeGreaterThan(1);
+          expect(rival).toMatchObject({ status: "PENDIENTE", attemptCount: 30 });
+          expect((await pending())[0]).toMatchObject({ status: "AGOTADA", attemptCount: 30, lastErrorCode: expect.not.stringContaining("INTERRUMPIDO") });
+          expect(await exhaustedNotices()).toHaveLength(1);
+        });
+
+        it("varias fechas pendientes y la primera demora: la siguiente se reclama recién al llegarle el turno", async () => {
+          await breakFor(person.fixed);
+          await runAfter(0);
+          await runAfter(1, 0.5);
+          await repair();
+          await holder.flexibleEvaluationRetry.updateMany({ where: { operationalDate: day(D) }, data: { nextAttemptAt: at("05:00") } });
+          expect(await pending()).toHaveLength(2);
+          await before("deleteMany", async () => {
+            expect((await pending()).map((item) => item.attemptCount)).toEqual([3, 1]); // la segunda, todavía sin tomar
+            advance(15);
+            await m.evaluation.runFlexibleShiftEvaluations(new Date());
+          }, () => runAfter(1, 5));
+          expect(await pending()).toEqual([]);
+          expect(await holder.flexibleShiftEvaluation.count({ where: { employeeId: person.fixed } })).toBe(2);
+        });
+
+        it("cada fecha se toma aparte, empezando por la que más espera", async () => {
+          const retries = await repo();
+          const who = (employeeId: string) => ({ employeeId, shiftGroupId: groupId, reason: "ERROR" as const, error: new Error() });
+          await retries.record(keyOf(1), [who(person.fixed), who(person.rotation)], at("05:00"), false);
+          await retries.record(D, [who(person.fixed)], at("05:30"), false);
+          const dates = async () => (await retries.claimDue(at("08:00"), 10, false)).map((item) => item.operationalDate.toISOString().slice(0, 10));
+          expect([await dates(), await dates(), await dates()]).toEqual([[keyOf(1), keyOf(1)], [D], []]);
+        });
+      });
+
       it("un intento lento no se vuelve a tomar mientras trabaja", async () => {
         await failOnce();
         const retries = await repo();
@@ -1802,9 +1940,9 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
         expect(logged(spy).length).toBeGreaterThan(0);
         for (const line of logged(spy)) expect(line).not.toMatch(PRIVATE);
         spy.mockClear();
-        const original = m.prisma.flexibleShiftEvaluation.findMany;
-        m.prisma.flexibleShiftEvaluation.findMany = (() => Promise.reject(new Error("Prueba fixed, legajo FX-2"))) as never;
-        try { await evaluate("+08:10"); } finally { m.prisma.flexibleShiftEvaluation.findMany = original; }
+        const original = m.prisma.shiftGroupEvaluationMode.findMany;
+        m.prisma.shiftGroupEvaluationMode.findMany = (() => Promise.reject(new Error("Prueba fixed, legajo FX-2"))) as never;
+        try { await m.evaluation.runFlexibleShadowEvaluations(at("+08:10")); } finally { m.prisma.shiftGroupEvaluationMode.findMany = original; }
         expect(logged(spy).join()).toContain("FLEXIBLE_SHIFT_SHADOW_RUN_FAILED");
         expect(logged(spy).join()).not.toMatch(PRIVATE);
       });

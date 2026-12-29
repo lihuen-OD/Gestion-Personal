@@ -62,9 +62,10 @@ export const flexibleEvaluationRetryRepository = {
   },
 
   /**
-   * Toma los vencidos a los que les quedan intentos. El intento se cuenta al
-   * tomarlo y `nextAttemptAt` pasa a ser el vencimiento del reclamo: si el proceso
-   * muere en el medio, el siguiente sale igual y el límite se respeta.
+   * Toma los vencidos a los que les quedan intentos, de UNA fecha: la del que más
+   * espera. `now` es la hora real de este reclamo, no la de la corrida. El intento se
+   * cuenta al tomarlo y `nextAttemptAt` pasa a ser el vencimiento del reclamo: si el
+   * proceso muere en el medio, el siguiente sale igual y el límite se respeta.
    */
   claimDue(now: Date, limit: number, shadow: boolean): Promise<FlexibleEvaluationRetry[]> {
     return prisma.$queryRaw<FlexibleEvaluationRetry[]>`
@@ -75,6 +76,12 @@ export const flexibleEvaluationRetryRepository = {
       WHERE r.id IN (
         SELECT c.id FROM "FlexibleEvaluationRetry" c
         WHERE c.shadow = ${shadow} AND c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now} AND c."attemptCount" < ${MAX_RETRY_ATTEMPTS}
+          AND c."operationalDate" = (
+            SELECT d."operationalDate" FROM "FlexibleEvaluationRetry" d
+            WHERE d.shadow = ${shadow} AND d.status = 'PENDIENTE' AND d."nextAttemptAt" <= ${now} AND d."attemptCount" < ${MAX_RETRY_ATTEMPTS}
+            ORDER BY d."nextAttemptAt", d.id
+            LIMIT 1
+          )
         ORDER BY c."nextAttemptAt", c.id
         LIMIT ${limit}
         FOR UPDATE SKIP LOCKED
