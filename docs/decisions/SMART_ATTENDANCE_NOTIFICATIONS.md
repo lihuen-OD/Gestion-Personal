@@ -144,7 +144,7 @@ Estados de la fila. "Reclamada" no es un valor de `status`: es `PENDIENTE` con e
 | Desde | Suceso | Hasta | Condición y efecto |
 |---|---|---|---|
 | — | No terminó (error o en curso) | `PENDIENTE` | Una fila por fecha y persona; si ya existe, queda la existente. Error: intento 1. En curso: 0 |
-| `PENDIENTE` vencida | La toma un proceso (`claimDue`) | Reclamada | Sólo con menos de 30 intentos. Suma uno en la misma escritura; vence en la espera que corresponda, mínimo 10 min |
+| `PENDIENTE` vencida | La toma un proceso (`claimDue`) | Reclamada | Sólo con menos de 30 intentos. Suma uno en la misma escritura; vence en la espera que corresponda, mínimo 10 min, contados desde ese momento |
 | Reclamada | Evaluada, o ya no corresponde (`resolve`) | Se borra | Reclamo vigente |
 | Reclamada | Sigue en curso (`wait`) | `PENDIENTE`, a 1 min | Reclamo vigente. Devuelve el intento |
 | Reclamada | Falla (`fail`) y quedan intentos | `PENDIENTE`, a la espera que corresponda | Reclamo vigente |
@@ -159,7 +159,8 @@ Estados de la fila. "Reclamada" no es un valor de `status`: es `PENDIENTE` con e
 - Un error se reintenta a 1 min, 2, 4… hasta cada 12 h, con un máximo de 30 intentos (más de 10 días). Después queda `AGOTADA` hasta que se pida reintentar por API, con un log crítico y un aviso a RRHH por fecha (`EVALUACION_NO_COMPLETADA`, sin nombres), confirmado en la misma transacción. La sombra sólo deja el log.
 - Cerrar, posponer o dar por fallido un intento exige el reclamo vigente: un resultado viejo no pisa ni borra lo nuevo.
 - Una jornada en curso se mira en cada tick y no gasta intentos: la acota su propio límite.
-- El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo ni un intento 31. Hasta 100 por corrida, por orden de vencimiento.
+- El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo ni un intento 31. Hasta 100 por corrida, por orden de vencimiento y de a una fecha: cada una se reclama recién al trabajarla.
+- Dos horas distintas: la del inicio de la corrida decide qué fechas y jornadas terminaron; reclamos, esperas y vencimientos usan la de cada escritura.
 - No duplicar depende de la evaluación (bloqueo y registro único), no de este registro.
 
 `GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje. Los logs tampoco lo llevan (`shared/errors/errorCode.ts`): un error de PostgreSQL incluye la fila rechazada, con nombre, legajo y texto del aviso. Se registran el código y el SQLSTATE.
@@ -177,7 +178,7 @@ Si el posible olvido ya estaba pendiente, sigue pendiente sin otro aviso; si una
 
 **Concurrencia.** Jornadas, horas manuales, franco, novedad y exclusión de feriado se leen después de bloquear la jornada (día → cobertura, el orden de francos y faltas), en la transacción que escribe. El lock de fichada no se toma, porque haría fallar un ingreso real: si hay un ingreso en curso, la ausencia se pospone.
 
-**Ausencias obsoletas.** Durante 7 días, si aparece una jornada u horas de una fecha evaluada como `SIN_FICHADAS`, se recalcula: la ausencia pendiente pasa a resuelta con una nota (no se borra) y se avisa lo que corresponda. Lo que revisó una persona no se toca. `evaluatedAt` es la última evaluación.
+**Ausencias obsoletas (sólo evaluación real).** Durante 7 días, si aparece una jornada u horas de una fecha evaluada como `SIN_FICHADAS`, se recalcula: la ausencia pendiente pasa a resuelta con una nota (no se borra) y se avisa lo que corresponda. Lo que revisó una persona no se toca. `evaluatedAt` es la última evaluación.
 
 Cualquier otro resultado es definitivo: una corrección manual posterior no lo rehace; la alerta se resuelve como cualquier otra.
 
@@ -335,7 +336,8 @@ Cumplido el criterio, no se piden más revisiones. La ampliación no vale para o
 | Quinta | Diff completo contra `origin/pre-development` | 2 P1 y 2 P2, corregidos (§B.15) |
 | Sexta | Diff completo contra `origin/pre-development` | 2 P1 y 1 P2, corregidos (§B.16) |
 | Séptima | Diff completo contra `origin/pre-development` | 3 P2, corregidos (§B.17) |
-| Octava | Diff completo contra `origin/pre-development` | Pendiente |
+| Octava | Diff completo contra `origin/pre-development` | 2 P2, corregidos (§B.18) |
+| Novena | Diff completo contra `origin/pre-development` | Pendiente |
 
 ### B.15 Quinta revisión: atribución y reintentos (2026-12-29)
 
@@ -397,6 +399,19 @@ Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", c
 **Límites.**
 
 - Si los controles tradicionales quedan detenidos, la sombra espera sin límite y no lo avisa por sí misma; lo muestran los registros de esos controles.
-- Una corrección hecha después de comparar (horas manuales, una fichada cargada tarde) no rehace la comparación.
+- Una corrección hecha después de comparar (horas manuales, una fichada cargada tarde) no rehace la comparación (garantizado desde §B.18).
 - Un aviso cuyo contenido se envió antes de la revocación no se puede retirar del navegador que ya lo recibió.
 - "No registró la salida del turno de…", en un cambio de turno, es anterior a la feature y nombra el turno **programado**. No se tocó.
+
+### B.18 Octava revisión: reclamos y comparación fija (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| P2: un reclamo podía nacer vencido | Se tomaba con la hora de inicio de la corrida, que puede haber demorado más que el reclamo | Hora de cada escritura, y un reclamo por fecha en vez de uno para todas (B.4) |
+| P2: la comparación en sombra cambiaba después | La corrección de ausencias corría también en sombra | Sólo corre en la real, y una fila en sombra no se reescribe por ningún camino: recorrido, reintento ni corrección |
+
+**Límites.**
+
+- Con más de 10 min de trabajo sobre una sola fecha, otra instancia todavía puede tomar lo mismo y gastar un intento. No duplica avisos: lo impide el registro único.
+- En sombra, `onlyFlexible` cuenta ausencias que la evaluación real habría corregido sola al cargarse horas o fichadas. Tenerlo en cuenta al revisar los resultados (B.8).
+- Las comparaciones anteriores a esta corrección no se restauran. La sombra nunca se activó fuera de las pruebas.
