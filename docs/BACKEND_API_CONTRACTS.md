@@ -2286,6 +2286,18 @@ Todas las rutas requieren `requireAuth`.
 | POST | `/groups` | RRHH | Crear grupo de turnos |
 | PATCH | `/groups/:id` | RRHH | Editar código, nombre, orden o estado |
 | DELETE | `/groups/:id` | RRHH | Eliminar un grupo sin plantillas ni rotaciones |
+| GET | `/groups/:id/evaluation-mode` | RRHH | Modalidad de evaluación vigente y su historia |
+| PUT | `/groups/:id/evaluation-mode` | RRHH | Definir la modalidad desde una fecha futura |
+| GET | `/groups/:id/flexible-evaluations` | RRHH | Resultados de la evaluación flexible o en sombra (`dateFrom`, `dateTo`, hasta 31 días) |
+
+#### Evaluación flexible por grupo
+
+Fuente: `docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md` §B.
+
+- `PUT` recibe `{ mode: "NORMAL" | "FLEXIBLE_DIFERIDO", shadow: boolean, effectiveFrom: "AAAA-MM-DD" }`. `shadow` sólo con `NORMAL`. `effectiveFrom` hoy o anterior → `400 SHIFT_GROUP_MODE_NOT_FUTURE`. Repetir la fecha reemplaza el cambio programado.
+- `GET`/`PUT` devuelven `{ current: { mode, shadow, effectiveFrom }, history: [...] }`. Sin configuración: `NORMAL`, `effectiveFrom: null`.
+- `flexible-evaluations` devuelve `{ summary: { total, outcomes, comparison }, items }`. `comparison` (sólo filas en sombra): `bothNotify`, `onlyCurrent`, `onlyFlexible`, `noneNotifies`.
+- Valores nuevos de `type` en `/alerts` (aditivos): `POSIBLE_INGRESO_TARDE`, `POSIBLE_SALIDA_ANTICIPADA`, `HORARIO_NO_IDENTIFICADO`. Sólo los crean grupos en `FLEXIBLE_DIFERIDO`.
 
 #### Filtros del listado de alertas (`GET /alerts`)
 
