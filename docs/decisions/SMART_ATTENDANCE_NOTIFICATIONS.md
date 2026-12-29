@@ -160,6 +160,7 @@ Estados de la fila. "Reclamada" no es un valor de `status`: es `PENDIENTE` con e
 - Cerrar, posponer o dar por fallido un intento exige el reclamo vigente: un resultado viejo no pisa ni borra lo nuevo.
 - Una jornada en curso se mira en cada tick y no gasta intentos: la acota su propio límite.
 - El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo ni un intento 31. Hasta 100 por corrida, por orden de vencimiento y de a una fecha: cada una se reclama recién al trabajarla.
+- Mientras trabaja, antes de cada persona, el proceso renueva el reclamo si le quedan menos de 5 min: una fecha larga no se la quita otra instancia ni gasta intentos. Si muere, vence a los 10 min como siempre.
 - Dos horas distintas: la del inicio de la corrida decide qué fechas y jornadas terminaron; reclamos, esperas y vencimientos usan la de cada escritura.
 - No duplicar depende de la evaluación (bloqueo y registro único), no de este registro.
 
@@ -220,7 +221,10 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 2. Backend: requiere las tres.
 3. Frontend: requiere el backend nuevo para ver las incidencias agrupadas.
 
-El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: las tablas son aditivas y el código anterior funciona con ellas.
+El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: las tablas son aditivas.
+
+- **Antes de activar un grupo** (incluida la sombra): el código anterior funciona sin cambios.
+- **Después de activar `FLEXIBLE_DIFERIDO`**: el código anterior **no** alcanza. Su cliente de Prisma no conoce los tres tipos de alerta nuevos y `/shifts/alerts` responde 500 cuando una página los incluye. Primera opción: volver el grupo a `NORMAL` (B.8), que no requiere desplegar. Si igual hay que volver el código, agregar antes los tres valores a `ShiftAlertType` en su `schema.prisma`; no lleva migración.
 
 `prisma/rollbacks/20261229130100…` sólo sirve si no se perdería información. Aborta sin cambios si hay modalidades, evaluaciones, fechas fijadas o pendientes, o si `ShiftTemplateVersion` guarda algo que `ShiftTemplate` no permite reconstruir: basta con que un turno se haya modificado, desactivado o eliminado desde la migración. En uso normal eso ocurre pronto, así que no hay que contar con esta reversión. `20261229120000…` aborta si hay notificaciones agrupadas. Los valores de enum quedan.
 
@@ -412,6 +416,22 @@ Pruebas: `flexibleShiftPolicy.test.ts` ("a qué fecha pertenece cada entrada", c
 
 **Límites.**
 
-- Con más de 10 min de trabajo sobre una sola fecha, otra instancia todavía puede tomar lo mismo y gastar un intento. No duplica avisos: lo impide el registro único.
+- El reclamo se renueva entre personas (validación previa a la integración). Sólo se pierde si una carga o una única persona demora más de 5 min; en ese caso se gasta un intento, sin duplicar avisos.
 - En sombra, `onlyFlexible` cuenta ausencias que la evaluación real habría corregido sola al cargarse horas o fichadas. Tenerlo en cuenta al revisar los resultados (B.8).
 - Las comparaciones anteriores a esta corrección no se restauran. La sombra nunca se activó fuera de las pruebas.
+
+### B.19 Validación previa a la integración (2026-12-29)
+
+Sobre PostgreSQL local descartable y datos sintéticos (50 usuarios, 2.000 legajos, 1.000.000 de avisos).
+
+| Comprobación | Resultado |
+|---|---|
+| Una fecha que demora más que el reclamo, con dos evaluadores | Defecto: el segundo gastaba un intento (sin duplicar avisos). Corregido renovando el reclamo (B.4) |
+| Migraciones sobre datos previos | 17 s con 1.000.000 de avisos, con `SystemNotification` bloqueada mientras tanto. Huella idéntica en todas las tablas al migrar, revertir y reaplicar |
+| Backend anterior sobre el esquema nuevo | Mismas respuestas. Su integración pasa, salvo una prueba que ya fallaba por la fecha del día |
+| Volver al código anterior con un grupo activado | Falla `/shifts/alerts`; ver B.7 |
+| Corte abrupto y reinicio con tareas automáticas | Sin pérdidas ni duplicados |
+| Listado del Nivel 3 restringido, 140.000 avisos propios | p50 67–100 ms; 40 pedidos simultáneos, p95 hasta 501 ms |
+| Resultado productivo con y sin sombra | Idéntico |
+
+El costo del listado crece con el historial del usuario: casi todo es contar el total. Falta medirlo con el volumen de staging.

@@ -8,10 +8,10 @@
 --   2. "ShiftTemplateVersion" guarda algo que "ShiftTemplate" no permite
 --      reconstruir: un turno que cambió, se desactivó o se eliminó desde que se
 --      aplicó la migración.
--- En esos casos no hay reversión segura de esquema: las tablas son aditivas y el
--- código anterior funciona con ellas presentes, así que se revierte SÓLO el
--- código. Los valores de enum de
--- 20261229130000 quedan (PostgreSQL no permite quitarlos y no molestan).
+-- En esos casos no hay reversión segura de esquema: las tablas son aditivas y se
+-- revierte SÓLO el código. Los valores de enum de 20261229130000 quedan
+-- (PostgreSQL no permite quitarlos). Si ya hay alertas con ellos, el código
+-- anterior necesita conocerlos: ver §B.7 antes de volver atrás.
 BEGIN;
 
 LOCK TABLE "ShiftTemplate", "ShiftTemplateVersion", "ShiftGroupEvaluationMode", "FlexibleShiftEvaluation", "WorkShiftAttendanceDate", "FlexibleEvaluationRetry" IN ACCESS EXCLUSIVE MODE;
