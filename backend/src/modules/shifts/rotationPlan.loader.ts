@@ -25,6 +25,7 @@ import { argentinaCalendarDate, calendarDateKey, calendarWeekdayOfKey, nextCalen
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { cycleWeeksForCrew, isMondayKey, isValidCycleLength, rotationWeekIndex, type RotationConfiguration, type RotationTemplateRef } from "./rotationPlan";
 import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
+import type { TemplateAsOf } from "./shiftTemplateAsOf";
 import { withTransferScope } from "../../shared/observability/networkTransferMetrics";
 
 /** Plantilla cargada: lo que necesita el núcleo (RotationTemplateRef) + tolerancias/umbrales de la jornada. */
@@ -55,7 +56,7 @@ const toKey = (date: Date | null) => (date ? calendarDateKey(date) : null);
 
 export function loadRotationConfiguration(
   db: RotationLoaderReader,
-  input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean },
+  input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean; templatesAsOf?: TemplateAsOf | null },
 ): Promise<RotationConfiguration<LoadedRotationTemplate>> {
   // NT1: alcance de medición propio (prioridad de NT2/NT3); no-op apagada.
   return withTransferScope("rotation.loadConfiguration", () => loadRotationConfigurationUnscoped(db, input));
@@ -63,7 +64,7 @@ export function loadRotationConfiguration(
 
 async function loadRotationConfigurationUnscoped(
   db: RotationLoaderReader,
-  input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean },
+  input: { fromKey: string; toKey: string; employeeIds?: string[]; activeEmployeesOnly?: boolean; templatesAsOf?: TemplateAsOf | null },
 ): Promise<RotationConfiguration<LoadedRotationTemplate>> {
   const employeeIds = input.employeeIds ? [...new Set(input.employeeIds)] : undefined;
   if (employeeIds && !employeeIds.length) return EMPTY_ROTATION_CONFIGURATION;
@@ -137,7 +138,7 @@ async function loadRotationConfigurationUnscoped(
     : [];
   const templateIds = [...new Set(days.flatMap((day) => day.blocks.map((block) => block.shiftTemplateId)))];
   const templates = new Map(
-    (templateIds.length ? await db.shiftTemplate.findMany({ where: { id: { in: templateIds } }, select: rotationTemplateSelect }) : []).map((template) => [template.id, template]),
+    (templateIds.length ? await db.shiftTemplate.findMany({ where: { id: { in: templateIds } }, select: rotationTemplateSelect }) : []).map((template) => [template.id, input.templatesAsOf?.(template) ?? template]),
   );
   const templateOf = (id: string) => {
     const template = templates.get(id);

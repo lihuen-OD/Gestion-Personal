@@ -11,6 +11,7 @@ import { toTemplateRef } from "./workShiftEvaluationRunner";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveRotationObligations, type RotationObligationMap } from "./rotationObligation.service";
 import { shiftTemplateLikeSelect } from "./shiftTemplateRef.types";
+import { loadTemplatesAsOf, type TemplateAsOf } from "./shiftTemplateAsOf";
 import type { LoadedRotationTemplate } from "./rotationPlan.loader";
 import type { ExpectedBlock } from "./rotationPlan";
 
@@ -93,9 +94,15 @@ type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
  * del mismo ciclo de mantenimiento. Sólo se usa cuando la carga propia iría
  * sin filtro de legajos (no en un feriado con convocatoria expresa); si no,
  * se carga como siempre. Nunca persiste entre ciclos.
+ *
+ * `asOf`: con las reglas de plantilla que regían en `dateKey` (horario, estado,
+ * tolerancias), para interpretar una fecha pasada aunque el turno haya cambiado
+ * o se haya desactivado después. Sólo lo usa la evaluación flexible.
  */
-export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap; /** Acota a estos legajos (mismo resultado que filtrar). */ employeeIds?: string[] } = {}): Promise<WorkObligationResolution> {
+export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap; /** Acota a estos legajos (mismo resultado que filtrar). */ employeeIds?: string[]; asOf?: boolean } = {}): Promise<WorkObligationResolution> {
   const referenceDate = argentinaCalendarDate(dateKey);
+  const templatesAsOf = options.asOf ? await loadTemplatesAsOf(dateKey) : null;
+  const asOf: TemplateAsOf = templatesAsOf ?? ((template) => template);
 
   // Feriado por calendario, sin alcance de la regla (P7 resuelto, §20): para la
   // obligación, todo feriado alcanza a todos. Con convocatoria expresa y sin
@@ -118,7 +125,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
     convokedByDefault = defaultDates.has(dateKey);
     excludedEmployeeIds.push(...rows.filter((item) => item.status === "EXCLUIDA").map((item) => item.employeeId));
     const assignments = rows.filter((item) => item.status !== "EXCLUIDA");
-    for (const item of assignments) convocationTemplates.set(item.employeeId, item.shiftTemplate);
+    for (const item of assignments) convocationTemplates.set(item.employeeId, item.shiftTemplate && asOf(item.shiftTemplate));
     convokedEmployeeIds = assignments.map((item) => item.employeeId);
     // Exclusión general de la regla de feriado: no obliga, salvo convocatoria expresa.
     const ruleExclusions = convokedByDefault ? await loadHolidayRuleExclusions(prisma, [dateKey]) : new Set<string>();
@@ -137,7 +144,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   const defaultConvocation = convokedByDefault ? { defaultConvocation: true as const } : {};
   if (options.employeeIds) convokedEmployeeIds = convokedEmployeeIds?.filter((id) => options.employeeIds!.includes(id)) ?? null;
   const onlyEmployeeIds = convokedByDefault ? options.employeeIds ?? null : convokedEmployeeIds ?? options.employeeIds ?? null;
-  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds ? undefined : options.rotationPrefetch);
+  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds || templatesAsOf ? undefined : options.rotationPrefetch, templatesAsOf);
   // Una continuación nocturna nunca exige un ingreso nuevo: sin turno propio no
   // agrega la obligación de día (sólo en el modelo por defecto).
   const dayConvokedIds = convokedByDefault
@@ -148,7 +155,8 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
     where: {
       status: "HABILITADO",
       employee: { status: "ACTIVO" },
-      shiftTemplate: { status: "ACTIVO" },
+      // Con reglas de la fecha, el estado que cuenta es el de entonces (abajo).
+      ...(templatesAsOf ? {} : { shiftTemplate: { status: "ACTIVO" } }),
       ...(onlyEmployeeIds ? { employeeId: { in: onlyEmployeeIds.filter((id) => !excludedEmployeeIds.includes(id)) } } : excludedEmployeeIds.length ? { employeeId: { notIn: excludedEmployeeIds } } : {}),
     },
     // NT2: sólo lo que leen el resolver y toTemplateRef (antes, la plantilla completa).
@@ -158,7 +166,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
       effectiveFrom: true,
       effectiveTo: true,
       weekdays: true,
-      shiftTemplate: { select: { ...shiftTemplateLikeSelect, controlsDailyAbsence: true } },
+      shiftTemplate: { select: { ...shiftTemplateLikeSelect, controlsDailyAbsence: true, ...(templatesAsOf ? { status: true } : {}) } },
     },
   });
 
@@ -168,12 +176,14 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   // que antes (un empleado entra al mapa con su primera asignación aplicable).
   const applicableByEmployee = new Map<string, FixedAssignment<ObligationTemplate>[]>();
   for (const assignment of assignments) {
+    const template = asOf(assignment.shiftTemplate);
+    if (templatesAsOf && template.status !== "ACTIVO") continue;
     const fixed: FixedAssignment<ObligationTemplate> = {
       status: assignment.status,
       effectiveFrom: assignment.effectiveFrom,
       effectiveTo: assignment.effectiveTo,
       weekdays: assignment.weekdays,
-      template: { ...toTemplateRef(assignment.shiftTemplate), controlsDailyAbsence: assignment.shiftTemplate.controlsDailyAbsence },
+      template: { ...toTemplateRef(template), controlsDailyAbsence: template.controlsDailyAbsence },
     };
     if (!applicableFixedAssignments([fixed], referenceDate).length) continue;
     const list = applicableByEmployee.get(assignment.employeeId) ?? [];
@@ -251,12 +261,12 @@ async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeI
  * el mapa de obligaciones: un miembro con plan de rotación (aun REST,
  * MISSING o CONFLICT, sin bloques) NO usa sus asignaciones fijas ese día.
  */
-export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[], prefetch?: RotationObligationMap) {
+export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[], prefetch?: RotationObligationMap, templatesAsOf: TemplateAsOf | null = null) {
   // NT2: con `prefetch` (sólo sin filtro de legajos) se proyecta la fecha en
   // vez de volver a cargar la configuración.
   const rotation = prefetch && !employeeIds
     ? projectRotationObligations(prefetch, dateKey)
-    : await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}) });
+    : await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}), ...(templatesAsOf ? { templatesAsOf } : {}) });
   const candidates: WorkObligationCandidate[] = [];
   for (const byDate of rotation.values()) {
     const obligation = byDate.get(dateKey);

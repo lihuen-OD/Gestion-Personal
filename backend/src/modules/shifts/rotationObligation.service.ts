@@ -24,6 +24,7 @@ import { workforceService } from "../workforce-management/workforce.service";
 import { activeRegimeKindOn, resolveExpectedShift, type ExpectedShiftResolution, type RegimePeriod } from "./expectedShiftResolver";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { loadRotationConfiguration, type LoadedRotationTemplate } from "./rotationPlan.loader";
+import type { TemplateAsOf } from "./shiftTemplateAsOf";
 import { isRotationRestDay } from "./rotationEntry";
 import { resolveRotationDayPlan, type ExpectedBlock, type ExpectedDayPlan } from "./rotationPlan";
 
@@ -70,7 +71,8 @@ const convocationTemplateSelect = {
 export type RotationObligationMap = Map<string, Map<string, RotationObligation>>;
 
 export async function resolveRotationObligations(
-  input: { dateKeys: string[]; employeeIds?: string[]; activeEmployeesOnly?: boolean },
+  /** `templatesAsOf`: reglas de plantilla de una fecha pasada (una sola fecha por llamada). */
+  input: { dateKeys: string[]; employeeIds?: string[]; activeEmployeesOnly?: boolean; templatesAsOf?: TemplateAsOf | null },
   db: RotationObligationReader = prisma,
 ): Promise<RotationObligationMap> {
   const result: RotationObligationMap = new Map();
@@ -78,7 +80,8 @@ export async function resolveRotationObligations(
   if (!dateKeys.length) return result;
   const fromKey = dateKeys[0]!;
   const toKey = dateKeys[dateKeys.length - 1]!;
-  const configuration = await loadRotationConfiguration(db, { fromKey, toKey, employeeIds: input.employeeIds, activeEmployeesOnly: input.activeEmployeesOnly });
+  const configuration = await loadRotationConfiguration(db, { fromKey, toKey, employeeIds: input.employeeIds, activeEmployeesOnly: input.activeEmployeesOnly, templatesAsOf: input.templatesAsOf });
+  const asOf: TemplateAsOf = input.templatesAsOf ?? ((template) => template);
   const memberIds = [...new Set(configuration.memberships.map((membership) => membership.employeeId))];
   if (!memberIds.length) return result;
 
@@ -104,7 +107,7 @@ export async function resolveRotationObligations(
   const holidays = new Set(holidayDays.map((day) => (typeof day.date === "string" ? day.date : calendarDateKey(day.date as Date))));
   const defaultConvocationDates = await loadDefaultConvocationDates(db, holidays);
   const dayOffKeys = new Set(dayOffs.filter((row) => row.kind === "DAY_OFF").map((row) => `${row.employeeId}|${calendarDateKey(row.date)}`));
-  const workdayByKey = new Map(dayOffs.filter((row) => row.kind === "WORKDAY").map((row) => [`${row.employeeId}|${calendarDateKey(row.date)}`, { templates: row.blocks.map((block) => block.shiftTemplate) }]));
+  const workdayByKey = new Map(dayOffs.filter((row) => row.kind === "WORKDAY").map((row) => [`${row.employeeId}|${calendarDateKey(row.date)}`, { templates: row.blocks.map((block) => asOf(block.shiftTemplate)) }]));
   // De la fecha (encargado) y generales de la regla de feriado (RRHH), misma clave.
   const excludedKeys = await loadHolidayRuleExclusions(db, defaultConvocationDates, memberIds);
   for (const row of convocations) if (row.status === "EXCLUIDA") excludedKeys.add(`${row.employeeId}|${calendarDateKey(row.date)}`);
@@ -132,7 +135,7 @@ export async function resolveRotationObligations(
           convokedByDefault: defaultConvocationDates.has(dateKey) && !excludedKeys.has(key),
           regimeKind: activeRegimeKindOn(regimesByEmployee.get(employeeId) ?? [], argentinaCalendarDate(dateKey)),
           rotationPlan: plan,
-          convocationTemplate: convocation?.shiftTemplate ?? null,
+          convocationTemplate: convocation?.shiftTemplate ? asOf(convocation.shiftTemplate) : null,
           workday: workdayByKey.get(key) ?? null,
         },
         "WORK_OBLIGATION",
