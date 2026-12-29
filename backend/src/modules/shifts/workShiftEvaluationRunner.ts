@@ -480,7 +480,7 @@ export async function escalateBlockChangeMissingExit(employeeId: string, previou
 export async function evaluateShiftEntry(employeeId: string, workShiftId: string, actualAt: Date, options: ShiftEvaluationOptions & { rotationEntry?: RotationEntryPayload } = {}) {
   const flexible = await resolveFlexibleSession(employeeId, actualAt);
   if (options.rotationEntry) {
-    if (flexible) await relaxOpenShiftLimits(workShiftId, flexible, options.db ?? prisma);
+    if (flexible) await adoptForFlexibleSession(workShiftId, flexible, null, options.db ?? prisma);
     return evaluateRotationEntry(employeeId, workShiftId, actualAt, options.rotationEntry, options, Boolean(flexible));
   }
   const db = options.db ?? prisma;
@@ -512,6 +512,8 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
   // como defensa en profundidad (nunca hace daño, documenta la invariante) —
   // no como el mecanismo que evita la adopción, que ahora es estructural.
   const adoptedTemplate = match.template && match.case !== "GENERAL_UNASSIGNED" ? match.template : null;
+  // Evaluación flexible: el turno trabajado se decide al terminar la jornada.
+  if (flexible) return adoptForFlexibleSession(workShiftId, flexible, adoptedTemplate, db);
   if (adoptedTemplate) {
     await db.workShift.update({
       where: { id: workShiftId },
@@ -519,9 +521,6 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
       data: { shiftTemplateId: adoptedTemplate.id, maxAllowedMinutes: adoptedTemplate.absoluteOpenShiftLimitMinutes, templateRulesSnapshot: buildTemplateRulesSnapshot(adoptedTemplate, new Date()) },
     });
   }
-
-  // Evaluación flexible: el turno trabajado se decide al terminar la jornada.
-  if (flexible) return relaxOpenShiftLimits(workShiftId, flexible, db);
 
   // R4.5 (SHIFT_ROTATION_AUDIT_PLAN.md §25.7): la obligación decide primero.
   // La fecha operativa es la misma que usan el paso de francos y la exclusión
@@ -583,32 +582,38 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
 }
 
 /**
- * Evaluación flexible: la jornada adoptó el turno programado (o ninguno), pero
- * puede ser otro del grupo. Si la entrada no coincide con el inicio del turno
- * adoptado, los límites de jornada abierta no pueden ser los suyos: rige el
- * MAYOR límite entre los turnos posibles y el que ya tenía, y no se espera su
- * salida programada para el aviso de olvido. El vencimiento sigue siendo el de
- * siempre (expireOpenWorkShifts, desde la entrada real); sólo se evita que un
- * turno mal asociado lo adelante. Nunca lo acorta ni toca una jornada cerrada.
+ * Evaluación flexible: la jornada adopta el turno programado (`template`; null =
+ * ninguno, o ya adoptado en la apertura por una rotación), pero puede ser otro
+ * del grupo. En horario de ese turno rigen sus límites, como siempre. Si no, los
+ * límites de jornada abierta no pueden ser los suyos: rige el MAYOR entre el que
+ * la jornada tenía ANTES de adoptar, el del turno y los de los turnos posibles,
+ * y no se espera su salida programada para el aviso de olvido. El vencimiento
+ * sigue siendo el de siempre (expireOpenWorkShifts, desde la entrada real).
+ *
+ * Adopción y límite van en una sola escritura, condicionada a que siga abierta.
+ * Si ya cerró, sólo se registra el turno: el límite no se toca.
  */
-async function relaxOpenShiftLimits(workShiftId: string, flexible: FlexibleDay, db: Pick<PrismaTransactionClient, "workShift">) {
+async function adoptForFlexibleSession(workShiftId: string, flexible: FlexibleDay, template: ShiftTemplateRef | null, db: Pick<PrismaTransactionClient, "workShift">) {
   const shift = await db.workShift.findUnique({ where: { id: workShiftId }, select: { startAt: true, maxAllowedMinutes: true, shiftTemplateId: true, scheduledStartAt: true, templateRulesSnapshot: true } });
   if (!shift) return;
-  const adopted = flexible.templates.find((template) => template.templateId === shift.shiftTemplateId);
-  if (adopted) {
-    const start = shift.scheduledStartAt ?? adopted.startAt;
-    const late = Math.round((shift.startAt.getTime() - start.getTime()) / 60_000);
-    if (late <= adopted.entryToleranceAfterMinutes && late >= -adopted.entryToleranceBeforeMinutes) return;
-  }
-  const limit = Math.max(shift.maxAllowedMinutes, ...flexible.templates.map((template) => template.absoluteOpenShiftLimitMinutes));
-  const rules = effectiveShiftTemplate(shift, null);
-  await db.workShift.updateMany({
+  const templateId = template?.id ?? shift.shiftTemplateId;
+  const occurrence = flexible.templates.find((item) => item.templateId === templateId);
+  const late = occurrence ? Math.round((shift.startAt.getTime() - (shift.scheduledStartAt ?? occurrence.startAt).getTime()) / 60_000) : null;
+  const onSchedule = Boolean(occurrence && late! <= occurrence.entryToleranceAfterMinutes && late! >= -occurrence.entryToleranceBeforeMinutes);
+  if (onSchedule && !template) return;
+
+  const rules = template ?? effectiveShiftTemplate(shift, null);
+  const limit = onSchedule
+    ? template!.absoluteOpenShiftLimitMinutes
+    : Math.max(shift.maxAllowedMinutes, template?.absoluteOpenShiftLimitMinutes ?? 0, ...flexible.templates.map((item) => item.absoluteOpenShiftLimitMinutes));
+  const frozen = rules && buildTemplateRulesSnapshot(onSchedule ? rules : { ...rules, absoluteOpenShiftLimitMinutes: limit, missingOutAlertAfterMinutes: null }, new Date());
+  const { count } = await db.workShift.updateMany({
     where: { id: workShiftId, status: "ABIERTO", endAt: null },
-    data: {
-      maxAllowedMinutes: limit,
-      ...(rules ? { templateRulesSnapshot: buildTemplateRulesSnapshot({ ...rules, absoluteOpenShiftLimitMinutes: limit, missingOutAlertAfterMinutes: null }, new Date()) } : {}),
-    },
+    data: { maxAllowedMinutes: limit, ...(template ? { shiftTemplateId: template.id } : {}), ...(frozen ? { templateRulesSnapshot: frozen } : {}) },
   });
+  if (count === 0 && template) {
+    await db.workShift.updateMany({ where: { id: workShiftId }, data: { shiftTemplateId: template.id, templateRulesSnapshot: buildTemplateRulesSnapshot(template, new Date()) } });
+  }
 }
 
 type ExitShiftRules = { shiftTemplateId: string | null; templateRulesSnapshot?: unknown };

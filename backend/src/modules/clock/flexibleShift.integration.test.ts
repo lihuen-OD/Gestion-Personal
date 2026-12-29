@@ -616,6 +616,38 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     });
   });
 
+  describe("límite de la jornada abierta", () => {
+    const shiftOf = (employeeId: string) => holder.workShift.findFirstOrThrow({ where: { employeeId } });
+    beforeEach(async () => {
+      await holder.shiftTemplate.updateMany({ where: { shiftGroupId: groupId }, data: { absoluteOpenShiftLimitMinutes: 540 } });
+      await holder.shiftTemplateVersion.updateMany({ data: { absoluteOpenShiftLimitMinutes: 540 } });
+      await mode("FLEXIBLE_DIFERIDO");
+    });
+
+    it.each([["14:50", "mismo día"], ["22:50", "cruza la medianoche"]])("entrada %s en otro turno (%s): conserva un límite original mayor que los del grupo", async (from) => {
+      await work(person.fixed, from, null);
+      expect((await shiftOf(person.fixed)).maxAllowedMinutes).toBe(1200);
+      // Repetir el post-proceso no lo cambia.
+      for (let run = 0; run < 2; run += 1) await m.runner.evaluateShiftEntry(person.fixed, (await shiftOf(person.fixed)).id, at(from));
+      expect(await shiftOf(person.fixed)).toMatchObject({ maxAllowedMinutes: 1200, status: "ABIERTO", shiftTemplateId: template.M });
+    });
+
+    it("en horario de su turno: rige el límite de su turno, como siempre", async () => {
+      await work(person.fixed, "07:05", null);
+      expect((await shiftOf(person.fixed)).maxAllowedMinutes).toBe(540);
+    });
+
+    it("post-proceso después del cierre: registra el turno adoptado y no toca el límite ni las horas", async () => {
+      await punch(person.fixed, "IN", at("07:05"), false);
+      await punch(person.fixed, "OUT", at("15:00"), false);
+      const closed = await shiftOf(person.fixed);
+      await m.worker.drainClockPunchPostProcess({ employeeIds: [person.fixed] });
+      const after = await shiftOf(person.fixed);
+      expect(after).toMatchObject({ status: "PROCESADO", maxAllowedMinutes: closed.maxAllowedMinutes, totalMinutes: closed.totalMinutes, shiftTemplateId: template.M });
+      expect(after.endAt).toEqual(closed.endAt);
+    });
+  });
+
   describe("historia y configuración", () => {
     it("versiones de plantilla: un alta rige ese día, un cambio desde el siguiente y lo irrelevante no crea versión", async () => {
       const [{ today }] = await holder.$queryRawUnsafe<[{ today: string }]>(`SELECT (now() AT TIME ZONE 'America/Argentina/Cordoba')::date::text AS today`);
