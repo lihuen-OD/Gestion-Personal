@@ -121,12 +121,13 @@ En el mantenimiento existente, después del fin más tardío de los turnos del g
 
 **Pendientes y reintentos.** El recorrido por fechas nunca espera a una persona. Lo que falla o sigue en curso se anota en `FlexibleEvaluationRetry` **antes** de avanzar el punto de control, así no frena a nadie ni se pierde en un reinicio. Si falla la fecha completa, se anota la fecha (`target = "*"`).
 
-- Un error se reintenta a 1 min, 2, 4… hasta cada 12 h, con un máximo de 30 intentos (más de 10 días). Después queda `AGOTADA`, con un log crítico, hasta que RRHH pida reintentar por API.
+- Un error se reintenta a 1 min, 2, 4… hasta cada 12 h, con un máximo de 30 intentos (más de 10 días). Después queda `AGOTADA` hasta que se pida reintentar por API, con un log crítico y un aviso a RRHH por fecha (`EVALUACION_NO_COMPLETADA`, sin nombres), confirmado en la misma transacción. La sombra sólo deja el log.
+- Terminar o posponer un intento exige que siga siendo el que se tomó: no pisa un reintento pedido mientras tanto.
 - Una jornada en curso se mira en cada tick y no gasta intentos: la acota su propio límite.
 - El intento se cuenta al tomarlo, así una caída en el medio no genera un ciclo. Hasta 100 por corrida, por orden de vencimiento.
 - No duplicar depende de la evaluación (bloqueo y registro único), no de este registro.
 
-`GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje.
+`GET /api/shifts/groups/:id/flexible-evaluations/pending` los lista. Guarda el código del error, nunca el mensaje. Los logs tampoco lo llevan (`shared/errors/errorCode.ts`): un error de PostgreSQL incluye la fila rechazada, con nombre, legajo y texto del aviso. Se registran el código y el SQLSTATE.
 
 Mientras tanto no se generan ingreso tarde o anticipado, salida anticipada o tardía, fuera de turno, jornada insuficiente ni falta de ingreso. **Siguen inmediatos** jornada extendida, conceptos, falta de salida, actividad en franco y problemas de configuración.
 
@@ -226,4 +227,36 @@ Al probar la concurrencia apareció además un choque al crear el punto de contr
 | La sombra le quitaba fichadas a una jornada real | Una única carga mezclaba turnos reales y simulados | Dos vistas, dos pasadas, registros y pendientes separados (invariante 6) |
 | Avisos de una jornada en dos fechas | Los inmediatos calculaban la fecha con el turno adoptado; el diferido, con los posibles | Fecha fijada y compartida (invariantes 1 y 2) |
 
-Pruebas en `clock/flexibleShift.integration.test.ts`, "atribución única". Pendiente: una nueva revisión independiente de todo el diff.
+Pruebas en `clock/flexibleShift.integration.test.ts`, "atribución única".
+
+### B.13 Estabilización final (2026-12-29)
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| El control diario sin horario creaba ausencias falsas | La exclusión flexible sólo miraba a los obligados con horario | Se decide sobre los tres orígenes: con horario, convocados sin turno y control diario |
+| Una lectura que respondía tarde ocultaba una incidencia nueva | La página aplicaba la respuesta sin comparar la revisión ni el filtro vigente | Se compara con la fila y el filtro actuales; el total se descuenta una sola vez |
+| Nombre, legajo y texto del aviso en logs | Se registraba `error.message` | Sólo código, SQLSTATE e identificadores técnicos |
+| Costo cuadrático por persona | Se filtraban todas las obligaciones por cada persona | Índice por persona, una vez por fecha |
+
+**Auditoría transversal.** Se buscó el mismo patrón en el resto de la feature:
+
+| Qué se buscó | Resultado |
+|---|---|
+| Procesos tradicionales sobre ausencias flexibles | Al devolver la obligación de un feriado se podía reabrir una ausencia que la evaluación flexible había descartado: ahora vale el resultado de esa evaluación. Falta de ingreso, por turno y por bloque, ya compartían un único filtro. Franco, exclusión de feriado y revisión de RRHH se aplican a cualquier ausencia, a propósito |
+| Lecturas que pisan algo más nuevo | Corregido también en la carga inicial, el refresco, "Cargar más" y la campana. En el backend la revisión ya se valida dentro del `UPDATE` |
+| Escrituras sin validar el estado | La resolución automática de la falta de ingreso podía pisar una revisión de RRHH, y un reintento viejo, uno nuevo. Las demás validan el estado o corren bajo el lock de la jornada |
+| Datos personales en logs | Corregido en evaluación, sombra, avisos y chequeos de asistencia. Ver límites abajo |
+| Consultas repetidas | La carga es por lote y fecha. Al evaluar, cada persona usa su propia transacción (necesaria para bloquear y aislar fallos). También eran cuadráticas la corrección de ausencias y el filtro por legajos de las obligaciones |
+| Efectos de la sombra | Ninguno. El aviso de agotados la excluye |
+| Fecha operativa entre productores | Una sola regla (`flexibleAttendanceDateKey`); sin diferencias nuevas. La excepción de franco sigue en B.6 |
+| Reintentos agotados | Sólo se veían por API y log: ahora avisan a RRHH |
+
+**Límites que quedan**
+
+- `ClockPunchPostProcessJob` guarda en la base la última línea del mensaje de error (diseño anterior). No va a logs, pero puede incluir el texto de un aviso.
+- Otros módulos (exportaciones, archivo de fotos, desgloses, errores HTTP) siguen registrando `error.message`; no son parte de esta feature.
+- Sin el mensaje, diagnosticar una falla exige reproducirla o mirar los logs de la base.
+- El listado del backend tiene una caché breve: una respuesta puede traer una revisión anterior. La página conserva la más nueva que ya mostró, pero una pestaña recién abierta puede tardar en verla.
+- El reintento de agotadas sigue siendo por API.
+
+Pruebas: `clock/flexibleShift.integration.test.ts` ("estabilización"), `shifts/flexibleShiftPolicy.test.ts` (equivalencia y costo, contando lecturas y no tiempo), `shared/errors/errorCode.test.ts`, `NotificationsPage.test.tsx` ("respuestas fuera de orden") y `AppShell.test.tsx`.
