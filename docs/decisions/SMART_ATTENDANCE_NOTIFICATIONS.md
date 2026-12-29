@@ -260,3 +260,28 @@ Pruebas en `clock/flexibleShift.integration.test.ts`, "atribución única".
 - El reintento de agotadas sigue siendo por API.
 
 Pruebas: `clock/flexibleShift.integration.test.ts` ("estabilización"), `shifts/flexibleShiftPolicy.test.ts` (equivalencia y costo, contando lecturas y no tiempo), `shared/errors/errorCode.test.ts`, `NotificationsPage.test.tsx` ("respuestas fuera de orden") y `AppShell.test.tsx`.
+
+### B.14 Revisiones independientes y criterio de cierre
+
+El responsable del proyecto autorizó el 2026-12-29 ampliar el cupo de revisiones de Codex **para esta fase**. Hasta esa fecha se usaron 1 adversarial y 3 estándar.
+
+**Justificación.** Cada revisión encontró problemas reales en ausencias, concurrencia o datos personales, y las correcciones de §B.13 vuelven a tocar esas áreas.
+
+**Máximo.** No hay un número fijo: lo reemplaza el criterio de cierre. Corresponde una nueva revisión si hay:
+
+- cambios significativos posteriores a la última;
+- hallazgos pendientes de verificar;
+- riesgos importantes en ausencias, concurrencia, migraciones, permisos o datos personales.
+
+**Cierre.** La fase se cierra cuando se cumple todo:
+
+1. Pruebas, tipos, builds y migraciones correctos sobre el commit final.
+2. Última revisión sobre el diff completo, sin hallazgos bloqueantes (P1, o P2 que afecte ausencias, avisos, horas, concurrencia o datos personales). Los demás quedan corregidos o aceptados con su motivo.
+3. Riesgos residuales documentados.
+4. Aprobación expresa del responsable.
+
+Cumplido el criterio, no se piden más revisiones. La ampliación no vale para otras fases o proyectos, ni autoriza push, PR, despliegues, migraciones remotas, sombra o activación.
+
+| Revisión | Alcance | Estado |
+|---|---|---|
+| Quinta | Diff completo contra `origin/pre-development` | Pendiente |
