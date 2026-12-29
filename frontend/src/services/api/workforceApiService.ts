@@ -337,7 +337,7 @@ export const workforceApiService = {
     // como leída, el próximo `unreadNotificationCount()` (disparado por el
     // evento "app:notifications-changed" que ya dispara NotificationsPage)
     // pida el número real en vez de servir el conteo cacheado, ahora viejo.
-    return apiRequest<{ data: { count: number } }>(`/workforce/notifications/${id}/read`, { method: "POST", ...(revision === undefined ? {} : { body: JSON.stringify({ revision }) }) }).then(async (result) => {
+    return apiRequest<{ data: { count: number } }>(`/workforce/notifications/${id}/read`, { method: "POST", ...(revision === undefined ? {} : { body: { revision } }) }).then(async (result) => {
       await invalidateCacheFamily("notifications", "notification marked as read");
       return result;
     });
