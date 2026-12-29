@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { calendarDaysBetweenKeys, isCalendarDateKey } from "../../shared/datetime/argentinaTime";
 
 /**
  * Grupos de turnos (R3.1, docs/decisions/SHIFT_ROTATION_AUDIT_PLAN.md §23).
@@ -33,6 +34,20 @@ export const listShiftGroupsQuerySchema = z.object({
   status: shiftGroupStatusSchema.optional(),
 });
 
+const dateKey = z.string().refine(isCalendarDateKey, "Indicá una fecha válida (AAAA-MM-DD)");
+
+/** Modalidad de evaluación (SMART_ATTENDANCE_NOTIFICATIONS.md §B). `shadow` sólo tiene sentido en NORMAL. */
+export const setEvaluationModeSchema = z
+  .object({ mode: z.enum(["NORMAL", "FLEXIBLE_DIFERIDO"]), shadow: z.boolean().default(false), effectiveFrom: dateKey })
+  .refine((value) => value.mode === "NORMAL" || !value.shadow, { message: "La prueba en sombra sólo corresponde a la modalidad normal", path: ["shadow"] });
+
+export const flexibleEvaluationsQuerySchema = z
+  .object({ dateFrom: dateKey, dateTo: dateKey })
+  .refine((value) => value.dateFrom <= value.dateTo, { message: "La fecha «Desde» no puede ser posterior a «Hasta»", path: ["dateFrom"] })
+  .refine((value) => value.dateFrom > value.dateTo || calendarDaysBetweenKeys(value.dateFrom, value.dateTo) <= 31, { message: "Elegí un rango de hasta 31 días", path: ["dateTo"] });
+
+export type SetEvaluationModeInput = z.infer<typeof setEvaluationModeSchema>;
+export type FlexibleEvaluationsQuery = z.infer<typeof flexibleEvaluationsQuerySchema>;
 export type CreateShiftGroupInput = z.infer<typeof createShiftGroupSchema>;
 export type UpdateShiftGroupInput = z.infer<typeof updateShiftGroupSchema>;
 export type ListShiftGroupsQuery = z.infer<typeof listShiftGroupsQuerySchema>;

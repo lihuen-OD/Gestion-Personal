@@ -2,7 +2,8 @@ import type { RequestHandler } from "express";
 import { requestAuditContext } from "../../shared/audit/requestAuditContext";
 import { requireParam } from "../../shared/http/params";
 import { clearShiftTemplatesReadCache } from "../workforce-management/workforce.cache";
-import type { ListShiftGroupsQuery } from "./shiftGroup.schemas";
+import type { FlexibleEvaluationsQuery, ListShiftGroupsQuery } from "./shiftGroup.schemas";
+import { shiftGroupEvaluationModeService } from "./shiftGroupEvaluationMode.service";
 import { shiftGroupService } from "./shiftGroup.service";
 import { requestShiftGroupScope } from "./shiftGroupAccess";
 
@@ -25,6 +26,18 @@ export const shiftGroupController = {
     const data = await shiftGroupService.update(requireParam(req, "id"), req.body, requestAuditContext(req));
     clearShiftTemplatesReadCache();
     res.json({ data });
+  }) satisfies RequestHandler,
+
+  evaluationMode: (async (req, res) => {
+    res.json({ data: await shiftGroupEvaluationModeService.get(requireParam(req, "id")) });
+  }) satisfies RequestHandler,
+
+  setEvaluationMode: (async (req, res) => {
+    res.json({ data: await shiftGroupEvaluationModeService.set(requireParam(req, "id"), req.body, requestAuditContext(req)) });
+  }) satisfies RequestHandler,
+
+  flexibleEvaluations: (async (req, res) => {
+    res.json({ data: await shiftGroupEvaluationModeService.evaluations(requireParam(req, "id"), req.query as unknown as FlexibleEvaluationsQuery) });
   }) satisfies RequestHandler,
 
   remove: (async (req, res) => {

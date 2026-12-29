@@ -94,7 +94,7 @@ type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
  * sin filtro de legajos (no en un feriado con convocatoria expresa); si no,
  * se carga como siempre. Nunca persiste entre ciclos.
  */
-export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap } = {}): Promise<WorkObligationResolution> {
+export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap; /** Acota a estos legajos (mismo resultado que filtrar). */ employeeIds?: string[] } = {}): Promise<WorkObligationResolution> {
   const referenceDate = argentinaCalendarDate(dateKey);
 
   // Feriado por calendario, sin alcance de la regla (P7 resuelto, §20): para la
@@ -135,7 +135,8 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   // (hoy, todos los entornos) es una sola consulta vacía y nada más cambia.
   // Por defecto el universo es el de un día común menos los excluidos.
   const defaultConvocation = convokedByDefault ? { defaultConvocation: true as const } : {};
-  const onlyEmployeeIds = convokedByDefault ? null : convokedEmployeeIds;
+  if (options.employeeIds) convokedEmployeeIds = convokedEmployeeIds?.filter((id) => options.employeeIds!.includes(id)) ?? null;
+  const onlyEmployeeIds = convokedByDefault ? options.employeeIds ?? null : convokedEmployeeIds ?? options.employeeIds ?? null;
   const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds ? undefined : options.rotationPrefetch);
   // Una continuación nocturna nunca exige un ingreso nuevo: sin turno propio no
   // agrega la obligación de día (sólo en el modelo por defecto).
@@ -148,7 +149,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
       status: "HABILITADO",
       employee: { status: "ACTIVO" },
       shiftTemplate: { status: "ACTIVO" },
-      ...(onlyEmployeeIds ? { employeeId: { in: onlyEmployeeIds } } : excludedEmployeeIds.length ? { employeeId: { notIn: excludedEmployeeIds } } : {}),
+      ...(onlyEmployeeIds ? { employeeId: { in: onlyEmployeeIds.filter((id) => !excludedEmployeeIds.includes(id)) } } : excludedEmployeeIds.length ? { employeeId: { notIn: excludedEmployeeIds } } : {}),
     },
     // NT2: sólo lo que leen el resolver y toTemplateRef (antes, la plantilla completa).
     select: {
@@ -183,6 +184,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   // P8 (§20): un convocado con plantilla obliga con ella aunque no tenga
   // ningún turno fijo aplicable ese día.
   for (const [employeeId, template] of convocationTemplates) {
+    if (options.employeeIds && !options.employeeIds.includes(employeeId)) continue;
     if (template && !applicableByEmployee.has(employeeId)) applicableByEmployee.set(employeeId, []);
   }
   // La rotación reemplaza a los turnos fijos: quien tiene plan de rotación ese
