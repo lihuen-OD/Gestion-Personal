@@ -1282,6 +1282,26 @@ describe("NotificationsPage — vista agrupada por empleado y día", () => {
     expect(screen.queryByText(/Puede haber más notificaciones/)).not.toBeInTheDocument();
   });
 
+  it("aviso viejo recuperado hoy: la primera página no afirma que su día está completo ni todo leído; se completa al cargar más", async () => {
+    const recovered = { ...anaExit, id: "ana-recovered", eventAt: "2026-10-01T12:00:00.000Z", createdAt: "2026-10-05T19:00:00.000Z", lastActivityAt: "2026-10-05T19:00:00.000Z", status: "LEIDA" as const };
+    const alsoRecovered = { ...recovered, id: "ana-recovered-2" };
+    const rest = { ...anaLate, id: "ana-rest", eventAt: "2026-10-01T11:00:00.000Z", createdAt: "2026-10-01T11:00:00.000Z", lastActivityAt: "2026-10-01T11:00:00.000Z" };
+    vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([recovered, alsoRecovered, juanExit], { total: 4, hasMore: true }));
+    const oldCard = () => card(/Pérez, Ana del Jueves 01\/10\/2026/);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Pérez, Ana");
+    expect(within(oldCard()).getByText(/Puede haber más notificaciones de este día/)).toBeInTheDocument();
+    expect(within(oldCard()).queryByText("Todas leídas")).not.toBeInTheDocument();
+
+    vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([rest], { total: 4, page: 2 }));
+    await user.click(screen.getByRole("button", { name: /Cargar/ }));
+    await waitFor(() => expect(within(oldCard()).getByText("3 notificaciones")).toBeInTheDocument());
+    expect(within(oldCard()).getByText("1 sin leer")).toBeInTheDocument();
+    expect(within(oldCard()).queryByText(/Puede haber más/)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("article")).toHaveLength(2);
+  });
+
   it("una notificación nueva del refresco entra en su grupo y la tarjeta desplegada sigue desplegada", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.mocked(workforceApiService.notifications).mockResolvedValueOnce(list([anaLate, anaExit]));

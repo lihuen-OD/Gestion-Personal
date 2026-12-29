@@ -403,6 +403,7 @@ export function NotificationsPage() {
           const latest = group.items[0]!;
           const incidents = latest.incidents;
           const detailId = `notification-group-${group.key}`;
+          const possiblyIncomplete = isGroupPossiblyIncomplete(group, items, meta.hasMore);
           return <article className={`notification-group-card${group.unreadCount ? " has-unread" : ""}`} aria-label={groupAriaLabel(group)} key={group.key}>
             <header className="notification-group-header">
               <div className="notification-group-identity">
@@ -415,7 +416,7 @@ export function NotificationsPage() {
               <div className="notification-group-badges">
                 {incidents
                   ? latest.status === "NO_LEIDA" ? <><Badge tone="warning">Sin leer</Badge><button type="button" className="table-link" onClick={() => void markRead(latest)}><Check size={15}/> Marcar leída</button></> : <Badge tone="neutral">Leída</Badge>
-                  : group.unreadCount ? <Badge tone="warning">{`${group.unreadCount} sin leer`}</Badge> : !single ? <Badge tone="neutral">Todas leídas</Badge> : null}
+                  : group.unreadCount ? <Badge tone="warning">{`${group.unreadCount} sin leer`}</Badge> : !single && !possiblyIncomplete ? <Badge tone="neutral">Todas leídas</Badge> : null}
               </div>
             </header>
             {!single ? <div className="notification-group-summary">
@@ -428,7 +429,7 @@ export function NotificationsPage() {
             </div> : null}
             {incidents ? <ul className="notification-group-items notification-incident-list">{incidents.map((incident) => <IncidentRow key={incident.id} item={latest} incident={incident} onCreateNovelty={setNoveltyContext} />)}</ul>
               : open ? <div className="notification-group-items" id={detailId}>{group.items.map((item) => <NotificationRow key={item.id} item={item} onCreateNovelty={setNoveltyContext} onMarkRead={(target) => void markRead(target)} />)}</div> : null}
-            {isGroupPossiblyIncomplete(group, items, meta.hasMore) ? <p className="notification-group-note">Puede haber más notificaciones de este día. Cargá más para verlas.</p> : null}
+            {possiblyIncomplete ? <p className="notification-group-note">Puede haber más notificaciones de este día. Cargá más para verlas.</p> : null}
           </article>;
         })}</div> : null}
         {status === "success" && !items.length && !invalidRange ? <div className="empty">{emptyText}</div> : null}

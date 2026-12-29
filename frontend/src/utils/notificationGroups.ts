@@ -10,7 +10,7 @@ import { formatCalendarDate } from "./date";
  * docs/decisions/NOTIFICATIONS_EVENT_ORDER.md). No reordena ni filtra nada:
  * cada grupo conserva el orden del backend y los grupos aparecen en el orden
  * de su notificación más reciente. Un grupo partido entre páginas se completa
- * solo al cargar la siguiente, porque se vuelve a agrupar la lista acumulada.
+ * solo al cargar las siguientes, porque se vuelve a agrupar la lista acumulada.
  *
  * Los avisos de asistencia ya llegan agrupados por jornada desde el backend
  * (`operationalDate`, docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md): cada
@@ -62,14 +62,18 @@ export function groupNotifications(items: SystemNotification[]): NotificationGro
 }
 
 /**
- * Un grupo de empleado del mismo día que la última fila cargada puede seguir
- * en la página siguiente mientras haya más (`hasMore`): dentro de un día los
- * empleados se intercalan, así que vale aunque esa última fila sea de otro
- * empleado. Los días más recientes ya están completos. Los grupos sin
- * empleado tienen siempre una sola notificación: nunca quedan incompletos.
+ * ¿Puede haber, en las páginas que faltan, otro aviso del empleado y día de este
+ * grupo? Las páginas van por última actividad, no por la fecha del hecho: un
+ * aviso viejo recuperado hoy sube solo y el resto de su día queda más abajo.
+ *
+ * Lo que falta tiene actividad igual o anterior a la de la última fila cargada,
+ * y ningún aviso tiene actividad anterior a su hecho. Entonces sólo los días
+ * posteriores al de esa última actividad están completos; de los demás no se
+ * afirma nada mientras haya más (`hasMore`). Los grupos sin empleado y las
+ * jornadas agrupadas por el backend son una sola notificación: nunca se parten.
  */
 export function isGroupPossiblyIncomplete(group: NotificationGroup, loaded: SystemNotification[], hasMore: boolean): boolean {
   const last = loaded.at(-1);
   if (!hasMore || !last || !group.employee || group.items[0]?.operationalDate) return false;
-  return argentinaDateKey(last.lastActivityAt ?? last.eventAt) === group.dayKey;
+  return group.dayKey <= argentinaDateKey(last.lastActivityAt ?? last.eventAt);
 }

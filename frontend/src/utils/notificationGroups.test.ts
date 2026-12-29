@@ -79,10 +79,29 @@ describe("isGroupPossiblyIncomplete", () => {
   ];
   const [recentDay, lastDayAna, lastDayJuan] = groupNotifications(items);
 
-  it("sólo los grupos de empleado del mismo día que la última fila cargada, mientras haya más páginas", () => {
+  it("mientras haya más páginas, sólo están completos los días posteriores a la última actividad cargada", () => {
     expect(isGroupPossiblyIncomplete(recentDay!, items, true)).toBe(false);
     expect(isGroupPossiblyIncomplete(lastDayAna!, items, true)).toBe(true);
     expect(isGroupPossiblyIncomplete(lastDayJuan!, items, true)).toBe(true);
+  });
+
+  it("un aviso viejo recuperado hoy sube a la primera página: su día puede seguir en las siguientes", () => {
+    const recovered = notification("a9", "2026-10-01T12:00:00.000Z", { employee: ana, lastActivityAt: "2026-10-05T19:00:00.000Z" });
+    const firstPage = [recovered, ...items.slice(0, 1)];
+    const [oldDay, today] = groupNotifications(firstPage);
+    expect([oldDay!.dayKey, today!.dayKey]).toEqual(["2026-10-01", "2026-10-05"]);
+    expect(isGroupPossiblyIncomplete(oldDay!, firstPage, true)).toBe(true);
+    // Sigue pendiente aunque las páginas intermedias no traigan nada de ese día…
+    const secondPage = [...firstPage, ...items.slice(1)];
+    expect(isGroupPossiblyIncomplete(groupNotifications(secondPage)[0]!, secondPage, true)).toBe(true);
+    // …y se completa, sin duplicar tarjeta, al llegar a la actividad de ese día y pasarla.
+    const rest = notification("a2", "2026-10-01T11:00:00.000Z", { employee: ana });
+    const older = notification("j0", "2026-09-30T11:00:00.000Z", { employee: juan });
+    const thirdPage = [...secondPage, rest, older];
+    const groups = groupNotifications(thirdPage);
+    expect(groups[0]!.items.map((item) => item.id)).toEqual(["a9", "a2"]);
+    expect(groups.filter((group) => group.dayKey === "2026-10-01")).toHaveLength(1);
+    expect(isGroupPossiblyIncomplete(groups[0]!, thirdPage, true)).toBe(false);
   });
 
   it("sin más páginas ningún grupo queda incompleto", () => {
