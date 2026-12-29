@@ -6,6 +6,10 @@
  * completa); se borra al resolverse. Los de la sombra van aparte (`shadow`): no
  * ocupan el lugar ni el cupo de los reales.
  *
+ * Estados y transiciones: §B.4. Quien toma una fila recibe un RECLAMO (intento +
+ * vencimiento): sólo mientras sea el vigente puede cerrarla, posponerla o darla por
+ * fallida. Un proceso que muere no libera nada: el reclamo vence solo.
+ *
  * Sólo decide CUÁNDO reintentar. Que un reintento no duplique lo garantiza la
  * evaluación misma (bloqueo + registro único), no este registro.
  */
@@ -22,6 +26,10 @@ export const MAX_RETRY_ATTEMPTS = 30;
 const MAX_BACKOFF_MINUTES = 12 * 60;
 /** Una jornada en curso se vuelve a mirar en el tick siguiente. */
 const WAIT_MS = MINUTE;
+/** Mínimo que dura un reclamo: más que un intento lento, para que nadie lo repita mientras trabaja. */
+const CLAIM_LEASE_MINUTES = 10;
+/** El proceso murió con el último intento tomado, sin llegar a registrar un error. */
+const INTERRUPTED = "INTENTO_INTERRUMPIDO";
 
 export const retryDelayMs = (attempt: number) => Math.min(2 ** Math.min(attempt - 1, 20), MAX_BACKOFF_MINUTES) * MINUTE;
 
@@ -54,18 +62,19 @@ export const flexibleEvaluationRetryRepository = {
   },
 
   /**
-   * Toma los vencidos. El intento se cuenta y se reprograma al tomarlo: si el
-   * proceso muere en el medio, el siguiente sale igual y el límite se respeta.
+   * Toma los vencidos a los que les quedan intentos. El intento se cuenta al
+   * tomarlo y `nextAttemptAt` pasa a ser el vencimiento del reclamo: si el proceso
+   * muere en el medio, el siguiente sale igual y el límite se respeta.
    */
   claimDue(now: Date, limit: number, shadow: boolean): Promise<FlexibleEvaluationRetry[]> {
     return prisma.$queryRaw<FlexibleEvaluationRetry[]>`
       UPDATE "FlexibleEvaluationRetry" r
       SET "attemptCount" = r."attemptCount" + 1,
-          "nextAttemptAt" = ${now} + LEAST(power(2, LEAST(r."attemptCount", 20)), ${MAX_BACKOFF_MINUTES}::int) * interval '1 minute',
+          "nextAttemptAt" = ${now} + GREATEST(${CLAIM_LEASE_MINUTES}::int, LEAST(power(2, LEAST(r."attemptCount", 20)), ${MAX_BACKOFF_MINUTES}::int)) * interval '1 minute',
           "updatedAt" = ${now}
       WHERE r.id IN (
         SELECT c.id FROM "FlexibleEvaluationRetry" c
-        WHERE c.shadow = ${shadow} AND c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now}
+        WHERE c.shadow = ${shadow} AND c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now} AND c."attemptCount" < ${MAX_RETRY_ATTEMPTS}
         ORDER BY c."nextAttemptAt", c.id
         LIMIT ${limit}
         FOR UPDATE SKIP LOCKED
@@ -73,8 +82,31 @@ export const flexibleEvaluationRetryRepository = {
       RETURNING r.*`;
   },
 
-  async resolve(ids: string[]): Promise<void> {
-    if (ids.length) await prisma.flexibleEvaluationRetry.deleteMany({ where: { id: { in: ids } } });
+  /**
+   * Agota las que gastaron el último intento y cuyo reclamo venció sin resultado:
+   * el proceso murió antes de registrarlo. Varias instancias a la vez se reparten
+   * las filas. Se confirma junto con el aviso (`db`).
+   */
+  exhaustInterrupted(now: Date, limit: number, shadow: boolean, db: Pick<PrismaTransactionClient, "$queryRaw">): Promise<FlexibleEvaluationRetry[]> {
+    return db.$queryRaw<FlexibleEvaluationRetry[]>`
+      UPDATE "FlexibleEvaluationRetry" r
+      SET status = 'AGOTADA', reason = 'ERROR', "lastErrorCode" = COALESCE(r."lastErrorCode", ${INTERRUPTED}), "updatedAt" = ${now}
+      WHERE r.id IN (
+        SELECT c.id FROM "FlexibleEvaluationRetry" c
+        WHERE c.shadow = ${shadow} AND c.status = 'PENDIENTE' AND c."nextAttemptAt" <= ${now} AND c."attemptCount" >= ${MAX_RETRY_ATTEMPTS}
+        ORDER BY c."nextAttemptAt", c.id
+        LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING r.*`;
+  },
+
+  /**
+   * Terminó: no queda nada pendiente. Vale aunque el reclamo haya vencido y se
+   * haya dado por agotada, mientras nadie la haya vuelto a tomar ni reiniciado.
+   */
+  async resolve(rows: readonly ClaimedRetry[]): Promise<void> {
+    if (rows.length) await prisma.flexibleEvaluationRetry.deleteMany({ where: { OR: rows.map(sameClaim) } });
   },
 
   /** Sigue en curso: esperar no gasta intentos (lo acota el límite de la jornada). */
@@ -82,18 +114,21 @@ export const flexibleEvaluationRetryRepository = {
     if (rows.length) await prisma.flexibleEvaluationRetry.updateMany({ where: { OR: rows.map(stillClaimed) }, data: { reason: "EN_CURSO", lastErrorCode: null, attemptCount: { decrement: 1 }, nextAttemptAt: new Date(+now + WAIT_MS) } });
   },
 
-  /** Volvió a fallar. Devuelve cuántas pasaron a agotadas: las que tenían ese intento como último. */
-  async fail(row: ClaimedRetry, error: unknown, db: Pick<PrismaTransactionClient, "flexibleEvaluationRetry"> = prisma): Promise<number> {
+  /** Volvió a fallar: espera su turno, o queda agotada si era el último. Devuelve cuántas pasaron a agotadas. */
+  async fail(row: ClaimedRetry, error: unknown, now: Date, db: Pick<PrismaTransactionClient, "flexibleEvaluationRetry"> = prisma): Promise<number> {
     const exhausted = isLastAttempt(row);
-    const { count } = await db.flexibleEvaluationRetry.updateMany({ where: stillClaimed(row), data: { reason: "ERROR", lastErrorCode: errorCode(error), ...(exhausted ? { status: "AGOTADA" } : {}) } });
+    const { count } = await db.flexibleEvaluationRetry.updateMany({ where: stillClaimed(row), data: { reason: "ERROR", lastErrorCode: errorCode(error), ...(exhausted ? { status: "AGOTADA" } : { nextAttemptAt: new Date(+now + retryDelayMs(row.attemptCount)) }) } });
     return exhausted ? count : 0;
   },
 };
 
-export type ClaimedRetry = Pick<FlexibleEvaluationRetry, "id" | "attemptCount">;
+export type ClaimedRetry = Pick<FlexibleEvaluationRetry, "id" | "attemptCount" | "nextAttemptAt">;
 export const isLastAttempt = ({ attemptCount }: ClaimedRetry) => attemptCount >= MAX_RETRY_ATTEMPTS;
 /**
- * El intento que tomó este proceso. Si mientras tanto RRHH pidió reintentar o lo
- * tomó otra instancia, el resultado viejo no pisa lo nuevo.
+ * El reclamo de este proceso. Si mientras tanto RRHH pidió reintentar o lo tomó
+ * otra instancia, el resultado viejo no pisa lo nuevo. El número de intento solo no
+ * alcanza: vuelve a empezar con un reinicio y baja al esperar; el vencimiento es
+ * del instante de cada reclamo.
  */
-const stillClaimed = ({ id, attemptCount }: ClaimedRetry) => ({ id, attemptCount, status: "PENDIENTE" as const });
+const sameClaim = ({ id, attemptCount, nextAttemptAt }: ClaimedRetry) => ({ id, attemptCount, nextAttemptAt });
+const stillClaimed = (row: ClaimedRetry) => ({ ...sameClaim(row), status: "PENDIENTE" as const });

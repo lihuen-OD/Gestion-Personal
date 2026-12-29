@@ -895,6 +895,170 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       expect(await result(person.fixed)).toMatchObject({ outcome: "SALIDA_FALTANTE" });
     });
 
+    // Quinta revisión (SMART_ATTENDANCE_NOTIFICATIONS.md §B.15).
+    describe("reclamos superpuestos e interrupciones", () => {
+      const HALF_DAY = 13 * 60;
+      let errors: ReturnType<typeof vi.spyOn>;
+      beforeEach(() => { errors = vi.spyOn(console, "error").mockImplementation(() => undefined); });
+      afterEach(() => errors.mockRestore());
+      const repo = async () => (await import("../shifts/flexibleEvaluationRetry.repository")).flexibleEvaluationRetryRepository;
+      const row = async () => (await pending()).find((item) => item.employeeId === person.fixed);
+      const exhaustedNotices = () => holder.systemNotification.findMany({ where: { type: "EVALUACION_NO_COMPLETADA" } });
+      /** Otra instancia toma el mismo pendiente, ya vencido. */
+      const claimAsOther = async (now: Date) => {
+        await holder.flexibleEvaluationRetry.updateMany({ data: { nextAttemptAt: at("05:00") } });
+        return (await (await repo()).claimDue(now, 10, false)).find((item) => item.employeeId === person.fixed)!;
+      };
+      /** `action` justo antes de que el proceso escriba el resultado de su intento. */
+      const before = async (method: "deleteMany" | "updateMany", action: () => Promise<unknown>, run: () => Promise<unknown>) => {
+        const delegate = m.prisma.flexibleEvaluationRetry as unknown as Record<string, (args: never) => unknown>;
+        const original = delegate[method]!;
+        let done = false;
+        delegate[method] = async (args: never) => { if (!done) { done = true; await action(); } return original.call(delegate, args); };
+        try { await run(); } finally { delegate[method] = original; }
+        expect(done).toBe(true);
+      };
+      const failOnce = async () => { await breakFor(person.fixed); await runAfter(0); await repair(); };
+
+      it.each<[string, () => Promise<unknown>]>([
+        ["evaluación guardada", async () => undefined],
+        ["evaluación saltada (ya estaba hecha)", async () => {
+          await holder.flexibleShiftEvaluation.create({ data: { employeeId: person.fixed, operationalDate: day(D), shiftGroupId: groupId, shadow: false, outcome: "TURNO_PROGRAMADO", scheduledShift: {}, findings: [], sessions: [], thresholds: {} } });
+        }],
+      ])("%s por el primero, que termina después de que otro lo reclamó: no borra el reclamo nuevo", async (_name, prepare) => {
+        await failOnce();
+        await prepare();
+        let other: Awaited<ReturnType<typeof claimAsOther>> | undefined;
+        await before("deleteMany", async () => { other = await claimAsOther(at("+09:00")); }, () => runAfter(0, 5));
+        expect(await row()).toMatchObject({ id: other!.id, attemptCount: other!.attemptCount, status: "PENDIENTE" });
+        // El segundo termina y encuentra la jornada ya evaluada: ahora sí se cierra.
+        await (await repo()).resolve([other!]);
+        expect(await pending()).toEqual([]);
+        expect(await holder.flexibleShiftEvaluation.count({ where: { employeeId: person.fixed, operationalDate: day(D) } })).toBe(1);
+      });
+
+      it("reinicio manual entre medio: el contador vuelve a empezar y el resultado viejo tampoco coincide", async () => {
+        await failOnce();
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 0 } });
+        let other: Awaited<ReturnType<typeof claimAsOther>> | undefined;
+        await before("deleteMany", async () => {
+          expect((await row())!.attemptCount).toBe(1);
+          await m.modes.retryPendingEvaluations(groupId, { userId: rrhh });
+          other = await claimAsOther(at("+09:00"));
+          expect(other.attemptCount).toBe(1); // mismo número de intento que el reclamo viejo
+        }, () => runAfter(0, 5));
+        expect(await row()).toMatchObject({ id: other!.id, attemptCount: 1 });
+      });
+
+      it("fallo y espera atrasados: no cambian el estado del reclamo nuevo", async () => {
+        await failOnce();
+        await breakFor(person.fixed);
+        let other: Awaited<ReturnType<typeof claimAsOther>> | undefined;
+        await before("updateMany", async () => { other = await claimAsOther(at("+09:00")); }, () => runAfter(0, 5));
+        expect(await row()).toEqual(other);
+        await repair();
+        // En curso: el que espera tarde no le devuelve el intento al otro.
+        await work(person.fixed, "23:00", null);
+        await holder.flexibleEvaluationRetry.updateMany({ data: { nextAttemptAt: at("05:00") } });
+        await before("updateMany", async () => { other = await claimAsOther(at("+09:30")); }, () => runAfter(0, 90));
+        expect(await row()).toEqual(other);
+      });
+
+      it("el proceso muere con el último intento tomado: no hay intento 31, queda AGOTADA, un aviso, y RRHH lo puede reiniciar", async () => {
+        await failOnce();
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29, nextAttemptAt: at("05:00") } });
+        const [claimed] = await (await repo()).claimDue(at("+08:05"), 10, false); // y muere acá
+        expect(claimed!.attemptCount).toBe(30);
+        // Mientras el reclamo vale, nadie lo toca.
+        await runAfter(0, 60);
+        expect(await row()).toMatchObject({ status: "PENDIENTE", attemptCount: 30 });
+        expect(await exhaustedNotices()).toHaveLength(0);
+
+        await Promise.all(Array.from({ length: 4 }, () => runAfter(0, HALF_DAY)));
+        await runAfter(0, HALF_DAY + 5);
+        expect(await row()).toMatchObject({ status: "AGOTADA", reason: "ERROR", attemptCount: 30 });
+        expect(await result(person.fixed)).toBeNull();
+        expect(await exhaustedNotices()).toEqual([expect.objectContaining({ recipientUserId: rrhh, status: "NO_LEIDA" })]);
+        expect(await m.modes.pendingEvaluations(groupId, { page: 1, take: 10 })).toMatchObject({ summary: { AGOTADA: 1 }, items: [{ status: "AGOTADA", attemptCount: 30 }] });
+
+        expect(await m.modes.retryPendingEvaluations(groupId, { userId: rrhh })).toEqual({ count: 1 });
+        await runAfter(0, HALF_DAY + 10);
+        expect(await result(person.fixed)).toMatchObject({ outcome: "SIN_FICHADAS" });
+        expect(await pending()).toEqual([]);
+        expect(await exhaustedNotices()).toHaveLength(1);
+      });
+
+      it("ídem con una jornada que estaba en curso y con la fecha completa: quedan AGOTADA y reiniciables", async () => {
+        const retries = await repo();
+        await runAfter(0); // el recorrido ya pasó por D
+        await holder.flexibleShiftEvaluation.deleteMany();
+        await retries.record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "EN_CURSO" }, { employeeId: null, shiftGroupId: null, reason: "ERROR", error: new Error() }], at("05:00"), false);
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29, nextAttemptAt: at("05:00") } });
+        expect(await retries.claimDue(at("+08:05"), 10, false)).toHaveLength(2);
+        await runAfter(0, HALF_DAY);
+        expect((await pending()).map((item) => [item.target === "*", item.status, item.reason])).toEqual([[true, "AGOTADA", "ERROR"], [false, "AGOTADA", "ERROR"]]);
+        expect(await exhaustedNotices()).toHaveLength(1);
+        expect(await m.modes.retryPendingEvaluations(groupId, { userId: rrhh })).toEqual({ count: 2 });
+      });
+
+      it("sombra: se agota igual, sin aviso", async () => {
+        await holder.shiftGroupEvaluationMode.deleteMany();
+        await mode("NORMAL", true);
+        const retries = await repo();
+        await retries.record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "ERROR", error: new Error() }], at("05:00"), true);
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 30, nextAttemptAt: at("05:00") } });
+        await runAfter(0);
+        expect(await row()).toMatchObject({ status: "AGOTADA", attemptCount: 30, shadow: true });
+        expect(await exhaustedNotices()).toHaveLength(0);
+      });
+
+      it("interrupción en cada paso: nada se pierde ni se duplica", async () => {
+        const delegate = m.prisma.flexibleEvaluationRetry as unknown as Record<string, (args: never) => unknown>;
+        const crashOn = async (method: string, minutes: number) => {
+          const original = delegate[method]!;
+          delegate[method] = () => Promise.reject(new Error("caída IT"));
+          try { await runAfter(0, minutes).catch(() => undefined); } finally { delegate[method] = original; }
+        };
+        await breakFor(person.fixed);
+        await crashOn("createMany", 0); // falló y murió antes de anotarlo: el punto de control no avanzó
+        expect(await pending()).toEqual([]);
+        await runAfter(0, 1);
+        expect(await row()).toMatchObject({ status: "PENDIENTE", attemptCount: 1 });
+        await crashOn("updateMany", 20); // murió antes de registrar el fallo: el intento ya estaba contado
+        expect(await row()).toMatchObject({ status: "PENDIENTE", attemptCount: 2 });
+        await repair();
+        await crashOn("deleteMany", 60); // evaluó y murió antes de cerrar el pendiente
+        expect(await result(person.fixed)).toMatchObject({ outcome: "SIN_FICHADAS" });
+        expect(await row()).toMatchObject({ status: "PENDIENTE", attemptCount: 3 });
+        await runAfter(0, 120);
+        expect(await pending()).toEqual([]);
+        expect(await notices(person.fixed)).toEqual([["Posible ausencia", D]]);
+
+        // Agotar: el aviso falla → tampoco queda agotada; al vencer el reclamo se completan juntos.
+        await holder.flexibleShiftEvaluation.deleteMany();
+        await (await repo()).record(D, [{ employeeId: person.fixed, shiftGroupId: groupId, reason: "ERROR", error: new Error() }], at("05:00"), false);
+        await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: 29 } });
+        await breakFor(person.fixed);
+        await holder.$executeRawUnsafe(`ALTER TABLE "SystemNotification" ADD CONSTRAINT it_no_notice CHECK (type::text <> 'EVALUACION_NO_COMPLETADA') NOT VALID`);
+        try { await runAfter(0, 130).catch(() => undefined); } finally { await holder.$executeRawUnsafe(`ALTER TABLE "SystemNotification" DROP CONSTRAINT it_no_notice`); }
+        expect(await row()).toMatchObject({ status: "PENDIENTE", attemptCount: 30 });
+        expect(await exhaustedNotices()).toHaveLength(0);
+        await runAfter(0, 130 + HALF_DAY);
+        expect(await row()).toMatchObject({ status: "AGOTADA", attemptCount: 30 });
+        expect(await exhaustedNotices()).toHaveLength(1);
+      });
+
+      it("un intento lento no se vuelve a tomar mientras trabaja", async () => {
+        await failOnce();
+        const retries = await repo();
+        const first = await retries.claimDue(at("+08:05"), 10, false);
+        expect(first).toHaveLength(1);
+        expect(await retries.claimDue(at("+08:12"), 10, false)).toEqual([]);
+        // Si murió, lo toma otro al vencer el plazo.
+        expect(await retries.claimDue(at("+08:16"), 10, false)).toHaveLength(1);
+      });
+    });
+
     it("sin grupos flexibles no registra pendientes ni evalúa", async () => {
       await holder.shiftGroupEvaluationMode.deleteMany();
       await breakFor(person.normal);
@@ -1427,7 +1591,7 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
       await holder.flexibleEvaluationRetry.updateMany({ data: { attemptCount: MAX_RETRY_ATTEMPTS - 1 } });
       const rows = await retries.claimDue(now, 10, false);
       await m.modes.retryPendingEvaluations(groupId, { userId: rrhh });
-      await retries.fail(rows[0]!, new Error());
+      await retries.fail(rows[0]!, new Error(), now);
       await retries.wait([rows[1]!], now);
       expect((await holder.flexibleEvaluationRetry.findMany()).map((row) => [row.status, row.attemptCount, row.reason])).toEqual([["PENDIENTE", 0, "ERROR"], ["PENDIENTE", 0, "ERROR"]]);
     });

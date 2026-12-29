@@ -127,17 +127,14 @@ const MAX_RETRIES_PER_RUN = 100;
 
 async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
   const total: FlexibleRunResult = { evaluated: 0, postponed: 0, failed: 0 };
-  const byDate = new Map<string, FlexibleEvaluationRetry[]>();
-  for (const row of await flexibleEvaluationRetryRepository.claimDue(pass.now, MAX_RETRIES_PER_RUN, pass.shadow)) {
-    const dateKey = calendarDateKey(row.operationalDate);
-    byDate.set(dateKey, [...(byDate.get(dateKey) ?? []), row]);
-  }
-  for (const [dateKey, rows] of [...byDate].sort(([a], [b]) => (a < b ? -1 : 1))) {
+  // Un último intento interrumpido no se repite ni queda tomado para siempre.
+  await exhaust(pass, (tx) => flexibleEvaluationRetryRepository.exhaustInterrupted(pass.now, MAX_RETRIES_PER_RUN, pass.shadow, tx));
+  for (const [dateKey, rows] of byOperationalDate(await flexibleEvaluationRetryRepository.claimDue(pass.now, MAX_RETRIES_PER_RUN, pass.shadow))) {
     const last: FailedRetry[] = [];
     const failed = async (row: FlexibleEvaluationRetry, error: unknown) => {
       total.failed += 1;
       if (isLastAttempt(row)) last.push({ row, error });
-      else await flexibleEvaluationRetryRepository.fail(row, error);
+      else await flexibleEvaluationRetryRepository.fail(row, error, pass.now);
     };
     for (const row of rows.filter((item) => item.target === WHOLE_DATE)) {
       try {
@@ -145,7 +142,7 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
         total.evaluated += result.evaluated;
         total.postponed += result.postponed;
         total.failed += result.failed;
-        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row.id]) : flexibleEvaluationRetryRepository.wait([row], pass.now));
+        await (result.allDue ? flexibleEvaluationRetryRepository.resolve([row]) : flexibleEvaluationRetryRepository.wait([row], pass.now));
       } catch (error) {
         logFailure(dateKey, null, error);
         await failed(row, error);
@@ -158,29 +155,45 @@ async function retryPending(pass: Pass): Promise<FlexibleRunResult> {
     total.evaluated += rowsOf("saved").length;
     total.postponed += waiting.length;
     // "skipped": otra instancia ya la evaluó, o dejó de corresponder.
-    await flexibleEvaluationRetryRepository.resolve(rowsOf("saved", "skipped").map((row) => row.id));
+    await flexibleEvaluationRetryRepository.resolve(rowsOf("saved", "skipped"));
     await flexibleEvaluationRetryRepository.wait(waiting, pass.now);
     for (const item of outcomes) if (item.outcome === "failed") await failed(people.get(item.employeeId)!, item.error);
-    if (last.length) await exhaust(dateKey, last, pass);
+    if (last.length) {
+      await exhaust(pass, async (tx) => {
+        const exhausted: FlexibleEvaluationRetry[] = [];
+        for (const { row, error } of last) if (await flexibleEvaluationRetryRepository.fail(row, error, pass.now, tx)) exhausted.push(row);
+        return exhausted;
+      });
+    }
   }
   return total;
 }
 
 type FailedRetry = { row: FlexibleEvaluationRetry; error: unknown };
 
+/** Por fecha, de la más vieja a la más nueva. */
+function byOperationalDate(rows: readonly FlexibleEvaluationRetry[]): Array<[string, FlexibleEvaluationRetry[]]> {
+  const result = new Map<string, FlexibleEvaluationRetry[]>();
+  for (const row of rows) {
+    const dateKey = calendarDateKey(row.operationalDate);
+    result.set(dateKey, [...(result.get(dateKey) ?? []), row]);
+  }
+  return [...result].sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
 /**
  * Se agotaron los intentos: ningún proceso vuelve sobre esas jornadas hasta que
  * alguien lo pida, así que RRHH recibe un aviso por fecha. Se confirma junto con
- * el cambio de estado: ni se pierde ni se repite. La sombra sólo queda en el log.
+ * el cambio de estado (`mark`, que devuelve las que cambió): ni se pierde ni se
+ * repite. La sombra sólo queda en el log.
  */
-async function exhaust(dateKey: string, failures: readonly FailedRetry[], pass: Pass): Promise<void> {
+async function exhaust(pass: Pass, mark: (tx: PrismaTransactionClient) => Promise<FlexibleEvaluationRetry[]>): Promise<void> {
   const exhausted = await prisma.$transaction(async (tx) => {
-    const rows: FlexibleEvaluationRetry[] = [];
-    for (const { row, error } of failures) if (await flexibleEvaluationRetryRepository.fail(row, error, tx)) rows.push(row);
-    if (rows.length && !pass.shadow) await notifyRrhh(exhaustedNotice(dateKey, rows), tx);
+    const rows = await mark(tx);
+    if (!pass.shadow) for (const [dateKey, own] of byOperationalDate(rows)) await notifyRrhh(exhaustedNotice(dateKey, own), tx);
     return rows;
   });
-  for (const row of exhausted) console.error("FLEXIBLE_SHIFT_EVALUATION_EXHAUSTED", { severity: "critical", dateKey, employeeId: row.employeeId, attemptCount: row.attemptCount, shadow: pass.shadow });
+  for (const row of exhausted) console.error("FLEXIBLE_SHIFT_EVALUATION_EXHAUSTED", { severity: "critical", dateKey: calendarDateKey(row.operationalDate), employeeId: row.employeeId, attemptCount: row.attemptCount, shadow: pass.shadow });
 }
 
 function exhaustedNotice(dateKey: string, rows: readonly FlexibleEvaluationRetry[]) {
