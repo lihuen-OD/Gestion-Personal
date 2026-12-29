@@ -352,6 +352,18 @@ async function resolvePendingBlockIncidents(candidates: readonly BlockCandidate[
  * docs/decisions/MISSING_EXPECTED_ENTRY_15M19B.md.
  */
 /**
+ * Obligaciones de `dateKey` que les corresponden a estos chequeos. Las que decide
+ * la evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B) no entran en
+ * NINGÚN paso: ni se crean acá ni se resuelven acá. Su ausencia la decide y la
+ * corrige sólo `flexibleShiftEvaluation.service`, con su propia atribución de
+ * fichadas. `candidates`: todos los de la fecha.
+ */
+async function traditionalCandidates(candidates: WorkObligationCandidate[], dateKey: string): Promise<WorkObligationCandidate[]> {
+  const flexible = await employeesWithFlexibleDay(candidates, dateKey);
+  return flexible.size ? candidates.filter((candidate) => !flexible.has(candidate.employeeId)) : candidates;
+}
+
+/**
  * NT2: lo que evalúa el tick para `dateKey` — obligación de hoy y bloques de
  * rotación de ayer — con UNA sola resolución de rotaciones para ambas fechas
  * (antes, dos cargas completas de la configuración por tick). Vive sólo
@@ -373,23 +385,20 @@ export async function checkMissingExpectedEntries(now: Date = new Date()): Promi
   // consulta vacía.
   const { today: { candidates }, yesterdayCandidates } = await resolveMissingEntryInputs(dateKey);
   const todayStart = argentinaDayRange(dateKey).startAt.getTime();
-  const yesterdayTail = yesterdayCandidates.filter(isBlockCandidate).filter((candidate) => entryDeadline(candidate) >= todayStart);
+  const tailOf = (items: WorkObligationCandidate[]) => items.filter(isBlockCandidate).filter((candidate) => entryDeadline(candidate) >= todayStart);
+  const yesterdayTail = tailOf(yesterdayCandidates);
   if (!candidates.length && !yesterdayTail.length) return { candidates: 0, due: 0, created: 0, resolved: 0 };
 
-  const fixedCandidates = candidates.filter((candidate) => !isBlockCandidate(candidate));
-  const blockCandidates = [...yesterdayTail, ...candidates.filter(isBlockCandidate)];
-
-  // Grupos en evaluación flexible: la ausencia se decide al final de la jornada
-  // (SMART_ATTENDANCE_NOTIFICATIONS.md §B), no al vencer la tolerancia.
-  const [flexibleToday, flexibleYesterday] = await Promise.all([
-    employeesWithFlexibleDay(candidates, dateKey),
-    employeesWithFlexibleDay(yesterdayTail.length ? yesterdayCandidates : [], previousCalendarDateKey(dateKey)),
+  const [own, ownYesterday] = await Promise.all([
+    traditionalCandidates(candidates, dateKey),
+    yesterdayTail.length ? traditionalCandidates(yesterdayCandidates, previousCalendarDateKey(dateKey)) : [],
   ]);
-  const isDeferred = (candidate: WorkObligationCandidate) => (candidate.block && candidate.block.operationalDate !== dateKey ? flexibleYesterday : flexibleToday).has(candidate.employeeId);
+  const fixedCandidates = own.filter((candidate) => !isBlockCandidate(candidate));
+  const blockCandidates = [...tailOf(ownYesterday), ...own.filter(isBlockCandidate)];
 
-  const due = fixedCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !isDeferred(candidate));
+  const due = fixedCandidates.filter((candidate) => isToleranceExpired(candidate, now));
   const created = await createMissingEntryIncidents(dateKey, due, now);
-  const blockDue = blockCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !isDeferred(candidate));
+  const blockDue = blockCandidates.filter((candidate) => isToleranceExpired(candidate, now));
   const blockOutcome = await createMissingBlockIncidents(blockDue, now);
   reportAttendanceHistoryConflicts(blockOutcome.reconciliationRequired);
 
@@ -427,14 +436,14 @@ export async function checkMissingEntriesForElapsedDate(
 ): Promise<{ created: number; resolved: number; reconciliationRequired?: MissingEntryReconciliationRequired[] }> {
   const { candidates } = await resolveWorkObligationCandidates(dateKey);
   if (!candidates.length) return { created: 0, resolved: 0 };
-  const fixedCandidates = candidates.filter((candidate) => !isBlockCandidate(candidate));
-  const blockCandidates = candidates.filter(isBlockCandidate);
-  const flexible = await employeesWithFlexibleDay(candidates, dateKey);
-  const created = await createMissingEntryIncidents(dateKey, fixedCandidates.filter((candidate) => !flexible.has(candidate.employeeId)), now);
+  const own = await traditionalCandidates(candidates, dateKey);
+  const fixedCandidates = own.filter((candidate) => !isBlockCandidate(candidate));
+  const blockCandidates = own.filter(isBlockCandidate);
+  const created = await createMissingEntryIncidents(dateKey, fixedCandidates, now);
   // R4.3b: aun en una fecha elapsada, sólo bloques efectivamente vencidos
   // (uno que empieza cerca de la medianoche con tolerancia larga lo toma el
   // tick intradía del día siguiente).
-  const blockOutcome = await createMissingBlockIncidents(blockCandidates.filter((candidate) => isToleranceExpired(candidate, now) && !flexible.has(candidate.employeeId)), now);
+  const blockOutcome = await createMissingBlockIncidents(blockCandidates.filter((candidate) => isToleranceExpired(candidate, now)), now);
   reportAttendanceHistoryConflicts(blockOutcome.reconciliationRequired);
   const resolved = (await resolvePendingMissingEntries(dateKey, fixedCandidates)) + (await resolvePendingBlockIncidents(blockCandidates));
   return {

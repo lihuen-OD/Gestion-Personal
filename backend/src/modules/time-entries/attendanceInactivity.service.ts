@@ -1,9 +1,9 @@
-import { EmployeeStatus } from "@prisma/client";
+import { EmployeeStatus, type Prisma } from "@prisma/client";
 import { env } from "../../config/env";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
-import { argentinaCalendarDate, argentinaDateParts, argentinaDayRange, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, argentinaDateKey, argentinaDateParts, argentinaDayRange, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
 import { employeesWithFlexibleDay } from "../shifts/flexibleShiftPolicy";
@@ -69,6 +69,17 @@ export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[],
   return new Set([...punches, ...workShifts, ...timeEntries].map((row) => row.employeeId));
 }
 
+const ENTRY_PUNCH_SELECT = { employeeId: true, timestamp: true, startWorkShifts: { select: { startAt: true, attendanceDate: { select: { operationalDate: true, entryAt: true } } } } } as const;
+type EntryPunch = Prisma.AttendancePunchGetPayload<{ select: typeof ENTRY_PUNCH_SELECT }>;
+
+/**
+ * El ingreso abrió una jornada que la evaluación flexible ya asignó a otra fecha
+ * (workShiftAttendanceDate.ts): no es evidencia de ésta. Las jornadas NORMAL no
+ * tienen fecha fijada y siguen igual.
+ */
+const belongsToAnotherDate = (punch: EntryPunch, dateKey: string) =>
+  (punch.startWorkShifts ?? []).some(({ startAt, attendanceDate }) => attendanceDate && +attendanceDate.entryAt === +startAt && calendarDateKey(attendanceDate.operationalDate) !== dateKey);
+
 /**
  * Etapa 15M.19F (docs/decisions/MISSING_ENTRY_CROSS_MIDNIGHT_RECONCILIATION_15M19F.md):
  * evidencia PRECISA de que una obligación PUNTUAL de ingreso fue cumplida —
@@ -114,22 +125,23 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: Entry
 
   const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
-    select: { employeeId: true, timestamp: true },
+    select: ENTRY_PUNCH_SELECT,
   });
 
-  const timestampsByEmployee = new Map<string, Date[]>();
+  const punchesByEmployee = new Map<string, EntryPunch[]>();
   for (const punch of punches) {
-    const list = timestampsByEmployee.get(punch.employeeId) ?? [];
-    list.push(punch.timestamp);
-    timestampsByEmployee.set(punch.employeeId, list);
+    const list = punchesByEmployee.get(punch.employeeId) ?? [];
+    list.push(punch);
+    punchesByEmployee.set(punch.employeeId, list);
   }
 
   const matched = new Set<string>();
   for (const candidate of candidates) {
-    const timestamps = timestampsByEmployee.get(candidate.employeeId);
-    if (!timestamps?.length) continue;
-    const satisfiesThisObligation = timestamps.some(
-      (timestamp) => closestOccurrence(timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime(),
+    const own = punchesByEmployee.get(candidate.employeeId);
+    if (!own?.length) continue;
+    const dateKey = argentinaDateKey(candidate.scheduledStartAt);
+    const satisfiesThisObligation = own.some(
+      (punch) => !belongsToAnotherDate(punch, dateKey) && closestOccurrence(punch.timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime(),
     );
     if (satisfiesThisObligation) matched.add(candidate.employeeId);
   }
@@ -165,11 +177,11 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pic
   const windowEnd = new Date(Math.max(...allCandidates.map((block) => block.scheduledEndAt.getTime())));
   const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
-    select: { employeeId: true, timestamp: true },
+    select: ENTRY_PUNCH_SELECT,
   });
   for (const punch of punches) {
     const assignment = assignInstantToBlock(punch.timestamp, candidatesByEmployee.get(punch.employeeId) ?? []);
-    if (assignment.kind === "ASSIGNED") satisfied.add(assignment.block.obligationKey);
+    if (assignment.kind === "ASSIGNED" && !belongsToAnotherDate(punch, assignment.block.operationalDate)) satisfied.add(assignment.block.obligationKey);
   }
   return satisfied;
 }

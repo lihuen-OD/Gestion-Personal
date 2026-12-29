@@ -802,6 +802,72 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     const groups = async (employeeId: string) => (await holder.systemNotification.findMany({ where: { entityId: employeeId, recipientUserId: rrhh, operationalDate: { not: null } }, include: { incidents: { orderBy: { type: "asc" } } }, orderBy: { operationalDate: "asc" } }))
       .map((row) => [row.operationalDate!.toISOString().slice(0, 10), row.incidents.map((incident) => incident.title).sort()]);
 
+    describe("el proceso tradicional no resuelve ausencias de la evaluación flexible", () => {
+      it("fecha transcurrida, turno fijo: la entrada 00:15 de la noche anterior no justifica el día siguiente", async () => {
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await work(person.fixed, "00:15", "07:00");
+        await evaluate();
+        expect(await result(person.fixed)).toMatchObject({ outcome: "SIN_FICHADAS" });
+        await m.missing.checkMissingEntriesForElapsedDate(D, at("+08:01"));
+        await evaluate("+08:02");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+      });
+
+      it("fecha transcurrida, bloque de rotación: ídem", async () => {
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await work(person.rotation, "03:30", "07:00");
+        await evaluate();
+        await m.missing.checkMissingEntriesForElapsedDate(D, at("+08:01"));
+        await evaluate("+08:02");
+        expect(await incidents(person.rotation)).toEqual([[D, "PENDIENTE"]]);
+      });
+
+      it("control intradiario, con la evaluación ya hecha el mismo día: ídem", async () => {
+        const other = await newGroup("GD");
+        await assign(template.M, await schedule("D1", "07:00", "15:00", other));
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await mode("FLEXIBLE_DIFERIDO", false, MON, other);
+        await work(person.fixed, "00:15", "06:58");
+        await evaluate("15:51");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        await currentChecks("15:52", "18:00");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+      });
+
+      it("la ausencia ya registrada sigue siendo de la evaluación flexible aunque después cambie la asignación", async () => {
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await work(person.fixed, "00:15", "07:00");
+        await evaluate();
+        await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed }, data: { shiftTemplateId: template.O } });
+        await m.missing.checkMissingEntriesForElapsedDate(D, at("+08:01"));
+        await m.inactivity.detectAttendanceInactivity(D);
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        // Y se corrige con las reglas con las que se evaluó: 15–23 es un turno de aquel grupo.
+        await holder.workShift.create({ data: { employeeId: person.fixed, startAt: at("15:00"), endAt: at("23:00"), totalMinutes: 480, status: "PROCESADO" } });
+        await evaluate("+08:03");
+        expect(await incidents(person.fixed)).toEqual([[D, "RESUELTA"]]);
+        expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_ALTERNATIVO", scheduledShift: { code: "M" } });
+      });
+
+      it("NORMAL: la falta de ingreso se sigue resolviendo sola con el ingreso", async () => {
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await currentChecks("07:11");
+        expect(await incidents(person.normal)).toEqual([[D, "PENDIENTE"]]);
+        await work(person.normal, "08:00", "15:00");
+        await currentChecks("15:01");
+        expect(await incidents(person.normal)).toEqual([[D, "RESUELTA"]]);
+      });
+
+      it("al pasar a un grupo NORMAL, la noche flexible anterior no justifica el día siguiente", async () => {
+        await mode("FLEXIBLE_DIFERIDO", false, MON);
+        await assign(template.M, template.O);
+        await work(person.fixed, "00:15", "06:58");
+        await currentChecks("07:11", "07:12");
+        expect(await incidents(person.fixed)).toEqual([[D, "PENDIENTE"]]);
+        expect(await groups(person.fixed)).toEqual([[D, ["Falta de ingreso"]]]);
+      });
+    });
+
     describe("la sombra no cambia nada real", () => {
       /** Todo lo productivo, sin identificadores. */
       const productive = async () => ({
