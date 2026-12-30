@@ -7,7 +7,7 @@ import { validateQuery } from "../../shared/validation/validateQuery";
 import { roles } from "../../shared/security/roles";
 import { deletionConfirmationSchema } from "../../shared/deletion/deletionPlan";
 import { workforceController as c } from "./workforce.controller";
-import { calendarRangeQuerySchema, closureHoursExportSchema, closureSubmitSchema, doubleRuleSchema, listNotificationsQuerySchema, periodQuerySchema, reopenClosureSchema, replaceShiftTemplateSchedulePreviewSchema, replaceShiftTemplateScheduleSchema, shiftTemplateSchema, updateDoubleRuleSchema, updateShiftTemplateSchema } from "./workforce.schemas";
+import { calendarRangeQuerySchema, closureHoursExportSchema, closureSubmitSchema, doubleRuleSchema, listNotificationsQuerySchema, periodQuerySchema, readNotificationSchema, reopenClosureSchema, replaceShiftTemplateSchedulePreviewSchema, replaceShiftTemplateScheduleSchema, shiftTemplateSchema, updateDoubleRuleSchema, updateShiftTemplateSchema } from "./workforce.schemas";
 
 export const workforceRouter=Router();
 workforceRouter.use(requireAuth);
@@ -21,7 +21,7 @@ workforceRouter.post("/closures/close",requireAnyRole(all),validateBody(closureS
 workforceRouter.post("/closures/hours-export",requireAnyRole(all),validateBody(closureHoursExportSchema),asyncHandler(c.closureHoursExport));
 workforceRouter.post("/closures/:id/reopen",requireAnyRole(all),validateBody(reopenClosureSchema),asyncHandler(c.reopen));
 workforceRouter.get("/notifications",requireAnyRole(all),validateQuery(listNotificationsQuerySchema),asyncHandler(c.notifications));
-workforceRouter.post("/notifications/:id/read",requireAnyRole(all),asyncHandler(c.readNotification));
+workforceRouter.post("/notifications/:id/read",requireAnyRole(all),validateBody(readNotificationSchema),asyncHandler(c.readNotification));
 workforceRouter.get("/notifications-unread-count",requireAnyRole(all),asyncHandler(c.unreadNotificationCount));
 workforceRouter.get("/shift-templates",requireAnyRole(all),asyncHandler(c.shiftTemplates));
 // R8.3 (§26): plantillas abiertas a Nivel 2/3; el grupo y los legajos los

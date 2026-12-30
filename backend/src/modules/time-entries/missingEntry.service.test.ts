@@ -5,8 +5,16 @@ import { resolveWorkObligationCandidates } from "../shifts/workObligation.servic
 import { HOLIDAY_RELEASED_NOTE, loadHolidayObligations } from "../shifts/holidayObligation";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
 
+// Cada hecho avisado queda como una fila por destinatario: agruparlas se prueba en attendanceNotifications.integration.test.ts.
+vi.mock("../workforce-management/attendanceNotifications", () => ({
+  recordAttendanceIncident: async (recipients: string[], _journey: unknown, incident: Record<string, unknown>, tx: { systemNotification: { createMany: (args: unknown) => unknown } }) => {
+    if (recipients.length) await tx.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...incident })) });
+  },
+}));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     clockPunchAttempt: { findMany: vi.fn(async () => []) },
     // R4.3b: sin membresías de rotación (camino legacy).
     shiftRotationCrewMember: { findMany: vi.fn(async () => []) },
@@ -71,7 +79,7 @@ beforeEach(() => {
   mockedPrisma.employee.findMany.mockResolvedValue([]);
   mockedPrisma.attendanceInactivityIncident.createMany.mockResolvedValue({ count: 0 });
   mockedPrisma.attendanceInactivityIncident.findMany.mockResolvedValue([]);
-  mockedPrisma.attendanceInactivityIncident.updateMany.mockResolvedValue({ count: 0 });
+  mockedPrisma.attendanceInactivityIncident.updateMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({ count: where.id.in.length }));
   mockedPrisma.user.findMany.mockResolvedValue([]);
   const tx = { systemNotification: { createMany: vi.fn() }, attendanceInactivityIncident: { update: vi.fn(), updateMany: vi.fn(async () => ({ count: 1 })) } };
   mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
@@ -219,7 +227,7 @@ describe("checkMissingExpectedEntries — Etapa 15M.19B", () => {
       const result = await checkMissingExpectedEntries(new Date("2026-09-18T11:20:00.000Z"));
 
       expect(mockedPrisma.attendanceInactivityIncident.updateMany).toHaveBeenCalledWith({
-        where: { id: { in: ["incident-1"] } },
+        where: { id: { in: ["incident-1"] }, status: "PENDIENTE" },
         data: expect.objectContaining({ status: "RESUELTA", reviewNote: expect.stringContaining("automáticamente") }),
       });
       expect(result.resolved).toBe(1);
@@ -289,8 +297,8 @@ function holidayTx(rows: Array<Partial<Incident>>, claimCount = 1) {
   const notify = vi.fn();
   const findMany = vi.fn(async (args: { where: { status?: string } }) => incidents.filter((row) => !args.where.status || (row.status === args.where.status && row.scheduledStartAt)));
   const reader = () => ({ findMany: vi.fn(async (): Promise<unknown[]> => []) });
-  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader() };
-  const tx = { ...evidence, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
+  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader(), flexibleShiftEvaluation: reader() };
+  const tx = { ...evidence, shiftGroupEvaluationMode: { findMany: async () => [] }, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
   mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
   const written = (status: string) => updateMany.mock.calls.filter(([args]) => args.data.status === status).map(([args]) => args.where.id);
   return { tx, createMany, notify, reopened: () => written("PENDIENTE"), resolved: () => written("RESUELTA") };

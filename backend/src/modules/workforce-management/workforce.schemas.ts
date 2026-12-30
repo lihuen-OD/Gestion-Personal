@@ -50,6 +50,8 @@ export const listNotificationsQuerySchema = z.object({
   .refine(isOrderedDateRange, { message: DATE_RANGE_ORDER_MESSAGE })
   .refine((value) => !(value.after && value.through), { message: "No se puede pedir la página siguiente y refrescar la lista a la vez." })
   .refine((value) => value.page === 1 || (!value.after && !value.through), { message: "La paginación por número de página no se combina con la posición de la lista." });
+/** `revision`: la que mostraba la pantalla (notificación agrupada de asistencia). */
+export const readNotificationSchema = z.object({ revision: z.number().int().positive().optional() });
 export type ListNotificationsQuery = z.infer<typeof listNotificationsQuerySchema>;
 // Un turno sin horario fijo no tiene entrada, salida, tolerancias ni mínimo
 // (docs/decisions/UNSCHEDULED_SHIFT_TEMPLATES.md): el alta no necesita enviarlos.

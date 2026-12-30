@@ -13,6 +13,7 @@ import { ErrorState } from "../components/ui/ErrorState";
 import { shiftAlertApiService, type ShiftAlert, type ShiftAlertSeverity, type ShiftAlertStatus, type ShiftAlertType } from "../services/api/shiftAlertApiService";
 import { useDebouncedValue } from "../utils/useDebouncedValue";
 import { formatDateTime } from "../utils/date";
+import { formatDurationMinutes } from "../utils/hours";
 import { argentinaDateKey } from "../utils/argentinaDateKey";
 import { DATE_RANGE_ORDER_MESSAGE, isInvalidDateRange, useDebouncedDateRange } from "../utils/dateRangeFilter";
 
@@ -49,6 +50,10 @@ const TYPE_LABELS: Record<ShiftAlertType, string> = {
   // R4.5: informativa (llega ya resuelta), nunca un incumplimiento.
   TRABAJO_NO_PROGRAMADO: "Trabajo no programado",
   INGRESO_FUERA_DE_VENTANA: "Ingreso fuera del horario del turno",
+  // Evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B): posibles, no confirmadas.
+  POSIBLE_INGRESO_TARDE: "Posible llegada tarde",
+  POSIBLE_SALIDA_ANTICIPADA: "Posible salida anticipada",
+  HORARIO_NO_IDENTIFICADO: "Horario no identificado",
 };
 
 // R4.5 (SHIFT_ROTATION_AUDIT_PLAN.md §25.7): clasificaciones informativas. Se
@@ -95,9 +100,9 @@ const LEGACY_ALERT_TYPES = new Set<ShiftAlertType>([
 function differenceLabel(alert: ShiftAlert) {
   if (alert.differenceMinutes === null || alert.differenceMinutes === undefined) return "-";
   const abs = Math.abs(alert.differenceMinutes);
-  const hours = Math.floor(abs / 60);
-  const minutes = abs % 60;
-  const label = hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+  // formatDurationMinutes muestra "0 h" en Carga de horas; una diferencia nula son minutos.
+  if (!abs) return "0 min";
+  const label = formatDurationMinutes(abs);
   return alert.differenceMinutes >= 0 ? `+${label}` : `-${label}`;
 }
 
@@ -129,9 +134,12 @@ const GROUP_MAIN_ALERT_PRIORITY: ShiftAlertType[] = [
   "JORNADA_INSUFICIENTE",
   "SEGMENTO_SIN_CLASIFICAR",
   "TURNO_NO_IDENTIFICADO",
+  "HORARIO_NO_IDENTIFICADO",
+  "POSIBLE_SALIDA_ANTICIPADA",
   "INGRESO_FUERA_DE_VENTANA",
   "SHIFT_NOT_ENABLED_FOR_EMPLOYEE",
   "INGRESO_TARDE",
+  "POSIBLE_INGRESO_TARDE",
   "INGRESO_ANTICIPADO",
   "DESCANSO_INSUFICIENTE",
   "POSSIBLE_SHIFT_CONFIGURATION_MISSING",

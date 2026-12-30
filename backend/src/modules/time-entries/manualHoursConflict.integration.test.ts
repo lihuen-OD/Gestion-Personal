@@ -13,6 +13,7 @@
  * las jornadas posteriores se suman sin revisión. La revisión de esta suite queda para las filas
  * manuales anteriores a la regla (`legacyManual`: sin corrección registrada ni seguimiento).
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -84,7 +85,7 @@ describe.skipIf(!url)("Horas manuales + fichada contra PostgreSQL local", () => 
   }
   const normalRows = (key: EmployeeKey) => holder.timeEntry.findMany({ where: { employeeId: employeeId(key) }, orderBy: { date: "asc" } });
   const conflictAlerts = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId, type: "ACTIVIDAD_SOBRE_CARGA_MANUAL" } });
-  const notices = async (workShiftId: string) => holder.systemNotification.findMany({ where: { entityType: "ShiftAlert", entityId: { in: (await conflictAlerts(workShiftId)).map((alert) => alert.id) } } });
+  const notices = async (workShiftId: string) => attendanceNotices(holder, { entityType: "ShiftAlert", entityId: { in: (await conflictAlerts(workShiftId)).map((alert) => alert.id) } });
   const conflictAudits = (alertId: string) => holder.auditLog.findMany({ where: { entity: "ShiftAlert", entityId: alertId } });
 
   async function workedMinutes(key: EmployeeKey) {

@@ -20,6 +20,8 @@ const tx = vi.hoisted(() => ({
 
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     clockPunchAttempt: { findMany: vi.fn(async () => []) },
     $transaction: vi.fn(async (work: (client: unknown) => unknown) => work(tx)),
     attendanceInactivityIncident: { findMany: vi.fn(), updateMany: vi.fn() },

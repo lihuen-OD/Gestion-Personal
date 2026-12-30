@@ -17,6 +17,7 @@
  * schema de este commit (`DATABASE_URL=<url> npx prisma db push --skip-generate`). VACÍA la base al
  * empezar. Nunca usa el DATABASE_URL del .env y verifica `current_database()` antes de escribir.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -152,10 +153,7 @@ describe.skipIf(!url)("PERF-5 — fichada contra PostgreSQL local: resultado fun
     };
     const audits = await holder.auditLog.findMany({ where: { entity: "WorkShift", entityId: workShiftId }, orderBy: { createdAt: "asc" } });
     const alerts = await holder.shiftAlert.findMany({ where: { workShiftId }, orderBy: { type: "asc" } });
-    const notifications = await holder.systemNotification.findMany({
-      where: { OR: [{ entityType: "WorkShift", entityId: workShiftId }, { entityType: "ShiftAlert", entityId: { in: alerts.map((alert) => alert.id) } }] },
-      orderBy: [{ type: "asc" }, { title: "asc" }],
-    });
+    const notifications = (await attendanceNotices(holder, { OR: [{ entityType: "WorkShift", entityId: workShiftId }, { entityType: "ShiftAlert", entityId: { in: alerts.map((alert) => alert.id) } }] })).sort((a, b) => a.type.localeCompare(b.type) || a.title.localeCompare(b.title));
     const breakdowns = await holder.hourConceptBreakdown.findMany({ where: { employeeId: shift.employeeId, source: "AUTOMATIC" }, orderBy: { date: "asc" } });
     const breakdownAudits = await holder.auditLog.count({ where: { entity: "HourConceptBreakdown", entityId: shift.employeeId } });
     return {

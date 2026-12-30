@@ -1069,7 +1069,7 @@ describe("workforceService — FK reales sobre ShiftTemplate/DoubleHourRule", ()
 // resuelven en la DB. Para probar la SEMÁNTICA (no sólo la forma de la query),
 // `useNotificationTable` evalúa en memoria el mismo subconjunto de where/orderBy
 // de Prisma que usa el servicio sobre una tabla de filas fijas.
-type NotificationTableRow = { id: string; recipientUserId: string; status: "NO_LEIDA" | "LEIDA"; eventAt: Date; createdAt: Date; entityType: string | null; entityId: string | null };
+type NotificationTableRow = { id: string; recipientUserId: string; status: "NO_LEIDA" | "LEIDA"; eventAt: Date; lastActivityAt: Date; operationalDate: Date | null; revision: number; createdAt: Date; entityType: string | null; entityId: string | null };
 
 function compareValues(left: unknown, right: unknown) {
   const a = left instanceof Date ? left.getTime() : (left as string | number);
@@ -1115,7 +1115,7 @@ function notificationId(n: number) {
 }
 
 function notificationRow(n: number, overrides: Partial<NotificationTableRow> & { eventAt: Date; createdAt?: Date }): NotificationTableRow {
-  return { id: notificationId(n), recipientUserId: "user-1", status: "NO_LEIDA", entityType: null, entityId: null, createdAt: overrides.eventAt, ...overrides };
+  return { id: notificationId(n), recipientUserId: "user-1", status: "NO_LEIDA", entityType: null, entityId: null, createdAt: overrides.eventAt, lastActivityAt: overrides.eventAt, operationalDate: null, revision: 1, ...overrides };
 }
 
 // 00:00 Argentina de un día — mismo valor que persiste un incidente (fecha calendario).
@@ -1143,10 +1143,10 @@ describe("workforceService.notifications — Etapa 9I + 14G.6 (paginación serve
     expect(mockedPrisma.systemNotification.count).toHaveBeenCalledWith({ where: { recipientUserId: "user-1" } });
   });
 
-  it("ordena en la DB por eventAt DESC, createdAt DESC, id DESC", async () => {
+  it("ordena en la DB por lastActivityAt DESC, createdAt DESC, id DESC", async () => {
     await workforceService.notifications(query(), user);
 
-    expect(mockedPrisma.systemNotification.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ eventAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] }));
+    expect(mockedPrisma.systemNotification.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ lastActivityAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] }));
   });
 
   it("page/take (compatibilidad, sin cursor) — page 3 con take 10 pide skip:20 take:10", async () => {
@@ -1204,7 +1204,7 @@ describe("workforceService.notifications — Etapa 9I + 14G.6 (paginación serve
   });
 });
 
-describe("workforceService.notifications — orden por fecha efectiva (eventAt), no por creación de la fila", () => {
+describe("workforceService.notifications — avisos previos a la agrupación: conservan su orden por fecha efectiva (lastActivityAt = eventAt)", () => {
   it("caso fundamental: A(05/10) creada primero y B(02/10)/C(04/10)/D(03/10) recuperadas después por catch-up → 05, 04, 03, 02", async () => {
     useNotificationTable([
       notificationRow(1, { eventAt: arDay("2026-10-05"), createdAt: arInstant("2026-10-05", "08:00") }), // A
@@ -1816,19 +1816,17 @@ describe("workforceService.closureHoursExport", () => {
   const EMP_A = "11111111-1111-4111-8111-111111111111";
   const EMP_B = "22222222-2222-4222-8222-222222222222";
   const rrhh = { id: "user-1", name: "Laura RRHH", role: roles.rrhh } as unknown as Express.AuthUser;
-  const settlementSnapshot = (normalMinutes: number, concepts: Array<{ hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; settlementMinutes: number; name: string; code: string }>) => ({
-    accounting: {
-      model: "WORKED_TIME_ACCOUNTING_V2",
-      concepts: concepts.map((concept) => ({ ...concept, realMinutes: concept.settlementMinutes })),
-      settlement: {
-        normalMinutes,
-        withinBaseMinutes: concepts.filter((concept) => concept.treatment === "WITHIN_BASE").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
-        additiveMinutes: concepts.filter((concept) => concept.treatment === "ADDITIVE_TO_WORKED_TOTAL").reduce((sum, concept) => sum + concept.settlementMinutes, 0),
-        noveltyMinutes: 0,
-        totalMinutes: 0,
+  const settlementSnapshot = (normalMinutes: number, concepts: Array<{ hourConceptId: string; treatment: "WITHIN_BASE" | "ADDITIVE_TO_WORKED_TOTAL"; settlementMinutes: number; name: string; code: string }>, noveltyMinutes = 0) => {
+    const withinBaseMinutes = concepts.filter((concept) => concept.treatment === "WITHIN_BASE").reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+    const additiveMinutes = concepts.filter((concept) => concept.treatment === "ADDITIVE_TO_WORKED_TOTAL").reduce((sum, concept) => sum + concept.settlementMinutes, 0);
+    return {
+      accounting: {
+        model: "WORKED_TIME_ACCOUNTING_V2",
+        concepts: concepts.map((concept) => ({ ...concept, realMinutes: concept.settlementMinutes })),
+        settlement: { normalMinutes, withinBaseMinutes, additiveMinutes, noveltyMinutes, totalMinutes: normalMinutes + withinBaseMinutes + additiveMinutes + noveltyMinutes },
       },
-    },
-  });
+    };
+  };
   const employees = [
     { id: EMP_A, legajo: "0010", firstName: "Ana", lastName: "Pérez" },
     { id: EMP_B, legajo: "0002", firstName: "Luis", lastName: "Gómez" },
@@ -1844,7 +1842,8 @@ describe("workforceService.closureHoursExport", () => {
   it("exporta los seleccionados desde el snapshot: lock compartido antes de leer, sin recalcular y con AuditLog en la misma transacción", async () => {
     mockedPrisma.monthlyTimeClosure.findMany.mockResolvedValue([
       closedRow(EMP_A, settlementSnapshot(600, [{ hourConceptId: "c-col", treatment: "ADDITIVE_TO_WORKED_TOTAL", settlementMinutes: 120, name: "Colectivo", code: "HOR-003" }])),
-      closedRow(EMP_B, settlementSnapshot(480, [])),
+      // Con cobertura efectiva de novedades (vacaciones 8 h ×2): va a Horas normales.
+      closedRow(EMP_B, settlementSnapshot(480, [], 960)),
     ]);
 
     const result = await workforceService.closureHoursExport({ period: "2026-11", scope: "SELECTED", employeeIds: [EMP_A, EMP_B] }, rrhh, { userId: "user-1" });
@@ -1870,8 +1869,11 @@ describe("workforceService.closureHoursExport", () => {
         employeeCount: 2,
         fileSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
         columns: ["Horas totales", "Horas normales", "Colectivo"],
-        totals: { totalMinutes: 1200, normalMinutes: 1080, conceptMinutes: [120] },
-        closures: expect.arrayContaining([expect.objectContaining({ employeeId: EMP_A, legajo: "0010", closureId: expect.any(String), snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) })]),
+        totals: { totalMinutes: 2160, normalMinutes: 2040, noveltyMinutes: 960, conceptMinutes: [120] },
+        closures: expect.arrayContaining([
+          expect.objectContaining({ employeeId: EMP_A, legajo: "0010", workedNormalMinutes: 600, noveltyMinutes: 0, closureId: expect.any(String), snapshotSha256: expect.stringMatching(/^[0-9a-f]{64}$/) }),
+          expect.objectContaining({ employeeId: EMP_B, legajo: "0002", workedNormalMinutes: 480, noveltyMinutes: 960 }),
+        ]),
       }),
     }));
     const [, auditInput] = (auditService.registerWithin as Mock).mock.calls[0]!;

@@ -7,6 +7,7 @@
  * schema de este commit (migraciones aplicadas con `prisma db execute`, nunca `db push`). VACÍA la
  * base al empezar. Nunca usa el DATABASE_URL del .env y verifica `current_database()`.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -92,7 +93,7 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
   }
 
   const dayOffAlerts = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId, type: "ACTIVIDAD_EN_FRANCO" } });
-  const dayOffNotices = async (workShiftId: string) => holder.systemNotification.findMany({ where: { entityType: "ShiftAlert", entityId: { in: (await dayOffAlerts(workShiftId)).map((alert) => alert.id) } } });
+  const dayOffNotices = async (workShiftId: string) => attendanceNotices(holder, { entityType: "ShiftAlert", entityId: { in: (await dayOffAlerts(workShiftId)).map((alert) => alert.id) } });
 
   beforeAll(async () => {
     const parsed = new URL(url!);
@@ -350,7 +351,12 @@ describe.skipIf(!url)("Francos contra PostgreSQL local", () => {
     console.info(`[lote ${BATCH}] alta ${assignMs} ms · baja ${removeMs} ms`);
 
     // Atómico: una persona fuera del alcance en el lote no deja escrito a nadie.
+    // Se compara con lo que ya había: otras pruebas guardan francos en "hoy", que
+    // puede ser esta misma fecha.
+    const target = m.datetime.argentinaCalendarDate("2026-12-29");
+    const before = await holder.employeeDayOff.findMany({ where: { date: target }, orderBy: { id: "asc" } });
     await expect(m.dayOffs.save({ date: "2026-12-29", employees: [...people.slice(1), employeeId("outside")].map((id) => ({ employeeId: id, dayOff: true, blocks: [] })) }, supervisor)).rejects.toMatchObject({ statusCode: 403 });
-    expect(await holder.employeeDayOff.count({ where: { date: m.datetime.argentinaCalendarDate("2026-12-29") } })).toBe(0);
+    expect(await holder.employeeDayOff.findMany({ where: { date: target }, orderBy: { id: "asc" } })).toEqual(before);
+    expect(await holder.employeeDayOff.count({ where: { date: target, employeeId: { in: [...people, employeeId("outside")] } } })).toBe(0);
   }, 120_000);
 });

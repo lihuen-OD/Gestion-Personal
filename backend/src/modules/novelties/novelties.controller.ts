@@ -35,6 +35,10 @@ export const noveltiesController = {
     res.status(201).json({ data: items });
   }) satisfies RequestHandler,
 
+  get: (async (req, res) => {
+    res.json({ data: await noveltiesService.get(requireParam(req, "id"), req.user!) });
+  }) satisfies RequestHandler,
+
   update: (async (req, res) => {
     const item = await noveltiesService.update(requireParam(req, "id"), req.body, req.user!, requestAuditContext(req));
     clearNoveltyCoverageReadCaches();

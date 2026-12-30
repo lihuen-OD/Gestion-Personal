@@ -31,7 +31,7 @@ function sourceFiles(dir: string): string[] {
 function isVisibleTextSink(call: ts.CallExpression) {
   const callee = call.expression.getText();
   return /(^|\.)auditService\.register$/.test(callee)
-    || /(^|\.)(notifyUsers|notifyRrhh)$/.test(callee)
+    || /(^|\.)(notifyUsers|notifyRrhh|recordAttendanceIncident)$/.test(callee)
     || /\.systemNotification\.(create|createMany|update|upsert)$/.test(callee);
 }
 

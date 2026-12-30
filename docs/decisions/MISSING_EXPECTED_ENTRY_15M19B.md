@@ -103,7 +103,7 @@ Por corrida (chequeo intradía o diario), sin importar cuántos empleados exista
 
 ```
 MISSING_EXPECTED_ENTRY_CHECKED { candidates, due, created, resolved }
-MISSING_EXPECTED_ENTRY_CHECK_FAILED { severity: "critical", error }
+MISSING_EXPECTED_ENTRY_CHECK_FAILED { severity: "critical", code }
 ```
 
 Sin nombres/legajos/UUIDs en el log — sólo contadores, mismo criterio ya usado por el resto de `clockPunchMaintenance.ts`.

@@ -198,7 +198,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
     expect(await coverage(id.fixedLeave)).toMatchObject({ outcome: "HOLIDAY_NOT_CONVOKED", baseMinutes: 0 });
     for (const employeeId of [id.fixed, id.rotationShift]) expect(await incidents(employeeId)).toEqual([expect.objectContaining({ status: "RESUELTA", reviewNote: expect.stringContaining("no debía trabajar") })]);
     expect((await incidents(id.rotationWorkday)).map((row) => row.status)).toEqual(["PENDIENTE"]);
-    const notified = await holder.systemNotification.count();
+    const notified = await holder.systemNotificationIncident.count();
     await m.missing.checkMissingEntriesForElapsedDate(HOLIDAY, at(NEXT_DAY, "03:00"));
     await m.inactivity.detectAttendanceInactivity(HOLIDAY);
     for (const employeeId of [id.fixed, id.rotationShift]) expect((await incidents(employeeId)).map((row) => row.status)).toEqual(["RESUELTA"]);
@@ -213,7 +213,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
     await m.missing.checkMissingEntriesForElapsedDate(HOLIDAY, at(NEXT_DAY, "03:00"));
     await m.inactivity.detectAttendanceInactivity(HOLIDAY);
     for (const employeeId of [id.fixed, id.rotationShift]) expect(await incidents(employeeId)).toEqual([expect.objectContaining({ status: "PENDIENTE", scheduledStartAt: at(HOLIDAY, "08:00"), reviewNote: null, reviewedAt: null })]);
-    expect(await holder.systemNotification.count()).toBe(notified);
+    expect(await holder.systemNotificationIncident.count()).toBe(notified);
     expect(await m.facts.loadEntryDayFacts(id.fixed, HOLIDAY)).toMatchObject({ convoked: true, convokedByDefault: true });
   });
 
@@ -278,13 +278,13 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
       await daily();
       expect(await states(id.fixed)).toEqual([[eight, "PENDIENTE"], [two, "RESUELTA"]]);
       const rows = await incidents(id.fixed);
-      for (const row of rows) expect(await holder.systemNotification.count({ where: { entityId: row.id, recipientUserId: rrhh } })).toBe(1);
+      for (const row of rows) expect(await holder.systemNotificationIncident.count({ where: { entityId: row.id, notification: { recipientUserId: rrhh } } })).toBe(1);
     });
 
     it.each([["falta de ingreso y después inactividad", [missing, daily], eight], ["inactividad y después falta de ingreso", [daily, missing], "día"]] as const)("%s: una sola ausencia y un solo aviso", async (_name, checks, start) => {
       for (const check of [...checks, ...checks]) await check();
       expect(await states(id.fixed)).toEqual([[start, "PENDIENTE"]]);
-      expect(await holder.systemNotification.count({ where: { recipientUserId: rrhh, entityId: (await incidents(id.fixed))[0]!.id } })).toBe(1);
+      expect(await holder.systemNotificationIncident.count({ where: { notification: { recipientUserId: rrhh }, entityId: (await incidents(id.fixed))[0]!.id } })).toBe(1);
       // Igual después de excluir y quitar la exclusión.
       await save(exclude(id.fixed));
       await cancel(id.fixed);
@@ -419,7 +419,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
       const incident = await holder.attendanceInactivityIncident.create({ data: { employeeId: id.fixed, operationalDate: day(HOLIDAY), observation: "it" } });
       await save(exclude(id.fixed));
       await m.inactivity.claimAndNotifyInactivityIncidents([incident], HOLIDAY, "FALTA_INGRESO", "Falta de ingreso", () => "it");
-      expect(await holder.systemNotification.count({ where: { entityId: incident.id } })).toBe(0);
+      expect(await holder.systemNotificationIncident.count({ where: { entityId: incident.id } })).toBe(0);
     });
   });
 
@@ -449,7 +449,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
       await missing();
       await daily();
       expect(await holder.attendanceInactivityIncident.count()).toBe(0);
-      expect(await holder.systemNotification.count()).toBe(0);
+      expect(await holder.systemNotificationIncident.count()).toBe(0);
       expect(await m.facts.loadEntryDayFacts(id.fixed, HOLIDAY)).toEqual({ dayOff: false, holiday: true, convoked: false });
       // El día siguiente es común: la exclusión no lo toca.
       expect((await obliged(NEXT_DAY)).scheduled).toEqual(expect.arrayContaining(["fixed", "rotationShift"]));
@@ -497,7 +497,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
     it("incidentes ya generados: se resuelven al excluir y se restituyen al quitar la exclusión, en la misma fila y sin otro aviso", async () => {
       await missing();
       const before = await incidents(id.fixed);
-      const notified = await holder.systemNotification.count();
+      const notified = await holder.systemNotificationIncident.count();
       await setExcluded(id.fixed, id.rotationShift);
       for (const employeeId of [id.fixed, id.rotationShift]) expect(await incidents(employeeId)).toEqual([expect.objectContaining({ status: "RESUELTA", reviewNote: expect.stringContaining("no debía trabajar") })]);
       expect(await statuses(id.rotationWorkday)).toEqual(["PENDIENTE"]);
@@ -508,7 +508,7 @@ describe.skipIf(!url)("Convocatoria a feriados por defecto contra PostgreSQL loc
       expect(await incidents(id.fixed)).toEqual([expect.objectContaining({ id: before[0]!.id, status: "PENDIENTE", reviewNote: null })]);
       expect(await statuses(id.rotationShift)).toEqual(["RESUELTA"]);
       await missing();
-      expect(await holder.systemNotification.count()).toBe(notified);
+      expect(await holder.systemNotificationIncident.count()).toBe(notified);
     });
 
     it("inactivar, quitar la fecha o eliminar la regla deja de liberar; una revisión humana no se toca", async () => {

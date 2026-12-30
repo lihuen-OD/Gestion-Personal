@@ -439,3 +439,18 @@ describe("workforceApiService.exportClosureHours — rechazos que desactualizan 
     expect(invalidateCacheFamily).not.toHaveBeenCalled();
   });
 });
+
+// docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §A.3: apiRequest ya
+// serializa el cuerpo; mandarlo como texto lo codificaba dos veces (400).
+describe("workforceApiService.readNotification", () => {
+  it("manda la revisión vista como objeto, y sin cuerpo en un aviso no agrupado", async () => {
+    vi.mocked(apiRequest).mockReset();
+    vi.mocked(apiRequest).mockResolvedValue({ data: { count: 1 } });
+
+    await workforceApiService.readNotification("n-1", 3);
+    await workforceApiService.readNotification("n-2");
+
+    expect(apiRequest).toHaveBeenNthCalledWith(1, "/workforce/notifications/n-1/read", { method: "POST", body: { revision: 3 } });
+    expect(apiRequest).toHaveBeenNthCalledWith(2, "/workforce/notifications/n-2/read", { method: "POST" });
+  });
+});

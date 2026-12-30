@@ -29,6 +29,9 @@ export const shiftAlertTypeSchema = z.enum([
   // (informativa, ya resuelta) e ingreso antes de la ventana de un bloque.
   "TRABAJO_NO_PROGRAMADO",
   "INGRESO_FUERA_DE_VENTANA",
+  "POSIBLE_INGRESO_TARDE",
+  "POSIBLE_SALIDA_ANTICIPADA",
+  "HORARIO_NO_IDENTIFICADO",
 ]);
 
 export const shiftAlertSeveritySchema = z.enum(["INFO", "ADVERTENCIA", "CRITICA"]);

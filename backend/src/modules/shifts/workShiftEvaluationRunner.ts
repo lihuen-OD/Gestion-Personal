@@ -1,12 +1,17 @@
 import type { WorkShift } from "@prisma/client";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
+import { errorCode } from "../../shared/errors/errorCode";
 import { argentinaDateKey, argentinaDateParts, argentinaDayRange, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
+import { formatMinutes } from "../../shared/datetime/duration";
 import type { z } from "zod";
 import type { rotationEntryPayloadSchema, exitPayloadSchema } from "../clock/clockPunchPostProcess.payload";
+import { resolveFlexibleSession, type FlexibleDay } from "./flexibleShiftPolicy";
+import { shiftOverBeforeExit } from "./flexibleShiftSelection";
 import { isRotationBlockShift } from "./rotationEntry";
 import type { ShiftTemplateLike } from "./shiftTemplateRef.types";
 import { buildTemplateRulesSnapshot, effectiveShiftTemplate } from "./templateRulesSnapshot";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import { resolveActiveWorkRegime, shouldSuppressMissingShiftAlert } from "../work-regimes/workRegimes.service";
 import { classifyFixedEntry, hasNoEnforceableShift, hasVigentEnabledAssignment, loadConvocationTemplateId, loadEntryDayFacts, unscheduledWorkNote, type UnscheduledWorkReason } from "./unscheduledWork";
 import {
@@ -61,7 +66,12 @@ export type ShiftAlertTypeValue =
   | "TRABAJO_NO_PROGRAMADO"
   // R4.5: ingreso de un miembro de rotación antes de la ventana de asignación
   // de su bloque posterior del mismo día (antes, TURNO_NO_IDENTIFICADO).
-  | "INGRESO_FUERA_DE_VENTANA";
+  | "INGRESO_FUERA_DE_VENTANA"
+  // Sólo las crea la evaluación diferida de un grupo flexible
+  // (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+  | "POSIBLE_INGRESO_TARDE"
+  | "POSIBLE_SALIDA_ANTICIPADA"
+  | "HORARIO_NO_IDENTIFICADO";
 type ShiftAlertSeverityValue = "INFO" | "ADVERTENCIA" | "CRITICA";
 
 const severityByAlertType: Record<ShiftAlertTypeValue, ShiftAlertSeverityValue> = {
@@ -83,6 +93,9 @@ const severityByAlertType: Record<ShiftAlertTypeValue, ShiftAlertSeverityValue> 
   ACTIVIDAD_SOBRE_CARGA_MANUAL: "ADVERTENCIA",
   TRABAJO_NO_PROGRAMADO: "INFO",
   INGRESO_FUERA_DE_VENTANA: "ADVERTENCIA",
+  POSIBLE_INGRESO_TARDE: "ADVERTENCIA",
+  POSIBLE_SALIDA_ANTICIPADA: "ADVERTENCIA",
+  HORARIO_NO_IDENTIFICADO: "ADVERTENCIA",
 };
 
 const labelByAlertType: Record<ShiftAlertTypeValue, string> = {
@@ -110,6 +123,9 @@ const labelByAlertType: Record<ShiftAlertTypeValue, string> = {
   ACTIVIDAD_SOBRE_CARGA_MANUAL: "Actividad fichada sobre horas cargadas manualmente",
   TRABAJO_NO_PROGRAMADO: "Trabajo no programado",
   INGRESO_FUERA_DE_VENTANA: "Ingreso fuera del horario del turno",
+  POSIBLE_INGRESO_TARDE: "Posible llegada tarde",
+  POSIBLE_SALIDA_ANTICIPADA: "Posible salida anticipada",
+  HORARIO_NO_IDENTIFICADO: "Horario no identificado",
 };
 
 // Destino del aviso: Asistencia, salvo los tipos que se deciden en otra pantalla.
@@ -162,10 +178,11 @@ export function toTemplateRef<T extends ShiftTemplateLike>(template: T): ShiftTe
   };
 }
 
-async function loadMatchingContext(employeeId: string) {
+/** Los pasos del post-proceso leen por su transacción: con otra conexión, varios a la vez agotarían el pool esperándose. */
+async function loadMatchingContext(employeeId: string, db: Pick<PrismaTransactionClient, "shiftAssignment" | "shiftTemplate">) {
   const [assignments, templates] = await Promise.all([
-    prisma.shiftAssignment.findMany({ where: { employeeId } }),
-    prisma.shiftTemplate.findMany({ where: { status: "ACTIVO" } }),
+    db.shiftAssignment.findMany({ where: { employeeId } }),
+    db.shiftTemplate.findMany({ where: { status: "ACTIVO" } }),
   ]);
   const employeeAssignments: EmployeeShiftAssignmentRef[] = assignments.map((a) => ({
     shiftTemplateId: a.shiftTemplateId,
@@ -195,6 +212,10 @@ export async function createShiftAlert(input: {
   notify?: boolean;
   /** R4.4: texto del aviso para esta instancia (contexto de la situación). Sin él, el texto fijo del tipo. */
   message?: string;
+  /** La alerta estaba resuelta y el hecho volvió a darse: la jornada vuelve a quedar sin leer. */
+  reactivated?: boolean;
+  /** Jornada a la que pertenece, si quien la crea ya la determinó (evaluación flexible). */
+  operationalDateKey?: string;
   db?: PrismaTransactionClient;
 }) {
   // El override solo existe para casos puntuales que ya tienen su propia
@@ -208,7 +229,7 @@ export async function createShiftAlert(input: {
     update: { actualAt: input.actualAt, scheduledAt: input.scheduledAt, differenceMinutes: input.differenceMinutes ?? undefined, severity, status: "PENDIENTE" },
   });
   if (input.notify === false) return alert;
-  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, type: input.type, actualAt: input.actualAt }, input.db, input.message);
+  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, workShiftId: input.workShiftId, type: input.type, actualAt: input.actualAt, reactivated: input.reactivated, operationalDateKey: input.operationalDateKey }, input.db, input.message);
   return alert;
 }
 
@@ -228,7 +249,7 @@ export async function createShiftAlertIfAbsent(input: { employeeId: string; work
   });
   if (inserted.count === 0) return null;
   const alert = await prisma.shiftAlert.findUniqueOrThrow({ where: { workShiftId_type: { workShiftId: input.workShiftId, type: input.type } } });
-  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, type: input.type, actualAt: input.actualAt });
+  await notifyShiftAlert({ id: alert.id, employeeId: input.employeeId, workShiftId: input.workShiftId, type: input.type, actualAt: input.actualAt });
   return alert;
 }
 
@@ -238,14 +259,14 @@ export async function createShiftAlertIfAbsent(input: { employeeId: string; work
  * `notify=false` (la salida con horas manuales, MANUAL_HOURS_VS_CLOCK_PUNCH.md)
  * lo manda después desde el post-proceso durable.
  */
-export async function notifyShiftAlert(alert: { id: string; employeeId: string; type: ShiftAlertTypeValue; actualAt: Date }, db?: PrismaTransactionClient, message?: string) {
+export async function notifyShiftAlert(alert: { id: string; employeeId: string; workShiftId: string; type: ShiftAlertTypeValue; actualAt: Date; reactivated?: boolean; operationalDateKey?: string }, db?: PrismaTransactionClient, message?: string) {
   // Etapa 10E: la notificación es best-effort — un fallo acá (ej. un
   // problema transitorio de DB al insertar SystemNotification) nunca debe
   // tirar abajo la fichada real que ya se confirmó, ni impedir que la alerta
   // ya persistida quede registrada. Mismo criterio ya usado para
   // resolveOpenShiftOverflowAlert (Etapa 10B).
   try {
-    await notifyUsers(await attendanceRecipients(alert.employeeId, alert.actualAt, db), {
+    await recordAttendanceIncident(await attendanceRecipients(alert.employeeId, alert.actualAt, db), alert.operationalDateKey ? { employeeId: alert.employeeId, operationalDateKey: alert.operationalDateKey } : { employeeId: alert.employeeId, workShiftId: alert.workShiftId }, {
       type: "ALERTA_FICHADA",
       title: labelByAlertType[alert.type],
       message: message ?? messageByAlertType[alert.type] ?? DEFAULT_ALERT_NOTIFICATION_MESSAGE,
@@ -255,7 +276,8 @@ export async function notifyShiftAlert(alert: { id: string; employeeId: string; 
       eventAt: alert.actualAt,
       link: linkByAlertType[alert.type] ?? "/asistencia",
       priority: "ALTA",
-    }, db ?? prisma);
+      reactivated: alert.reactivated,
+    }, db);
   } catch (error) {
     // PERF-5D: dentro de una transacción el fallo ya la abortó; se propaga y
     // el paso entero (alerta + aviso) se reintenta junto.
@@ -264,7 +286,7 @@ export async function notifyShiftAlert(alert: { id: string; employeeId: string; 
       severity: "warning",
       shiftAlertId: alert.id,
       type: alert.type,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -360,9 +382,9 @@ const SUPPRESSIBLE_OUT_OF_SHIFT_ALERTS: ReadonlySet<ShiftAlertTypeValue> = new S
 // incompatibilidad de turno, incluso con alertOnOutOfShift=true histórico.
 // Sin régimen se conserva el fallback; TURNO_OBLIGATORIO mantiene el opt-out
 // histórico del booleano.
-async function isOutOfShiftAlertSuppressed(employeeId: string, actualAt: Date, alertType: ShiftAlertTypeValue): Promise<boolean> {
+async function isOutOfShiftAlertSuppressed(employeeId: string, actualAt: Date, alertType: ShiftAlertTypeValue, db?: PrismaTransactionClient): Promise<boolean> {
   if (!SUPPRESSIBLE_OUT_OF_SHIFT_ALERTS.has(alertType)) return false;
-  const regime = await resolveActiveWorkRegime(employeeId, actualAt);
+  const regime = await resolveActiveWorkRegime(employeeId, actualAt, db);
   return shouldSuppressMissingShiftAlert(regime);
 }
 
@@ -380,8 +402,11 @@ const hhmm = (instant: Date) => {
  * generan sus alertas. La adopción ya quedó escrita en la apertura: nunca se
  * recurre a las asignaciones fijas (la rotación las reemplaza ese día).
  */
-async function evaluateRotationEntry(employeeId: string, workShiftId: string, actualAt: Date, entry: RotationEntryPayload, options: ShiftEvaluationOptions) {
+async function evaluateRotationEntry(employeeId: string, workShiftId: string, actualAt: Date, entry: RotationEntryPayload, options: ShiftEvaluationOptions, flexible: boolean) {
   const db = options.db ?? prisma;
+  // Evaluación flexible: el horario se evalúa al terminar la jornada. Una
+  // rotación sin configurar y la actividad en franco se siguen avisando ya.
+  if (flexible && (entry.kind === "ASSIGNED" || entry.kind === "OUTSIDE_WINDOW" || entry.reason === "NO_BLOCKS")) return;
   if (entry.kind === "ASSIGNED" && entry.block) {
     const differenceMinutes = entry.differenceMinutes ?? 0;
     if (entry.punctuality === "LATE") {
@@ -397,7 +422,7 @@ async function evaluateRotationEntry(employeeId: string, workShiftId: string, ac
     // D3: no suprimible por régimen. Un aviso por (empleado, fecha): las demás
     // jornadas del mismo día se registran sin volver a avisar.
     const day = argentinaDayRange(argentinaDateKey(actualAt));
-    const alreadyAlerted = await prisma.shiftAlert.findFirst({
+    const alreadyAlerted = await db.shiftAlert.findFirst({
       where: { employeeId, type: "POSSIBLE_SHIFT_CONFIGURATION_MISSING", workShiftId: { not: workShiftId }, actualAt: { gte: day.startAt, lt: day.endAt } },
       select: { id: true },
     });
@@ -411,8 +436,8 @@ async function evaluateRotationEntry(employeeId: string, workShiftId: string, ac
     // D3: posible ingreso muy anticipado — requiere revisión, no se suprime;
     // no se clasifica como trabajo no programado ni como ausencia.
     const minutesBefore = entry.minutesBefore ?? 0;
-    const message = `La persona ingresó ${minutesBefore} min antes de su turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera del horario en que se toma como ingreso a ese turno. Revisá si fue un ingreso muy anticipado o trabajo no programado.`;
-    await db.workShift.update({ where: { id: workShiftId }, data: { observation: `Ingreso ${minutesBefore} min antes del turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera de la ventana de asignación; requiere revisión.` } });
+    const message = `La persona ingresó ${formatMinutes(minutesBefore)} antes de su turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera del horario en que se toma como ingreso a ese turno. Revisá si fue un ingreso muy anticipado o trabajo no programado.`;
+    await db.workShift.update({ where: { id: workShiftId }, data: { observation: `Ingreso ${formatMinutes(minutesBefore)} antes del turno de las ${hhmm(entry.nearestBlock.scheduledStartAt)}, fuera de la ventana de asignación; requiere revisión.` } });
     // R4.5: tipo propio (antes TURNO_NO_IDENTIFICADO); mismo aviso inmediato (D3).
     await createShiftAlert({ employeeId, workShiftId, type: "INGRESO_FUERA_DE_VENTANA", actualAt, scheduledAt: entry.nearestBlock.scheduledStartAt, differenceMinutes: -minutesBefore, message, db: options.db });
     return;
@@ -433,7 +458,7 @@ async function evaluateRotationEntry(employeeId: string, workShiftId: string, ac
     // alertOnOutOfShift=false) no dejan fila (D5): sus fichadas, horas y
     // auditoría siguen trazables por sí mismas.
     if (entry.reason === "REGIME_SIN_TURNO") return;
-    if (await isOutOfShiftAlertSuppressed(employeeId, actualAt, "TURNO_NO_IDENTIFICADO")) return;
+    if (await isOutOfShiftAlertSuppressed(employeeId, actualAt, "TURNO_NO_IDENTIFICADO", options.db)) return;
     const reason = ROTATION_UNSCHEDULED_REASON[entry.reason as keyof typeof ROTATION_UNSCHEDULED_REASON] ?? "FUERA_DEL_TURNO";
     await recordInformativeShiftAlert({ employeeId, workShiftId, actualAt, reason, dateKey: argentinaDateKey(actualAt), db: options.db });
     return;
@@ -456,13 +481,17 @@ export async function escalateBlockChangeMissingExit(employeeId: string, previou
 }
 
 export async function evaluateShiftEntry(employeeId: string, workShiftId: string, actualAt: Date, options: ShiftEvaluationOptions & { rotationEntry?: RotationEntryPayload } = {}) {
-  if (options.rotationEntry) return evaluateRotationEntry(employeeId, workShiftId, actualAt, options.rotationEntry, options);
+  const flexible = await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: actualAt }, options.db);
+  if (options.rotationEntry) {
+    if (flexible) await adoptForFlexibleSession(workShiftId, flexible, null, options.db ?? prisma);
+    return evaluateRotationEntry(employeeId, workShiftId, actualAt, options.rotationEntry, options, Boolean(flexible));
+  }
   const db = options.db ?? prisma;
-  const { employeeAssignments, activeTemplates } = await loadMatchingContext(employeeId);
+  const { employeeAssignments, activeTemplates } = await loadMatchingContext(employeeId, db);
   // P8 (§20): en un feriado convocado con plantilla, la entrada se evalúa
   // contra ESA plantilla (adopción, puntualidad y salida), no contra el turno
   // habitual. Mismo día calendario que el matching (P9).
-  const convocationTemplateId = await loadConvocationTemplateId(employeeId, argentinaDateKey(actualAt));
+  const convocationTemplateId = await loadConvocationTemplateId(employeeId, argentinaDateKey(actualAt), options.db);
   const matchingAssignments: EmployeeShiftAssignmentRef[] = convocationTemplateId ? [{ shiftTemplateId: convocationTemplateId, status: "HABILITADO" }] : employeeAssignments;
   const match = matchShiftForEmployee({ actualAt, employeeAssignments: matchingAssignments, activeTemplates });
 
@@ -486,6 +515,8 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
   // como defensa en profundidad (nunca hace daño, documenta la invariante) —
   // no como el mecanismo que evita la adopción, que ahora es estructural.
   const adoptedTemplate = match.template && match.case !== "GENERAL_UNASSIGNED" ? match.template : null;
+  // Evaluación flexible: el turno trabajado se decide al terminar la jornada.
+  if (flexible) return adoptForFlexibleSession(workShiftId, flexible, adoptedTemplate, db);
   if (adoptedTemplate) {
     await db.workShift.update({
       where: { id: workShiftId },
@@ -500,14 +531,14 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
   // plantilla se sigue adoptando (fija la fecha operativa y los límites de
   // jornada abierta), pero no hay turno exigible: sin alertas de turno.
   const dateKey = workShiftOperationalDateKey(actualAt, adoptedTemplate, null);
-  const facts = await loadEntryDayFacts(employeeId, dateKey);
+  const facts = await loadEntryDayFacts(employeeId, dateKey, options.db);
   const classification = classifyFixedEntry({
     match,
     facts,
     hasVigentEnabledAssignment: hasVigentEnabledAssignment(employeeAssignments, new Set(activeTemplates.map((template) => template.id)), dateKey),
   });
   if (classification.kind === "UNSCHEDULED") {
-    if (!(await isOutOfShiftAlertSuppressed(employeeId, actualAt, "TURNO_NO_IDENTIFICADO"))) {
+    if (!(await isOutOfShiftAlertSuppressed(employeeId, actualAt, "TURNO_NO_IDENTIFICADO", options.db))) {
       await recordInformativeShiftAlert({ employeeId, workShiftId, actualAt, reason: classification.reason, dateKey, db: options.db });
     }
     return;
@@ -517,7 +548,7 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
 
   // ASSIGNED / NO_ASSIGNMENTS: exactamente como antes.
   const configurationAlertType = alertTypeForMatch(match);
-  if (configurationAlertType && !(await isOutOfShiftAlertSuppressed(employeeId, actualAt, configurationAlertType))) {
+  if (configurationAlertType && !(await isOutOfShiftAlertSuppressed(employeeId, actualAt, configurationAlertType, options.db))) {
     await createShiftAlert({ employeeId, workShiftId, type: configurationAlertType, actualAt, differenceMinutes: match.differenceMinutes, db: options.db });
   }
 
@@ -553,25 +584,61 @@ export async function evaluateShiftEntry(employeeId: string, workShiftId: string
   // genera ninguna fila nueva.
 }
 
+/**
+ * Evaluación flexible: la jornada adopta el turno programado (`template`; null =
+ * ninguno, o ya adoptado en la apertura por una rotación), pero puede ser otro
+ * del grupo. En horario de ese turno rigen sus límites, como siempre. Si no, los
+ * límites de jornada abierta no pueden ser los suyos: rige el MAYOR entre el que
+ * la jornada tenía ANTES de adoptar, el del turno y los de los turnos posibles,
+ * y no se espera su salida programada para el aviso de olvido. El vencimiento
+ * sigue siendo el de siempre (expireOpenWorkShifts, desde la entrada real).
+ *
+ * Adopción y límite van en una sola escritura, condicionada a que siga abierta.
+ * Si ya cerró, sólo se registra el turno: el límite no se toca.
+ */
+async function adoptForFlexibleSession(workShiftId: string, flexible: FlexibleDay, template: ShiftTemplateRef | null, db: Pick<PrismaTransactionClient, "workShift">) {
+  const shift = await db.workShift.findUnique({ where: { id: workShiftId }, select: { startAt: true, maxAllowedMinutes: true, shiftTemplateId: true, scheduledStartAt: true, templateRulesSnapshot: true } });
+  if (!shift) return;
+  const templateId = template?.id ?? shift.shiftTemplateId;
+  const occurrence = flexible.templates.find((item) => item.templateId === templateId);
+  const late = occurrence ? Math.round((shift.startAt.getTime() - (shift.scheduledStartAt ?? occurrence.startAt).getTime()) / 60_000) : null;
+  const onSchedule = Boolean(occurrence && late! <= occurrence.entryToleranceAfterMinutes && late! >= -occurrence.entryToleranceBeforeMinutes);
+  if (onSchedule && !template) return;
+
+  const rules = template ?? effectiveShiftTemplate(shift, null);
+  const limit = onSchedule
+    ? template!.absoluteOpenShiftLimitMinutes
+    : Math.max(shift.maxAllowedMinutes, template?.absoluteOpenShiftLimitMinutes ?? 0, ...flexible.templates.map((item) => item.absoluteOpenShiftLimitMinutes));
+  const frozen = rules && buildTemplateRulesSnapshot(onSchedule ? rules : { ...rules, absoluteOpenShiftLimitMinutes: limit, missingOutAlertAfterMinutes: null }, new Date());
+  const { count } = await db.workShift.updateMany({
+    where: { id: workShiftId, status: "ABIERTO", endAt: null },
+    data: { maxAllowedMinutes: limit, ...(template ? { shiftTemplateId: template.id } : {}), ...(frozen ? { templateRulesSnapshot: frozen } : {}) },
+  });
+  if (count === 0 && template) {
+    await db.workShift.updateMany({ where: { id: workShiftId }, data: { shiftTemplateId: template.id, templateRulesSnapshot: buildTemplateRulesSnapshot(template, new Date()) } });
+  }
+}
+
 type ExitShiftRules = { shiftTemplateId: string | null; templateRulesSnapshot?: unknown };
+type ExitRulesReader = Pick<PrismaTransactionClient, "shiftTemplate" | "shiftAssignment">;
 
 /**
  * R4.4: la plantilla del bloque congelado es la del turno (sin ShiftAssignment: la rotación es la evidencia).
  * R4.6 (§25.9): con snapshot, sus reglas congeladas gobiernan la salida (sin leer la plantilla en vivo).
  */
-async function resolveMatchForBlock(shift: ExitShiftRules & { shiftTemplateId: string }): Promise<ShiftMatchResult> {
-  const template = effectiveShiftTemplate(shift, null) ?? await prisma.shiftTemplate.findUnique({ where: { id: shift.shiftTemplateId } });
+async function resolveMatchForBlock(shift: ExitShiftRules & { shiftTemplateId: string }, db: ExitRulesReader = prisma): Promise<ShiftMatchResult> {
+  const template = effectiveShiftTemplate(shift, null) ?? await db.shiftTemplate.findUnique({ where: { id: shift.shiftTemplateId } });
   if (!template) return { case: "NO_MATCH", template: null, differenceMinutes: null };
   return { case: "ENABLED", template: toTemplateRef(template), differenceMinutes: null };
 }
 
-async function resolveMatchForExit(employeeId: string, shift: ExitShiftRules): Promise<ShiftMatchResult> {
+async function resolveMatchForExit(employeeId: string, shift: ExitShiftRules, db: ExitRulesReader = prisma): Promise<ShiftMatchResult> {
   const { shiftTemplateId } = shift;
   if (!shiftTemplateId) return { case: "NO_MATCH", template: null, differenceMinutes: null };
   const frozen = effectiveShiftTemplate(shift, null);
   const [live, assignment] = await Promise.all([
-    frozen ? Promise.resolve(null) : prisma.shiftTemplate.findUnique({ where: { id: shiftTemplateId } }),
-    prisma.shiftAssignment.findUnique({ where: { employeeId_shiftTemplateId: { employeeId, shiftTemplateId } } }),
+    frozen ? Promise.resolve(null) : db.shiftTemplate.findUnique({ where: { id: shiftTemplateId } }),
+    db.shiftAssignment.findUnique({ where: { employeeId_shiftTemplateId: { employeeId, shiftTemplateId } } }),
   ]);
   const template: ShiftTemplateLike | null = frozen ?? live;
   if (!template) return { case: "NO_MATCH", template: null, differenceMinutes: null };
@@ -728,7 +795,21 @@ export async function evaluateShiftExit(
   try {
     const shift = closedShift ?? await (options.db ?? prisma).workShift.findUnique({ where: { id: workShiftId } });
     if (!shift) return;
-    await resolveOpenShiftOverflowAlert(workShiftId, "Resuelta automáticamente: la jornada se cerró con una salida registrada.", options.db);
+    // Evaluación flexible: fuera de turno, salida anticipada o tardía y jornada
+    // insuficiente dependen del turno trabajado, que se decide después. Jornada
+    // extendida y conceptos no dependen de él y se evalúan como siempre.
+    const flexible = await resolveFlexibleSession(employeeId, { id: workShiftId, startAt: shift.startAt }, options.db);
+    const deferred = Boolean(flexible);
+    // R4.4: el fichador la señaló comparando con el turno PROGRAMADO. En una
+    // jornada flexible sólo es un posible olvido si también terminó el turno que
+    // la persona pudo haber empezado: un alternativo completo no lo es.
+    const forgottenExit = flexible && options.rotationExit ? shiftOverBeforeExit(shift.startAt, actualAt, flexible.scheduled, flexible.templates) : null;
+    const rotationExit = flexible && !forgottenExit ? undefined : options.rotationExit;
+    const reviewedForgottenExit = forgottenExit
+      ? (await (options.db ?? prisma).shiftAlert.findFirst({ where: { workShiftId, type: "POSIBLE_OLVIDO_SALIDA", status: { not: "PENDIENTE" } }, select: { id: true } })) !== null
+      : false;
+    // Con un posible olvido vigente, la salida registrada no lo da por aclarado.
+    if (!forgottenExit) await resolveOpenShiftOverflowAlert(workShiftId, "Resuelta automáticamente: la jornada se cerró con una salida registrada.", options.db);
     // Etapa 13B: `resolveMatchForExit` nunca busca contra turnos ajenos — usa
     // exclusivamente `shift.shiftTemplateId`, ya resuelto en el ingreso
     // (Etapa 13A: siempre el turno propio del empleado cuando aplica ese
@@ -737,7 +818,7 @@ export async function evaluateShiftExit(
     // salida sin exigir ShiftAssignment (G6) y la salida programada sale del
     // inicio programado del bloque. Jornadas legacy: exactamente como antes.
     const blockStartAt = isRotationBlockShift(shift) ? shift.scheduledStartAt : null;
-    const match = isRotationBlockShift(shift) ? await resolveMatchForBlock(shift) : await resolveMatchForExit(employeeId, shift);
+    const match = isRotationBlockShift(shift) ? await resolveMatchForBlock(shift, options.db) : await resolveMatchForExit(employeeId, shift, options.db);
 
     // R4.5 (§25.7): jornada legacy que adoptó su plantilla en un franco o un
     // feriado no convocado — no había turno exigible: sin alertas de turno
@@ -746,17 +827,17 @@ export async function evaluateShiftExit(
     // Jornada extendida y conceptos siguen evaluándose (anomalías propias).
     const legacyTemplate = !blockStartAt && match.template && match.case !== "GENERAL_UNASSIGNED" ? match.template : null;
     const withoutEnforceableShift = legacyTemplate
-      ? hasNoEnforceableShift(await loadEntryDayFacts(employeeId, workShiftOperationalDateKey(shift.startAt, legacyTemplate, null)))
+      ? hasNoEnforceableShift(await loadEntryDayFacts(employeeId, workShiftOperationalDateKey(shift.startAt, legacyTemplate, null), options.db))
       : false;
     const punctualityResult = evaluateExitPunctuality({ match, startAt: shift.startAt, actualExitAt: actualAt, scheduledStartAt: blockStartAt });
-    const punctuality = withoutEnforceableShift ? { ...punctualityResult, lateLeave: false, earlyLeave: false } : punctualityResult;
+    const punctuality = withoutEnforceableShift || deferred ? { ...punctualityResult, lateLeave: false, earlyLeave: false } : punctualityResult;
 
     // Etapa 10D: régimen (si tiene extendedShiftAlertMinutes seteado) gana por
     // sobre el umbral del turno para decidir JORNADA_EXTENDIDA — ver
     // evaluateWorkedDuration para la prioridad exacta (Régimen → Turno → Default).
-    const regime = await resolveActiveWorkRegime(employeeId, shift.startAt);
+    const regime = await resolveActiveWorkRegime(employeeId, shift.startAt, options.db);
     const overlap = evaluateOutOfShiftWorkday({ match, actualStartAt: shift.startAt, actualEndAt: actualAt, scheduledStartAt: blockStartAt });
-    const outsideShift = !withoutEnforceableShift && regime?.kind !== "SIN_TURNO" && overlap.evaluated && overlap.outsideShift;
+    const outsideShift = !deferred && !withoutEnforceableShift && regime?.kind !== "SIN_TURNO" && overlap.evaluated && overlap.outsideShift;
     if (outsideShift) {
       // La alerta temprana de ingreso puede haber sido notificada y no puede
       // "desenviarse". Se conserva el historial, pero deja de quedar activa
@@ -774,7 +855,7 @@ export async function evaluateShiftExit(
     // ENABLED/DISABLED_FOR_EMPLOYEE (evidencia real de una asignación).
     const durationTemplate = match.case === "GENERAL_UNASSIGNED" ? null : match.template;
     const durationResult = evaluateWorkedDuration({ totalMinutes: shift.totalMinutes ?? 0, template: durationTemplate, regimeMaximumMinutes: regime?.extendedShiftAlertMinutes ?? null });
-    const duration = withoutEnforceableShift ? { ...durationResult, insufficientHours: false } : durationResult;
+    const duration = withoutEnforceableShift || deferred ? { ...durationResult, insufficientHours: false } : durationResult;
 
     const byStatus = (status: ClassifiedSegmentAlertInput["conceptStatus"]) => classifiedSegments.filter((segment) => segment.conceptStatus === status);
     const noHabilitadoCount = byStatus("CONCEPTO_NO_HABILITADO").length;
@@ -795,14 +876,16 @@ export async function evaluateShiftExit(
     // Es una anomalía relevante: UN solo aviso para la situación, el que ya
     // elige la prioridad de salida, con su contexto. Por la condición del
     // disparador siempre corresponde SALIDA_TARDIA; si por configuración no
-    // disparara ninguna, se avisa igual con SALIDA_TARDIA.
-    const rotationExit = options.rotationExit;
-    if (rotationExit && !notifiableWinner) {
+    // disparara ninguna, se avisa igual con SALIDA_TARDIA. En una jornada
+    // flexible no se afirma una salida tardía: es POSIBLE_OLVIDO_SALIDA.
+    if (forgottenExit) {
+      notifiableWinner ??= "POSIBLE_OLVIDO_SALIDA";
+    } else if (rotationExit && !notifiableWinner) {
       fired.SALIDA_TARDIA = true;
       notifiableWinner = "SALIDA_TARDIA";
     }
     const winnerMessage = rotationExit
-      ? `Registró la salida a las ${hhmm(actualAt)} del turno de las ${hhmm(rotationExit.previousBlock.scheduledStartAt)} a las ${hhmm(rotationExit.previousBlock.scheduledEndAt)}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. Revisá si corresponde a una jornada extendida o a un olvido de salida.`
+      ? `Registró la salida a las ${hhmm(actualAt)}${forgottenExit ? "" : ` del turno de las ${hhmm(rotationExit.previousBlock.scheduledStartAt)} a las ${hhmm(rotationExit.previousBlock.scheduledEndAt)}`}, cerca de su turno de las ${hhmm(rotationExit.nextBlock.scheduledStartAt)}${rotationExit.confirmed ? ", y confirmó en el fichador que quería registrar esa salida" : ""}. ${forgottenExit ? `Había ingresado a las ${hhmm(shift.startAt)}: por la entrada podría ser el turno de las ${hhmm(forgottenExit.startAt)} a las ${hhmm(forgottenExit.endAt)}, que ya había terminado. ` : ""}Revisá si corresponde a una jornada extendida o a un olvido de salida.`
       : undefined;
     const messageFor = (type: ShiftAlertTypeValue) => (type === notifiableWinner ? winnerMessage : undefined);
 
@@ -825,6 +908,10 @@ export async function evaluateShiftExit(
     if ((!outsideShift && punctuality.lateLeave) || (rotationExit && notifiableWinner === "SALIDA_TARDIA")) {
       await createShiftAlert({ employeeId, workShiftId, type: "SALIDA_TARDIA", actualAt, scheduledAt: punctuality.scheduledExitAt ?? rotationExit?.previousBlock.scheduledEndAt ?? undefined, differenceMinutes: punctuality.differenceMinutes ?? rotationExit?.minutesAfterScheduledEnd ?? null, notify: notifiableWinner === "SALIDA_TARDIA", message: messageFor("SALIDA_TARDIA"), db: options.db });
     }
+    // Si una persona ya lo revisó con la jornada abierta, no se reabre.
+    if (forgottenExit && !reviewedForgottenExit) {
+      await createShiftAlert({ employeeId, workShiftId, type: "POSIBLE_OLVIDO_SALIDA", actualAt, scheduledAt: forgottenExit.endAt, differenceMinutes: forgottenExit.minutesAfterEnd, notify: notifiableWinner === "POSIBLE_OLVIDO_SALIDA", message: messageFor("POSIBLE_OLVIDO_SALIDA"), db: options.db });
+    }
     if (duration.insufficientHours) {
       await createShiftAlert({ employeeId, workShiftId, type: "JORNADA_INSUFICIENTE", actualAt, differenceMinutes: shift.totalMinutes, notify: notifiableWinner === "JORNADA_INSUFICIENTE", message: messageFor("JORNADA_INSUFICIENTE"), db: options.db });
     }
@@ -844,7 +931,7 @@ export async function evaluateShiftExit(
       severity: "critical",
       employeeId,
       workShiftId,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }

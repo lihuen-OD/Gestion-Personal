@@ -165,7 +165,7 @@ Logs nuevos, todos sin PII (sólo `dateKey`, contadores, y el propio `key` del j
 ATTENDANCE_INACTIVITY_CHECKPOINT_BOOTSTRAPPED { dateKey }
 ATTENDANCE_INACTIVITY_CATCHUP_STARTED { from, to, count }
 ATTENDANCE_INACTIVITY_CATCHUP_DATE_PROCESSED { dateKey, detected }
-ATTENDANCE_INACTIVITY_CATCHUP_DATE_FAILED { severity: "critical", dateKey, error }
+ATTENDANCE_INACTIVITY_CATCHUP_DATE_FAILED { severity: "critical", dateKey, code }
 ATTENDANCE_INACTIVITY_CATCHUP_FAILED { severity: "critical", error }   // en clockPunchMaintenance.ts, fallo inesperado fuera del loop de fechas
 ATTENDANCE_INACTIVITY_DETECTED { ranDates, detectedTotal, bootstrapped, failedDate? }  // resumen, sólo si hubo algo que loguear
 ```

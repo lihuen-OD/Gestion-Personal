@@ -1,10 +1,12 @@
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import { timeEntriesRepository } from "./timeEntries.repository";
 import { notifyMissingExit } from "./timeEntries.service";
 import { storageFilesRepository } from "../../shared/storage/storageFiles.repository";
 import { runAttendanceInactivityCatchUp } from "./attendanceInactivityScheduler";
 import { checkMissingExpectedEntries } from "./missingEntry.service";
 import { runMissingEntryCatchUp } from "./missingEntryScheduler";
+import { runFlexibleShadowEvaluations, runFlexibleShiftEvaluations } from "../shifts/flexibleShiftEvaluation.service";
 import { checkMissingOutRisk } from "../shifts/openShiftMonitor.service";
 import { clockDevicesService } from "../clock-devices/clockDevices.service";
 import { processStorageArchiveBatch } from "../../shared/storage/storageArchive.worker";
@@ -37,7 +39,7 @@ async function runMaintenanceTick() {
           console.error("CLOCK_WORK_SHIFT_NOTIFY_FAILED", {
             severity: "critical",
             workShiftId: item.workShiftId,
-            error: error instanceof Error ? error.message : String(error),
+            code: errorCode(error),
           });
         }
       }
@@ -47,7 +49,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("CLOCK_MISSING_OUT_RISK_CHECK_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -56,15 +58,29 @@ async function runMaintenanceTick() {
     // resolveWorkObligationCandidates/isToleranceExpired ya deciden por sí
     // solos si hay algo que hacer, y la idempotencia de
     // AttendanceInactivityIncident hace seguro reevaluar cada tick.
+    let missingEntryChecked = false;
     try {
       const missingEntry = await withTransferScope("checkMissingExpectedEntries", () => checkMissingExpectedEntries(new Date(now)));
       if (missingEntry.created > 0 || missingEntry.resolved > 0) {
         console.info("MISSING_EXPECTED_ENTRY_CHECKED", missingEntry);
       }
+      missingEntryChecked = true;
     } catch (error) {
       console.error("MISSING_EXPECTED_ENTRY_CHECK_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
+      });
+    }
+
+    // Evaluación diferida de los grupos flexibles
+    // (SMART_ATTENDANCE_NOTIFICATIONS.md §B). Después de vencer jornadas abiertas.
+    try {
+      const flexible = await withTransferScope("flexibleShiftEvaluations", () => runFlexibleShiftEvaluations(new Date(now)));
+      if (flexible.evaluated > 0 || flexible.failed > 0) console.info("FLEXIBLE_SHIFT_EVALUATED", flexible);
+    } catch (error) {
+      console.error("FLEXIBLE_SHIFT_EVALUATION_RUN_FAILED", {
+        severity: "critical",
+        code: errorCode(error),
       });
     }
 
@@ -120,7 +136,7 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("ATTENDANCE_INACTIVITY_CATCHUP_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
 
@@ -135,9 +151,14 @@ async function runMaintenanceTick() {
     } catch (error) {
       console.error("MISSING_ENTRY_CATCHUP_FAILED", {
         severity: "critical",
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
     }
+
+    // Sombra: compara con lo que generaron los pasos de arriba, así que va
+    // después de todos; ninguno la espera. Cada fecha exige además que los dos
+    // catch-up la hayan terminado (sus puntos de control), en éste u otro tick.
+    if (missingEntryChecked) await withTransferScope("flexibleShiftShadow", () => runFlexibleShadowEvaluations(new Date(now)));
 
     // F12-PERF-4: archivo a Google Drive al final del tick — sus uploads
     // (segundos cada uno) nunca demoran los chequeos de asistencia de arriba.
