@@ -7,8 +7,11 @@ import type { CreateWorkRegimeInput, ListWorkRegimeEmployeesQuery, ListWorkRegim
 // Régimen vigente de un empleado en una fecha calendario dada: vigente si
 // effectiveFrom <= fecha y (effectiveTo es null o effectiveTo >= fecha). Si
 // hay mas de una fila vigente, gana la de effectiveFrom mas reciente.
-export function findActiveEmployeeWorkRegime(employeeId: string, referenceDate: Date) {
-  return prisma.employeeWorkRegime.findFirst({
+/** `db`: quien ya está en una transacción lee por ella, sin pedir otra conexión. */
+export type WorkRegimeReader = Pick<PrismaTransactionClient, "employeeWorkRegime">;
+
+export function findActiveEmployeeWorkRegime(employeeId: string, referenceDate: Date, db: WorkRegimeReader = prisma) {
+  return db.employeeWorkRegime.findFirst({
     where: {
       employeeId,
       effectiveFrom: { lte: referenceDate },
@@ -25,8 +28,8 @@ export function findActiveEmployeeWorkRegime(employeeId: string, referenceDate: 
 // consulta por empleado. Mismo criterio de vigencia; el desempate
 // (effectiveFrom más reciente gana) lo aplica el caller agrupando por
 // employeeId sobre este mismo orderBy.
-export function findActiveEmployeeWorkRegimesForDate(referenceDate: Date, employeeIds?: string[]) {
-  return prisma.employeeWorkRegime.findMany({
+export function findActiveEmployeeWorkRegimesForDate(referenceDate: Date, employeeIds?: string[], db: WorkRegimeReader = prisma) {
+  return db.employeeWorkRegime.findMany({
     where: {
       // NT4: filtro opcional por empleados (cierre automático de jornadas excedidas).
       ...(employeeIds ? { employeeId: { in: employeeIds } } : {}),

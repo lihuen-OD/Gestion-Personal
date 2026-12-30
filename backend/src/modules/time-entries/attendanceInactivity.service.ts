@@ -1,11 +1,12 @@
-import { EmployeeStatus } from "@prisma/client";
+import { EmployeeStatus, type Prisma } from "@prisma/client";
 import { env } from "../../config/env";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { lockEmployeeDays } from "../employee-day-offs/employeeDayLock";
 import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.repository";
-import { argentinaCalendarDate, argentinaDateParts, argentinaDayRange, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
+import { argentinaCalendarDate, argentinaDateKey, argentinaDateParts, argentinaDayRange, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
+import { DISCARDED_SHIFT_STATUSES, employeesWithFlexibleDay, flexibleAttendanceDates, hasFlexibleDatesAround, type AttendanceDateDb } from "../shifts/flexibleShiftPolicy";
 import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
 import { isStillObligated, loadHolidayObligations, type HolidayObligations } from "../shifts/holidayObligation";
 import { closestOccurrence } from "../shifts/workShiftEvaluation.service";
@@ -14,6 +15,7 @@ import { effectiveBlocksAround, resolveRotationObligations, type RotationObligat
 import type { LoadedRotationTemplate } from "../shifts/rotationPlan.loader";
 import type { ExpectedBlock } from "../shifts/rotationPlan";
 import { isRestorable, loadCurrentHolidayIncidents, reopenIncidents, restorableIncidents, type HolidayIncident } from "./holidayIncidents";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
 import { calendarDayEventAt } from "../workforce-management/notificationListing";
 import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-management/employeeNotificationRecipients";
 
@@ -43,7 +45,7 @@ export type OperationalDateRanges = ReturnType<typeof operationalDateRanges>;
 
 /** Lo que necesita la evidencia precisa de una obligación de ingreso. */
 type EntryObligation = Pick<WorkObligationCandidate, "employeeId" | "scheduledStartAt"> & { template: Pick<WorkObligationCandidate["template"], "startTime"> };
-type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShift" | "timeEntry">;
+type EvidenceReader = AttendanceDateDb & Pick<PrismaTransactionClient, "attendancePunch" | "timeEntry">;
 
 /**
  * Etapa 15M.19B: qué cuenta como "evidencia de actividad" para un conjunto
@@ -56,15 +58,51 @@ type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShi
  * (resuelto por ShiftAssignment, no por Employee). Misma semántica de
  * siempre: fichada, jornada iniciada o carga horaria manual/automática
  * cualquiera cuenta como "hubo actividad" — no distingue tipo ni fuente.
+ * Única excepción: lo de una jornada flexible que pertenece a otra fecha, que ya
+ * justifica aquélla (SMART_ATTENDANCE_NOTIFICATIONS.md §B.2).
  */
 export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[], ranges: OperationalDateRanges, db: EvidenceReader = prisma): Promise<Set<string>> {
-  if (!employeeIds.length) return new Set();
+  const active = await employeesWithActivity(employeeIds, ranges, [], db);
+  const dateKey = calendarDateKey(ranges.operationalDate);
+  if (!active.size || !(await hasFlexibleDatesAround(dateKey, db))) return active;
+  const shifts = await db.workShift.findMany({
+    where: { employeeId: { in: [...active] }, startAt: { gte: new Date(+ranges.localStart - 24 * 60 * 60 * 1000), lt: ranges.localEnd }, status: { notIn: DISCARDED_SHIFT_STATUSES } },
+    select: { id: true, employeeId: true, startAt: true },
+  });
+  const dateOf = await flexibleAttendanceDates(shifts, db);
+  const foreign = shifts.filter(({ id }) => (dateOf.get(id) ?? dateKey) !== dateKey);
+  if (!foreign.length) return active;
+  const affected = new Set(foreign.map((shift) => shift.employeeId));
+  const own = await employeesWithActivity([...affected], ranges, foreign.map((shift) => shift.id), db);
+  return new Set([...active].filter((employeeId) => !affected.has(employeeId) || own.has(employeeId)));
+}
+
+/** Con alguna fichada, jornada u horas en el día, sin contar las de `exceptShiftIds`. */
+async function employeesWithActivity(employeeIds: string[], ranges: OperationalDateRanges, exceptShiftIds: string[], db: EvidenceReader): Promise<Set<string>> {
+  const [notIn, inExcepted] = [{ notIn: exceptShiftIds }, { some: { id: { in: exceptShiftIds } } }];
+  const excepting = exceptShiftIds.length > 0;
   const [punches, workShifts, timeEntries] = await Promise.all([
-    db.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    db.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd } }, select: { employeeId: true }, distinct: ["employeeId"] }),
-    db.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate } }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.attendancePunch.findMany({ where: { employeeId: { in: employeeIds }, timestamp: { gte: ranges.localStart, lt: ranges.localEnd }, ...(excepting ? { NOT: { OR: [{ startWorkShifts: inExcepted }, { endWorkShifts: inExcepted }] } } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.workShift.findMany({ where: { employeeId: { in: employeeIds }, startAt: { gte: ranges.localStart, lt: ranges.localEnd }, ...(excepting ? { id: notIn } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
+    db.timeEntry.findMany({ where: { employeeId: { in: employeeIds }, date: { gte: ranges.operationalDate, lt: ranges.nextOperationalDate }, ...(excepting ? { OR: [{ workShiftId: null }, { workShiftId: notIn }] } : {}) }, select: { employeeId: true }, distinct: ["employeeId"] }),
   ]);
   return new Set([...punches, ...workShifts, ...timeEntries].map((row) => row.employeeId));
+}
+
+const ENTRY_PUNCH_SELECT = { employeeId: true, timestamp: true, startWorkShifts: { select: { id: true, startAt: true } } } as const;
+type EntryPunch = Prisma.AttendancePunchGetPayload<{ select: typeof ENTRY_PUNCH_SELECT }>;
+type EntryEvidenceReader = AttendanceDateDb & Pick<PrismaTransactionClient, "attendancePunch">;
+
+/**
+ * De los ingresos que coinciden con una obligación de `dateKey`, los que la
+ * justifican: se descarta el que abrió una jornada flexible de otra fecha, aunque
+ * su post-proceso no haya corrido (`flexibleAttendanceDates`). NORMAL sigue igual.
+ */
+async function withoutEntriesOfOtherDates<T extends { punch: EntryPunch; dateKey: string }>(matches: readonly T[], db: EntryEvidenceReader): Promise<T[]> {
+  const shifts = new Map(matches.flatMap(({ punch }) => (punch.startWorkShifts ?? []).map((shift) => [shift.id, { ...shift, employeeId: punch.employeeId }])));
+  if (!shifts.size) return [...matches];
+  const dateOf = await flexibleAttendanceDates([...shifts.values()], db);
+  return matches.filter(({ punch, dateKey }) => (punch.startWorkShifts ?? []).every(({ id }) => (dateOf.get(id) ?? dateKey) === dateKey));
 }
 
 /**
@@ -102,7 +140,7 @@ export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[],
  *   (ShiftAlert), un sistema totalmente independiente que esta función no
  *   toca.
  */
-export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: EntryObligation[], db: Pick<PrismaTransactionClient, "attendancePunch"> = prisma): Promise<Set<string>> {
+export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: EntryObligation[], db: EntryEvidenceReader = prisma): Promise<Set<string>> {
   if (!candidates.length) return new Set();
   const employeeIds = candidates.map((candidate) => candidate.employeeId);
   const times = candidates.map((candidate) => candidate.scheduledStartAt.getTime());
@@ -112,26 +150,20 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: Entry
 
   const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
-    select: { employeeId: true, timestamp: true },
+    select: ENTRY_PUNCH_SELECT,
   });
 
-  const timestampsByEmployee = new Map<string, Date[]>();
+  const punchesByEmployee = new Map<string, EntryPunch[]>();
   for (const punch of punches) {
-    const list = timestampsByEmployee.get(punch.employeeId) ?? [];
-    list.push(punch.timestamp);
-    timestampsByEmployee.set(punch.employeeId, list);
+    const list = punchesByEmployee.get(punch.employeeId) ?? [];
+    list.push(punch);
+    punchesByEmployee.set(punch.employeeId, list);
   }
 
-  const matched = new Set<string>();
-  for (const candidate of candidates) {
-    const timestamps = timestampsByEmployee.get(candidate.employeeId);
-    if (!timestamps?.length) continue;
-    const satisfiesThisObligation = timestamps.some(
-      (timestamp) => closestOccurrence(timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime(),
-    );
-    if (satisfiesThisObligation) matched.add(candidate.employeeId);
-  }
-  return matched;
+  const matches = candidates.flatMap((candidate) => (punchesByEmployee.get(candidate.employeeId) ?? [])
+    .filter((punch) => closestOccurrence(punch.timestamp, candidate.template.startTime).scheduledAt.getTime() === candidate.scheduledStartAt.getTime())
+    .map((punch) => ({ punch, dateKey: argentinaDateKey(candidate.scheduledStartAt) })));
+  return new Set((await withoutEntriesOfOtherDates(matches, db)).map(({ punch }) => punch.employeeId));
 }
 
 /**
@@ -146,7 +178,7 @@ export async function findEmployeeIdsWithMatchingEntryEvidence(candidates: Entry
  * Devuelve las `obligationKey` con evidencia. Asignar no es puntualidad
  * (eso es R4.4). Consultas: resolución efectiva en lote + una de fichadas.
  */
-export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pick<ExpectedBlock<LoadedRotationTemplate>, "employeeId" | "operationalDate">>, db: Pick<PrismaTransactionClient, "attendancePunch"> & RotationObligationReader = prisma): Promise<Set<string>> {
+export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pick<ExpectedBlock<LoadedRotationTemplate>, "employeeId" | "operationalDate">>, db: EntryEvidenceReader & RotationObligationReader = prisma): Promise<Set<string>> {
   const satisfied = new Set<string>();
   if (!blocks.length) return satisfied;
   const employeeIds = [...new Set(blocks.map((block) => block.employeeId))];
@@ -163,13 +195,13 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pic
   const windowEnd = new Date(Math.max(...allCandidates.map((block) => block.scheduledEndAt.getTime())));
   const punches = await db.attendancePunch.findMany({
     where: { employeeId: { in: employeeIds }, type: "INGRESO", timestamp: { gte: windowStart, lt: windowEnd } },
-    select: { employeeId: true, timestamp: true },
+    select: ENTRY_PUNCH_SELECT,
   });
-  for (const punch of punches) {
+  const matches = punches.flatMap((punch) => {
     const assignment = assignInstantToBlock(punch.timestamp, candidatesByEmployee.get(punch.employeeId) ?? []);
-    if (assignment.kind === "ASSIGNED") satisfied.add(assignment.block.obligationKey);
-  }
-  return satisfied;
+    return assignment.kind === "ASSIGNED" ? [{ punch, dateKey: assignment.block.operationalDate, obligationKey: assignment.block.obligationKey }] : [];
+  });
+  return new Set((await withoutEntriesOfOtherDates(matches, db)).map((match) => match.obligationKey));
 }
 
 /**
@@ -186,9 +218,9 @@ export async function findSatisfiedBlockObligationKeys(blocks: ReadonlyArray<Pic
  * pasa a FAILED). `startedAt` usa el reloj de la aplicación, el mismo de la
  * fichada y de este chequeo.
  */
-async function inFlightEntryAttempts(employeeIds: string[], asOf: Date) {
+export async function inFlightEntryAttempts(employeeIds: string[], asOf: Date, db: Pick<PrismaTransactionClient, "clockPunchAttempt"> = prisma) {
   if (!employeeIds.length) return [];
-  return prisma.clockPunchAttempt.findMany({
+  return db.clockPunchAttempt.findMany({
     where: { employeeId: { in: employeeIds }, punchType: "INGRESO", status: "PROCESSING", startedAt: { gte: new Date(asOf.getTime() - env.CLOCK_ATTEMPT_PROCESSING_TTL_MS) } },
     select: { employeeId: true, startedAt: true },
   });
@@ -274,7 +306,7 @@ export const INACTIVITY_CANDIDATE_SELECT = {
  * bloque). R4.3b (§25.5): por incidente, una transacción que PRIMERO reclama
  * el aviso con un único UPDATE … WHERE notifiedAt IS NULL (y sigue PENDIENTE:
  * una exclusión o franco posterior ya lo resolvió) y sólo si lo ganó
- * crea las filas `SystemNotification` — se confirman juntos o ninguno. Dos
+ * registra el hecho en la notificación de la jornada — se confirman juntos o ninguno. Dos
  * ejecuciones concurrentes nunca avisan dos veces; un fallo antes de confirmar
  * deja `notifiedAt` en NULL y el próximo tick/catch-up lo reintenta.
  * Garantía limitada a los registros internos `SystemNotification`: este flujo
@@ -301,21 +333,16 @@ export async function claimAndNotifyInactivityIncidents<I extends { id: string; 
       const claim = await tx.attendanceInactivityIncident.updateMany({ where: { id: incident.id, notifiedAt: null, status: "PENDIENTE" }, data: { notifiedAt: new Date() } });
       if (claim.count !== 1) return;
       claimed = true;
-      if (recipients.length) {
-        await tx.systemNotification.createMany({
-          data: recipients.map((recipientUserId) => ({
-            recipientUserId,
-            type,
-            priority: "ALTA" as const,
-            title,
-            message: buildMessage(incident),
-            entityType: "AttendanceInactivityIncident",
-            entityId: incident.id,
-            eventAt: calendarDayEventAt(dateKey),
-            link: `/asistencia?observationDate=${dateKey}`,
-          })),
-        });
-      }
+      await recordAttendanceIncident(recipients, { employeeId: incident.employeeId, operationalDateKey: dateKey }, {
+        type,
+        priority: "ALTA",
+        title,
+        message: buildMessage(incident),
+        entityType: "AttendanceInactivityIncident",
+        entityId: incident.id,
+        eventAt: calendarDayEventAt(dateKey),
+        link: `/asistencia?observationDate=${dateKey}`,
+      }, tx);
     });
     if (claimed) notified += recipients.length;
   }
@@ -418,7 +445,8 @@ export async function restoreIncidentsWithObligation(tx: PrismaTransactionClient
  * Reabre, de las filas restituibles, sólo las que siguen siendo una ausencia:
  * la inactividad diaria exige cero actividad en el día; la falta de ingreso, que
  * no haya un ingreso de ese turno o bloque. Una novedad vigente justifica ambas
- * (`justified`).
+ * (`justified`). Si la fecha la decidió la evaluación flexible, vale su
+ * resultado: acá no se ve un turno alternativo.
  */
 async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, restorable: HolidayIncident[]): Promise<{ restored: Set<string>; justified: Set<string> }> {
   if (!restorable.length) return { restored: new Set(), justified: new Set() };
@@ -431,8 +459,10 @@ async function restoreAbsences(tx: PrismaTransactionClient, dateKey: string, res
   const active = await findEmployeeIdsWithActivityEvidence(daily, ranges, tx);
   const entered = await findEmployeeIdsWithMatchingEntryEvidence(fixed.map((row) => ({ ...row, template: { startTime: formatArgentinaTime(row.scheduledStartAt) } })), tx);
   const satisfied = await findSatisfiedBlockObligationKeys(scheduled.filter((row) => rotation.has(row.employeeId)), tx);
+  const evaluated = new Map((await tx.flexibleShiftEvaluation.findMany({ where: { employeeId: { in: restorable.map((row) => row.employeeId) }, operationalDate: ranges.operationalDate, shadow: false }, select: { employeeId: true, outcome: true } })).map((row) => [row.employeeId, row.outcome]));
   const absent = restorable.filter((row) => {
     if (justified.has(row.employeeId)) return false;
+    if (evaluated.has(row.employeeId)) return evaluated.get(row.employeeId) === "SIN_FICHADAS";
     if (!row.scheduledStartAt) return !active.has(row.employeeId);
     return rotation.has(row.employeeId) ? !satisfied.has(`${row.employeeId}|${row.scheduledStartAt.toISOString()}`) : !entered.has(row.employeeId);
   });
@@ -467,11 +497,15 @@ export async function detectAttendanceInactivity(dateKey: string): Promise<{ dat
   // SIN_ACTIVIDAD_REGISTRADA. Se excluye desde el principio, así el resultado
   // no depende del orden en que corran este proceso y el de falta de ingreso.
   const blockObligated = new Set(allCandidates.filter((candidate) => candidate.block).map((candidate) => candidate.employeeId));
+  // Evaluación flexible: registra ella la posible ausencia (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+  // Vale para los tres orígenes de la obligación: un turno que perdió el horario
+  // después de la fecha no la saca de la evaluación que la gobernaba.
+  const flexible = await employeesWithFlexibleDay(allCandidates, dateKey, [...convokedWithoutSchedule, ...unscheduledWithDailyControl]);
   const obligationCandidates = blockObligated.size ? allCandidates.filter((candidate) => !blockObligated.has(candidate.employeeId)) : allCandidates;
   // Convocados al feriado sin turno (§20): obligación de día sin horario; la
   // única alerta posible es ésta, al terminar el día. Lo mismo para un turno sin
   // horario fijo con control de ausencia diaria.
-  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule, ...unscheduledWithDailyControl])];
+  const obligationEmployeeIds = [...new Set([...obligationCandidates.map((candidate) => candidate.employeeId), ...convokedWithoutSchedule, ...unscheduledWithDailyControl])].filter((employeeId) => !flexible.has(employeeId));
   if (!obligationEmployeeIds.length) return { date: dateKey, detected: 0, notified: 0 };
 
   const [hasEvidence, excludedByNovelty] = await Promise.all([

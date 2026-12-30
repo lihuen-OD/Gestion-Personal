@@ -1,4 +1,5 @@
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import { jobCheckpointRepository } from "../../shared/jobs/jobCheckpoint.repository";
 import { nextCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { detectAttendanceInactivity, isInactivityCheckDue, previousOperationalDateKey } from "./attendanceInactivity.service";
@@ -109,7 +110,7 @@ export async function runAttendanceInactivityCatchUp(reference: Date = new Date(
       console.error("ATTENDANCE_INACTIVITY_CATCHUP_DATE_FAILED", {
         severity: "critical",
         dateKey,
-        error: error instanceof Error ? error.message : String(error),
+        code: errorCode(error),
       });
       return { ranDates, detectedTotal, bootstrapped, failedDate: dateKey };
     }

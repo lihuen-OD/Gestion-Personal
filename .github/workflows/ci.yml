@@ -138,7 +138,7 @@ jobs:
           DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci_migrations"
         run: >-
           npx tsx scripts/ci/migrate-clean-database.ts
-          --clone=clock_it_ci,clock_it_ci_devices,clock_it_ci_maint,clock_it_ci_perf,clock_it_ci_postprocess,clock_it_ci_dayoff,clock_it_ci_manual,deletion_it_ci,clock_it_ci_employee_minimal,clock_it_ci_novelty_coverage,clock_it_ci_novelty_recalc,clock_it_ci_user_supervision,clock_it_ci_notification_recipients,clock_it_ci_rotation_attendance,clock_it_ci_rotation_clock,clock_it_ci_rotation_admin,clock_it_ci_planta_sim,clock_it_ci_holiday_work,clock_it_ci_shift_group_scope,clock_it_ci_missing_exit_date,clock_it_ci_manual_precedence,clock_it_ci_holiday_default,clock_it_ci_unscheduled_shift,clock_it_ci_hour_concept_resp,clock_it_ci_hour_concept_resp_mig,clock_it_ci_manual_latency,clock_it_ci_finnegans_import_mig,clock_it_ci_finnegans_export,clock_it_ci_finnegans_export_scope_mig,clock_it_ci_finnegans_export_selection_mig
+          --clone=clock_it_ci,clock_it_ci_devices,clock_it_ci_maint,clock_it_ci_perf,clock_it_ci_postprocess,clock_it_ci_dayoff,clock_it_ci_manual,deletion_it_ci,clock_it_ci_employee_minimal,clock_it_ci_novelty_coverage,clock_it_ci_novelty_recalc,clock_it_ci_user_supervision,clock_it_ci_notification_recipients,clock_it_ci_rotation_attendance,clock_it_ci_rotation_clock,clock_it_ci_rotation_admin,clock_it_ci_planta_sim,clock_it_ci_holiday_work,clock_it_ci_shift_group_scope,clock_it_ci_missing_exit_date,clock_it_ci_manual_precedence,clock_it_ci_holiday_default,clock_it_ci_unscheduled_shift,clock_it_ci_hour_concept_resp,clock_it_ci_hour_concept_resp_mig,clock_it_ci_manual_latency,clock_it_ci_finnegans_import_mig,clock_it_ci_finnegans_export,clock_it_ci_finnegans_export_scope_mig,clock_it_ci_finnegans_export_selection_mig,clock_it_ci_attendance_notifications,clock_it_ci_flexible_shift,clock_it_ci_flexible_shift_migration
 
       # Suites opt-in que corren contra el schema actual, cada una en su propia
       # copia de la base recien migrada. Quedan afuera, a proposito, las dos de
@@ -188,6 +188,10 @@ jobs:
           FINNEGANS_EXPORT_SCOPE_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_finnegans_export_scope_mig"
           # FN6 D20: selección del lote Finnegans (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24)
           FINNEGANS_EXPORT_SELECTION_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_finnegans_export_selection_mig"
+          # Notificaciones de asistencia agrupadas (SMART_ATTENDANCE_NOTIFICATIONS.md)
+          ATTENDANCE_NOTIFICATIONS_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_attendance_notifications"
+          FLEXIBLE_SHIFT_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_flexible_shift"
+          FLEXIBLE_SHIFT_MIGRATION_IT_DATABASE_URL: "postgresql://ci:ci@localhost:5432/clock_it_ci_flexible_shift_migration"
         run: >-
           npx vitest run
           src/modules/clock/clock.integration.test.ts
@@ -220,6 +224,9 @@ jobs:
           src/modules/finnegans-export/finnegansExport.integration.test.ts
           src/modules/finnegans-export/finnegansExportScope.migration.integration.test.ts
           src/modules/finnegans-export/finnegansExportSelection.migration.integration.test.ts
+          src/modules/workforce-management/attendanceNotifications.integration.test.ts
+          src/modules/clock/flexibleShift.integration.test.ts
+          src/modules/shifts/flexibleShiftEvaluation.migration.integration.test.ts
 
   frontend:
     name: Frontend

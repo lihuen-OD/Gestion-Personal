@@ -9,7 +9,7 @@ import { argentinaCalendarDate, calendarDateKey, calendarDaysInclusive, formatAr
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
 import { evaluateSpecialHourRulesByDate, SpecialHourScopeHistoryMissingError } from "../time-entries/timeEntries.repository";
-import { formatMinutes } from "../time-entries/manualHoursConflict.service";
+import { formatMinutes } from "../../shared/datetime/duration";
 import { noveltiesRepository } from "./novelties.repository";
 import type { CoverageDayResult } from "./noveltyCoverage.engine";
 import { assertDocumentBatchSize, compensateNoveltyDocuments, persistNoveltyDocumentsWithin, uploadNoveltyDocuments } from "./noveltyDocuments";

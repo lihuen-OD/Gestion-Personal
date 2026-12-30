@@ -10,6 +10,7 @@
  * PROPIA, con el schema de este commit (`DATABASE_URL=<url> npx prisma db push --skip-generate`).
  * VACÍA la base al empezar. Nunca usa el DATABASE_URL del .env y verifica `current_database()`.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -70,7 +71,7 @@ describe.skipIf(!url)("PERF-5D — post-proceso durable de fichadas contra Postg
   const alertsOf = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId }, orderBy: { type: "asc" } });
   const notificationsOf = async (workShiftId: string) => {
     const alerts = await alertsOf(workShiftId);
-    return holder.systemNotification.findMany({ where: { OR: [{ entityType: "WorkShift", entityId: workShiftId }, { entityType: "ShiftAlert", entityId: { in: alerts.map((alert) => alert.id) } }] } });
+    return attendanceNotices(holder, { OR: [{ entityType: "WorkShift", entityId: workShiftId }, { entityType: "ShiftAlert", entityId: { in: alerts.map((alert) => alert.id) } }] });
   };
   // Destinatarios de asistencia de cada legajo del fixture: RRHH + su responsable horario.
   const RECIPIENTS = 2;

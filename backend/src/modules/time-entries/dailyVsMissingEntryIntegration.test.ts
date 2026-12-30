@@ -17,8 +17,16 @@ import { detectAttendanceInactivity } from "./attendanceInactivity.service";
  * `SystemNotification` para la misma ausencia, sin importar cuál de los dos
  * llegó primero.
  */
+// Cada hecho avisado queda como una fila por destinatario: agruparlas se prueba en attendanceNotifications.integration.test.ts.
+vi.mock("../workforce-management/attendanceNotifications", () => ({
+  recordAttendanceIncident: async (recipients: string[], _journey: unknown, incident: Record<string, unknown>, tx: { systemNotification: { createMany: (args: unknown) => unknown } }) => {
+    if (recipients.length) await tx.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...incident })) });
+  },
+}));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     clockPunchAttempt: { findMany: vi.fn(async () => []) },
     // R4.3b: sin membresías de rotación (camino legacy).
     shiftRotationCrewMember: { findMany: vi.fn(async () => []) },

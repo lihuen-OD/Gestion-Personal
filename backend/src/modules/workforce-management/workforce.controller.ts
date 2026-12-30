@@ -79,7 +79,7 @@ export const workforceController = {
   }) satisfies RequestHandler,
   unreadNotificationCount: (async (req,res)=>res.json({data:{count:await workforceService.unreadNotificationCount(req.user!)}})) satisfies RequestHandler,
   readNotification: (async (req,res)=>{
-    const data=await workforceService.markNotificationRead(requireParam(req,"id"),req.user!);
+    const data=await workforceService.markNotificationRead(requireParam(req,"id"),req.user!,undefined,req.body.revision);
     clearNotificationsListCache();
     res.json({data});
   }) satisfies RequestHandler,

@@ -2286,6 +2286,24 @@ Todas las rutas requieren `requireAuth`.
 | POST | `/groups` | RRHH | Crear grupo de turnos |
 | PATCH | `/groups/:id` | RRHH | Editar código, nombre, orden o estado |
 | DELETE | `/groups/:id` | RRHH | Eliminar un grupo sin plantillas ni rotaciones |
+| GET | `/groups/:id/evaluation-mode` | RRHH | Modalidad de evaluación vigente y su historia |
+| PUT | `/groups/:id/evaluation-mode` | RRHH | Definir la modalidad desde una fecha futura |
+| GET | `/groups/:id/flexible-evaluations` | RRHH | Resultados de la evaluación flexible o en sombra (`dateFrom`, `dateTo`, hasta 31 días; `page`, `take`) |
+| GET | `/groups/:id/flexible-evaluations/pending` | RRHH | Evaluaciones sin terminar (`page`, `take`) |
+| POST | `/groups/:id/flexible-evaluations/pending/retry` | RRHH | Reintentar ya lo que falló, agotado incluido |
+
+#### Evaluación flexible por grupo
+
+Fuente: `docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md` §B.
+
+- `PUT` recibe `{ mode: "NORMAL" | "FLEXIBLE_DIFERIDO", shadow: boolean, effectiveFrom: "AAAA-MM-DD" }`. `shadow` sólo con `NORMAL`. `effectiveFrom` hoy o anterior → `400 SHIFT_GROUP_MODE_NOT_FUTURE`. Repetir la fecha reemplaza el cambio programado.
+- `GET`/`PUT` devuelven `{ current: { mode, shadow, effectiveFrom }, history: [...] }`, con `createdAt` y `createdByName` en cada cambio. Sin configuración: `NORMAL`, `effectiveFrom: null`.
+- `GET /groups` agrega a cada grupo, **sólo para RRHH**, `evaluation: { mode, next: { mode, effectiveFrom } | null }`: la modalidad vigente y el próximo cambio programado. No informa la sombra.
+- La pantalla muestra `FLEXIBLE_DIFERIDO` como FLEXIBLE y siempre envía `shadow: false`; la sombra sólo se maneja por API.
+- `flexible-evaluations` devuelve `{ summary: { total, outcomes, comparison }, items, meta: { total, page, pageSize, hasMore } }`. `page` desde 1; `take` 1–100 (50 por defecto). `summary` es de **todo el rango**, no de la página. `comparison` (sólo filas en sombra): `bothNotify`, `onlyCurrent`, `onlyFlexible`, `noneNotifies`. Orden: fecha descendente, legajo, `id`. `scheduledShift` y `detectedShift` traen sólo `{ code, startTime, endTime }`; los umbrales no se devuelven. `detectedShift` sólo está confirmado con `TURNO_PROGRAMADO`, `TURNO_ALTERNATIVO` y `PROGRAMADO_INCOMPLETO`: con `ALTERNATIVO_INCOMPLETO` es el más probable y con `SALIDA_FALTANTE`, una hipótesis por la entrada. Las filas en sombra aparecen cuando los controles diarios terminaron la fecha (normalmente, al día siguiente).
+- `…/pending` devuelve `{ summary: { PENDIENTE?, AGOTADA? }, items, meta }`. Cada ítem: `{ id, operationalDate, shadow, scope: "EMPLEADO" | "FECHA", status: "PENDIENTE" | "AGOTADA", reason: "EN_CURSO" | "ERROR", attemptCount, nextAttemptAt, lastErrorCode, createdAt, employee | null }`. Una fecha completa (`FECHA`) aparece en todos los grupos. `lastErrorCode` puede ser `INTENTO_INTERRUMPIDO`: el proceso se cortó durante el último intento.
+- `…/pending/retry` devuelve `{ count }` y queda auditado. No toca las que están en curso.
+- Valores nuevos de `type` en `/alerts` (aditivos): `POSIBLE_INGRESO_TARDE`, `POSIBLE_SALIDA_ANTICIPADA`, `HORARIO_NO_IDENTIFICADO`. Sólo los crean grupos en `FLEXIBLE_DIFERIDO`.
 
 #### Filtros del listado de alertas (`GET /alerts`)
 
@@ -2455,11 +2473,15 @@ Al confirmar se crea una plantilla `ACTIVO` que copia grupo, tolerancias, límit
 - `after?=<cursor>` (página siguiente) o `through?=<cursor>` (ventana visible hasta esa fila inclusive), excluyentes.
 - `page?` (compatibilidad, sólo sin cursor) y `take?` (default 20, máximo 100).
 
-Orden: `eventAt DESC, createdAt DESC, id DESC`. El cursor es el `meta.nextCursor` de una respuesta anterior (`"<eventAt>_<createdAt>_<id>"`). Respuesta: `{ data, meta: { total, page, pageSize, hasMore, nextCursor } }`.
+Orden: `lastActivityAt DESC, createdAt DESC, id DESC`. El cursor es el `meta.nextCursor` de una respuesta anterior (`"<lastActivityAt>_<createdAt>_<id>"`). Respuesta: `{ data, meta: { total, page, pageSize, hasMore, nextCursor } }`.
 
 Cada item trae `id, type, priority, title, message, entityType?, entityId?, link?, status, eventAt, createdAt`:
-- `eventAt` es la fecha efectiva del hecho (inmutable, fijada al crear la notificación). Es la que se muestra, ordena y filtra.
+- `eventAt` es la fecha efectiva del hecho (inmutable, fijada al crear la notificación). Es la que se muestra y filtra.
 - `createdAt` es solo la creación técnica de la fila. Reemplaza al `eventDate` derivado de 15M.19E.
+
+También trae `operationalDate` (`AAAA-MM-DD` o `null`), `lastActivityAt` y `revision`. Con `operationalDate`, es una **notificación de asistencia agrupada** (`type: "ASISTENCIA_JORNADA"`, `entityType: "Employee"`; docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md): una por destinatario, legajo y jornada, con `incidents: [{ id, type, priority, title, message, entityType, link?, eventAt, state }]` en orden de ocurrencia. `state` es el estado vigente de ese hecho (`{ kind, status: PENDIENTE|RESUELTA|DESCARTADA, severity, differenceMinutes, resolvedAt, resolutionNote }`) o `null` si el legajo ya no está en el alcance del usuario. Desde esta etapa `ALERTA_FICHADA`, `FALTA_SALIDA`, `FALTA_INGRESO` y `SIN_ACTIVIDAD_REGISTRADA` llegan como `incidents[].type`; los avisos anteriores conservan su fila individual.
+
+`POST /notifications/:id/read` acepta `{ revision? }`, la versión que el usuario estaba viendo. En una **agrupada** (`operationalDate` no nulo) es obligatoria: sin ella, o si entró otra incidencia después, no marca y responde `{ data: { count: 0 } }`. Un aviso individual se marca sin `revision`, como siempre.
 
 Sólo para 4 valores de `entityType` llega además un `employee` ya resuelto (`{ id, legajo, firstName, lastName }`, select liviano — nunca el legajo completo):
 
@@ -2478,7 +2500,7 @@ El resto de `entityType` (cierres, correcciones, novedades pendientes) no trae `
 - **Responsables directos:** usuarios `NIVEL_2_SUPERVISION` `ACTIVO` con un `EmployeeAssignment` `TIME_RESPONSIBLE` vigente sobre el legajo. Vigente = mismo criterio que el alcance (`activeTimeResponsibleWhere` en `employeeAccess.ts`): `status` nulo/`ACTIVO`/`Activo`, `effectiveFrom` nulo o ≤ fecha, `effectiveTo` nulo o ≥ fecha (inclusivos).
 - **Nivel 3 heredados:** por cada responsable directo, los usuarios `NIVEL_3_CARGA_HORARIA` `ACTIVO` que ese Nivel 2 supervisa (`UserSupervisionAssignment`). Roles y estados de ambos lados se verifican al resolver: una relación desfasada no concede el aviso. `EmployeeAssignment.role` nunca se usa. Un Nivel 3 **restringido por grupos de turnos** (R8) sólo recibe el aviso si el legajo está en su alcance en la fecha del hecho (`employeeAccessWhereOnDate`); nunca hereda todo el Nivel 2 (desde 2026-12-17, `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`).
 
-Cada usuario recibe una sola fila por evento aunque llegue por varias vías. La vigencia se evalúa en la fecha del hecho, no en la de procesamiento: `ShiftAlert.actualAt` (alertas), inicio de la jornada (`FALTA_SALIDA`) y fecha operativa del incidente (`FALTA_INGRESO` / `SIN_ACTIVIDAD_REGISTRADA`). El cambio aplica a eventos nuevos: no hay backfill de notificaciones anteriores. Fuente única: `backend/src/modules/workforce-management/employeeNotificationRecipients.ts` (resolución en batch, a lo sumo 3 consultas por lote). El resto de las notificaciones (`NOVEDAD_PENDIENTE`, `CIERRE_MENSUAL`, `CORRECCION_HORARIA`) siguen siendo sólo para RRHH.
+Cada usuario recibe cada hecho una sola vez aunque llegue por varias vías. La vigencia se evalúa en la fecha del hecho, no en la de procesamiento: `ShiftAlert.actualAt` (alertas), inicio de la jornada (`FALTA_SALIDA`) y fecha operativa del incidente (`FALTA_INGRESO` / `SIN_ACTIVIDAD_REGISTRADA`). El cambio aplica a eventos nuevos: no hay backfill de notificaciones anteriores. Fuente única: `backend/src/modules/workforce-management/employeeNotificationRecipients.ts` (resolución en batch, a lo sumo 3 consultas por lote). El resto de las notificaciones (`NOVEDAD_PENDIENTE`, `CIERRE_MENSUAL`, `CORRECCION_HORARIA`) siguen siendo sólo para RRHH.
 
 **Lectura para el Nivel 3 restringido (desde 2026-12-17).** `GET /notifications`, `GET /notifications-unread-count` y `POST /notifications/:id/read` sólo devuelven, cuentan o marcan avisos de legajos en su alcance **vigente**, más los avisos generales. Un aviso de legajo sin referencia válida se oculta. El alcance se evalúa dentro de cada sentencia SQL. Para estos usuarios el listado no usa la caché de backend. Las filas históricas no se borran. Mismo contrato y formato de respuesta; Nivel 1, Nivel 2 y Nivel 3 sin restricción no cambian. Detalle: `docs/decisions/NOTIFICATION_SHIFT_GROUP_SCOPE.md`.
 

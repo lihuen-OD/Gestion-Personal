@@ -19,17 +19,15 @@ export const jobCheckpointRepository = {
    * Avanza el checkpoint a `dateKey`, nunca hacia atrás. Escrito para ser
    * seguro si dos instancias del proceso llegaran a correr al mismo tiempo
    * (hoy Render corre una sola instancia — ver §18 del diagnóstico 15M.18):
-   * el `upsert` garantiza que la fila exista, y el `updateMany` sólo mueve
+   * la inserción garantiza que la fila exista, y el `updateMany` sólo mueve
    * `lastProcessedDate` hacia adelante (`lt: date`), así que una escritura
    * "vieja" que llegue tarde nunca pisa un avance más reciente.
    */
   async advance(key: string, dateKey: string): Promise<void> {
     const date = argentinaCalendarDate(dateKey);
-    await prisma.jobCheckpoint.upsert({
-      where: { key },
-      create: { key, lastProcessedDate: date },
-      update: {},
-    });
+    // INSERT … ON CONFLICT DO NOTHING: `upsert` lee antes de insertar y falla
+    // (P2002) si otra instancia crea la fila a la vez.
+    await prisma.jobCheckpoint.createMany({ data: [{ key, lastProcessedDate: date }], skipDuplicates: true });
     await prisma.jobCheckpoint.updateMany({
       where: { key, lastProcessedDate: { lt: date } },
       data: { lastProcessedDate: date },

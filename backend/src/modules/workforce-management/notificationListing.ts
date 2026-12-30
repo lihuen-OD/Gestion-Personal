@@ -5,39 +5,40 @@ import { argentinaDateRangeBounds, argentinaDayRange } from "../../shared/dateti
  * Orden, cursor y filtro de fecha del listado de Notificaciones
  * (docs/decisions/NOTIFICATIONS_EVENT_ORDER.md).
  *
- * `eventAt` (fecha efectiva del hecho, inmutable) es la única fecha que se
- * muestra, ordena y filtra. `createdAt` e `id` sólo desempatan, para que el
- * orden sea total y estable aunque muchas filas compartan el mismo instante.
+ * `eventAt` (fecha efectiva del hecho o de la jornada, inmutable) es la que se
+ * muestra y filtra. El orden es por última actividad (`lastActivityAt`,
+ * SMART_ATTENDANCE_NOTIFICATIONS.md §4): una incidencia nueva sube la jornada.
+ * `createdAt` e `id` sólo desempatan, para que el orden sea total y estable.
  */
-export const NOTIFICATION_ORDER_BY = [{ eventAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] satisfies Prisma.SystemNotificationOrderByWithRelationInput[];
+export const NOTIFICATION_ORDER_BY = [{ lastActivityAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] satisfies Prisma.SystemNotificationOrderByWithRelationInput[];
 
 /** Posición de una fila en ese orden. Nunca un offset: no se corre cuando entran filas nuevas. */
-export type NotificationCursor = { eventAt: Date; createdAt: Date; id: string };
+export type NotificationCursor = { lastActivityAt: Date; createdAt: Date; id: string };
 
-// "<eventAt ISO>_<createdAt ISO>_<id>": legible, sin estado y con las tres claves del orden.
+// "<lastActivityAt ISO>_<createdAt ISO>_<id>": legible, sin estado y con las tres claves del orden.
 const ISO = String.raw`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z`;
 const CURSOR = new RegExp(`^(${ISO})_(${ISO})_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`);
 
 export function formatNotificationCursor(row: NotificationCursor): string {
-  return `${row.eventAt.toISOString()}_${row.createdAt.toISOString()}_${row.id}`;
+  return `${row.lastActivityAt.toISOString()}_${row.createdAt.toISOString()}_${row.id}`;
 }
 
 export function parseNotificationCursor(value: string): NotificationCursor | null {
-  const [, eventAtIso, createdAtIso, id] = CURSOR.exec(value) ?? [];
-  if (!eventAtIso || !createdAtIso || !id) return null;
-  const eventAt = new Date(eventAtIso);
+  const [, lastActivityAtIso, createdAtIso, id] = CURSOR.exec(value) ?? [];
+  if (!lastActivityAtIso || !createdAtIso || !id) return null;
+  const lastActivityAt = new Date(lastActivityAtIso);
   const createdAt = new Date(createdAtIso);
-  if (Number.isNaN(eventAt.getTime()) || Number.isNaN(createdAt.getTime())) return null;
-  return { eventAt, createdAt, id };
+  if (Number.isNaN(lastActivityAt.getTime()) || Number.isNaN(createdAt.getTime())) return null;
+  return { lastActivityAt, createdAt, id };
 }
 
 /** Filas estrictamente posteriores a `cursor` en el orden DESC (la página siguiente). */
 export function afterNotificationCursor(cursor: NotificationCursor): Prisma.SystemNotificationWhereInput {
   return {
     OR: [
-      { eventAt: { lt: cursor.eventAt } },
-      { eventAt: cursor.eventAt, createdAt: { lt: cursor.createdAt } },
-      { eventAt: cursor.eventAt, createdAt: cursor.createdAt, id: { lt: cursor.id } },
+      { lastActivityAt: { lt: cursor.lastActivityAt } },
+      { lastActivityAt: cursor.lastActivityAt, createdAt: { lt: cursor.createdAt } },
+      { lastActivityAt: cursor.lastActivityAt, createdAt: cursor.createdAt, id: { lt: cursor.id } },
     ],
   };
 }
@@ -73,15 +74,18 @@ export function calendarDayEventAt(dateKey: string): Date {
  * Los instantes viajan como ISO con zona: nunca dependen del TimeZone de la sesión.
  */
 const timestamptz = (value: Date) => Prisma.sql`${value.toISOString()}::timestamptz`;
-const orderKey = Prisma.sql`(n."eventAt", n."createdAt", n.id)`;
-const cursorKey = (cursor: NotificationCursor) => Prisma.sql`(${timestamptz(cursor.eventAt)}, ${timestamptz(cursor.createdAt)}, ${cursor.id})`;
+const orderKey = Prisma.sql`(n."lastActivityAt", n."createdAt", n.id)`;
+const cursorKey = (cursor: NotificationCursor) => Prisma.sql`(${timestamptz(cursor.lastActivityAt)}, ${timestamptz(cursor.createdAt)}, ${cursor.id})`;
 
-export const NOTIFICATION_ORDER_BY_SQL = Prisma.sql`ORDER BY n."eventAt" DESC, n."createdAt" DESC, n.id DESC`;
+export const NOTIFICATION_ORDER_BY_SQL = Prisma.sql`ORDER BY n."lastActivityAt" DESC, n."createdAt" DESC, n.id DESC`;
 
-/** `(eventAt, createdAt, id) < cursor` en orden de fila: equivale a `afterNotificationCursor`. */
+/** `(lastActivityAt, createdAt, id) < cursor` en orden de fila: equivale a `afterNotificationCursor`. */
 export function afterNotificationCursorSql(cursor: NotificationCursor): Prisma.Sql {
   return Prisma.sql`${orderKey} < ${cursorKey(cursor)}`;
 }
+
+/** Ídem, después de la última fila de la página (`page`, un CTE de la misma sentencia). */
+export const NOTIFICATION_AFTER_LAST_OF_PAGE_SQL = Prisma.sql`${orderKey} < (SELECT last."lastActivityAt", last."createdAt", last.id FROM page last ORDER BY last."lastActivityAt", last."createdAt", last.id LIMIT 1)`;
 
 /** Complemento de `afterNotificationCursorSql`: equivale a `throughNotificationCursor`. */
 export function throughNotificationCursorSql(cursor: NotificationCursor): Prisma.Sql {

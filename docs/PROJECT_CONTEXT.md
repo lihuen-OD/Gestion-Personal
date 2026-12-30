@@ -1,5 +1,12 @@
 # Project Context
 
+> Notificaciones de asistencia agrupadas (`docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md`,
+> 2026-12-29): una `SystemNotification` por destinatario, legajo y jornada
+> operativa, con sus hechos en `SystemNotificationIncident`. El orden pasa a
+> `lastActivityAt, createdAt, id DESC`. Migración sin aplicar en bases compartidas.
+> Además, evaluación flexible y diferida por grupo de turnos (§B): todos los
+> grupos en `NORMAL`; activarla o probarla en sombra requiere aprobación.
+
 > Notificaciones por fecha efectiva (`docs/decisions/NOTIFICATIONS_EVENT_ORDER.md`,
 > 2026-10-06): `SystemNotification.eventAt` (fecha del hecho de negocio,
 > persistida e inmutable) es la que la pantalla muestra, ordena y filtra

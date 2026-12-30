@@ -3,6 +3,7 @@ import { loadNoveltyCoverageForAccounting } from "../novelties/noveltyCoverageAc
 import { createHash } from "node:crypto";
 import { Prisma, type AttendanceInactivityIncident, type HourConceptKind, type WorkShift, type WorkShiftSource } from "@prisma/client";
 import { env } from "../../config/env";
+import { errorCode } from "../../shared/errors/errorCode";
 import type { AuditContext } from "../audit/audit.service";
 import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { AppError } from "../../shared/errors/AppError";
@@ -22,7 +23,8 @@ import { enqueueClockPunchPostProcess, entryPostProcess, exitPostProcess, rollov
 import { clockPunchMetric, measureClockPunchPhase } from "../../shared/observability/clockPunchTelemetry";
 import { ClockPunchCooldownConflict, clockPunchCooldownError, clockPunchCooldownGuard } from "./clockPunchCooldown";
 import { failedAttemptClockGuidance, failedAttemptRetryAfterSeconds } from "./clockAttemptErrorMeta";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident, type AttendanceNotificationDb } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import type { RecipientsReader } from "../workforce-management/employeeNotificationRecipients";
 import { evaluateShiftExit, notifyClassificationAlerts, flagOpenShiftOverflowForReview } from "../shifts/workShiftEvaluationRunner";
 import { blockDiagnosis, isBlockChangeFromUnblockedShift, isRotationBlockShift, classifyRotationEntry, classifyRotationExit, entryDiagnosis, noEffectiveRotationDiagnosis, type EffectiveRotationEntryClassification, type OpenBlockShift, type RotationEntryClassification, type RotationExitClassification } from "../shifts/rotationEntry";
@@ -105,7 +107,7 @@ async function evaluateShiftExitSafely(...args: Parameters<typeof evaluateShiftE
       severity: "critical",
       employeeId: args[0],
       workShiftId: args[1],
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -1017,7 +1019,7 @@ function clockPostProcessWriter(employeeId: string, request: ClockPunchPostProce
 // TIME_RESPONSIBLE en el día Argentina de inicio de la jornada).
 // PERF-5D: el post-proceso durable del rollover pasa `db` (su transacción) y
 // `rethrow` (un fallo reintenta el paso en vez de quedar sólo logueado).
-export async function notifyMissingExit(employeeId: string, workShiftId: string, startAt: Date, options: { db?: Pick<PrismaTransactionClient, "systemNotification"> & RecipientsReader; rethrow?: boolean; message?: string } = {}) {
+export async function notifyMissingExit(employeeId: string, workShiftId: string, startAt: Date, options: { db?: AttendanceNotificationDb & RecipientsReader; rethrow?: boolean; message?: string } = {}) {
   // Etapa 10E: best-effort — un fallo acá (ej. problema transitorio de DB)
   // no debe tirar abajo una fichada/rollover que ya se confirmó. El otro
   // llamador (clockPunchMaintenance.ts, cron) ya tenía su propio try/catch
@@ -1025,7 +1027,7 @@ export async function notifyMissingExit(employeeId: string, workShiftId: string,
   // (F0 del fichador standalone retiró los caminos legacy sin foto
   // clockInResolved/clockIn, que también lo llamaban.)
   try {
-    await notifyUsers(await attendanceRecipients(employeeId, startAt, options.db), {
+    await recordAttendanceIncident(await attendanceRecipients(employeeId, startAt, options.db), { employeeId, workShiftId }, {
       type: "FALTA_SALIDA",
       title: "Falta registrar la salida",
       // R4.4: el cambio de bloque explica la situación concreta.
@@ -1041,7 +1043,7 @@ export async function notifyMissingExit(employeeId: string, workShiftId: string,
     console.error("MISSING_EXIT_NOTIFY_FAILED", {
       severity: "warning",
       workShiftId,
-      error: error instanceof Error ? error.message : String(error),
+      code: errorCode(error),
     });
   }
 }
@@ -1336,7 +1338,7 @@ export const timeEntriesService = {
     // cierre dejó la jornada observada con su alerta; el aviso sale acá (sin
     // post-proceso en el cierre manual). Best-effort: nunca revierte el cierre.
     await notifyManualHoursConflict(created.workShift.id).catch((error: unknown) => {
-      console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, error: error instanceof Error ? error.message : String(error) });
+      console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, code: errorCode(error) });
     });
 
     await auditService.register({
@@ -1462,7 +1464,7 @@ export const timeEntriesService = {
       // alta dejó la jornada observada con su revisión; el aviso sale acá,
       // igual que en el cierre manual. Best-effort: nunca revierte el alta.
       await notifyManualHoursConflict(created.workShift.id).catch((error: unknown) => {
-        console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, error: error instanceof Error ? error.message : String(error) });
+        console.error("MANUAL_HOURS_CONFLICT_NOTIFY_FAILED", { severity: "warning", workShiftId: created.workShift.id, code: errorCode(error) });
       });
 
       await auditService.register({

@@ -98,7 +98,7 @@ export async function notifyManualHoursConflict(workShiftId: string, options: { 
     select: { id: true, employeeId: true, status: true, actualAt: true },
   });
   if (!alert || alert.status !== "PENDIENTE") return false;
-  await notifyShiftAlert({ id: alert.id, employeeId: alert.employeeId, type: MANUAL_HOURS_CONFLICT_ALERT_TYPE, actualAt: alert.actualAt }, options.db);
+  await notifyShiftAlert({ id: alert.id, employeeId: alert.employeeId, workShiftId, type: MANUAL_HOURS_CONFLICT_ALERT_TYPE, actualAt: alert.actualAt }, options.db);
   return true;
 }
 

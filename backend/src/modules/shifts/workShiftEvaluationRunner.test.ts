@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { Mock } from "vitest";
 import { prisma } from "../../shared/prisma/client";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import { createShiftAlert, evaluateShiftEntry, evaluateShiftExit, notifyClassificationAlerts, flagOpenShiftOverflowForReview, resolveOpenShiftOverflowAlert } from "./workShiftEvaluationRunner";
 import { buildTemplateRulesSnapshot } from "./templateRulesSnapshot";
 
@@ -13,8 +14,11 @@ import { buildTemplateRulesSnapshot } from "./templateRulesSnapshot";
  * otras alertas (jornada extendida, olvido de salida, descanso insuficiente,
  * etc.), que son ortogonales al regimen.
  */
+vi.mock("../workforce-management/attendanceNotifications", () => ({ recordAttendanceIncident: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     shiftAssignment: { findMany: vi.fn(), findUnique: vi.fn() },
     shiftTemplate: { findMany: vi.fn(), findUnique: vi.fn() },
     workShift: { update: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn() },
@@ -29,7 +33,6 @@ vi.mock("../../shared/prisma/client", () => ({
 
 vi.mock("../workforce-management/workforce.service", () => ({
   attendanceRecipients: vi.fn().mockResolvedValue([]),
-  notifyUsers: vi.fn().mockResolvedValue(undefined),
   // R4.5: feriados de la fecha operativa — por defecto, ninguno.
   workforceService: { holidayDatesInRange: vi.fn(async () => []) },
 }));
@@ -156,7 +159,7 @@ describe("JORNADA_FUERA_DE_TURNO — Etapa 15M.7D", () => {
     await evaluateShiftExit("employee-1", "shift-out", exitAt);
 
     expect(upsertedAlertTypes()).toEqual(expect.arrayContaining(["JORNADA_FUERA_DE_TURNO", "JORNADA_EXTENDIDA"]));
-    expect((notifyUsers as unknown as Mock).mock.calls.map((call) => call[1]?.title)).toEqual(["Jornada fuera de turno"]);
+    expect((recordAttendanceIncident as unknown as Mock).mock.calls.map((call) => call[2]?.title)).toEqual(["Jornada fuera de turno"]);
   });
 
   it("SIN_TURNO no evalúa jornada fuera de turno aunque conserve una asignación histórica habilitada", async () => {
@@ -328,7 +331,7 @@ describe("Etapa 13A — evaluateShiftEntry: ingreso anticipado usa el turno asig
   it("un fallo de notificación no bloquea la fichada ni la alerta ya creada (mismo patrón best-effort de la Etapa 10E)", async () => {
     mockedPrisma.shiftAssignment.findMany.mockResolvedValue([{ shiftTemplateId: "shift-0830", status: "HABILITADO" }]);
     mockedPrisma.shiftTemplate.findMany.mockResolvedValue([shift0830]);
-    vi.mocked(notifyUsers).mockRejectedValueOnce(new Error("fallo transitorio"));
+    vi.mocked(recordAttendanceIncident).mockRejectedValueOnce(new Error("fallo transitorio"));
 
     await expect(evaluateShiftEntry("employee-1", "shift-1", new Date("2026-08-18T11:00:00.000Z"))).resolves.toBeUndefined();
     expect(upsertedAlertTypes()).toContain("INGRESO_ANTICIPADO");
@@ -563,7 +566,7 @@ describe("Caso F — régimen laboral + vigencia/weekdays de la asignación (Eta
 
     expect(upsertedAlertTypes()).toEqual(["TRABAJO_NO_PROGRAMADO"]);
     expect(mockedPrisma.shiftAlert.upsert.mock.calls[0]![0]).toMatchObject({ create: { status: "RESUELTA", severity: "INFO" }, update: {} });
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("sin régimen vigente, el filtro de weekday se sigue aplicando igual: trabajo no programado informativo, sin aviso (R4.5)", async () => {
@@ -574,7 +577,7 @@ describe("Caso F — régimen laboral + vigencia/weekdays de la asignación (Eta
     await evaluateShiftEntry("employee-1", "shift-1", tuesdayFarFromShift);
 
     expect(upsertedAlertTypes()).toEqual(["TRABAJO_NO_PROGRAMADO"]);
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("Etapa 8K — asignación DESHABILITADO que no aplica hoy por weekday, con la fichada cerca del horario general del mismo turno, bajo régimen alertOnOutOfShift=false: no genera ruido (POSSIBLE_SHIFT_CONFIGURATION_MISSING ahora también es suprimible)", async () => {
@@ -1076,7 +1079,7 @@ describe("createShiftAlert — eventAt de la notificación (docs/decisions/NOTIF
     await createShiftAlert({ employeeId: "employee-1", workShiftId: "shift-1", type: "INGRESO_TARDE", actualAt: first });
     await createShiftAlert({ employeeId: "employee-1", workShiftId: "shift-1", type: "INGRESO_TARDE", actualAt: second });
 
-    expect(vi.mocked(notifyUsers).mock.calls.map((call) => call[1])).toEqual([
+    expect(vi.mocked(recordAttendanceIncident).mock.calls.map((call) => call[2])).toEqual([
       expect.objectContaining({ entityType: "ShiftAlert", entityId: "alert-1", eventAt: first }),
       expect.objectContaining({ entityType: "ShiftAlert", entityId: "alert-1", eventAt: second }),
     ]);
@@ -1092,14 +1095,14 @@ describe("createShiftAlert — destinatarios (RRHH + responsables Nivel 2 + Nive
     await createShiftAlert({ employeeId: "employee-1", workShiftId: "shift-1", type: "INGRESO_TARDE", actualAt, db: stepTx as never });
 
     expect(attendanceRecipients).toHaveBeenCalledWith("employee-1", actualAt, stepTx);
-    expect(notifyUsers).toHaveBeenCalledWith(["rrhh", "joaquin", "eugenia"], expect.objectContaining({ type: "ALERTA_FICHADA", entityType: "ShiftAlert", entityId: "alert-7", eventAt: actualAt }), stepTx);
+    expect(recordAttendanceIncident).toHaveBeenCalledWith(["rrhh", "joaquin", "eugenia"], { employeeId: "employee-1", workShiftId: "shift-1" }, expect.objectContaining({ type: "ALERTA_FICHADA", entityType: "ShiftAlert", entityId: "alert-7", eventAt: actualAt }), stepTx);
   });
 });
 
 describe("createShiftAlert — Etapa 10E (la notificación es best-effort, nunca bloquea la fichada/alerta real)", () => {
-  it("si notifyUsers falla, la alerta igual se crea/actualiza y se devuelve normalmente (no propaga la excepción)", async () => {
+  it("si recordAttendanceIncident falla, la alerta igual se crea/actualiza y se devuelve normalmente (no propaga la excepción)", async () => {
     mockedPrisma.shiftAlert.upsert.mockResolvedValue({ id: "alert-1" });
-    vi.mocked(notifyUsers).mockRejectedValueOnce(new Error("db hiccup"));
+    vi.mocked(recordAttendanceIncident).mockRejectedValueOnce(new Error("db hiccup"));
 
     const alert = await createShiftAlert({ employeeId: "employee-1", workShiftId: "shift-1", type: "INGRESO_TARDE", actualAt: new Date("2026-08-18T10:00:00.000Z") });
 
@@ -1112,7 +1115,7 @@ describe("createShiftAlert — Etapa 10E (la notificación es best-effort, nunca
     mockedPrisma.shiftTemplate.findMany.mockResolvedValue([]);
     mockedPrisma.employeeWorkRegime.findFirst.mockResolvedValue(null);
     mockedPrisma.shiftAlert.upsert.mockResolvedValue({ id: "alert-1" });
-    vi.mocked(notifyUsers).mockRejectedValueOnce(new Error("db hiccup"));
+    vi.mocked(recordAttendanceIncident).mockRejectedValueOnce(new Error("db hiccup"));
 
     await expect(evaluateShiftEntry("employee-1", "shift-1", new Date("2026-08-18T10:00:00.000Z"))).resolves.toBeUndefined();
 
@@ -1151,7 +1154,7 @@ describe("evaluateShiftExit — Etapa 13B (clasificación de salida, política d
   }
 
   function notifiedTitles(): string[] {
-    return vi.mocked(notifyUsers).mock.calls.map((call) => call[1]?.title);
+    return vi.mocked(recordAttendanceIncident).mock.calls.map((call) => call[2]?.title);
   }
 
   beforeEach(() => {
@@ -1335,7 +1338,7 @@ describe("SEGMENTO_SIN_CLASIFICAR — Etapa 15M.7A (fallback normal sin alerta)"
   };
 
   function notifiedTitles(): string[] {
-    return vi.mocked(notifyUsers).mock.calls.map((call) => call[1]?.title);
+    return vi.mocked(recordAttendanceIncident).mock.calls.map((call) => call[2]?.title);
   }
 
   beforeEach(() => {
@@ -1629,9 +1632,9 @@ describe("POSSIBLE_SHIFT_CONFIGURATION_MISSING — Etapa 13E/13E.1 (turno ajeno 
 
     await evaluateShiftEntry("employee-1", "shift-1", new Date("2026-08-18T11:50:00.000Z")); // INGRESO_TARDE
 
-    const call = vi.mocked(notifyUsers).mock.calls.find((c) => c[1]?.title === "Ingreso fuera de tolerancia");
-    expect(call![1]?.message).toBe("La fichada requiere seguimiento. Las horas no fueron modificadas automáticamente.");
-    expect(vi.mocked(notifyUsers).mock.calls.some((c) => c[1]?.title === "Revisar configuración de turno")).toBe(false);
+    const call = vi.mocked(recordAttendanceIncident).mock.calls.find((c) => c[2]?.title === "Ingreso fuera de tolerancia");
+    expect(call![2]?.message).toBe("La fichada requiere seguimiento. Las horas no fueron modificadas automáticamente.");
+    expect(vi.mocked(recordAttendanceIncident).mock.calls.some((c) => c[2]?.title === "Revisar configuración de turno")).toBe(false);
   });
 
   // Tests obligatorios 13E.1 #7: "No se persiste shiftTemplateId ajeno en
@@ -1779,7 +1782,7 @@ describe("evaluateShiftExit — Etapa 13G (una sola notificación visible por ci
   };
 
   function notifiedTitles(): string[] {
-    return vi.mocked(notifyUsers).mock.calls.map((call) => call[1]?.title);
+    return vi.mocked(recordAttendanceIncident).mock.calls.map((call) => call[2]?.title);
   }
 
   function mockWorkShift(overrides: Partial<{ startAt: Date; totalMinutes: number }> = {}) {
@@ -1899,7 +1902,7 @@ describe("evaluateShiftExit — Etapa 13G (una sola notificación visible por ci
     expect(notifiedTitles()).toHaveLength(0);
   });
 
-  it("Parte 5.9 / Tests obligatorios #7: reevaluar el mismo cierre dos veces no duplica la notificación -- misma fila upserteada, notifyUsers llamado una vez por evaluación", async () => {
+  it("Parte 5.9 / Tests obligatorios #7: reevaluar el mismo cierre dos veces no duplica la notificación -- misma fila upserteada, recordAttendanceIncident llamado una vez por evaluación", async () => {
     mockWorkShift({ totalMinutes: 500 });
 
     await evaluateShiftExit("employee-1", "shift-13g", new Date("2026-08-18T19:20:00.000Z"), [
@@ -1941,7 +1944,7 @@ describe("evaluateShiftEntry — Etapa 13I (DESCANSO_INSUFICIENTE desactivado)",
   };
 
   function notifiedTitles(): string[] {
-    return vi.mocked(notifyUsers).mock.calls.map((call) => call[1]?.title);
+    return vi.mocked(recordAttendanceIncident).mock.calls.map((call) => call[2]?.title);
   }
 
   it("Tests obligatorios #1/#2: entrada con muy poco descanso desde la jornada previa (antes generaba DESCANSO_INSUFICIENTE) ya no crea ShiftAlert ni SystemNotification, y ni siquiera consulta la jornada previa", async () => {
@@ -1997,7 +2000,7 @@ describe("PERF-5A — consultas redundantes de la evaluación de turnos", () => 
     mockedPrisma.workShift.findUnique.mockResolvedValue(closedShift);
     await evaluateShiftExit("employee-1", "shift-out", exitAt);
     const fromDatabase = upsertedAlertTypes();
-    const notifiedFromDatabase = vi.mocked(notifyUsers).mock.calls.length;
+    const notifiedFromDatabase = vi.mocked(recordAttendanceIncident).mock.calls.length;
     expect(mockedPrisma.workShift.findUnique).toHaveBeenCalledTimes(1);
 
     vi.clearAllMocks();
@@ -2007,7 +2010,7 @@ describe("PERF-5A — consultas redundantes de la evaluación de turnos", () => 
 
     expect(mockedPrisma.workShift.findUnique).not.toHaveBeenCalled();
     expect(upsertedAlertTypes()).toEqual(fromDatabase);
-    expect(vi.mocked(notifyUsers).mock.calls.length).toBe(notifiedFromDatabase);
+    expect(vi.mocked(recordAttendanceIncident).mock.calls.length).toBe(notifiedFromDatabase);
   });
 });
 

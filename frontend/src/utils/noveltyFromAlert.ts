@@ -76,7 +76,8 @@ export function buildNoveltyPrefillFromAttendanceShiftProblem(shift: AttendanceS
  *   crea un tipo nuevo para esto, el usuario elige en el modal).
  * - `fromDate` es el día Argentina de `eventAt`, la fecha efectiva del hecho
  *   (docs/decisions/NOTIFICATIONS_EVENT_ORDER.md) — nunca `createdAt`, que
- *   para una notificación recuperada por catch-up es días posterior.
+ *   para una notificación recuperada por catch-up es días posterior. En las
+ *   agrupadas, la fecha de la jornada (un turno noche es del día en que empezó).
  *
  * Sólo se debe llamar cuando `notification.employee` existe — si no, no
  * hay datos suficientes para precargar nada.
@@ -84,7 +85,7 @@ export function buildNoveltyPrefillFromAttendanceShiftProblem(shift: AttendanceS
 export function buildNoveltyPrefillFromNotification(notification: SystemNotification & { employee: NoveltyPrefillEmployee }): NoveltyPrefillContext {
   return {
     employee: { id: notification.employee.id, legajo: notification.employee.legajo, firstName: notification.employee.firstName, lastName: notification.employee.lastName },
-    fromDate: argentinaDateKey(notification.eventAt),
+    fromDate: notification.operationalDate ?? argentinaDateKey(notification.eventAt),
     observation: `Origen: alerta del fichador. Detalle detectado: ${notification.message} Las horas reales se mantienen según fichador/carga horaria.`,
   };
 }

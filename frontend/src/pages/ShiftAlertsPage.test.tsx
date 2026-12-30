@@ -157,7 +157,7 @@ describe("ShiftAlertsPage — Etapa 13A (nuevo tipo INGRESO_ANTICIPADO)", () => 
     renderPage();
 
     await screen.findByText("Ingreso anticipado");
-    expect(screen.getByText("-30m")).toBeInTheDocument();
+    expect(screen.getByText("-30 min")).toBeInTheDocument();
   });
 });
 
@@ -317,7 +317,7 @@ describe("ShiftAlertsPage — Etapa 13H (agrupación por jornada/fichada)", () =
     const detailHeading = await screen.findByText("Alertas de esta jornada");
     const detail = within(detailHeading.closest(".shift-alert-group-detail") as HTMLElement);
     expect(detail.getByText("Segmento sin clasificar")).toBeInTheDocument();
-    expect(detail.getByText("+3h 46m")).toBeInTheDocument(); // 226 min
+    expect(detail.getByText("+3 h 46 min")).toBeInTheDocument(); // 226 min
   });
 
   it("Tests obligatorios #8: el grupo queda parcialmente resuelto si mezcla alertas pendientes y resueltas", async () => {
@@ -862,5 +862,34 @@ describe("ShiftAlertsPage — debounce del filtro Desde/Hasta", () => {
     await waitFor(() => expect(getAll()).toHaveBeenLastCalledWith(expect.objectContaining({ dateFrom: "2026-12-01" })));
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(getAll().mock.calls.length).toBe(callsBefore + 1);
+  });
+});
+
+// Evaluación flexible (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+describe("ShiftAlertsPage — evaluación flexible", () => {
+  it.each([
+    ["POSIBLE_INGRESO_TARDE", "Posible llegada tarde"],
+    ["POSIBLE_SALIDA_ANTICIPADA", "Posible salida anticipada"],
+    ["HORARIO_NO_IDENTIFICADO", "Horario no identificado"],
+  ] as const)("%s se muestra con su nombre, nunca con el código", async (type, label) => {
+    vi.mocked(shiftAlertApiService.getAll).mockResolvedValue({ data: [buildAlert({ type, status: "PENDIENTE" })], meta: { total: 1, pageSize: 20, hasMore: false, nextBefore: null } });
+
+    renderPage();
+
+    expect((await screen.findAllByText(label)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(type)).not.toBeInTheDocument();
+  });
+});
+
+describe("ShiftAlertsPage — duración de la diferencia", () => {
+  it.each([
+    [0, "0 min"], [10, "+10 min"], [50, "+50 min"], [59, "+59 min"], [60, "+1 h"],
+    [61, "+1 h 1 min"], [75, "+1 h 15 min"], [120, "+2 h"], [135, "+2 h 15 min"], [-75, "-1 h 15 min"],
+  ])("%i minutos se muestra %s", async (differenceMinutes, label) => {
+    vi.mocked(shiftAlertApiService.getAll).mockResolvedValue({ data: [buildAlert({ type: "INGRESO_TARDE", differenceMinutes })], meta: { total: 1, pageSize: 20, hasMore: false, nextBefore: null } });
+
+    renderPage();
+
+    expect((await screen.findAllByText(label)).length).toBeGreaterThan(0);
   });
 });

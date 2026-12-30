@@ -24,7 +24,11 @@ export type ShiftAlertType =
   // clasificación informativa, llega ya RESUELTA y nunca requiere revisión.
   | "TRABAJO_NO_PROGRAMADO"
   // R4.5: ingreso antes del horario en que se toma como ingreso a su turno.
-  | "INGRESO_FUERA_DE_VENTANA";
+  | "INGRESO_FUERA_DE_VENTANA"
+  // Evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B): posibles, no confirmadas.
+  | "POSIBLE_INGRESO_TARDE"
+  | "POSIBLE_SALIDA_ANTICIPADA"
+  | "HORARIO_NO_IDENTIFICADO";
 
 export type ShiftAlertSeverity = "INFO" | "ADVERTENCIA" | "CRITICA";
 export type ShiftAlertStatus = "PENDIENTE" | "RESUELTA" | "DESCARTADA";

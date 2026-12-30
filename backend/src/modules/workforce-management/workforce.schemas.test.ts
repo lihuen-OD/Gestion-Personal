@@ -61,9 +61,9 @@ describe("listNotificationsQuerySchema — fecha efectiva: Desde/Hasta y cursor"
     expect(messages({ dateFrom: value })[0]).toContain(message);
   });
 
-  it("parsea `after`/`through` a la tupla (eventAt, createdAt, id)", () => {
+  it("parsea `after`/`through` a la tupla (lastActivityAt, createdAt, id)", () => {
     const result = listNotificationsQuerySchema.safeParse({ after: cursor });
-    expect(result.success && result.data.after).toEqual({ eventAt: new Date("2026-10-02T03:00:00.000Z"), createdAt: new Date("2026-10-05T13:00:00.000Z"), id: "0b6a1f7e-3c2d-4e5f-8a9b-0c1d2e3f4a5b" });
+    expect(result.success && result.data.after).toEqual({ lastActivityAt: new Date("2026-10-02T03:00:00.000Z"), createdAt: new Date("2026-10-05T13:00:00.000Z"), id: "0b6a1f7e-3c2d-4e5f-8a9b-0c1d2e3f4a5b" });
   });
 
   it("rechaza un cursor mal formado (ej. un offset)", () => {

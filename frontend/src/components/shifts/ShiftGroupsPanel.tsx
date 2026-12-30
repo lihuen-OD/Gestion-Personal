@@ -1,4 +1,4 @@
-import { Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { Pencil, Plus, Power, Timer, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
@@ -10,8 +10,10 @@ import { TableShell } from "../ui/TableShell";
 import { getUserErrorMessage } from "../../services/api/apiClient";
 import { shiftGroupApiService, type ShiftGroup } from "../../services/api/shiftGroupApiService";
 import { confirmAction } from "../../services/appDialog";
+import { formatCalendarDate } from "../../utils/date";
 import { sortShiftGroups } from "../../utils/shiftGroups";
 import { TOAST_SUCCESS_MS } from "../../utils/toast";
+import { ShiftGroupEvaluationModal } from "./ShiftGroupEvaluationModal";
 import { ShiftGroupFormModal } from "./ShiftGroupFormModal";
 
 export const NO_GROUPS_TEXT = "Aún no hay grupos configurados. Los turnos se muestran en «Sin grupo».";
@@ -27,6 +29,7 @@ function templatesLabel(count: number) {
  */
 export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }: { groups: ShiftGroup[] | null; status: "loading" | "success" | "error"; canEdit: boolean; onChanged: () => void; onRetry: () => void }) {
   const [editing, setEditing] = useState<ShiftGroup | "new" | null>(null);
+  const [evaluating, setEvaluating] = useState<ShiftGroup | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -38,6 +41,9 @@ export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }
 
   const ordered = sortShiftGroups(groups ?? []);
   const nextOrder = ordered.length ? Math.min(9999, Math.max(...ordered.map((group) => group.sortOrder)) + 10) : 10;
+
+  // El backend sólo la informa a RRHH; sin el dato no se muestra ni se ofrece.
+  const showEvaluation = canEdit && ordered.some((group) => group.evaluation);
 
   const done = (message: string) => {
     setError("");
@@ -91,6 +97,7 @@ export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }
                 <th>Código</th>
                 <th>Nombre</th>
                 <th>Turnos</th>
+                {showEvaluation ? <th>Evaluación</th> : null}
                 <th>Estado</th>
                 {canEdit ? <th>Acciones</th> : null}
               </tr>
@@ -102,6 +109,12 @@ export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }
                   <td><b>{group.code}</b></td>
                   <td>{group.name}</td>
                   <td>{templatesLabel(group.templateCount)}</td>
+                  {showEvaluation ? (
+                    <td>
+                      <Badge tone={group.evaluation?.mode === "FLEXIBLE" ? "info" : "neutral"}>{group.evaluation?.mode ?? "NORMAL"}</Badge>
+                      {group.evaluation?.next ? <small className="shift-group-next-mode">{group.evaluation.next.mode} desde el {formatCalendarDate(group.evaluation.next.effectiveFrom)}</small> : null}
+                    </td>
+                  ) : null}
                   <td><Badge tone={group.status === "ACTIVO" ? "success" : "neutral"}>{group.status === "ACTIVO" ? "Activo" : "Inactivo"}</Badge></td>
                   {canEdit ? (
                     <td>
@@ -109,6 +122,11 @@ export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }
                         <button type="button" className="table-icon-action" aria-label={`Editar ${group.name}`} title="Editar" onClick={() => setEditing(group)}>
                           <Pencil size={14} /><span>Editar</span>
                         </button>
+                        {showEvaluation ? (
+                          <button type="button" className="table-icon-action" aria-label={`Modalidad de evaluación de ${group.name}`} title="Modalidad de evaluación" onClick={() => setEvaluating(group)}>
+                            <Timer size={14} /><span>Modalidad</span>
+                          </button>
+                        ) : null}
                         <button type="button" className="table-icon-action" aria-label={`${group.status === "ACTIVO" ? "Inactivar" : "Activar"} ${group.name}`} title={group.status === "ACTIVO" ? "Inactivar" : "Activar"} onClick={() => void toggleStatus(group)}>
                           <Power size={14} /><span>{group.status === "ACTIVO" ? "Inactivar" : "Activar"}</span>
                         </button>
@@ -133,6 +151,16 @@ export function ShiftGroupsPanel({ groups, status, canEdit, onChanged, onRetry }
             const created = editing === "new";
             setEditing(null);
             done(created ? "Grupo creado." : "Cambios guardados.");
+          }}
+        />
+      ) : null}
+      {evaluating ? (
+        <ShiftGroupEvaluationModal
+          group={evaluating}
+          close={() => setEvaluating(null)}
+          onSaved={(message) => {
+            setEvaluating(null);
+            done(message);
           }}
         />
       ) : null}

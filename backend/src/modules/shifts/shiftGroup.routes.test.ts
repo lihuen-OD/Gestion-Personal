@@ -21,7 +21,7 @@ vi.mock("./shiftGroup.controller", () => {
     handled(name, req.body, req.query);
     res.json({ data: name });
   };
-  return { shiftGroupController: { list: handler("list"), create: handler("create"), update: handler("update"), remove: handler("remove") } };
+  return { shiftGroupController: { list: handler("list"), create: handler("create"), update: handler("update"), remove: handler("remove"), evaluationMode: handler("evaluationMode"), setEvaluationMode: handler("setEvaluationMode"), flexibleEvaluations: handler("flexibleEvaluations"), pendingEvaluations: handler("pendingEvaluations"), retryPendingEvaluations: handler("retryPendingEvaluations") } };
 });
 
 const GROUP_ID = "0b6f3f8e-8c1a-4a77-9d3b-2d6f2f1b9a10";
@@ -104,6 +104,50 @@ describe("validación del body", () => {
     ["PATCH", `/groups/${GROUP_ID}`, { sortOrder: -3 }],
   ] as const)("%s %s con body inválido → 400", async (method, path, body) => {
     expect((await call(method, path, "NIVEL_1_RRHH", body)).status).toBe(400);
+    expect(handled).not.toHaveBeenCalled();
+  });
+});
+
+describe("evaluación flexible: sólo RRHH y paginada", () => {
+  const RESULTS = `/groups/${GROUP_ID}/flexible-evaluations`;
+  const RANGE = "dateFrom=2026-11-01&dateTo=2026-11-30";
+  const endpoints = [["GET", `${RESULTS}?${RANGE}`], ["GET", `${RESULTS}/pending`], ["POST", `${RESULTS}/pending/retry`]] as const;
+
+  it.each(endpoints)("%s %s", async (method, path) => {
+    for (const role of ["NIVEL_2_SUPERVISION", "NIVEL_3_CARGA_HORARIA"]) expect((await call(method, path, role)).status).toBe(403);
+    expect(handled).not.toHaveBeenCalled();
+    expect((await call(method, path, "NIVEL_1_RRHH")).status).toBe(200);
+  });
+
+  it("página por defecto acotada; rechaza tamaños o páginas fuera de rango", async () => {
+    await call("GET", `${RESULTS}?${RANGE}`, "NIVEL_1_RRHH");
+    await call("GET", `${RESULTS}/pending?page=2&take=100`, "NIVEL_1_RRHH");
+    expect(handled.mock.calls.map(([, , query]) => query)).toEqual([expect.objectContaining({ page: 1, take: 50 }), { page: 2, take: 100 }]);
+    for (const bad of ["take=101", "take=0", "page=0", "take=abc"]) {
+      expect((await call("GET", `${RESULTS}?${RANGE}&${bad}`, "NIVEL_1_RRHH")).status).toBe(400);
+      expect((await call("GET", `${RESULTS}/pending?${bad}`, "NIVEL_1_RRHH")).status).toBe(400);
+    }
+  });
+});
+
+describe("modalidad de evaluación: sólo RRHH", () => {
+  const PATH = `/groups/${GROUP_ID}/evaluation-mode`;
+  const BODY = { mode: "FLEXIBLE_DIFERIDO", effectiveFrom: "2027-01-10" };
+
+  it.each(["NIVEL_2_SUPERVISION", "NIVEL_3_CARGA_HORARIA"])("%s no la consulta ni la cambia", async (role) => {
+    expect((await call("GET", PATH, role)).status).toBe(403);
+    expect((await call("PUT", PATH, role, BODY)).status).toBe(403);
+    expect(handled).not.toHaveBeenCalled();
+  });
+
+  it("RRHH la consulta y la cambia; sin sombra salvo que se pida", async () => {
+    expect((await call("GET", PATH, "NIVEL_1_RRHH")).status).toBe(200);
+    expect((await call("PUT", PATH, "NIVEL_1_RRHH", BODY)).status).toBe(200);
+    expect(handled).toHaveBeenLastCalledWith("setEvaluationMode", { ...BODY, shadow: false }, expect.anything());
+  });
+
+  it.each([{ ...BODY, mode: "FLEXIBLE" }, { ...BODY, effectiveFrom: "10/01/2027" }, { ...BODY, shadow: true }, { mode: "NORMAL" }])("body inválido → 400: %o", async (body) => {
+    expect((await call("PUT", PATH, "NIVEL_1_RRHH", body)).status).toBe(400);
     expect(handled).not.toHaveBeenCalled();
   });
 });
