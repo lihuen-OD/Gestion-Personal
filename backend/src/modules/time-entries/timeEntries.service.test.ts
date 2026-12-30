@@ -12,7 +12,8 @@ import { employeeAccessWhere } from "../employees/employeeAccess";
 import type { AttendanceObservationsQuery } from "./timeEntries.schemas";
 import { evaluateShiftEntry, evaluateShiftExit, flagOpenShiftOverflowForReview, notifyClassificationAlerts } from "../shifts/workShiftEvaluationRunner";
 import { resolveActiveWorkRegime } from "../work-regimes/workRegimes.service";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { hourConceptsRepository } from "../hour-concepts/hourConcepts.repository";
 import { automaticHourConceptBreakdownsService } from "../employees/automaticHourConceptBreakdowns.service";
@@ -23,6 +24,7 @@ import type { LoadedRotationTemplate } from "../shifts/rotationPlan.loader";
 
 // R4.4: sólo la carga del contexto de rotación y la jornada abierta con bloque
 // (los empleados legacy de este archivo nunca las usan).
+vi.mock("../workforce-management/attendanceNotifications", () => ({ recordAttendanceIncident: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./clockRotation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./clockRotation")>()),
   loadRotationPunchContext: vi.fn(),
@@ -126,7 +128,6 @@ vi.mock("../../shared/prisma/client", () => ({
 }));
 
 vi.mock("../workforce-management/workforce.service", () => ({
-  notifyUsers: vi.fn().mockResolvedValue(undefined),
   attendanceRecipients: vi.fn().mockResolvedValue([]),
   notifyRrhh: vi.fn().mockResolvedValue(undefined),
 }));
@@ -206,7 +207,7 @@ const mockedRecalculateForEmployeePeriod = automaticHourConceptBreakdownsService
 const mockedMonthlyClosureFindUnique = prisma.monthlyTimeClosure.findUnique as unknown as Mock;
 const mockedResolveActiveWorkRegime = resolveActiveWorkRegime as unknown as Mock;
 const mockedFlagOpenShiftOverflowForReview = flagOpenShiftOverflowForReview as unknown as Mock;
-const mockedNotifyUsers = notifyUsers as unknown as Mock;
+const mockedRecordIncident = recordAttendanceIncident as unknown as Mock;
 const mockedAuditRegister = auditService.register as unknown as Mock;
 const mockedAuditRegisterWithin = auditService.registerWithin as unknown as Mock;
 const mockedClearAuditCaches = clearAuditDerivedCaches as unknown as Mock;
@@ -1117,14 +1118,14 @@ describe("clockPhotoPunch — reglas de ingreso y salida (F0: antes probadas só
         payload: { actualAt: expect.any(String), previousShift: { id: excedidaShift.id, startAt: excedidaShift.startAt.toISOString() } },
       });
       expect(job.periods).toEqual([expect.stringMatching(/^\d{4}-\d{2}$/)]);
-      expect(mockedNotifyUsers).not.toHaveBeenCalled();
+      expect(mockedRecordIncident).not.toHaveBeenCalled();
       expect(evaluateShiftEntry).not.toHaveBeenCalled();
     });
   });
 
   describe("notifyMissingExit — Etapa 10E / PERF-5D", () => {
-    it("por defecto sigue siendo best-effort (cron de mantenimiento): un fallo de notifyUsers no se propaga", async () => {
-      mockedNotifyUsers.mockRejectedValueOnce(new Error("db hiccup"));
+    it("por defecto sigue siendo best-effort (cron de mantenimiento): un fallo de recordAttendanceIncident no se propaga", async () => {
+      mockedRecordIncident.mockRejectedValueOnce(new Error("db hiccup"));
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
       await expect(notifyMissingExit(activeEmployee.id, excedidaShift.id, excedidaShift.startAt)).resolves.toBeUndefined();
@@ -1141,9 +1142,9 @@ describe("clockPhotoPunch — reglas de ingreso y salida (F0: antes probadas só
       // FALTA_SALIDA: destinatarios (RRHH + responsables Nivel 2 + Nivel 3 heredados)
       // resueltos en la fecha de inicio de la jornada y dentro de la tx del paso.
       expect(attendanceRecipients).toHaveBeenCalledWith(activeEmployee.id, excedidaShift.startAt, stepTx);
-      expect(mockedNotifyUsers).toHaveBeenCalledWith(["rrhh", "joaquin", "eugenia"], expect.objectContaining({ type: "FALTA_SALIDA", entityType: "WorkShift", entityId: excedidaShift.id, eventAt: excedidaShift.startAt }), stepTx);
+      expect(mockedRecordIncident).toHaveBeenCalledWith(["rrhh", "joaquin", "eugenia"], { employeeId: activeEmployee.id, workShiftId: excedidaShift.id }, expect.objectContaining({ type: "FALTA_SALIDA", entityType: "WorkShift", entityId: excedidaShift.id, eventAt: excedidaShift.startAt }), stepTx);
 
-      mockedNotifyUsers.mockRejectedValueOnce(new Error("db hiccup"));
+      mockedRecordIncident.mockRejectedValueOnce(new Error("db hiccup"));
       await expect(notifyMissingExit(activeEmployee.id, excedidaShift.id, excedidaShift.startAt, { db: stepTx as never, rethrow: true })).rejects.toThrow("db hiccup");
     });
   });

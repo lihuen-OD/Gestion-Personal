@@ -394,6 +394,7 @@ El trabajo real del día es `totalWorkedMinutes` después de excluir lo que no c
 | Resumen (`timeEntries.repository.ts::summary`) | Tarjetas de Carga de horas | Sí (aditivo) | `countableHours` sigue siendo trabajo real; nuevos `coveredHours` y `computableHours` |
 | Export de horas (`exportByPerson`) | Descarga | Sí | Columnas `Cubierto por novedades`, `Total computable` y `Novedades (para liquidación)` sólo si alguien tiene cobertura que cuenta. La equivalencia suma la cobertura. Quien sólo tiene cobertura también se exporta y le aplica el gate de cierre |
 | Cierre (`closureSnapshot.ts`, `submitClosures`) | Cierres | Sí | Snapshot V2; envío bloqueado con días en revisión |
+| Exportación para liquidación (CM1, `closureHoursExport.ts`) | Cierres → Exportar horas | Sí (desde 2026-12-28) | `settlement.noveltyMinutes` del snapshot, entero en Horas normales; nunca a conceptos (`MONTHLY_CLOSURE_HOURS_EXPORT_CM1.md` D8) |
 | "Por persona" (`findManyByEmployeeGrouped`) | Bandeja | **No** | Es la bandeja de aprobación de horas: filtra por el estado a revisar y puede no tener período. La cobertura se revisa en las grillas y el cierre |
 | Dashboard (`loadedHours`) | KPI "Horas cargadas" | **No** | Sigue siendo trabajo real; sin cambio de semántica |
 

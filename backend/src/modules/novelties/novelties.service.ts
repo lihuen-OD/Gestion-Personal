@@ -9,7 +9,7 @@ import { argentinaCalendarDate, calendarDateKey, calendarDaysInclusive, formatAr
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { formatEmployeeReference } from "../../shared/audit/employeeReference";
 import { evaluateSpecialHourRulesByDate, SpecialHourScopeHistoryMissingError } from "../time-entries/timeEntries.repository";
-import { formatMinutes } from "../time-entries/manualHoursConflict.service";
+import { formatMinutes } from "../../shared/datetime/duration";
 import { noveltiesRepository } from "./novelties.repository";
 import type { CoverageDayResult } from "./noveltyCoverage.engine";
 import { assertDocumentBatchSize, compensateNoveltyDocuments, persistNoveltyDocumentsWithin, uploadNoveltyDocuments } from "./noveltyDocuments";
@@ -427,6 +427,16 @@ export const noveltiesService = {
   createWithDocument(input: CreateNoveltyWithDocumentInput, user: Express.AuthUser, audit?: AuditContext) {
     const { document, ...noveltyInput } = input;
     return createNovelties(noveltyInput, document, user, audit);
+  },
+
+  /**
+   * FN6-5: una novedad para corregirla (mismo alcance que PATCH; fuera de
+   * alcance → 404). Sólo lectura: no audita ni cachea.
+   */
+  async get(id: string, user: Express.AuthUser) {
+    const item = await noveltiesRepository.findById(id, employeeAccessWhere(user));
+    if (!item) throw new AppError("Novelty not found", 404, "NOVELTY_NOT_FOUND");
+    return redactPiiForRole(item, user);
   },
 
   async update(id: string, input: UpdateNoveltyInput, user: Express.AuthUser, audit?: AuditContext) {

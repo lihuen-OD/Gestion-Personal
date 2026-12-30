@@ -112,11 +112,27 @@ export type FrozenFinnegansNoveltyType = {
   finnegansPeriodStrategy?: FinnegansPeriodStrategy | null;
   /** FN2: ausente en snapshots anteriores. */
   finnegansIncludeDescription?: boolean;
+  /**
+   * FN6-5 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24.12): si el tipo admitía
+   * rango al cerrar; decide si una novedad sin fecha hasta vale por un día.
+   * Ausente en snapshots anteriores: ver `frozenAllowsDateRangeOf`.
+   */
+  allowsDateRange?: boolean;
 };
 
 /** Campos FN2 de un tipo congelado; ausentes = comportamiento histórico (estrategia null, sin descripción). */
 export function frozenFinnegansExtrasOf(frozen: FrozenFinnegansNoveltyType): { finnegansPeriodStrategy: FinnegansPeriodStrategy | null; finnegansIncludeDescription: boolean } {
   return { finnegansPeriodStrategy: frozen.finnegansPeriodStrategy ?? null, finnegansIncludeDescription: frozen.finnegansIncludeDescription === true };
+}
+
+/**
+ * FN6-5 (§24.12): si el tipo congelado admitía rango, o null si el snapshot es
+ * anterior a FN6-5 y no lo guardó. Null nunca se completa con el tipo vigente
+ * (podría haber cambiado después del cierre): quien lo lee lo trata como
+ * desconocido, sin dar por un día una novedad sin fecha hasta.
+ */
+export function frozenAllowsDateRangeOf(frozen: FrozenFinnegansNoveltyType): boolean | null {
+  return typeof frozen.allowsDateRange === "boolean" ? frozen.allowsDateRange : null;
 }
 
 /**
@@ -156,17 +172,29 @@ export type SnapshotSettlementConcept = {
   name: string | null;
 };
 
-export type SnapshotSettlementComposition = { normalMinutes: number; concepts: SnapshotSettlementConcept[] };
+export type SnapshotSettlementComposition = {
+  /** Horas normales trabajadas: residual de la base, para liquidación. */
+  normalMinutes: number;
+  /**
+   * Cobertura efectiva de novedades para liquidación (`settlement.noveltyMinutes`:
+   * coberturas COUNTED × su multiplicador). null en cierres V1, anteriores al
+   * motor de cobertura: el cierre no guardó el dato.
+   */
+  noveltyMinutes: number | null;
+  concepts: SnapshotSettlementConcept[];
+};
 
 const isMinutes = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 
 /**
  * Composición para liquidación congelada en un snapshot de cierre: Horas
- * normales y cada concepto, en minutos para liquidación (multiplicadores de
- * Hora Especial ya aplicados por `accountDay`). Sólo lee: nunca recalcula.
- * Devuelve null si el snapshot no la tiene (cierre anterior al modelo único)
- * o si no es coherente: cada concepto con id, tratamiento y minutos enteros,
- * y la suma por tratamiento igual al total que el mismo snapshot guardó.
+ * normales, cobertura efectiva de novedades y cada concepto, en minutos para
+ * liquidación (multiplicadores ya aplicados por `accountDay`). Sólo lee: nunca
+ * recalcula. Devuelve null si el snapshot no la tiene (cierre anterior al
+ * modelo único) o si no es coherente: cada concepto con id, tratamiento y
+ * minutos enteros, la suma por tratamiento igual al total que el mismo
+ * snapshot guardó y, desde V2, cobertura entera y `totalMinutes` = normales +
+ * conceptos + cobertura.
  */
 export function settlementCompositionOf(snapshot: Prisma.JsonValue | null | undefined): SnapshotSettlementComposition | null {
   const accounting = (snapshot as { accounting?: Record<string, unknown> } | null)?.accounting;
@@ -190,7 +218,11 @@ export function settlementCompositionOf(snapshot: Prisma.JsonValue | null | unde
   if (new Set(concepts.map((concept) => concept.hourConceptId)).size !== concepts.length) return null;
   const sumOf = (treatment: SnapshotSettlementConcept["treatment"]) => concepts.filter((concept) => concept.treatment === treatment).reduce((sum, concept) => sum + concept.settlementMinutes, 0);
   if (sumOf("WITHIN_BASE") !== settlement.withinBaseMinutes || sumOf("ADDITIVE_TO_WORKED_TOTAL") !== settlement.additiveMinutes) return null;
-  return { normalMinutes: settlement.normalMinutes, concepts };
+  if (accounting.model === "WORKED_TIME_ACCOUNTING_V1") return { normalMinutes: settlement.normalMinutes, noveltyMinutes: null, concepts };
+  // Desde V2 el cierre guarda la cobertura y el total que la incluye: deben cerrar.
+  if (!isMinutes(settlement.noveltyMinutes)) return null;
+  if (settlement.totalMinutes !== settlement.normalMinutes + settlement.withinBaseMinutes + settlement.additiveMinutes + settlement.noveltyMinutes) return null;
+  return { normalMinutes: settlement.normalMinutes, noveltyMinutes: settlement.noveltyMinutes, concepts };
 }
 
 export async function buildClosureSnapshots(db: Db, employeeIds: string[], period: string): Promise<Map<string, Prisma.InputJsonObject>> {
@@ -267,7 +299,7 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
     },
     select: {
       employeeId: true,
-      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true, finnegansPeriodStrategy: true, finnegansIncludeDescription: true } },
+      noveltyType: { select: { id: true, name: true, status: true, exportsToFinnegans: true, finnegansCode: true, finnegansValueUnit: true, finnegansRequiresValidity: true, coverageMode: true, finnegansPeriodStrategy: true, finnegansIncludeDescription: true, allowsDateRange: true } },
     },
   });
   const byEmployee = new Map<string, Map<string, FrozenFinnegansNoveltyType>>();
@@ -285,6 +317,7 @@ async function loadFinnegansConfigForClosures(db: Db, employeeIds: string[], ran
       coverageMode: type.coverageMode,
       finnegansPeriodStrategy: type.finnegansPeriodStrategy,
       finnegansIncludeDescription: type.finnegansIncludeDescription,
+      allowsDateRange: type.allowsDateRange,
     });
   }
   return new Map([...byEmployee].map(([employeeId, types]) => [employeeId, [...types.values()].sort((left, right) => left.noveltyTypeId.localeCompare(right.noveltyTypeId))]));

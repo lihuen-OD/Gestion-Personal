@@ -9,6 +9,7 @@
  * el schema de este commit. VACÍA la base antes de cada caso. Nunca usa el DATABASE_URL del .env y
  * verifica `current_database()`.
  */
+import { attendanceNotices } from "../workforce-management/attendanceNotices.fixture";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -85,7 +86,7 @@ describe.skipIf(!url)("R4.4 — fichador con bloques de rotación contra Postgre
   // R4.5: minutos computados (TimeEntry) de una jornada.
   const minutesOf = async (workShiftId: string) => (await holder.timeEntry.findMany({ where: { workShiftId } })).reduce((sum, entry) => sum + entry.totalMinutes, 0);
   const alertsOf = (workShiftId: string) => holder.shiftAlert.findMany({ where: { workShiftId }, orderBy: { type: "asc" } });
-  const noticesFor = async (recipientUserId: string) => holder.systemNotification.findMany({ where: { recipientUserId }, orderBy: { createdAt: "asc" } });
+  const noticesFor = async (recipientUserId: string) => attendanceNotices(holder, {}, recipientUserId);
   const auditAfter = async (workShiftId: string) => (await holder.auditLog.findMany({ where: { entity: "WorkShift", entityId: workShiftId }, orderBy: { createdAt: "asc" } })).map((row) => row.after as Record<string, unknown> | null);
 
   async function seed() {

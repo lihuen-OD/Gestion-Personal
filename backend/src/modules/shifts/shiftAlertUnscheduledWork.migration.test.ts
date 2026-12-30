@@ -22,10 +22,13 @@ const withoutComments = (sql: string) =>
 const sql = withoutComments(read(`prisma/migrations/${MIGRATION}/migration.sql`));
 const rollback = withoutComments(read(`prisma/rollbacks/${MIGRATION}.down.sql`));
 const schema = read("prisma/schema.prisma");
-const enumValues = (schema.match(/^enum ShiftAlertType \{([\s\S]*?)^\}/m)?.[1] ?? "")
+// Valores agregados por migraciones posteriores (20261229130000).
+const LATER = ["POSIBLE_INGRESO_TARDE", "POSIBLE_SALIDA_ANTICIPADA", "HORARIO_NO_IDENTIFICADO"];
+const allEnumValues = (schema.match(/^enum ShiftAlertType \{([\s\S]*?)^\}/m)?.[1] ?? "")
   .split("\n")
   .map((line) => line.trim())
   .filter((line) => line && !line.startsWith("//"));
+const enumValues = allEnumValues.filter((value) => !LATER.includes(value));
 
 describe(`migración ${MIGRATION}`, () => {
   it("sólo agrega los dos valores nuevos al enum, sin tocar filas ni otras estructuras", () => {
@@ -37,7 +40,8 @@ describe(`migración ${MIGRATION}`, () => {
 
   it("schema.prisma y el schema Zod de la API declaran los mismos valores, los nuevos al final", () => {
     expect(enumValues.slice(-2)).toEqual(["TRABAJO_NO_PROGRAMADO", "INGRESO_FUERA_DE_VENTANA"]);
-    expect([...shiftAlertTypeSchema.options].sort()).toEqual([...enumValues].sort());
+    expect([...shiftAlertTypeSchema.options].sort()).toEqual([...allEnumValues].sort());
+    expect(allEnumValues.slice(-3)).toEqual(LATER);
   });
 
   it("rollback: una transacción, tabla bloqueada y aborta si alguna alerta usa los valores nuevos (nunca las borra)", () => {

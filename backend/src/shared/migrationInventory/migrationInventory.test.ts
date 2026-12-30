@@ -9,6 +9,7 @@ import {
   R8_PENDING_MIGRATIONS_CONFIG,
   HOUR_CONCEPT_RESPONSIBLES_CONFIG,
   FINNEGANS_EXPORT_SCOPE_CONFIG,
+  FINNEGANS_EXPORT_SELECTION_CONFIG,
   FINNEGANS_IMPORT_FORMAT_CONFIG,
   newColumnValueCondition,
   INVENTORY_CONFIGS,
@@ -80,7 +81,19 @@ describe("configuración de R8", () => {
     expect(R8_PENDING_MIGRATIONS_CONFIG).toMatchObject({ newColumns: {}, droppedTables: [], createdTables: ["UserShiftGroupScope"] });
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).toEqual(expect.arrayContaining([...R49_PENDING_MIGRATIONS_CONFIG.preservedTables, "ShiftRotationDay", "ShiftRotationBlock", "UserSupervisionAssignment"]));
     expect(R8_PENDING_MIGRATIONS_CONFIG.preservedTables).not.toContain("UserShiftGroupScope");
-    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG, hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG, fn2: FINNEGANS_IMPORT_FORMAT_CONFIG, fn3: FINNEGANS_EXPORT_SCOPE_CONFIG });
+    expect(INVENTORY_CONFIGS).toEqual({ r49: R49_PENDING_MIGRATIONS_CONFIG, r8: R8_PENDING_MIGRATIONS_CONFIG, hcr: HOUR_CONCEPT_RESPONSIBLES_CONFIG, fn2: FINNEGANS_IMPORT_FORMAT_CONFIG, fn3: FINNEGANS_EXPORT_SCOPE_CONFIG, fn6: FINNEGANS_EXPORT_SELECTION_CONFIG });
+  });
+});
+
+describe("configuración de FN6 D20 (selección del lote Finnegans)", () => {
+  it("sólo agrega una columna nullable, sin default (lotes previos en NULL), y preserva las mismas tablas que FN3", () => {
+    expect(FINNEGANS_EXPORT_SELECTION_CONFIG).toEqual({
+      preservedTables: FINNEGANS_EXPORT_SCOPE_CONFIG.preservedTables,
+      newColumns: { FinnegansExportBatch: ["selectionHash"] },
+      droppedTables: [],
+      createdTables: [],
+    });
+    expect(FINNEGANS_EXPORT_SELECTION_CONFIG.preservedTables).toEqual(expect.arrayContaining(["FinnegansExportBatch", "FinnegansExportBatchItem", "Novelty", "MonthlyTimeClosure", "AuditLog"]));
   });
 });
 

@@ -172,6 +172,34 @@ function quantityLabel(item: ApiNovelty) {
   return "1 día";
 }
 
+/**
+ * FN6-5: los datos de una novedad tal como están guardados, para corregirla
+ * con el formulario de carga (`toDate` nulo = un solo día; nunca un rango abierto).
+ */
+export type NoveltyCorrectionSource = {
+  id: string;
+  employeeId: string;
+  noveltyTypeId: string;
+  fromDate: string;
+  toDate: string | null;
+  quantityHours: number | null;
+  observation: string;
+  targetHourConceptId: string | null;
+};
+
+export function mapNoveltyCorrectionSource(item: ApiNovelty): NoveltyCorrectionSource {
+  return {
+    id: item.id,
+    employeeId: item.employeeId,
+    noveltyTypeId: item.noveltyTypeId,
+    fromDate: dateOnly(item.fromDate),
+    toDate: item.toDate ? dateOnly(item.toDate) : null,
+    quantityHours: asNumber(item.quantityHours) ?? null,
+    observation: item.observation ?? "",
+    targetHourConceptId: item.targetHourConceptId ?? null,
+  };
+}
+
 export function mapNoveltyFromApi(item: ApiNovelty): Novelty {
   const hours = asNumber(item.quantityHours) || 0;
   const days = asNumber(item.quantityDays) || 1;
@@ -275,6 +303,12 @@ export const noveltyApiService = {
       invalidateCacheFamily("dashboard", "novelty document created"),
     ]);
     return response.data.map(mapNoveltyFromApi);
+  },
+
+  // FN6-5: GET /novelties/:id (mismo alcance que PATCH; fuera de alcance → 404).
+  async getForCorrection(id: string) {
+    const response = await apiRequest<ApiItemResponse>(`/novelties/${id}`);
+    return mapNoveltyCorrectionSource(response.data);
   },
 
   async update(id: string, input: Partial<CreateNoveltyApiInput>) {

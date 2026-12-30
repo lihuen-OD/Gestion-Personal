@@ -78,6 +78,8 @@ Resultado: Horas normales 5 + Sereno 3 + Colectivo 1 = **9 h trabajadas** (no 8,
 > Confirmado en el diagnóstico de la Etapa 15E.2 (`docs/decisions/TIME_EXPORT_CLOSURE_GATE_15E2.md`): el módulo `finnegans-export` (`GET /api/finnegans-export/novelties[.csv]`) exporta exclusivamente novedades, tal como ya documentaba esta sección — nunca horas/liquidación. Por eso el requisito de cierre mensual `APROBADO` de 15E.2 se aplicó a `GET /api/time-entries/export(.csv)`; este módulo tiene, desde la Etapa 15L.3A (`docs/decisions/FINNEGANS_EXPORT_NORMALIZED_15L3A.md`), su **propio** gate de cierre mensual, independiente del de horas (ver más abajo).
 >
 > Desde la simplificación operativa (2026-11-27) el cierre mensual sólo tiene los estados `ABIERTO` y `CERRADO`: donde esta sección o las decisiones 15E.2/15L.3A dicen "cierre `APROBADO`", el estado exigido hoy es `CERRADO` (`backend/src/shared/monthlyClosure/closureLock.ts`). El código de error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` conserva su nombre por compatibilidad.
+>
+> **FN6 (2026-12-23, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24, D15/D16):** la exportación de novedades ya no depende del cierre mensual; ese gate y el error `FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED` se retiraron. El cierre `CERRADO` sólo decide la configuración de Finnegans del período (la congelada en su snapshot); un período abierto usa la vigente. La exportación de horas para liquidación no cambia.
 
 Exportación Finnegans reemplaza el enfoque de liquidación dentro de la app.
 
@@ -104,7 +106,7 @@ Columnas de exportación (CSV/XLSX, sin cambios desde la Etapa 15L.3A):
 | Valor 1 | Depende de `NoveltyType.finnegansValueUnit` (horas/días/unidad) — sin ningún fallback entre cantidades. En un tipo con cobertura horaria, las horas salen de la cobertura diaria (base, sin multiplicador) y no de `quantityHours`; ver abajo. |
 | Fecha Aplicación | Fecha de aplicación de la transacción (`fromDate`). |
 | Fecha desde | Vacía salvo que el tipo exija vigencia (`finnegansRequiresValidity`). |
-| Fecha hasta | Vacía salvo que el tipo exija vigencia; si falta, la fila queda bloqueada en vez de exportarse con la celda vacía. |
+| Fecha hasta | Vacía salvo que el tipo exija vigencia; si falta, la fila queda bloqueada en vez de exportarse con la celda vacía. Un tipo sin rango (`allowsDateRange = false`) se carga siempre para un solo día: su Fecha hasta es la Fecha desde (FN6-5, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24.10). En un tipo con rango no se completa: se corrige la novedad. |
 
 **Tipos con cobertura horaria** (Etapa 9 del motor de cobertura,
 `docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §16): la novedad se exporta por
@@ -126,6 +128,14 @@ recortar al mes al que pertenece la novedad para Finnegans (ese período lo
 sigue decidiendo sólo `fromDate`, Etapa 15L.3B.1): una novedad
 `30/07/2026 → 02/08/2026` tiene `quantityDays = 4`, y se exporta en julio
 con ese mismo valor completo — nunca `2` (los días de julio solamente).
+
+> **FN6 (2026-12-23, rama `feat/finnegans-selective-export`, sin integrar):** los tres
+> párrafos siguientes describen el comportamiento anterior a FN6. En FN6 el cierre mensual
+> ya no bloquea (D15) y se exporta una selección de novedades revisada antes
+> (`POST .../novelties/export/review`). La confirmación y el motivo se exigen sólo si la
+> selección incluye novedades ya incluidas en archivos del período. Vigente:
+> `docs/BACKEND_API_CONTRACTS.md` y `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md`
+> §24. La reescritura de esta sección queda para FN6-5.
 
 **Preview vs. exportación definitiva** (Etapa 15L.3A, contrato de endpoint
 actualizado en la Etapa 15L.4): `GET .../novelties?period=YYYY-MM&preview=true`

@@ -59,6 +59,7 @@ export async function ensureDayOffActivityAlert(db: Db, shift: Pick<DayOffActivi
     workShiftId: shift.id,
     type: DAY_OFF_ACTIVITY_ALERT_TYPE,
     actualAt: shift.startAt,
+    reactivated: reopensCanceled,
     ...(legacy ? {} : { severity: "INFO" as const, message: INDIVIDUAL_DAY_OFF_ACTIVITY_MESSAGE }),
     db,
   });

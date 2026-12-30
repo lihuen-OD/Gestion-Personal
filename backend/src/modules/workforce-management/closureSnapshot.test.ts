@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { assignedHourConceptIdsOf, buildClosureSnapshots, findClosuresForHourConcept, frozenFinnegansConfigOf, frozenFinnegansExtrasOf, rebuildClosureSnapshots } from "./closureSnapshot";
+import { assignedHourConceptIdsOf, buildClosureSnapshots, findClosuresForHourConcept, frozenAllowsDateRangeOf, frozenFinnegansConfigOf, frozenFinnegansExtrasOf, rebuildClosureSnapshots } from "./closureSnapshot";
 
 // docs/decisions/WORKED_TIME_ACCOUNTING_MODEL.md §9/§14: el snapshot de cierre
 // es lo único que persiste la lectura de un concepto; si RRHH corrige o
@@ -194,6 +194,32 @@ describe("snapshot del cierre — configuración de Finnegans congelada", () => 
     expect(client.novelty.findMany.mock.calls[0]![0].select.noveltyType.select).toMatchObject({ finnegansPeriodStrategy: true, finnegansIncludeDescription: true });
     expect(frozen).toMatchObject({ finnegansValueUnit: "FIXED_ZERO", finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true });
     expect(frozenFinnegansExtrasOf(frozen)).toEqual({ finnegansPeriodStrategy: "START_MONTH", finnegansIncludeDescription: true });
+  });
+
+  // FN6-5 (plan §24.12).
+  it("FN6-5: congela si el tipo admitía rango; un snapshot anterior queda desconocido (null), nunca el tipo vigente", async () => {
+    const client = db();
+    client.novelty.findMany.mockResolvedValue([{ employeeId: "emp-1", noveltyType: { ...tipoTB, allowsDateRange: false } }]);
+
+    const snapshots = await buildClosureSnapshots(client as never, ["emp-1"], "2026-11");
+    const frozen = frozenFinnegansConfigOf(snapshots.get("emp-1"))!.get("type-tb")!;
+
+    expect(client.novelty.findMany.mock.calls[0]![0].select.noveltyType.select).toMatchObject({ allowsDateRange: true });
+    expect(frozen.allowsDateRange).toBe(false);
+    expect(frozenAllowsDateRangeOf(frozen)).toBe(false);
+    expect(frozenAllowsDateRangeOf({ ...frozen, allowsDateRange: true })).toBe(true);
+    const legacy = frozenFinnegansConfigOf({ finnegans: { model: "FINNEGANS_CONFIG_V1", types: [{ noveltyTypeId: "type-tb", finnegansCode: "TB", finnegansValueUnit: "HOURS" }] } })!.get("type-tb")!;
+    expect(frozenAllowsDateRangeOf(legacy)).toBeNull();
+  });
+
+  it("FN6-5: reconstruir un snapshot con la configuración de antes no le agrega `allowsDateRange`", async () => {
+    const client = db();
+    client.novelty.findMany.mockResolvedValue([{ employeeId: "emp-1", noveltyType: { ...tipoTB, allowsDateRange: false } }]);
+    const legacyFrozen = { model: "FINNEGANS_CONFIG_V1", types: [{ noveltyTypeId: "type-tb", name: "TB", status: "ACTIVO", exportsToFinnegans: true, finnegansCode: "TB", finnegansValueUnit: "HOURS", finnegansRequiresValidity: true, coverageMode: "NONE" }] };
+
+    await rebuildClosureSnapshots(client as never, [{ id: "c-1", employeeId: "emp-1", period: "2026-11", snapshot: { accounting: {}, finnegans: legacyFrozen } }], recalc);
+
+    expect(client.monthlyTimeClosure.update.mock.calls[0]![0].data.snapshot.finnegans).toEqual(legacyFrozen);
   });
 
   it("FN2: un tipo congelado antes de FN2 se lee con el comportamiento histórico, nunca con la configuración vigente", () => {

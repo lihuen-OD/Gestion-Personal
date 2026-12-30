@@ -9,7 +9,6 @@ function entry(overrides: { legajo?: string; code?: string; value?: string; from
   return {
     employeeId: "emp-1",
     ready: true,
-    hasNonClosureBlocker: false,
     reasonCodes: [],
     reviewDays: 0,
     description: overrides.description ?? "",

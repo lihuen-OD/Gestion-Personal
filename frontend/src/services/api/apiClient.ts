@@ -160,6 +160,7 @@ const errorMessagesByCode: Record<string, string> = {
   SHIFT_GROUP_IN_USE: "Este grupo tiene turnos asociados. Podés inactivarlo, pero no eliminarlo.",
   SHIFT_GROUP_INACTIVE: "El grupo elegido está inactivo: no se le pueden asociar turnos nuevos. Elegí un grupo activo o «Sin grupo».",
   SHIFT_GROUP_NOT_FOUND: "No encontramos el grupo de turnos. Recargá la pantalla e intentá nuevamente.",
+  SHIFT_GROUP_MODE_NOT_FUTURE: "La modalidad sólo puede cambiar desde mañana: las jornadas en curso y pasadas conservan la que tenían.",
   SHIFT_ASSIGNMENT_NOT_FOUND: "No encontramos la asignación de turno solicitada.",
   SHIFT_ALERT_NOT_FOUND: "No encontramos la alerta solicitada.",
   SHIFT_ALERT_ALREADY_RESOLVED: "La alerta ya fue resuelta.",

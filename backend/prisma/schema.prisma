@@ -426,6 +426,12 @@ enum ShiftAlertType {
   // R4.5: ingreso de un miembro de rotación antes de la ventana de asignación
   // de su bloque posterior del mismo día. No satisface ese bloque.
   INGRESO_FUERA_DE_VENTANA
+  // docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B: sólo las crea la
+  // evaluación diferida de un grupo flexible. "Posible": dependen de un turno
+  // inferido por horario, distinto del programado.
+  POSIBLE_INGRESO_TARDE
+  POSIBLE_SALIDA_ANTICIPADA
+  HORARIO_NO_IDENTIFICADO
 }
 
 enum ShiftAlertStatus {
@@ -561,6 +567,7 @@ model User {
   shiftTemplatesUpdated              ShiftTemplate[]                @relation("ShiftTemplateUpdatedBy")
   shiftGroupsCreated                 ShiftGroup[]                   @relation("ShiftGroupCreatedBy")
   shiftGroupsUpdated                 ShiftGroup[]                   @relation("ShiftGroupUpdatedBy")
+  shiftGroupEvaluationModesCreated   ShiftGroupEvaluationMode[]     @relation("ShiftGroupEvaluationModeCreatedBy")
   shiftRotationsCreated              ShiftRotation[]                @relation("ShiftRotationCreatedBy")
   shiftRotationsUpdated              ShiftRotation[]                @relation("ShiftRotationUpdatedBy")
   shiftRotationVersionsCreated       ShiftRotationVersion[]         @relation("ShiftRotationVersionCreatedBy")
@@ -1105,6 +1112,8 @@ model Employee {
   monthlyClosures           MonthlyTimeClosure[]
   shiftAlerts               ShiftAlert[]
   inactivityIncidents       AttendanceInactivityIncident[]
+  flexibleShiftEvaluations  FlexibleShiftEvaluation[]
+  flexibleEvaluationRetries FlexibleEvaluationRetry[]
   doubleHourAssignments     DoubleHourRuleEmployee[]
   doubleHourExclusions      DoubleHourRuleExcludedEmployee[]
   hourConceptResponsibles   HourConceptResponsibleEmployee[]
@@ -1835,6 +1844,11 @@ model FinnegansExportBatch {
   // previos a D14: ningún cliente envió el filtro). Parte de la identidad del
   // pedido idempotente. Snapshot del pedido, sin FK: nunca cambia ni se anula.
   scopeEmployeeId String?
+  // FN6, D20 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): SHA-256 hex de los
+  // ids de novedad elegidos; null = lote previo a FN6 (todo el período o un
+  // legajo, D14). Parte de la identidad del pedido idempotente. CHECK de
+  // formato en la base (hex de 64); nunca junto con scopeEmployeeId (FN6-3).
+  selectionHash   String?
   createdByUserId String?
   createdAt       DateTime              @default(now()) @db.Timestamptz(3)
 
@@ -1992,6 +2006,7 @@ model WorkShift {
   shiftTemplate            ShiftTemplate?               @relation(fields: [shiftTemplateId], references: [id], onDelete: SetNull)
   shiftAlerts              ShiftAlert[]
   postProcessJobs          ClockPunchPostProcessJob[]
+  attendanceDate           WorkShiftAttendanceDate?
   createdBy                User?                        @relation("WorkShiftCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   reviewedBy               User?                        @relation("WorkShiftReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
 
@@ -2049,11 +2064,50 @@ model SystemNotification {
   eventAt         DateTime           @default(now()) @db.Timestamptz(3)
   // Cuándo se creó la fila técnica: tie-breaker, auditoría y diagnóstico de catch-up.
   createdAt       DateTime           @default(now()) @db.Timestamptz(3)
+  // Notificación AGRUPADA de asistencia (docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md):
+  // una por destinatario, legajo (entityType = "Employee") y jornada operativa;
+  // sus hechos están en `incidents`. Null = aviso individual (general o previo).
+  operationalDate DateTime?          @db.Date
+  // Última incidencia agregada: orden del listado. Una resolución, un reproceso
+  // o un cambio de texto no la mueven.
+  lastActivityAt  DateTime           @default(now()) @db.Timestamptz(3)
+  // Sube con cada incidencia nueva. "Marcar leída" informa la que vio el
+  // usuario: si entró otra entre medio, no la oculta.
+  revision        Int                @default(1)
   recipient       User               @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Cascade)
 
+  incidents SystemNotificationIncident[]
+
+  @@unique([recipientUserId, entityType, entityId, operationalDate])
   @@index([recipientUserId, status, createdAt])
   @@index([recipientUserId, status, eventAt])
   @@index([recipientUserId, eventAt])
+  @@index([recipientUserId, status, lastActivityAt])
+  @@index([recipientUserId, lastActivityAt])
+}
+
+// Hecho individual de una notificación agrupada de asistencia. Guarda lo que se
+// avisó; el estado, la gravedad y la resolución se leen siempre de la entidad
+// de origen (ShiftAlert, WorkShift, AttendanceInactivityIncident).
+model SystemNotificationIncident {
+  id             String   @id @default(uuid())
+  notificationId String
+  type           String
+  priority       String   @default("NORMAL")
+  title          String
+  message        String
+  entityType     String
+  entityId       String
+  link           String?
+  // Instante del hecho, fijado al registrarlo (NOTIFICATIONS_EVENT_ORDER.md).
+  eventAt        DateTime @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  notification SystemNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@unique([notificationId, entityType, entityId])
+  @@index([entityType, entityId])
 }
 
 // Lugar / ámbito operativo principal de los turnos (Planta, Granja, Oficina,
@@ -2079,13 +2133,136 @@ model ShiftGroup {
   createdAt       DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime     @updatedAt @db.Timestamptz(3)
 
-  templates  ShiftTemplate[]
-  rotations  ShiftRotation[]
-  userScopes UserShiftGroupScope[]
-  createdBy  User?                 @relation("ShiftGroupCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  updatedBy  User?                 @relation("ShiftGroupUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+  templates       ShiftTemplate[]
+  rotations       ShiftRotation[]
+  userScopes      UserShiftGroupScope[]
+  evaluationModes ShiftGroupEvaluationMode[]
+  createdBy       User?                      @relation("ShiftGroupCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  updatedBy       User?                      @relation("ShiftGroupUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
 
   @@index([status, sortOrder])
+}
+
+enum AttendanceEvaluationMode {
+  NORMAL
+  FLEXIBLE_DIFERIDO
+}
+
+// docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md §B: cómo se evalúa la
+// puntualidad de un grupo de turnos desde una fecha. Rige la fila de mayor
+// `effectiveFrom` <= fecha; sin filas, NORMAL. Historia: una fila vigente no se
+// edita ni se borra (lo valida el servicio), así una jornada se interpreta
+// siempre con el modo de su fecha. `shadow` (sólo NORMAL): además calcula y
+// registra la evaluación flexible, sin alertas ni avisos.
+model ShiftGroupEvaluationMode {
+  id              String                   @id @default(uuid())
+  shiftGroupId    String
+  effectiveFrom   DateTime                 @db.Date
+  mode            AttendanceEvaluationMode
+  shadow          Boolean                  @default(false)
+  createdByUserId String?
+  createdAt       DateTime                 @default(now()) @db.Timestamptz(3)
+
+  shiftGroup ShiftGroup @relation(fields: [shiftGroupId], references: [id], onDelete: Restrict)
+  createdBy  User?      @relation("ShiftGroupEvaluationModeCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([shiftGroupId, effectiveFrom])
+  @@index([effectiveFrom])
+}
+
+// Historia de las plantillas para elegir turnos alternativos con las reglas de
+// la fecha evaluada. La escribe el trigger "ShiftTemplate_version" (migración):
+// un alta rige desde ese día; un cambio, desde el siguiente. Sin FK: una
+// plantilla eliminada conserva su historia.
+model ShiftTemplateVersion {
+  templateId                    String
+  validFrom                     DateTime          @db.Date
+  shiftGroupId                  String?
+  code                          String
+  name                          String
+  status                        RecordStatus
+  scheduleType                  ShiftScheduleType
+  startTime                     String?
+  endTime                       String?
+  crossesMidnight               Boolean
+  entryToleranceBeforeMinutes   Int
+  entryToleranceAfterMinutes    Int
+  exitToleranceBeforeMinutes    Int
+  exitToleranceAfterMinutes     Int
+  absoluteOpenShiftLimitMinutes Int
+
+  @@id([templateId, validFrom])
+  @@index([shiftGroupId, validFrom])
+}
+
+// Resultado de la evaluación diferida de una jornada (una por legajo y fecha
+// operativa; no se rehace). `shadow` = sólo registro. Los turnos se guardan
+// como copia: cambios posteriores no reinterpretan la jornada.
+model FlexibleShiftEvaluation {
+  id              String   @id @default(uuid())
+  employeeId      String
+  shiftGroupId    String
+  operationalDate DateTime @db.Date
+  shadow          Boolean
+  outcome         String
+  scheduledShift  Json
+  detectedShift   Json?
+  findings        Json
+  sessions        Json
+  // Sombra: tipos que generó la evaluación vigente para la misma jornada.
+  currentFindings Json?
+  thresholds      Json
+  evaluatedAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  // La sombra tiene su propio registro: nunca ocupa el lugar de una evaluación real.
+  @@unique([employeeId, operationalDate, shadow])
+  @@index([shiftGroupId, operationalDate])
+}
+
+/// Fecha operativa de una jornada que gobierna la evaluación flexible
+/// (shifts/workShiftAttendanceDate.ts). La fija el primero que la necesita y
+/// todos los demás la leen. No la usan horas, francos ni liquidaciones.
+/// Guarda también con qué grupo y turno programado empezó: si después cambia la
+/// asignación, la jornada conserva la evaluación con la que empezó.
+model WorkShiftAttendanceDate {
+  workShiftId     String   @id
+  operationalDate DateTime @db.Date
+  shiftGroupId    String
+  scheduledShift  Json
+  // Entrada con la que se determinó: si se corrige, la fecha se vuelve a determinar.
+  entryAt         DateTime @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  workShift WorkShift @relation(fields: [workShiftId], references: [id], onDelete: Cascade)
+}
+
+/// Evaluaciones que no se pudieron terminar (flexibleEvaluationRetry.repository.ts).
+/// La fila se borra al resolverse; AGOTADA espera una decisión.
+model FlexibleEvaluationRetry {
+  id              String   @id @default(uuid())
+  operationalDate DateTime @db.Date
+  // employeeId, o "*" si falló la fecha completa.
+  target          String
+  employeeId      String?
+  shiftGroupId    String?
+  shadow          Boolean  @default(false)
+  // PENDIENTE | AGOTADA
+  status          String   @default("PENDIENTE")
+  // EN_CURSO (espera, no gasta intentos) | ERROR
+  reason          String
+  attemptCount    Int      @default(0)
+  nextAttemptAt   DateTime @db.Timestamptz(3)
+  lastErrorCode   String?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  employee Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([operationalDate, target, shadow])
+  @@index([shadow, status, nextAttemptAt])
+  @@index([shiftGroupId, operationalDate])
 }
 
 // R8: alcance de administración de turnos por grupo. Sólo un Nivel 2 tiene

@@ -62,6 +62,22 @@ describe("shiftGroupApiService", () => {
   });
 });
 
+describe("modalidad de evaluación: FLEXIBLE es FLEXIBLE_DIFERIDO en la API", () => {
+  it("listado e historial la traducen y no exponen la sombra", async () => {
+    request.mockResolvedValueOnce({ data: [{ id: "g1", evaluation: { mode: "FLEXIBLE_DIFERIDO", next: null } }, { id: "g2", evaluation: { mode: "NORMAL", next: { mode: "FLEXIBLE_DIFERIDO", effectiveFrom: "2027-01-10" } } }, { id: "g3" }] });
+    expect(await shiftGroupApiService.list()).toEqual([{ id: "g1", evaluation: { mode: "FLEXIBLE", next: null } }, { id: "g2", evaluation: { mode: "NORMAL", next: { mode: "FLEXIBLE", effectiveFrom: "2027-01-10" } } }, { id: "g3" }]);
+    request.mockResolvedValueOnce({ data: { current: {}, history: [{ mode: "NORMAL", shadow: true, effectiveFrom: "2026-12-01", createdAt: "", createdByName: null }] } });
+    expect(await shiftGroupApiService.evaluationHistory("g1")).toEqual([{ mode: "NORMAL", effectiveFrom: "2026-12-01", createdByName: null }]);
+  });
+
+  it.each([["FLEXIBLE", "FLEXIBLE_DIFERIDO"], ["NORMAL", "NORMAL"]] as const)("guardar %s envía %s, sin sombra, e invalida el listado", async (mode, sent) => {
+    request.mockResolvedValue({ data: { history: [] } });
+    await shiftGroupApiService.setEvaluationMode("g1", { mode, effectiveFrom: "2027-01-10" });
+    expect(request).toHaveBeenCalledWith("/shifts/groups/g1/evaluation-mode", { method: "PUT", body: { mode: sent, shadow: false, effectiveFrom: "2027-01-10" }, silentErrors: true });
+    expect(invalidateCacheFamily).toHaveBeenCalledWith("workforce-config", expect.any(String));
+  });
+});
+
 describe("mensajes de error al usuario (sin códigos internos)", () => {
   it.each([
     ["SHIFT_GROUP_DUPLICATE", "Ya existe un grupo con ese código o nombre."],

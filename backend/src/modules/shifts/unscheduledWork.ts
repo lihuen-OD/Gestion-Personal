@@ -14,7 +14,7 @@
  */
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import { argentinaCalendarDate, calendarDateKey, calendarWeekdayOfKey, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
-import { prisma } from "../../shared/prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { workforceService } from "../workforce-management/workforce.service";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { isShiftAssignmentActiveOnDate } from "./expectedShiftResolver";
@@ -75,28 +75,31 @@ export function hasNoEnforceableShift(facts: EntryDayFacts): boolean {
   return facts.dayOff || (facts.holiday && !facts.convoked);
 }
 
+/** Lecturas de un ingreso o una salida: por la transacción del llamador, si la hay. */
+type EntryDayReader = Pick<PrismaTransactionClient, "employeeDayOff" | "holidayWorkAssignment" | "doubleHourRule" | "holidayConvocationPolicy">;
+
 /**
  * Hechos de (empleado, fecha) con los mismos criterios que la obligación
  * (`resolveWorkObligationCandidates` / `resolveRotationObligations`): feriado
  * por calendario sin alcance (P7, §20), convocatoria (expresa o por defecto,
  * HOLIDAY_DEFAULT_CONVOCATION.md), exclusión general de la regla, franco ACTIVO. Hasta 5 lecturas, sólo desde el post-proceso asíncrono (nunca en la fichada).
  */
-export async function loadEntryDayFacts(employeeId: string, dateKey: string): Promise<EntryDayFacts> {
+export async function loadEntryDayFacts(employeeId: string, dateKey: string, db: EntryDayReader = prisma): Promise<EntryDayFacts> {
   const date = argentinaCalendarDate(dateKey);
   // Mismas formas de consulta que la obligación (findMany + filtro por persona).
   const [holidayDays, dayOffs] = await Promise.all([
-    workforceService.holidayDatesInRange(date, date),
-    prisma.employeeDayOff.findMany({ where: { employeeId, date, ...ACTIVE_DAY_OFF }, select: { employeeId: true } }),
+    workforceService.holidayDatesInRange(date, date, db),
+    db.employeeDayOff.findMany({ where: { employeeId, date, ...ACTIVE_DAY_OFF }, select: { employeeId: true } }),
   ]);
   const holiday = holidayDays.some((day) => (typeof day.date === "string" ? day.date.slice(0, 10) : calendarDateKey(day.date as Date)) === dateKey);
   const [assignments, defaultDates] = holiday
     ? await Promise.all([
-        prisma.holidayWorkAssignment.findMany({ where: { employeeId, date, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES } }, select: { employeeId: true, status: true } }),
-        loadDefaultConvocationDates(prisma, [dateKey]),
+        db.holidayWorkAssignment.findMany({ where: { employeeId, date, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES } }, select: { employeeId: true, status: true } }),
+        loadDefaultConvocationDates(db, [dateKey]),
       ])
     : [[], new Set<string>()];
   const own = assignments.find((row) => row.employeeId === employeeId);
-  const convokedByDefault = !own && defaultDates.has(dateKey) && !(await loadHolidayRuleExclusions(prisma, [dateKey], [employeeId])).size;
+  const convokedByDefault = !own && defaultDates.has(dateKey) && !(await loadHolidayRuleExclusions(db, [dateKey], [employeeId])).size;
   return {
     dayOff: dayOffs.some((row) => row.employeeId === employeeId),
     holiday,
@@ -112,11 +115,11 @@ export async function loadEntryDayFacts(employeeId: string, dateKey: string): Pr
  * asignaciones habituales (mismo criterio que la obligación y Novedades).
  * null = sin feriado, sin convocatoria o convocatoria sin plantilla ACTIVA.
  */
-export async function loadConvocationTemplateId(employeeId: string, dateKey: string): Promise<string | null> {
+export async function loadConvocationTemplateId(employeeId: string, dateKey: string, db: EntryDayReader = prisma): Promise<string | null> {
   const date = argentinaCalendarDate(dateKey);
-  const holidayDays = await workforceService.holidayDatesInRange(date, date);
+  const holidayDays = await workforceService.holidayDatesInRange(date, date, db);
   if (!holidayDays.length) return null;
-  const convocations = await prisma.holidayWorkAssignment.findMany({
+  const convocations = await db.holidayWorkAssignment.findMany({
     where: { employeeId, date, status: "ACTIVA" },
     select: { shiftTemplateId: true, shiftTemplate: { select: { status: true } } },
   });

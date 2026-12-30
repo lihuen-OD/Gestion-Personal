@@ -4,6 +4,8 @@ Fecha: 2026-10-06
 Estado: implementado y validado; migración aplicada **sólo en staging** (production sin tocar)
 Continúa: `AUTOMATIC_NOTIFICATION_RECONCILIATION_15M19E.md` (que introdujo `eventDate` derivado — reemplazado acá), `NOTIFICATIONS_PAGE_LIVE_REFRESH_15M19C.md`, `NOTIFICATIONS_END_TO_END_ACCEPTANCE_15M19D.md`, `WORKFORCE_MANAGEMENT_NOTIFICATIONS_PERFORMANCE_14G6.md`
 
+> **Actualización 2026-12-29** (`SMART_ATTENDANCE_NOTIFICATIONS.md`): la primera clave del orden y del cursor pasa a ser `lastActivityAt` (en los avisos previos, igual a `eventAt`). `eventAt` sigue siendo inmutable y sigue siendo la fecha del filtro Desde/Hasta. Donde este documento dice que se ordena por `eventAt`, rige ese cambio.
+
 ## 1. Problema
 
 Caso real: nadie abrió la app el 02, 03 ni 04/10. El 05/10 el catch-up (15M.19A/B) generó las notificaciones atrasadas de esos días **después** de las del propio 05/10. El listado ordenaba por `createdAt desc`, así que una notificación del 02/10 aparecía por encima de las del 05/10 solo porque su fila se insertó después.

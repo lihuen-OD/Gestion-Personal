@@ -5,8 +5,16 @@ import { resolveWorkObligationCandidates } from "../shifts/workObligation.servic
 import { HOLIDAY_RELEASED_NOTE, loadHolidayObligations, SCHEDULE_CHANGED_NOTE } from "../shifts/holidayObligation";
 import { detectAttendanceInactivity, restoreIncidentsWithObligation } from "./attendanceInactivity.service";
 
+// Cada hecho avisado queda como una fila por destinatario: agruparlas se prueba en attendanceNotifications.integration.test.ts.
+vi.mock("../workforce-management/attendanceNotifications", () => ({
+  recordAttendanceIncident: async (recipients: string[], _journey: unknown, incident: Record<string, unknown>, tx: { systemNotification: { createMany: (args: unknown) => unknown } }) => {
+    if (recipients.length) await tx.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...incident })) });
+  },
+}));
 vi.mock("../../shared/prisma/client", () => ({
   prisma: {
+    // Ningún grupo en evaluación flexible (SMART_ATTENDANCE_NOTIFICATIONS.md §B).
+    shiftGroupEvaluationMode: { findMany: async () => [] },
     employee: { findMany: vi.fn() },
     attendancePunch: { findMany: vi.fn() },
     workShift: { findMany: vi.fn() },
@@ -215,7 +223,7 @@ describe("detectAttendanceInactivity — Etapa 15M.19B (universo de candidatos p
 
   it("no toca ninguna tabla de liquidación (el mock de Prisma sólo expone los modelos de asistencia/inactividad)", () => {
     expect(Object.keys(mockedPrisma).sort()).toEqual(
-      ["$transaction", "attendanceInactivityIncident", "attendancePunch", "employee", "employeeAssignment", "novelty", "timeEntry", "user", "userSupervisionAssignment", "workShift"].sort(),
+      ["$transaction", "attendanceInactivityIncident", "attendancePunch", "employee", "employeeAssignment", "novelty", "shiftGroupEvaluationMode", "timeEntry", "user", "userSupervisionAssignment", "workShift"].sort(),
     );
   });
 
@@ -368,8 +376,8 @@ function holidayTx(rows: Array<Partial<Incident>>, claimCount = 1) {
   const notify = vi.fn();
   const findMany = vi.fn(async (args: { where: { status?: string } }) => incidents.filter((row) => !args.where.status || (row.status === args.where.status && row.scheduledStartAt)));
   const reader = () => ({ findMany: vi.fn(async (): Promise<unknown[]> => []) });
-  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader() };
-  const tx = { ...evidence, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
+  const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader(), flexibleShiftEvaluation: reader() };
+  const tx = { ...evidence, shiftGroupEvaluationMode: { findMany: async () => [] }, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
   mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
   const written = (status: string) => updateMany.mock.calls.filter(([args]) => args.data.status === status).map(([args]) => args.where.id);
   return { tx, createMany, notify, reopened: () => written("PENDIENTE"), resolved: () => written("RESUELTA") };

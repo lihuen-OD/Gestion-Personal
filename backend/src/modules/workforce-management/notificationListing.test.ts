@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { calendarDayEventAt, formatNotificationCursor, notificationEventDateWhere, parseNotificationCursor } from "./notificationListing";
 import { argentinaDateKey } from "../../shared/datetime/argentinaTime";
 
-const row = { eventAt: new Date("2026-10-02T03:00:00.000Z"), createdAt: new Date("2026-10-05T13:00:00.123Z"), id: "0b6a1f7e-3c2d-4e5f-8a9b-0c1d2e3f4a5b" };
+const row = { lastActivityAt: new Date("2026-10-02T03:00:00.000Z"), createdAt: new Date("2026-10-05T13:00:00.123Z"), id: "0b6a1f7e-3c2d-4e5f-8a9b-0c1d2e3f4a5b" };
 
-describe("cursor de Notificaciones — (eventAt, createdAt, id), nunca un offset", () => {
+describe("cursor de Notificaciones — (lastActivityAt, createdAt, id), nunca un offset", () => {
   it("ida y vuelta exacto, con milisegundos", () => {
     const cursor = formatNotificationCursor(row);
 

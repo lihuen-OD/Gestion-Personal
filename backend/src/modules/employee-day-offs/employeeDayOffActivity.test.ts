@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { attendanceRecipients, notifyUsers } from "../workforce-management/workforce.service";
+import { recordAttendanceIncident } from "../workforce-management/attendanceNotifications";
+import { attendanceRecipients } from "../workforce-management/workforce.service";
 import { evaluateWorkShiftDayOff } from "./employeeDayOffActivity";
 
 // createShiftAlert corre REAL (mismo camino de alerta + aviso que el resto de
 // las alertas de fichada); sólo se reemplazan los destinatarios y el insert.
-vi.mock("../workforce-management/workforce.service", () => ({ attendanceRecipients: vi.fn(), notifyUsers: vi.fn() }));
+vi.mock("../workforce-management/workforce.service", () => ({ attendanceRecipients: vi.fn() }));
+vi.mock("../workforce-management/attendanceNotifications", () => ({ recordAttendanceIncident: vi.fn() }));
 vi.mock("../work-regimes/workRegimes.service", () => ({ resolveActiveWorkRegime: vi.fn(), shouldSuppressMissingShiftAlert: vi.fn() }));
 vi.mock("../../shared/prisma/client", () => ({ prisma: {} }));
 
@@ -31,7 +33,7 @@ function tx(overrides: { shift?: unknown; dayOff?: unknown; alert?: unknown; shi
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(attendanceRecipients).mockResolvedValue(["user-rrhh", "user-responsable"]);
-  vi.mocked(notifyUsers).mockResolvedValue(undefined);
+  vi.mocked(recordAttendanceIncident).mockResolvedValue(undefined);
 });
 
 describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE_DAY_OFF.md §9)", () => {
@@ -46,7 +48,7 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
       create: expect.objectContaining({ employeeId: "emp-1", type: "ACTIVIDAD_EN_FRANCO", severity: "ADVERTENCIA", actualAt: START }),
     }));
     expect(attendanceRecipients).toHaveBeenCalledWith("emp-1", START, client);
-    expect(notifyUsers).toHaveBeenCalledWith(["user-rrhh", "user-responsable"], expect.objectContaining({
+    expect(recordAttendanceIncident).toHaveBeenCalledWith(["user-rrhh", "user-responsable"], { employeeId: "emp-1", workShiftId: "shift-1" }, expect.objectContaining({
       type: "ALERTA_FICHADA",
       title: "Actividad registrada en día de franco",
       message: "La persona tenía franco asignado para esta fecha y registró actividad. Revisá si corresponde reconocer horas trabajadas.",
@@ -69,7 +71,7 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
 
   it("el texto nunca habla de incumplimiento, falta ni error del empleado", async () => {
     await evaluateWorkShiftDayOff("shift-1", { db: tx() as never });
-    const [, notice] = vi.mocked(notifyUsers).mock.calls[0]!;
+    const [, , notice] = vi.mocked(recordAttendanceIncident).mock.calls[0]!;
     expect(`${notice.title} ${notice.message}`.toLowerCase()).not.toMatch(/incumpl|falta|error/);
   });
 
@@ -79,7 +81,7 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
       await expect(evaluateWorkShiftDayOff("shift-1", { db: client as never })).resolves.toBe(false);
       expect(client.shiftAlert.upsert).not.toHaveBeenCalled();
     }
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("jornada registrada a mano por un responsable (ADMIN): no es actividad automática, no alerta", async () => {
@@ -95,7 +97,7 @@ describe("evaluateWorkShiftDayOff — paso del post-proceso de fichada (EMPLOYEE
       expect(client.shiftAlert.upsert).not.toHaveBeenCalled();
       expect(client.shiftAlert.update).not.toHaveBeenCalled();
     }
-    expect(notifyUsers).not.toHaveBeenCalled();
+    expect(recordAttendanceIncident).not.toHaveBeenCalled();
   });
 
   it("turno nocturno con ingreso tarde (00:15 del 11): busca el franco de la fecha operativa 10, no la del ingreso", async () => {

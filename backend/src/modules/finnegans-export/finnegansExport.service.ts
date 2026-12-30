@@ -7,11 +7,23 @@ import { auditService, clearAuditDerivedCaches } from "../audit/audit.service";
 import { lockClosurePeriods } from "../../shared/monthlyClosure/closurePeriodGuard";
 import type { PrismaTransactionClient } from "../../shared/prisma/client";
 import { roles } from "../../shared/security/roles";
-import { finnegansExportRepository, type FinnegansExportNovelty } from "./finnegansExport.repository";
-import { frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
-import { argentinaCalendarDate, calendarDateKey } from "../../shared/datetime/argentinaTime";
-import { buildReadinessSummary, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
-import { buildFinnegansNoveltyExportRows, effectivePeriodStrategy, type DatasetRow, type FinnegansExportRow } from "./finnegansExport.rows";
+import { FINNEGANS_EXPORT_CANDIDATE_LIMIT, finnegansExportRepository, type ExportableNoveltiesFilter, type FinnegansExportClosure, type FinnegansExportNovelty } from "./finnegansExport.repository";
+import { frozenAllowsDateRangeOf, frozenFinnegansConfigOf, frozenFinnegansExtrasOf } from "../workforce-management/closureSnapshot";
+import { argentinaCalendarDate, calendarDateKey, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
+import { buildReadinessSummary, type FinnegansBlockFix, type FinnegansReadinessReasonCode, type FinnegansReadinessSummary } from "./finnegansExport.readiness";
+import {
+  batchComposition,
+  periodCompositions,
+  priorExportsByKey,
+  resolvePeriodExportState,
+  retiredNoveltyIds,
+  rowExportStates,
+  type FinnegansBatchComposition,
+  type FinnegansExportBatchRef,
+  type FinnegansRetiredExport,
+  type FinnegansRowExportState,
+} from "./finnegansExport.exportState";
+import { buildFinnegansNoveltyExportRows, effectivePeriodStrategy, type DatasetRow, type FinnegansExportCandidate, type FinnegansExportRow } from "./finnegansExport.rows";
 import {
   describeDuplicateWarnings,
   formatApplicationDate,
@@ -24,9 +36,9 @@ import {
   type FinnegansImportRow,
 } from "./finnegansExport.import";
 import { finnegansExportBatchRepository, type CreateBatchItemInput } from "./finnegansExport.batch.repository";
-import { computeConfirmationFingerprint, computeExportHash, computeImportHash } from "./finnegansExport.hash";
+import { computeConfirmationFingerprint, computeExportHash, computeImportHash, computeSelectionHash } from "./finnegansExport.hash";
 import { diffBatchItems, type BatchDiffSummary } from "./finnegansExport.diff";
-import type { FinnegansExportHistoryQuery, FinnegansExportQuery, FinnegansExportRequest } from "./finnegansExport.schemas";
+import type { FinnegansExportHistoryQuery, FinnegansExportQuery, FinnegansExportRequest, FinnegansSelectionReviewRequest } from "./finnegansExport.schemas";
 
 export type { FinnegansExportRow } from "./finnegansExport.rows";
 export type { FinnegansImportRow } from "./finnegansExport.import";
@@ -41,12 +53,6 @@ export type FinnegansImportLayoutResult = {
   applicationDate: string;
   rows: FinnegansImportRow[];
   warnings: FinnegansDuplicateWarningSummary;
-  /**
-   * FN3 §15: huella de lo que RRHH ve y confirma (identidad de las novedades,
-   * rangos reales, columnas, fecha de aplicación y advertencias). Se devuelve
-   * en el POST como `confirmationFingerprint`. Ausente en lotes guardados.
-   */
-  confirmationFingerprint?: string;
 };
 
 export type FinnegansExportResult = {
@@ -70,15 +76,76 @@ export type FinnegansExportBatchSummary = {
   createdByName: string | null;
   rowCount: number;
   reason: string | null;
+  /**
+   * `version > 1`: no es el primer archivo del período. FN6: no implica que el
+   * archivo repita novedades; eso lo dice `composition` (D19).
+   */
   isReexport: boolean;
   sameAsPrevious: boolean;
 };
 
-export type FinnegansExportPreviewResult = FinnegansExportResult & {
+/**
+ * FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): fila de la vista previa con
+ * lo que necesita la selección. `exportable` = lista (el cierre ya no bloquea,
+ * D15); `rangeInProgress` = el rango de la fila termina hoy o después (D17:
+ * se puede exportar, con aviso); `exportState` = nueva, exportada o modificada
+ * frente a los archivos generados del período.
+ */
+export type FinnegansExportPreviewRow = FinnegansExportRow & {
+  exportable: boolean;
+  reasonCodes: FinnegansReadinessReasonCode[];
+  /** FN6-5: qué corregir para desbloquearla (la novedad o la configuración de su tipo). */
+  fixes: FinnegansBlockFix[];
+  rangeInProgress: boolean;
+  exportState: FinnegansRowExportState;
+};
+
+export type FinnegansExportPreviewResult = Omit<FinnegansExportResult, "rows"> & {
+  rows: FinnegansExportPreviewRow[];
   /** Hash del layout pedido: con format XLS, el del contenido de nueve columnas (lo que se confirma, D7). */
   hash: string;
   import?: FinnegansImportLayoutResult;
   lastExport: (FinnegansExportBatchSummary & { sameAsCurrent: boolean }) | null;
+  /** FN6: lotes que referencian `exportState.lastBatchId` y `retired[].lastBatchId`. */
+  exportBatches: FinnegansExportBatchRef[];
+  /** FN6: novedades incluidas en archivos del período que hoy ya no se exportarían (historial conservado). */
+  retired: FinnegansRetiredExport[];
+};
+
+/** FN6-3: fila de la revisión — la fila exacta que se guardará, con su estado de exportación y el aviso D17. */
+export type FinnegansSelectionReviewRow = FinnegansExportRow & {
+  exportState: FinnegansRowExportState;
+  rangeInProgress: boolean;
+};
+
+/**
+ * FN6 (§24, D18): revisión de una selección, sólo lectura. `composition` es la
+ * del archivo que se generaría (D19); `confirmationFingerprint` es lo que la
+ * exportación tiene que enviar. Si `requiresReexportConfirmation`, la
+ * exportación exige además `acknowledgePreviouslyExported` y un motivo.
+ *
+ * FN6-3: `rows` (y en XLS `import`) son exactamente las filas que la
+ * exportación guardará y responderá si la huella sigue siendo la misma: salen
+ * de los mismos snapshots que cubre la huella y se arman con las mismas
+ * funciones que la respuesta de la creación, el reintento y el historial. La
+ * confirmación se muestra con estas filas, nunca con las de la vista previa.
+ */
+export type FinnegansSelectionReviewResult = {
+  period: string;
+  format: FinnegansExportFormat;
+  layout: FinnegansExportLayout;
+  /** "YYYY-MM-DD"; null fuera de XLS. */
+  applicationDate: string | null;
+  selectionHash: string;
+  confirmationFingerprint: string;
+  selectedCount: number;
+  composition: FinnegansBatchComposition;
+  /** D17: filas cuyo rango termina hoy o después (se exportan, con aviso). */
+  rangeInProgressCount: number;
+  requiresReexportConfirmation: boolean;
+  rows: FinnegansSelectionReviewRow[];
+  /** Sólo XLS: las nueve columnas, los avisos D11 y su resumen, como se exportarán. */
+  import?: FinnegansImportLayoutResult;
 };
 
 export type FinnegansExportDefinitiveResult = {
@@ -86,10 +153,10 @@ export type FinnegansExportDefinitiveResult = {
   rows: FinnegansExportRow[];
   import?: FinnegansImportLayoutResult;
   readiness: FinnegansReadinessSummary;
-  batch: FinnegansExportBatchSummary & { diff: BatchDiffSummary | null };
+  batch: FinnegansExportBatchSummary & { diff: BatchDiffSummary | null; composition: FinnegansBatchComposition };
 };
 
-export type FinnegansExportHistoryEntry = FinnegansExportBatchSummary & { diff: BatchDiffSummary | null };
+export type FinnegansExportHistoryEntry = FinnegansExportBatchSummary & { diff: BatchDiffSummary | null; composition: FinnegansBatchComposition };
 
 export type FinnegansExportHistoryResult = {
   period: string;
@@ -101,6 +168,7 @@ export type FinnegansExportHistoryDetailResult = {
   rows: FinnegansExportRow[];
   import?: FinnegansImportLayoutResult;
   diff: BatchDiffSummary | null;
+  composition: FinnegansBatchComposition;
 };
 
 function escapeCsv(value: string) {
@@ -130,13 +198,12 @@ export function toCsv(rows: FinnegansExportRow[]) {
 // repositorio (status/tipo/pertenencia mensual por fromDate, sin exigir
 // todavía vínculo/valor/cierre); acá se calcula, por fila, si además está
 // LISTA para exportar (readiness) y se agrega el resumen que consume tanto
-// preview como definitivo. El cierre mensual se consulta siempre (también
-// en preview, para poder informarlo como blocker sin bloquear la pantalla)
-// pero sólo para los empleados que efectivamente tienen alguna novedad
-// candidata.
+// preview como definitivo. FN6: el cierre mensual ya no bloquea; se consulta
+// sólo para los empleados con alguna novedad candidata, para resolver la
+// configuración congelada de los períodos CERRADO (D16).
 /**
  * §16.2: configuración de Finnegans de cada novedad para el período: la
- * congelada en el snapshot del cierre del legajo (código, unidad, vigencia,
+ * congelada en el snapshot del cierre CERRADO del legajo (FN6, D16) (código, unidad, vigencia,
  * nombre, si exporta, si está activo, si tiene cobertura) o, si el cierre no
  * existe o es anterior a esa congelación (o el tipo no figura en él), la del
  * tipo vigente. Con ella se decide si la novedad es candidata.
@@ -144,11 +211,17 @@ export function toCsv(rows: FinnegansExportRow[]) {
 function withPeriodFinnegansConfig(
   period: string,
   novelties: FinnegansExportNovelty[],
-  closuresByEmployeeId: ReadonlyMap<string, { snapshot?: Prisma.JsonValue | null }>,
-): FinnegansExportNovelty[] {
+  closuresByEmployeeId: ReadonlyMap<string, FinnegansExportClosure>,
+): FinnegansExportCandidate[] {
   const frozenByEmployee = new Map<string, ReturnType<typeof frozenFinnegansConfigOf>>();
+  // FN6, D16: la configuración congelada vale sólo mientras el cierre está
+  // CERRADO. Un cierre reabierto conserva su snapshot, pero el período vuelve a
+  // usar la configuración vigente (la que congelará el próximo cierre).
   const frozenFor = (employeeId: string) => {
-    if (!frozenByEmployee.has(employeeId)) frozenByEmployee.set(employeeId, frozenFinnegansConfigOf(closuresByEmployeeId.get(employeeId)?.snapshot ?? null));
+    if (!frozenByEmployee.has(employeeId)) {
+      const closure = closuresByEmployeeId.get(employeeId);
+      frozenByEmployee.set(employeeId, isMonthlyClosureApproved(closure) ? frozenFinnegansConfigOf(closure!.snapshot) : null);
+    }
     return frozenByEmployee.get(employeeId)!;
   };
   const periodStart = `${period}-01`;
@@ -173,12 +246,26 @@ function withPeriodFinnegansConfig(
     // mes (FN3, D4: estrategia efectiva; sin configurar, la histórica).
     const startsBeforePeriod = calendarDateKey(item.fromDate) < periodStart;
     if (startsBeforePeriod && effectivePeriodStrategy(noveltyType) === "START_MONTH") return [];
-    return [{ ...item, noveltyType }];
+    // FN6-5 (§24.12): si admitía rango también sale del cierre (null = snapshot anterior, desconocido).
+    return [frozen ? { ...item, noveltyType, frozenConfig: { allowsDateRange: frozenAllowsDateRangeOf(frozen) } } : { ...item, noveltyType }];
   });
 }
 
-async function buildDataset(period: string, employeeId?: string, db?: PrismaTransactionClient): Promise<{ rows: DatasetRow[]; readiness: FinnegansReadinessSummary }> {
-  const novelties = await finnegansExportRepository.findExportableNovelties(period, employeeId, db);
+async function buildDataset(period: string, filter: ExportableNoveltiesFilter = {}, db?: PrismaTransactionClient): Promise<{ rows: DatasetRow[]; readiness: FinnegansReadinessSummary }> {
+  const fetched = await finnegansExportRepository.findExportableNovelties(period, filter, db);
+  // FN6: el conjunto candidato nunca se recorta en silencio.
+  if (fetched.length > FINNEGANS_EXPORT_CANDIDATE_LIMIT) {
+    throw new AppError(
+      `El período supera el máximo de ${FINNEGANS_EXPORT_CANDIDATE_LIMIT.toLocaleString("es-AR")} novedades candidatas que procesa una exportación.`,
+      422,
+      "FINNEGANS_EXPORT_TOO_MANY_CANDIDATES",
+      { limit: FINNEGANS_EXPORT_CANDIDATE_LIMIT },
+    );
+  }
+  // FN6, D18: una novedad no elegida nunca entra en el archivo (el repositorio ya
+  // filtra por id; esto lo garantiza también acá, sin costo).
+  const selected = filter.noveltyIds ? new Set(filter.noveltyIds) : null;
+  const novelties = selected ? fetched.filter((item) => selected.has(item.id)) : fetched;
   const employeeIds = Array.from(new Set(novelties.map((item) => item.employeeId)));
   // Etapa 9 de cobertura (NOVELTY_COVERAGE_ENGINE.md §16): estados diarios en
   // lote de los legajos con novedades candidatas (las horas de los tipos con
@@ -194,10 +281,9 @@ async function buildDataset(period: string, employeeId?: string, db?: PrismaTran
     period,
     novelties: candidates,
     coverageByNovelty,
-    isClosureApproved: (id) => isMonthlyClosureApproved(closuresByEmployeeId.get(id)),
   });
   const readiness = buildReadinessSummary(
-    rows.map((entry) => ({ employeeId: entry.employeeId, reviewDays: entry.reviewDays, readiness: { ready: entry.ready, estado: entry.row.estado!, reasonCodes: entry.reasonCodes } })),
+    rows.map((entry) => ({ reviewDays: entry.reviewDays, readiness: { ready: entry.ready, estado: entry.row.estado!, reasonCodes: entry.reasonCodes } })),
   );
 
   return { rows, readiness };
@@ -320,30 +406,93 @@ function snapshotColumns(item: CreateBatchItemInput): string[] {
 }
 
 /**
- * Contenido de una exportación a partir de las filas: snapshots a persistir,
- * hash del contenido exportable (el histórico, sin cambios) y huella de
- * revalidación/confirmación (FN3 §15), que además fija la identidad de cada
- * novedad, sus rangos reales y las advertencias.
+ * Contenido de una exportación a partir de las filas: snapshots a persistir y
+ * hash del contenido exportable (el histórico, sin cambios).
  */
 function prepareExportContent(rows: DatasetRow[], applicationDate: string | null) {
   const importLayout = applicationDate ? buildImportLayout(rows, applicationDate) : null;
   const snapshots = importLayout ? importLayout.snapshots : rows.map((entry) => toRowSnapshot(entry));
   const hash = importLayout ? importLayout.hash : computeExportHash(snapshots);
+  const importResult: FinnegansImportLayoutResult | null = importLayout ? importLayout.result : null;
+  const layout: FinnegansExportLayout = importLayout ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1";
+  return { importResult, snapshots, hash, layout };
+}
+
+type ExportContent = ReturnType<typeof prepareExportContent>;
+
+/**
+ * FN6 (§24, D18): una selección resuelta. Las filas salen del mismo dataset que
+ * la vista previa, limitado a las novedades elegidas (las reglas del período,
+ * D15–D17, no cambian). `missingIds` = elegidas que hoy no son candidatas.
+ * `composition` compara cada fila del archivo con su última inclusión en el
+ * período (D19). La huella (FN3 §15) suma la selección y, por fila, cuántos
+ * archivos la incluyeron y cuál fue el último: si otra exportación la incluye
+ * después de la revisión, la huella cambia.
+ */
+async function buildSelection(period: string, noveltyIds: readonly string[], applicationDate: string | null, db?: PrismaTransactionClient) {
+  const [{ rows, readiness }, exported] = await Promise.all([
+    buildDataset(period, { noveltyIds }, db),
+    finnegansExportBatchRepository.findLatestExportsByNovelty(period, { noveltyIds }, db),
+  ]);
+  const present = new Set(rows.map((entry) => entry.row.sourceId));
+  const missingIds = noveltyIds.filter((id) => !present.has(id));
+  const content = prepareExportContent(rows, applicationDate);
+  const states = rowExportStates(rows, exported);
+  const composition = batchComposition(content.snapshots, content.layout, priorExportsByKey(exported));
+  const selectionHash = computeSelectionHash(noveltyIds);
   const fingerprint = computeConfirmationFingerprint({
-    layout: importLayout ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1",
+    layout: content.layout,
     applicationDate,
-    warnings: importLayout ? { ...importLayout.result.warnings } : null,
+    warnings: content.importResult ? { ...content.importResult.warnings } : null,
+    selectionHash,
     rows: rows.map((entry, index) => ({
       noveltyId: entry.row.sourceId ?? null,
       employeeId: entry.employeeId,
       rangeFrom: entry.rangeFromKey,
       rangeTo: entry.rangeToKey,
-      columns: snapshotColumns(snapshots[index]!),
-      warning: importLayout?.result.rows[index]?.aviso ?? null,
+      columns: snapshotColumns(content.snapshots[index]!),
+      employeeName: content.snapshots[index]!.employeeName,
+      detail: content.snapshots[index]!.detail,
+      warning: content.importResult?.rows[index]?.aviso ?? null,
+      fileCount: states[index]!.fileCount,
+      lastBatchId: states[index]!.lastBatchId,
     })),
   });
-  const importResult: FinnegansImportLayoutResult | null = importLayout ? { ...importLayout.result, confirmationFingerprint: fingerprint } : null;
-  return { importResult, snapshots, hash, fingerprint };
+  return { rows, readiness, missingIds, content, states, composition, selectionHash, fingerprint };
+}
+
+type ResolvedSelection = Awaited<ReturnType<typeof buildSelection>>;
+
+/**
+ * FN3 §16 / FN6-3: nueve columnas desde los snapshots que se guardan, con los
+ * avisos D11 de la relectura. Lo usan la revisión y la respuesta de la creación.
+ */
+function importFromSnapshots(snapshots: readonly CreateBatchItemInput[], importResult: FinnegansImportLayoutResult | null): FinnegansImportLayoutResult | undefined {
+  if (!importResult) return undefined;
+  return { ...importResult, rows: snapshots.map((item, index) => importRowFromSnapshot(item, importResult.rows[index]?.aviso ?? null)) };
+}
+
+/** FN6-3: lo que la revisión muestra — las filas que se guardarán, con su estado de exportación y el aviso D17. */
+function reviewedRows(selection: ResolvedSelection): FinnegansSelectionReviewRow[] {
+  const today = todayArgentinaDateKey();
+  return selection.content.snapshots.map((item, index) => ({
+    ...toExportRowFromSnapshot(item),
+    exportState: selection.states[index]!,
+    rangeInProgress: selection.rows[index]!.rangeToKey >= today,
+  }));
+}
+
+const reexportedCount = (composition: FinnegansBatchComposition) => composition.reexportedUnchanged + composition.reexportedModified;
+
+/** "3 novedades (2 nuevas, 1 reexportada con cambios)". */
+function describeComposition(total: number, composition: FinnegansBatchComposition) {
+  const plural = (count: number, singular: string, pluralForm: string) => `${count} ${count === 1 ? singular : pluralForm}`;
+  const parts = [
+    composition.new ? plural(composition.new, "nueva", "nuevas") : null,
+    composition.reexportedUnchanged ? plural(composition.reexportedUnchanged, "reexportada sin cambios", "reexportadas sin cambios") : null,
+    composition.reexportedModified ? plural(composition.reexportedModified, "reexportada con cambios", "reexportadas con cambios") : null,
+  ].filter(Boolean);
+  return `${plural(total, "novedad", "novedades")}${parts.length ? ` (${parts.join(", ")})` : ""}`;
 }
 
 function toBatchSummary(batch: {
@@ -383,32 +532,41 @@ async function computeDiff(previousBatchId: string | null, currentItems: readonl
   return diffBatchItems(previous?.items ?? null, currentItems);
 }
 
+/**
+ * FN6, D19: composición de un lote guardado frente a los lotes anteriores del
+ * período (una consulta acotada a sus novedades; la v1 no tiene anteriores).
+ */
+async function storedBatchComposition(batch: { period: string; version: number; layout: FinnegansExportLayout; items: StoredBatchItem[] }): Promise<FinnegansBatchComposition> {
+  if (batch.version === 1 || !batch.items.length) return { new: batch.items.length, reexportedUnchanged: 0, reexportedModified: 0 };
+  const noveltyIds = [...new Set(batch.items.map((item) => item.noveltyId).filter((id): id is string => !!id))];
+  const includeUnlinked = batch.items.some((item) => !item.noveltyId);
+  const prior = await finnegansExportBatchRepository.findLatestExportsByNovelty(batch.period, { noveltyIds, includeUnlinked, beforeVersion: batch.version });
+  return batchComposition(batch.items, batch.layout, priorExportsByKey(prior));
+}
+
 // Etapa 15L.4 §23/§24: mismo idempotencyKey ya usado → se reconstruye la
 // MISMA respuesta desde lo persistido, sin volver a validar readiness/cierre
 // ni crear una versión nueva. Esto es deliberadamente distinto de una
 // reexportación voluntaria (que siempre manda una key nueva).
-async function buildDefinitiveResultFromStoredBatch(batch: Awaited<ReturnType<typeof finnegansExportBatchRepository.findByIdempotencyKey>> & object): Promise<FinnegansExportDefinitiveResult> {
-  const diff = await computeDiff(batch.previousBatchId, batch.items);
+async function buildDefinitiveResultFromStoredBatch(batch: StoredBatchWithItems): Promise<FinnegansExportDefinitiveResult> {
+  const [diff, composition] = await Promise.all([computeDiff(batch.previousBatchId, batch.items), storedBatchComposition(batch)]);
   return {
     period: batch.period,
     rows: batch.items.map(toExportRowFromSnapshot),
     import: importFromStoredBatch(batch),
     readiness: { ready: true, totalRows: batch.items.length, readyRows: batch.items.length, blockedRows: 0, reasons: [] },
-    batch: { ...toBatchSummary(batch), diff },
+    batch: { ...toBatchSummary(batch), diff, composition },
   };
 }
 
-// Etapa 15L.4 §10: la primera exportación de un período no exige motivo; a
-// partir de la segunda, sí — decidido por el backend (existencia real de un
-// batch anterior), nunca confiando sólo en que el frontend lo haya pedido.
-// La longitud mínima (5 caracteres) ya la exige
-// finnegansExportRequestSchema cuando el campo viene presente — acá sólo se
-// exige la PRESENCIA cuando corresponde.
-// (FN3 §15: el chequeo vive en exportDefinitive, después de resolver la idempotencia.)
-
-/** Etapa 15L.3A/15L.4 + cobertura (§16): readiness de la exportación definitiva; FN3 §14 la reusa dentro de la transacción. */
+/**
+ * Etapa 15L.3A/15L.4 + cobertura (§16): readiness de la exportación definitiva;
+ * FN6: sobre las filas seleccionadas (una fila bloqueada fuera de la selección
+ * no impide exportar, D15). `details.noveltyIds` = las bloqueadas.
+ */
 function assertDatasetReady(rows: DatasetRow[], readiness: FinnegansReadinessSummary) {
   if (!readiness.ready) {
+    const noveltyIds = rows.filter((entry) => !entry.ready).map((entry) => entry.row.sourceId).filter((id): id is string => !!id);
     // Etapa 9 de cobertura: una cobertura en revisión nunca sale como definitiva.
     const reviewDays = rows.reduce((sum, entry) => sum + entry.reviewDays, 0);
     if (reviewDays > 0) {
@@ -416,23 +574,71 @@ function assertDatasetReady(rows: DatasetRow[], readiness: FinnegansReadinessSum
         `No se puede generar la exportación porque hay ${reviewDays === 1 ? "1 día" : `${reviewDays} días`} de novedades pendientes de revisión.`,
         409,
         "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING",
+        { noveltyIds },
       );
     }
-    const hasDataBlocker = rows.some((entry) => entry.hasNonClosureBlocker);
-    if (hasDataBlocker) {
-      throw new AppError("Hay novedades que necesitan completar su configuración antes de exportar.", 409, "FINNEGANS_EXPORT_NOT_READY");
-    }
-    throw new AppError("El período tiene cierres pendientes para personas incluidas en la exportación.", 409, "FINNEGANS_MONTHLY_CLOSURE_NOT_APPROVED");
+    // FN6, D15: el cierre mensual ya no bloquea; sólo los datos de las novedades.
+    throw new AppError("Hay novedades seleccionadas que necesitan completar su configuración antes de exportar.", 409, "FINNEGANS_EXPORT_NOT_READY", { noveltyIds });
+  }
+}
+
+/**
+ * FN6, D18: toda novedad elegida tiene que ser hoy una candidata lista del
+ * período. Las que no lo son (no aprobadas, de otro período, eliminadas, de un
+ * tipo que no exporta) se informan por id, como referencia para la selección.
+ */
+function assertSelectionExportable(selection: ResolvedSelection) {
+  const missing = selection.missingIds.length;
+  if (missing) {
+    throw new AppError(
+      `${missing === 1 ? "Una novedad seleccionada ya no se puede exportar" : `${missing} novedades seleccionadas ya no se pueden exportar`} en este período: no está aprobada, no corresponde al período o su tipo no exporta a Finnegans. Actualizá la vista previa y revisá la selección.`,
+      409,
+      "FINNEGANS_EXPORT_SELECTION_NOT_EXPORTABLE",
+      { noveltyIds: selection.missingIds },
+    );
+  }
+  assertDatasetReady(selection.rows, selection.readiness);
+}
+
+/** FN4 §20: límites de BIFF8 (filas y celdas), antes de cualquier efecto. */
+function assertXlsLimits(content: ExportContent) {
+  if (!content.importResult) return;
+  assertXlsRowLimit(content.snapshots.length);
+  assertXlsCellLengths(content.importResult.rows);
+}
+
+/**
+ * FN6 (§24, reemplaza 15L.4 §10): confirmación y motivo sólo cuando la
+ * selección incluye novedades que ya salieron en un archivo del período. Que
+ * el período tenga otros lotes no alcanza: una selección de novedades nuevas
+ * nunca los pide. La longitud del motivo la valida el schema.
+ */
+function assertReexportConfirmed(composition: FinnegansBatchComposition, acknowledged: boolean | undefined, reason: string | null) {
+  const reexported = reexportedCount(composition);
+  if (!reexported) return;
+  if (acknowledged !== true) {
+    throw new AppError(
+      `La selección incluye ${reexported === 1 ? "1 novedad que ya se incluyó" : `${reexported} novedades que ya se incluyeron`} en archivos generados de este período. Confirmá la reexportación para continuar.`,
+      409,
+      "FINNEGANS_EXPORT_REEXPORT_CONFIRMATION_REQUIRED",
+      { composition: { ...composition } },
+    );
+  }
+  if (!reason) {
+    throw new AppError("Reexportar novedades ya incluidas en archivos del período requiere indicar un motivo.", 400, "FINNEGANS_EXPORT_REASON_REQUIRED");
   }
 }
 
 /**
  * FN3 §14: el rol del usuario puede cambiar entre el middleware y el commit.
- * `FOR SHARE` sobre su fila (mismo criterio que el módulo de usuarios, que
- * cambia rol y estado con `FOR UPDATE`) y relectura dentro de la transacción.
+ * Dentro de la transacción del lote (`tx`), `FOR SHARE` sobre su fila (mismo
+ * criterio que el módulo de usuarios, que cambia rol y estado con `FOR UPDATE`).
+ * FN6-3: también antes de devolver un lote ya guardado (atajo de idempotencia o
+ * lote ganador), sin bloqueo: quien perdió el permiso recibe 403, nunca un lote.
  */
-async function assertExporterStillAuthorized(tx: PrismaTransactionClient, userId: string) {
-  const [user] = await tx.$queryRaw<Array<{ role: string; status: string }>>`SELECT role::text AS role, status::text AS status FROM "User" WHERE id = ${userId} FOR SHARE`;
+async function assertExporterAuthorized(userId: string | null | undefined, tx?: PrismaTransactionClient) {
+  if (!userId) return;
+  const user = await finnegansExportRepository.findUserAccess(userId, { lock: !!tx }, tx);
   if (!user || user.role !== roles.rrhh || user.status !== "ACTIVO") {
     throw new AppError("You do not have permission to perform this action", 403, "FORBIDDEN");
   }
@@ -442,51 +648,145 @@ type StoredBatchWithItems = NonNullable<Awaited<ReturnType<typeof finnegansExpor
 
 /**
  * FN3 §15: una key sólo identifica el mismo pedido. Si el lote guardado con
- * esa key es de otro período, formato, fecha de aplicación, motivo o alcance
- * (D14, §18: legajo filtrado o todo el período), el pedido es incompatible:
- * 409, sin devolver un lote que no pidió. Un lote previo a D14 tiene alcance
- * null (todo el período).
+ * esa key es de otro período, formato, fecha de aplicación, motivo o selección
+ * (FN6, D20: `selectionHash`), el pedido es incompatible: 409, sin devolver un
+ * lote que no pidió. Un lote anterior a FN6 (todo el período o un legajo, D14)
+ * no tiene selección y nunca coincide.
  */
-function assertSameIdempotentRequest(stored: StoredBatchWithItems, input: FinnegansExportRequest, applicationDate: string | null, reason: string | null) {
+function assertSameIdempotentRequest(stored: StoredBatchWithItems, input: FinnegansExportRequest, applicationDate: string | null, reason: string | null, selectionHash: string) {
   const storedDate = stored.applicationDate ? calendarDateKey(stored.applicationDate) : null;
   if (
     stored.period !== input.period
     || stored.format !== input.format
     || storedDate !== applicationDate
     || (stored.reason ?? null) !== reason
-    || (stored.scopeEmployeeId ?? null) !== (input.employeeId ?? null)
+    || stored.scopeEmployeeId !== null
+    || stored.selectionHash !== selectionHash
   ) {
     throw new AppError("Esta exportación ya se registró con otros datos. Volvé a la vista previa y generala de nuevo.", 409, "FINNEGANS_EXPORT_IDEMPOTENCY_KEY_CONFLICT");
   }
 }
 
+const CONTENT_CHANGED = "FINNEGANS_EXPORT_CONTENT_CHANGED";
+
 function contentChangedError() {
   return new AppError(
-    "Las novedades o los cierres del período cambiaron mientras se generaba la exportación. Revisá la vista previa y volvé a intentar.",
+    "Las novedades seleccionadas, su configuración o los archivos generados del período cambiaron desde la revisión. Volvé a revisar la selección antes de exportar.",
     409,
-    "FINNEGANS_EXPORT_CONTENT_CHANGED",
+    CONTENT_CHANGED,
   );
 }
 
 /**
- * FN3, D7/D10/D11: la confirmación queda atada al contenido. Si el pedido trae
- * `confirmationFingerprint` (§15), lo actual tiene que ser exactamente lo confirmado
- * (también protege de cambios entre la preview y la exportación). Si hay
- * advertencias, `confirmationFingerprint` es obligatoria. Nunca se elimina ni se fusiona
- * ninguna fila.
+ * FN6 (§24): genera el archivo de una selección ya revisada.
+ *
+ * Antes de cualquier efecto: cada novedad exportable, límites del formato, la
+ * huella igual a la de la revisión y, si la selección repite novedades,
+ * confirmación y motivo.
+ *
+ * En la transacción que crea el lote (FN3 §14/§15), en este orden:
+ *   1. fila del usuario (`FOR SHARE`): el rol no cambia hasta el commit;
+ *   2. lock EXCLUSIVO de exportación del período: las exportaciones del mismo
+ *      período se serializan, así el estado de exportación releído no cambia;
+ *   3. cierres de los legajos (advisory COMPARTIDO): un cierre o reapertura
+ *      espera al commit (cambiaría la configuración congelada, D16);
+ *   4. novedades elegidas y sus tipos (`FOR SHARE`, en orden): ninguna se
+ *      edita, aprueba, rechaza o elimina, ni cambia la configuración de su tipo,
+ *      hasta el commit.
+ * Con todo bloqueado se relee la selección: tiene que seguir siendo exportable
+ * y con la misma huella; si no, 409 sin escribir nada. Se guardan las filas
+ * releídas. Los datos del legajo (legajo Finnegans, centro de costo) y la
+ * cobertura diaria no se bloquean: un cambio que confirme después se verá como
+ * novedad modificada en la vista previa siguiente.
  */
-function assertConfirmedContent(fingerprint: string, warnings: FinnegansDuplicateWarningSummary, confirmed: string | undefined) {
-  if (confirmed && confirmed !== fingerprint) {
-    throw new AppError("Las novedades cambiaron desde la vista previa. Revisá la vista previa y volvé a confirmar.", 409, "FINNEGANS_EXPORT_CONTENT_CHANGED");
-  }
-  if (warnings.total > 0 && !confirmed) {
-    throw new AppError(
-      `Hay advertencias que necesitan confirmación antes de exportar: ${describeDuplicateWarnings(warnings)}.`,
-      409,
-      "FINNEGANS_EXPORT_WARNINGS_CONFIRMATION_REQUIRED",
-      { warnings },
-    );
-  }
+async function exportSelection(
+  input: FinnegansExportRequest,
+  request: { applicationDate: string | null; reason: string | null; selectionHash: string },
+  audit: AuditContext | undefined,
+  storedResult: (stored: StoredBatchWithItems) => Promise<FinnegansExportDefinitiveResult>,
+): Promise<FinnegansExportDefinitiveResult> {
+  const { applicationDate, reason, selectionHash } = request;
+  const validated = await buildSelection(input.period, input.noveltyIds, applicationDate);
+  assertSelectionExportable(validated);
+  assertXlsLimits(validated.content);
+  if (validated.fingerprint !== input.confirmationFingerprint) throw contentChangedError();
+  assertReexportConfirmed(validated.composition, input.acknowledgePreviouslyExported, reason);
+
+  const lockedPairs = [...new Set(validated.rows.map((entry) => entry.employeeId))].map((employeeId) => ({ employeeId, period: input.period }));
+  // Lo que se persiste, se audita y se responde sale de la relectura bajo bloqueo.
+  let final: ResolvedSelection = validated;
+  let created = false;
+
+  const batch = await finnegansExportBatchRepository.createBatchWithItems({
+    period: input.period,
+    format: input.format,
+    layout: validated.content.layout,
+    applicationDate: applicationDate ? argentinaCalendarDate(applicationDate) : null,
+    hash: validated.content.hash,
+    reason,
+    idempotencyKey: input.idempotencyKey,
+    // D20: selección, sin alcance por legajo.
+    scopeEmployeeId: null,
+    selectionHash,
+    createdByUserId: audit?.userId ?? null,
+    items: validated.content.snapshots,
+  }, {
+    revalidate: async (tx) => {
+      await assertExporterAuthorized(audit?.userId, tx);
+      await finnegansExportBatchRepository.lockPeriodExports(tx, input.period);
+      await lockClosurePeriods(tx, lockedPairs, "SHARED");
+      await finnegansExportRepository.lockSelectedNovelties(tx, input.noveltyIds);
+      const current = await buildSelection(input.period, input.noveltyIds, applicationDate, tx);
+      if (current.missingIds.length || !current.readiness.ready || current.fingerprint !== validated.fingerprint) throw contentChangedError();
+      // Misma huella = mismas columnas y mismo estado de exportación; se
+      // vuelven a aplicar sobre las filas definitivas por las dudas.
+      assertXlsLimits(current.content);
+      assertReexportConfirmed(current.composition, input.acknowledgePreviouslyExported, reason);
+      final = current;
+      return current.content.snapshots;
+    },
+    afterCreate: async (tx, created_) => {
+      const warnings = final.content.importResult?.warnings;
+      // Etapa 15L.4 §34: el AuditLog (evento global) se mantiene además del
+      // batch; FN3 §14: en la misma transacción, una sola vez por lote. FN6:
+      // "generó el archivo", nunca "importó en Finnegans".
+      await auditService.registerWithin(tx, {
+        ...audit,
+        action: "EXPORT",
+        entity: "FinnegansExport",
+        entityId: created_.id,
+        description: `Se generó el archivo Finnegans (${input.format}) de ${humanizePeriodEs(input.period)}, versión ${created_.version}, con ${describeComposition(final.rows.length, final.composition)}.${applicationDate ? ` Fecha de aplicación: ${formatApplicationDate(applicationDate)}.` : ""}${warnings?.total ? ` Advertencias confirmadas: ${describeDuplicateWarnings(warnings)}.` : ""}${reason ? ` Motivo: ${reason}` : ""}`,
+        after: {
+          period: input.period,
+          format: input.format,
+          version: created_.version,
+          totalRows: final.rows.length,
+          selectionHash,
+          composition: { ...final.composition },
+          ...(warnings ? { layout: "FINNEGANS_IMPORT_V1", applicationDate, confirmedWarnings: { ...warnings } } : {}),
+        } as unknown as Prisma.InputJsonValue,
+      });
+      created = true;
+    },
+  });
+
+  // El mismo intento (misma key) ya lo creó otro pedido simultáneo: misma
+  // respuesta que el atajo de idempotencia, sin auditar de nuevo.
+  if (!created) return storedResult(batch as StoredBatchWithItems);
+  clearAuditDerivedCaches();
+  const diff = await computeDiff(batch.previousBatchId, final.content.snapshots);
+
+  // FN3 §16: la respuesta sale de las filas persistidas (las mismas que leen el
+  // reintento y el historial); en la creación se conservan los avisos D11.
+  const persisted = final.content.snapshots;
+  const importResult = final.content.importResult;
+  return {
+    period: input.period,
+    rows: persisted.map(toExportRowFromSnapshot),
+    ...(importResult ? { import: importFromSnapshots(persisted, importResult) } : {}),
+    readiness: { ...final.readiness },
+    batch: { ...toBatchSummary(batch), diff, composition: final.composition },
+  };
 }
 
 export const finnegansExportService = {
@@ -498,27 +798,81 @@ export const finnegansExportService = {
   async getPreview(query: Pick<FinnegansExportQuery, "period" | "employeeId" | "format" | "applicationDate">): Promise<FinnegansExportPreviewResult> {
     const isImport = query.format === "XLS";
     const applicationDate = isImport ? resolveApplicationDate(query.period, query.applicationDate) : null;
-    const { rows, readiness } = await buildDataset(query.period, query.employeeId);
-    const { importResult, hash } = prepareExportContent(rows, applicationDate);
-    const layout: FinnegansExportLayout = importResult ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1";
-
-    const lastBatch = await finnegansExportBatchRepository.findLatestForPeriod(query.period);
+    // FN6: el estado de exportación por novedad sale de una consulta agregada en
+    // paralelo con el dataset (sin N+1).
+    const [{ rows, readiness }, lastBatch, exported] = await Promise.all([
+      buildDataset(query.period, { employeeId: query.employeeId }),
+      finnegansExportBatchRepository.findLatestForPeriod(query.period),
+      finnegansExportBatchRepository.findLatestExportsByNovelty(query.period, { employeeId: query.employeeId }),
+    ]);
+    // FN6: la huella de confirmación ya no sale de la vista previa sino de la revisión de la selección.
+    const { importResult, hash, layout } = prepareExportContent(rows, applicationDate);
     // Un batch de otro layout nunca es "igual": sus columnas son otras.
     const lastExport = lastBatch ? { ...toBatchSummary(lastBatch), sameAsCurrent: lastBatch.layout === layout && lastBatch.hash === hash } : null;
 
-    return { period: query.period, rows: rows.map((entry) => entry.row), ...(importResult ? { import: importResult } : {}), readiness, hash, lastExport };
+    const missingIds = retiredNoveltyIds(rows, exported);
+    const statuses = missingIds.length ? await finnegansExportRepository.findNoveltyStatuses(missingIds) : [];
+    const { states, retired, exportBatches } = resolvePeriodExportState(rows, exported, new Map(statuses.map((item) => [item.id, item.status])));
+    const today = todayArgentinaDateKey();
+    const previewRows: FinnegansExportPreviewRow[] = rows.map((entry, index) => ({
+      ...entry.row,
+      exportable: entry.ready,
+      reasonCodes: entry.reasonCodes,
+      fixes: entry.fixes ?? [],
+      rangeInProgress: entry.rangeToKey >= today,
+      exportState: states[index]!,
+    }));
+
+    return { period: query.period, rows: previewRows, ...(importResult ? { import: importResult } : {}), readiness, hash, lastExport, exportBatches, retired };
   },
 
-  // Etapa 15L.4 §3/§18: revalida todo desde cero (nunca confía en una
-  // preview previa) y, si autoriza, deja evidencia persistente (batch +
-  // items snapshot) además del AuditLog ya existente desde 15L.3A.
+  /**
+   * FN6 (§24, D18): revisión previa de una selección, sólo lectura (no crea
+   * nada ni audita). Valida que cada novedad elegida sea exportable y los
+   * límites del formato, y devuelve el desglose, los avisos y la huella que la
+   * exportación tiene que enviar.
+   */
+  async reviewSelection(input: FinnegansSelectionReviewRequest): Promise<FinnegansSelectionReviewResult> {
+    const applicationDate = input.format === "XLS" ? resolveApplicationDate(input.period, input.applicationDate) : null;
+    const selection = await buildSelection(input.period, input.noveltyIds, applicationDate);
+    assertSelectionExportable(selection);
+    assertXlsLimits(selection.content);
+    const rows = reviewedRows(selection);
+    const importLayout = importFromSnapshots(selection.content.snapshots, selection.content.importResult);
+    return {
+      period: input.period,
+      format: input.format,
+      layout: selection.content.layout,
+      applicationDate,
+      selectionHash: selection.selectionHash,
+      confirmationFingerprint: selection.fingerprint,
+      selectedCount: selection.rows.length,
+      composition: selection.composition,
+      rangeInProgressCount: rows.filter((row) => row.rangeInProgress).length,
+      requiresReexportConfirmation: reexportedCount(selection.composition) > 0,
+      rows,
+      ...(importLayout ? { import: importLayout } : {}),
+    };
+  },
+
+  // Etapa 15L.4 §3/§18 + FN6: exporta la selección revisada. Revalida todo desde
+  // cero (nunca confía en la revisión, sólo compara su huella) y deja evidencia
+  // persistente (batch + items snapshot) además del AuditLog.
   async exportDefinitive(input: FinnegansExportRequest, audit?: AuditContext): Promise<FinnegansExportDefinitiveResult> {
+    // FN6 (D20, §24.6): un lote guarda un alcance por legajo (D14) o una
+    // selección, nunca ambos; la base no lo restringe, lo garantiza el servicio.
+    if (input.employeeId) {
+      throw new AppError("La exportación por selección no admite filtrar por legajo: elegí las novedades en la vista previa.", 400, "FINNEGANS_EXPORT_SCOPE_WITH_SELECTION");
+    }
     // FN3, D3: la fecha se valida antes que todo lo demás (400, sin efectos);
     // también es parte de la identidad del pedido idempotente.
     const applicationDate = input.format === "XLS" ? resolveApplicationDate(input.period, input.applicationDate) : null;
     const reason = input.reexportReason?.trim() || null;
-    const storedResult = (stored: StoredBatchWithItems) => {
-      assertSameIdempotentRequest(stored, input, applicationDate, reason);
+    const selectionHash = computeSelectionHash(input.noveltyIds);
+    // FN6-3: un lote guardado sólo se devuelve a quien hoy puede exportar.
+    const storedResult = async (stored: StoredBatchWithItems) => {
+      await assertExporterAuthorized(audit?.userId);
+      assertSameIdempotentRequest(stored, input, applicationDate, reason, selectionHash);
       return buildDefinitiveResultFromStoredBatch(stored);
     };
 
@@ -528,121 +882,40 @@ export const finnegansExportService = {
     const existing = await finnegansExportBatchRepository.findByIdempotencyKey(input.idempotencyKey);
     if (existing) return storedResult(existing);
 
-    // Chequeo temprano del motivo; la regla autoritativa se vuelve a aplicar con
-    // la versión asignada dentro de la transacción (FN3 §14). FN3 §15: antes de
-    // rechazar se resuelve la idempotencia — el lote que falta puede ser el de
-    // un pedido simultáneo con esta misma key, que ya terminó.
-    if (!reason && (await finnegansExportBatchRepository.hasAnyBatch(input.period))) {
-      const winner = await finnegansExportBatchRepository.findByIdempotencyKey(input.idempotencyKey);
-      if (winner) return storedResult(winner);
-      throw new AppError("Reexportar este período requiere indicar un motivo.", 400, "FINNEGANS_EXPORT_REASON_REQUIRED");
+    try {
+      return await exportSelection(input, { applicationDate, reason, selectionHash }, audit, storedResult);
+    } catch (error) {
+      // FN3 §15 / FN6-3: el único rechazo que puede deberse a un pedido
+      // simultáneo con esta misma key es CONTENT_CHANGED: su lote incluye las
+      // mismas novedades y cambia el estado de exportación que cubre la huella
+      // (en la validación previa o bajo el bloqueo). Sólo entonces se busca ese
+      // lote. Cualquier otro rechazo (permiso, selección, motivo, límites) es de
+      // este pedido y se propaga; un reintento con la key encuentra el lote por
+      // el atajo, que también verifica el permiso.
+      if (error instanceof AppError && error.code === CONTENT_CHANGED) {
+        const winner = await finnegansExportBatchRepository.findByIdempotencyKey(input.idempotencyKey);
+        if (winner) return storedResult(winner);
+      }
+      throw error;
     }
-
-    const { rows, readiness } = await buildDataset(input.period, input.employeeId);
-    assertDatasetReady(rows, readiness);
-
-    const validated = prepareExportContent(rows, applicationDate);
-    // FN4 §20: el límite de BIFF8 se controla antes de cualquier efecto…
-    if (validated.importResult) assertXlsRowLimit(validated.snapshots.length);
-    if (validated.importResult) assertXlsCellLengths(validated.importResult.rows);
-    if (validated.importResult) assertConfirmedContent(validated.fingerprint, validated.importResult.warnings, input.confirmationFingerprint);
-
-    const lockedPairs = [...new Set(rows.map((entry) => entry.employeeId))].map((employeeId) => ({ employeeId, period: input.period }));
-    // Lo que se persiste y se responde sale de la relectura bajo bloqueo.
-    let final = { rows, content: validated };
-    let created = false;
-
-    // FN3 §14/§15: todo lo que puede cambiar en paralelo se revalida en la misma
-    // transacción que crea el lote. Orden de bloqueos: fila del usuario
-    // (FOR SHARE) → cierres de los legajos incluidos (advisory COMPARTIDO, el
-    // último eslabón del orden de cobertura/cierres: un cierre o reapertura toma
-    // el EXCLUSIVO y espera al commit). Con los cierres bloqueados se relee el
-    // dataset y su huella (identidad de cada novedad, rangos reales, columnas,
-    // fecha de aplicación y advertencias) tiene que ser la validada —y, con
-    // advertencias, la confirmada—. Se guardan las filas releídas.
-    const batch = await finnegansExportBatchRepository.createBatchWithItems({
-      period: input.period,
-      format: input.format,
-      layout: validated.importResult ? "FINNEGANS_IMPORT_V1" : "LEGACY_V1",
-      applicationDate: applicationDate ? argentinaCalendarDate(applicationDate) : null,
-      hash: validated.hash,
-      reason,
-      idempotencyKey: input.idempotencyKey,
-      scopeEmployeeId: input.employeeId ?? null,
-      createdByUserId: audit?.userId ?? null,
-      items: validated.snapshots,
-    }, {
-      revalidate: async (tx) => {
-        if (audit?.userId) await assertExporterStillAuthorized(tx, audit.userId);
-        await lockClosurePeriods(tx, lockedPairs, "SHARED");
-        const current = await buildDataset(input.period, input.employeeId, tx);
-        assertDatasetReady(current.rows, current.readiness);
-        const content = prepareExportContent(current.rows, applicationDate);
-        if (content.fingerprint !== validated.fingerprint) throw contentChangedError();
-        // …y otra vez sobre las filas definitivas, antes de persistir y auditar.
-        if (content.importResult) assertXlsRowLimit(content.snapshots.length);
-        if (content.importResult) assertXlsCellLengths(content.importResult.rows);
-        final = { rows: current.rows, content };
-        return content.snapshots;
-      },
-      afterCreate: async (tx, created_) => {
-        // Etapa 15L.4 §10 con la versión real: dos pedidos simultáneos no pueden
-        // ser ambos "la primera exportación".
-        if (created_.version > 1 && !reason) {
-          throw new AppError("Reexportar este período requiere indicar un motivo.", 400, "FINNEGANS_EXPORT_REASON_REQUIRED");
-        }
-        const warnings = final.content.importResult?.warnings;
-        // Etapa 15L.4 §34: el AuditLog (evento global) se mantiene además del
-        // batch; FN3 §14: en la misma transacción, una sola vez por lote.
-        await auditService.registerWithin(tx, {
-          ...audit,
-          action: "EXPORT",
-          entity: "FinnegansExport",
-          entityId: created_.id,
-          description: `${created_.version > 1 ? "Reexportación" : "Exportación"} Finnegans (${input.format}) de ${humanizePeriodEs(input.period)}, versión ${created_.version}, ${final.rows.length} registros.${applicationDate ? ` Fecha de aplicación: ${formatApplicationDate(applicationDate)}.` : ""}${warnings?.total ? ` Advertencias confirmadas: ${describeDuplicateWarnings(warnings)}.` : ""}${reason ? ` Motivo: ${reason}` : ""}`,
-          after: {
-            period: input.period,
-            format: input.format,
-            version: created_.version,
-            totalRows: final.rows.length,
-            ...(warnings ? { layout: "FINNEGANS_IMPORT_V1", applicationDate, confirmedWarnings: { ...warnings } } : {}),
-          } as unknown as Prisma.InputJsonValue,
-        });
-        created = true;
-      },
-    });
-
-    // El mismo intento (misma key) ya lo creó otro pedido simultáneo: misma
-    // respuesta que el atajo de idempotencia, sin auditar de nuevo.
-    if (!created) return storedResult(batch as StoredBatchWithItems);
-    clearAuditDerivedCaches();
-    const diff = await computeDiff(batch.previousBatchId, final.content.snapshots);
-
-    // FN3 §16: la respuesta sale de las filas persistidas (las mismas que leen el
-    // reintento y el historial); en la creación se conservan los avisos D11.
-    const persisted = final.content.snapshots;
-    const importResult = final.content.importResult;
-    return {
-      period: input.period,
-      rows: persisted.map(toExportRowFromSnapshot),
-      ...(importResult ? { import: { ...importResult, rows: persisted.map((item, index) => importRowFromSnapshot(item, importResult.rows[index]?.aviso ?? null)) } } : {}),
-      readiness: { ...readiness },
-      batch: { ...toBatchSummary(batch), diff },
-    };
   },
 
   // Etapa 15L.4 §26/§33: listado de historial, más nueva primero, con el
   // resumen de diff de cada versión contra la inmediata anterior (agregadas/
   // eliminadas/modificadas — sin diff celda por celda). Se resuelve en una
   // sola consulta con items (findManyForPeriodWithItems) en vez de N+1.
+  // FN6, D19: más la composición de cada lote (nuevas, reexportadas sin cambios
+  // y con cambios), en memoria con los mismos items.
   async getHistory(query: FinnegansExportHistoryQuery): Promise<FinnegansExportHistoryResult> {
     const batches = await finnegansExportBatchRepository.findManyForPeriodWithItems(query.period);
     const itemsById = new Map(batches.map((batch) => [batch.id, batch.items]));
+    const compositions = periodCompositions(batches);
     return {
       period: query.period,
       batches: batches.map((batch) => ({
         ...toBatchSummary(batch),
         diff: diffBatchItems(batch.previousBatchId ? (itemsById.get(batch.previousBatchId) ?? null) : null, batch.items),
+        composition: compositions.get(batch.id)!,
       })),
     };
   },
@@ -654,7 +927,7 @@ export const finnegansExportService = {
     if (!batch) {
       throw new AppError("Finnegans export batch not found", 404, "FINNEGANS_EXPORT_BATCH_NOT_FOUND");
     }
-    const diff = await computeDiff(batch.previousBatchId, batch.items);
-    return { batch: toBatchSummary(batch), rows: batch.items.map(toExportRowFromSnapshot), import: importFromStoredBatch(batch), diff };
+    const [diff, composition] = await Promise.all([computeDiff(batch.previousBatchId, batch.items), storedBatchComposition(batch)]);
+    return { batch: toBatchSummary(batch), rows: batch.items.map(toExportRowFromSnapshot), import: importFromStoredBatch(batch), diff, composition };
   },
 };

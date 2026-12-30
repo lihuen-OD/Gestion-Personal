@@ -11,6 +11,7 @@ import type { AuditContext } from "../audit/audit.service";
 import { auditService } from "../audit/audit.service";
 import { argentinaDateKey, argentinaDayRange, calendarDateKey, humanizePeriodEs, nextCalendarDateKey, periodCalendarBounds, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { resolveEmployeeNotificationRecipients, type RecipientsReader } from "./employeeNotificationRecipients";
+import { collectNotificationContent, loadAttendanceIncidents, notificationJourneyDateKey, VISIBLE_CONTENT_ORDER_SQL, visibleContentColumnsSql, visibleContentJoinsSql, type NotificationContent, type NotificationContentRow } from "./attendanceNotifications";
 import { notificationScopeCte, notificationVisibleSql, resolveNotificationScope, type NotificationScope, type RestrictedNotificationScope } from "./notificationVisibility";
 import { assertActorAuthorizedWithin, assertConfirmedPlan, DeletionPlanBuilder, type DeletionConfirmation, type DeletionPreview } from "../../shared/deletion/deletionPlan";
 import { buildActiveDatesByRule, resolveWinningRules, ruleMatchesDate, scopesCouldOverlap } from "./doubleHourRuleMatching";
@@ -26,7 +27,7 @@ import { reinterpretSpecialHours, type RuleCalendar, type SpecialHourReinterpret
 import { lockNoveltyCoverageGlobally } from "../novelties/noveltyCoverage.service";
 import { auditNoveltyCoverageRecalculation, describeNoveltyCoverageRecalculation, recalculateNoveltyCoverage } from "../novelties/noveltyCoverageRecalculation";
 import { describeReinterpretation, reinterpretationMetadata } from "./specialHourReinterpretationSummary";
-import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
+import { afterNotificationCursor, afterNotificationCursorSql, formatNotificationCursor, NOTIFICATION_AFTER_LAST_OF_PAGE_SQL, NOTIFICATION_ORDER_BY, NOTIFICATION_ORDER_BY_SQL, notificationEventDateWhere, notificationFilterSql, throughNotificationCursor, throughNotificationCursorSql, type NotificationCursor } from "./notificationListing";
 import { assertClockPunchPostProcessSettled } from "../clock/clockPunchPostProcess.guard";
 import { computeExpectedMinutes } from "../shifts/shiftTemplateTime";
 import { assertShiftGroupAssignable, describeShiftGroup } from "../shifts/shiftGroup.service";
@@ -65,15 +66,17 @@ async function ensureVisible(employeeIds: string[], user: Express.AuthUser) {
 // la DB usa el mismo instante que createdAt (docs/decisions/NOTIFICATIONS_EVENT_ORDER.md).
 // `db`: PERF-5D — el post-proceso de una fichada la escribe en la transacción
 // de su paso (efectos + marca del paso juntos); el resto usa el cliente global.
+// Los hechos de asistencia de un legajo no pasan por acá: se agrupan por
+// jornada con `recordAttendanceIncident` (attendanceNotifications.ts).
 export async function notifyUsers(userIds: string[], input: { type: string; title: string; message: string; entityType?: string; entityId?: string; link?: string; priority?: string; eventAt?: Date }, db: Pick<PrismaTransactionClient, "systemNotification"> = prisma) {
   const recipients = Array.from(new Set(userIds.filter(Boolean)));
   if (!recipients.length) return;
   await db.systemNotification.createMany({ data: recipients.map((recipientUserId) => ({ recipientUserId, ...input })) });
 }
 
-export async function notifyRrhh(input: Parameters<typeof notifyUsers>[1]) {
-  const users = await prisma.user.findMany({ where: { role: "NIVEL_1_RRHH", status: "ACTIVO" }, select: { id: true } });
-  await notifyUsers(users.map((item) => item.id), input);
+export async function notifyRrhh(input: Parameters<typeof notifyUsers>[1], db: Pick<PrismaTransactionClient, "systemNotification" | "user"> = prisma) {
+  const users = await db.user.findMany({ where: { role: "NIVEL_1_RRHH", status: "ACTIVO" }, select: { id: true } });
+  await notifyUsers(users.map((item) => item.id), input, db);
 }
 
 /**
@@ -445,12 +448,12 @@ function scheduleFieldsOf(scheduleType: "PROGRAMADO" | "SIN_HORARIO_FIJO", input
   return { startTime, endTime, crossesMidnight, expectedMinutes: computeExpectedMinutes(startTime, endTime, crossesMidnight), controlsDailyAbsence: false };
 }
 
-type NotificationPage = { notifications: SystemNotification[]; total: number; hasMore: boolean; boundary: NotificationCursor | undefined };
+type NotificationPage = { notifications: SystemNotification[]; total: number; hasMore: boolean; boundary: NotificationCursor | undefined; contentOf: (row: SystemNotification) => Partial<NotificationContent> };
 
 /** Página del listado por el camino Prisma (todo usuario salvo el Nivel 3 restringido). */
-async function notificationPage(query: ListNotificationsQuery, recipientUserId: string): Promise<NotificationPage> {
+async function notificationPage(query: ListNotificationsQuery, user: Express.AuthUser): Promise<NotificationPage> {
   const where: Prisma.SystemNotificationWhereInput = {
-    recipientUserId,
+    recipientUserId: user.id,
     ...(query.status ? { status: query.status } : {}),
     ...notificationEventDateWhere(query.dateFrom, query.dateTo),
   };
@@ -464,38 +467,84 @@ async function notificationPage(query: ListNotificationsQuery, recipientUserId: 
   const hasMore = boundary
     ? Boolean(await prisma.systemNotification.findFirst({ where: { AND: [where, afterNotificationCursor(boundary)] }, select: { id: true } }))
     : false;
-  return { notifications, total, hasMore, boundary };
+  return { notifications, total, hasMore, boundary, contentOf: await receivedNotificationContent(notifications, user) };
+}
+
+/** Legajo e incidencias de avisos ya recibidos, sin restricción por grupos. */
+async function receivedNotificationContent(notifications: SystemNotification[], user: Express.AuthUser): Promise<NotificationPage["contentOf"]> {
+  const shiftAlertIds = notifications.filter((item) => item.entityType === "ShiftAlert" && item.entityId).map((item) => item.entityId!);
+  const workShiftIds = notifications.filter((item) => item.entityType === "WorkShift" && item.entityId).map((item) => item.entityId!);
+  const employeeIds = notifications.filter((item) => item.entityType === "Employee" && item.entityId).map((item) => item.entityId!);
+  // Etapa 15G.2 (docs/decisions/ALERT_TO_NOVELTY_FLOW_15G2.md): "no
+  // asistió" (SIN_ACTIVIDAD_REGISTRADA, entityType AttendanceInactivityIncident)
+  // no llegaba con `employee` -- mismo patrón exacto que ShiftAlert/
+  // WorkShift/Employee de arriba, sólo agrega el cuarto entityType.
+  const inactivityIncidentIds = notifications.filter((item) => item.entityType === "AttendanceInactivityIncident" && item.entityId).map((item) => item.entityId!);
+  const employeeSelect = { id: true, legajo: true, firstName: true, lastName: true } as const;
+  const [alerts, shifts, employees, incidents] = shiftAlertIds.length || workShiftIds.length || employeeIds.length || inactivityIncidentIds.length
+    ? await Promise.all([
+        shiftAlertIds.length ? prisma.shiftAlert.findMany({ where: { id: { in: shiftAlertIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
+        workShiftIds.length ? prisma.workShift.findMany({ where: { id: { in: workShiftIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
+        employeeIds.length ? prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: employeeSelect }) : Promise.resolve([]),
+        inactivityIncidentIds.length ? prisma.attendanceInactivityIncident.findMany({ where: { id: { in: inactivityIncidentIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
+      ])
+    : [[], [], [], []];
+  const employeeByAlert = new Map(alerts.map((alert) => [alert.id, alert.employee]));
+  const employeeByShift = new Map(shifts.map((shift) => [shift.id, shift.employee]));
+  const employeeById = new Map(employees.map((employee) => [employee.id, employee]));
+  const employeeByIncident = new Map(incidents.map((incident) => [incident.id, incident.employee]));
+  const employeeOf: Record<string, ReadonlyMap<string, NotificationContent["employee"]>> = { ShiftAlert: employeeByAlert, WorkShift: employeeByShift, Employee: employeeById, AttendanceInactivityIncident: employeeByIncident };
+  const incidentsByGroup = await loadAttendanceIncidents(notifications, user);
+  return (row) => ({ employee: row.entityType && row.entityId ? employeeOf[row.entityType]?.get(row.entityId) : undefined, incidents: incidentsByGroup.get(row.id) });
 }
 
 /**
  * La misma página para el Nivel 3 restringido: mismos filtros, orden, cursor y
- * paginación (notificationListing.ts), con el predicado de visibilidad dentro
- * de cada sentencia, junto con el alcance VIGENTE (`notificationScopeCte`).
- * Devuelve las filas completas desde la misma sentencia que las autoriza.
- * 3 consultas, como el camino Prisma.
+ * paginación (notificationListing.ts), con el predicado de visibilidad y el
+ * alcance VIGENTE (`notificationScopeCte`).
+ *
+ * UNA sola sentencia trae filas, contenido, total y "hay más": todo se juzga con
+ * los permisos del mismo instante. Así no hay un hueco entre elegir los avisos y
+ * leer su contenido en el que una revocación deje la página vacía o sin cursor,
+ * ni hace falta volver a consultar.
  */
 async function restrictedNotificationPage(query: ListNotificationsQuery, recipientUserId: string, scope: RestrictedNotificationScope): Promise<NotificationPage> {
-  const scopeCte = notificationScopeCte(scope);
   const visible = Prisma.sql`${notificationFilterSql({ recipientUserId, status: query.status, dateFrom: query.dateFrom, dateTo: query.dateTo })} AND ${notificationVisibleSql()}`;
   const position = query.after ? afterNotificationCursorSql(query.after) : query.through ? throughNotificationCursorSql(query.through) : undefined;
   const skip = position ? 0 : (query.page - 1) * query.take;
-  const [notifications, [counted]] = await Promise.all([
-    prisma.$queryRaw<SystemNotification[]>`
-      ${scopeCte}
-      SELECT n.id, n."recipientUserId", n.type, n.priority, n.title, n.message, n."entityType", n."entityId", n.link,
-             n.status::text AS status, n."readAt", n."eventAt", n."createdAt"
-      FROM "SystemNotification" n
+  const requested = query.through ?? query.after;
+  const existsAfter = (after: Prisma.Sql) => Prisma.sql`EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${after})`;
+  // Con `meta` a la izquierda siempre vuelve al menos una fila: el total también en una página vacía.
+  const rows = await prisma.$queryRaw<Array<{ total: number; hasMore: boolean } & ((SystemNotification & NotificationContentRow) | { id: null })>>`
+    ${notificationScopeCte(scope)},
+    page AS (
+      SELECT n.* FROM "SystemNotification" n
       WHERE ${visible}${position ? Prisma.sql` AND ${position}` : Prisma.empty}
       ${NOTIFICATION_ORDER_BY_SQL}
-      OFFSET ${skip} LIMIT ${query.take}`,
-    prisma.$queryRaw<Array<{ total: number }>>`${scopeCte} SELECT count(*)::int AS total FROM "SystemNotification" n WHERE ${visible}`,
-  ]);
-  const boundary = notifications.at(-1) ?? query.through ?? query.after;
-  const hasMore = boundary
-    ? Boolean((await prisma.$queryRaw<Array<{ found: boolean }>>`${scopeCte} SELECT EXISTS (SELECT 1 FROM "SystemNotification" n WHERE ${visible} AND ${afterNotificationCursorSql(boundary)}) AS found`)[0]?.found)
-    : false;
-  return { notifications, total: counted?.total ?? 0, hasMore, boundary };
+      OFFSET ${skip} LIMIT ${query.take}
+    ),
+    meta AS (
+      SELECT (SELECT count(*)::int FROM "SystemNotification" n WHERE ${visible}) AS total,
+             CASE WHEN EXISTS (SELECT 1 FROM page) THEN ${existsAfter(NOTIFICATION_AFTER_LAST_OF_PAGE_SQL)}
+                  ELSE ${requested ? existsAfter(afterNotificationCursorSql(requested)) : Prisma.sql`false`} END AS "hasMore"
+    )
+    SELECT meta.total, meta."hasMore",
+           p.id, p."recipientUserId", p.type, p.priority, p.title, p.message, p."entityType", p."entityId", p.link,
+           p.status::text AS status, p."readAt", p."eventAt", p."createdAt", p."operationalDate", p."lastActivityAt", p.revision,
+           ${visibleContentColumnsSql}
+    FROM meta LEFT JOIN page p ON true
+    ${visibleContentJoinsSql}
+    ORDER BY p."lastActivityAt" DESC, p."createdAt" DESC, p.id DESC, ${VISIBLE_CONTENT_ORDER_SQL}`;
+  const { total, hasMore } = rows[0]!;
+  const found = rows.filter((row): row is typeof row & SystemNotification & NotificationContentRow => row.id !== null);
+  const content = collectNotificationContent(found);
+  const notifications = [...new Map(found.map((row) => [row.id, toNotification(row)])).values()];
+  return { notifications, total, hasMore, boundary: notifications.at(-1) ?? requested, contentOf: (row) => content.get(row.id) ?? {} };
 }
+
+/** Sólo las columnas del aviso, sin las del contenido unido. */
+const toNotification = ({ id, recipientUserId, type, priority, title, message, entityType, entityId, link, status, readAt, eventAt, createdAt, operationalDate, lastActivityAt, revision }: SystemNotification): SystemNotification =>
+  ({ id, recipientUserId, type, priority, title, message, entityType, entityId, link, status, readAt, eventAt, createdAt, operationalDate, lastActivityAt, revision });
 
 export const workforceService = {
   async closures(period: string, user: Express.AuthUser) {
@@ -742,9 +791,13 @@ export const workforceService = {
           closures: closed.map((employeeId) => {
             const closure = closureByEmployee.get(employeeId)!;
             const recalculation = (closure.snapshot as { recalculation?: { at?: string } } | null)?.recalculation;
+            const composition = compositions.get(employeeId)!;
             return {
               employeeId,
               legajo: employeeById.get(employeeId)!.legajo,
+              // Horas normales del archivo = trabajadas + cobertura (null: cierre V1 sin el dato).
+              workedNormalMinutes: composition.normalMinutes,
+              noveltyMinutes: composition.noveltyMinutes,
               closureId: closure.id,
               closedAt: closure.closedAt,
               snapshotRecalculatedAt: recalculation?.at ?? null,
@@ -792,39 +845,14 @@ export const workforceService = {
   // lo pasa el controller cuando ya lo resolvió (huella de la caché).
   async notifications(query: ListNotificationsQuery, user: Express.AuthUser, scope?: NotificationScope) {
     const resolvedScope = scope ?? resolveNotificationScope(user);
-    const { notifications, total, hasMore, boundary } = resolvedScope.restricted
+    const { notifications, total, hasMore, boundary, contentOf } = resolvedScope.restricted
       ? await restrictedNotificationPage(query, user.id, resolvedScope)
-      : await notificationPage(query, user.id);
-    const shiftAlertIds = notifications.filter((item) => item.entityType === "ShiftAlert" && item.entityId).map((item) => item.entityId!);
-    const workShiftIds = notifications.filter((item) => item.entityType === "WorkShift" && item.entityId).map((item) => item.entityId!);
-    const employeeIds = notifications.filter((item) => item.entityType === "Employee" && item.entityId).map((item) => item.entityId!);
-    // Etapa 15G.2 (docs/decisions/ALERT_TO_NOVELTY_FLOW_15G2.md): "no
-    // asistió" (SIN_ACTIVIDAD_REGISTRADA, entityType AttendanceInactivityIncident)
-    // no llegaba con `employee` -- mismo patrón exacto que ShiftAlert/
-    // WorkShift/Employee de arriba, sólo agrega el cuarto entityType.
-    const inactivityIncidentIds = notifications.filter((item) => item.entityType === "AttendanceInactivityIncident" && item.entityId).map((item) => item.entityId!);
-    const employeeSelect = { id: true, legajo: true, firstName: true, lastName: true } as const;
-    const [alerts, shifts, employees, incidents] = shiftAlertIds.length || workShiftIds.length || employeeIds.length || inactivityIncidentIds.length
-      ? await Promise.all([
-          shiftAlertIds.length ? prisma.shiftAlert.findMany({ where: { id: { in: shiftAlertIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
-          workShiftIds.length ? prisma.workShift.findMany({ where: { id: { in: workShiftIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
-          employeeIds.length ? prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: employeeSelect }) : Promise.resolve([]),
-          inactivityIncidentIds.length ? prisma.attendanceInactivityIncident.findMany({ where: { id: { in: inactivityIncidentIds } }, select: { id: true, employee: { select: employeeSelect } } }) : Promise.resolve([]),
-        ])
-      : [[], [], [], []];
-    const employeeByAlert = new Map(alerts.map((alert) => [alert.id, alert.employee]));
-    const employeeByShift = new Map(shifts.map((shift) => [shift.id, shift.employee]));
-    const employeeById = new Map(employees.map((employee) => [employee.id, employee]));
-    const employeeByIncident = new Map(incidents.map((incident) => [incident.id, incident.employee]));
+      : await notificationPage(query, user);
     // La fecha a mostrar es `eventAt` de la propia fila (fijada al crearla);
     // la entidad de origen sólo aporta el empleado, nunca la fecha.
-    const items = notifications.map((item) => {
-      if (!item.entityId) return item;
-      if (item.entityType === "ShiftAlert") return { ...item, employee: employeeByAlert.get(item.entityId) };
-      if (item.entityType === "WorkShift") return { ...item, employee: employeeByShift.get(item.entityId) };
-      if (item.entityType === "Employee") return { ...item, employee: employeeById.get(item.entityId) };
-      if (item.entityType === "AttendanceInactivityIncident") return { ...item, employee: employeeByIncident.get(item.entityId) };
-      return item;
+    const items = notifications.map((row) => {
+      const { employee, incidents } = contentOf(row);
+      return { ...row, operationalDate: notificationJourneyDateKey(row), ...(row.operationalDate ? { incidents: incidents ?? [] } : {}), ...(employee ? { employee } : {}) };
     });
     return { items, meta: { total, page: query.page, pageSize: query.take, hasMore, nextCursor: boundary ? formatNotificationCursor(boundary) : null } };
   },
@@ -844,14 +872,18 @@ export const workforceService = {
   // restringido sólo puede marcar un aviso que hoy le es visible: alcance
   // vigente y predicado van en el propio UPDATE, así una revocación rige
   // aunque conserve el id o el alcance se haya resuelto antes.
-  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope): Promise<{ count: number }> {
+  // `revision`: la que mostraba la pantalla, obligatoria en un aviso agrupado
+  // (`operationalDate`). Sin ella, o si entró otra incidencia, no marca nada
+  // (count 0): la condición va en el propio UPDATE, que espera a una incidencia
+  // en curso y la ve. Un aviso individual no cambia: se marca sin revisión.
+  async markNotificationRead(id: string, user: Express.AuthUser, scope?: NotificationScope, revision?: number): Promise<{ count: number }> {
     const resolvedScope = scope ?? resolveNotificationScope(user);
     const readAt = new Date();
-    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id }, data: { status: "LEIDA", readAt } });
+    if (!resolvedScope.restricted) return prisma.systemNotification.updateMany({ where: { id, recipientUserId: user.id, ...(revision === undefined ? { operationalDate: null } : { revision }) }, data: { status: "LEIDA", readAt } });
     const count = await prisma.$executeRaw`
       ${notificationScopeCte(resolvedScope)}
       UPDATE "SystemNotification" n SET status = 'LEIDA'::"NotificationStatus", "readAt" = ${readAt.toISOString()}::timestamptz
-      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id} AND ${notificationVisibleSql()}`;
+      WHERE n.id = ${id} AND n."recipientUserId" = ${user.id}${revision === undefined ? Prisma.sql` AND n."operationalDate" IS NULL` : Prisma.sql` AND n.revision = ${revision}`} AND ${notificationVisibleSql()}`;
     return { count };
   },
   /**
@@ -1116,8 +1148,8 @@ export const workforceService = {
   // por nombre) — sin pasarlo, comportamiento idéntico al de antes de esta
   // etapa. Es el filtro que consumiría a futuro la pantalla de asignaciones
   // de feriado de Turnos (kind="FERIADO"), sin duplicar este cálculo.
-  async calendarPreview(from: Date, to: Date, kind?: DoubleHourRuleKind) {
-    const rules = await prisma.doubleHourRule.findMany({
+  async calendarPreview(from: Date, to: Date, kind?: DoubleHourRuleKind, db: Pick<PrismaTransactionClient, "doubleHourRule"> = prisma) {
+    const rules = await db.doubleHourRule.findMany({
       where: { status: "ACTIVO", fromDate: { lte: to }, OR: [{ toDate: null }, { toDate: { gte: from } }], ...(kind ? { kind } : {}) },
       include: { employees: { select: { employeeId: true } }, excludedEmployees: { select: { employeeId: true } }, dates: true },
     });
@@ -1151,8 +1183,8 @@ export const workforceService = {
   // respuesta a lo que un consumidor de "expectativa de trabajo" necesita
   // (nunca multiplier/priority/hasOverlap/hasConflict — eso es liquidación,
   // ver docs/decisions/SPECIAL_HOUR_RULE_CLASSIFICATION_12A.md §12).
-  async holidayDatesInRange(from: Date, to: Date) {
-    const days = await workforceService.calendarPreview(from, to, "FERIADO");
+  async holidayDatesInRange(from: Date, to: Date, db?: Pick<PrismaTransactionClient, "doubleHourRule">) {
+    const days = await workforceService.calendarPreview(from, to, "FERIADO", db);
     return days.map((day) => ({ date: day.date, rules: day.rules.map((rule) => ({ id: rule.id, name: rule.name })) }));
   },
   // Eliminar = la regla se creó por error: se borra físicamente, haya o no

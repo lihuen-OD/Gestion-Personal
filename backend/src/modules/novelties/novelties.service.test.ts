@@ -997,6 +997,24 @@ describe("noveltiesService — tamaño del lote con documento", () => {
 
 // Simplificación operativa: corregir una novedad la deja efectiva al guardar,
 // respeta el alcance por empleado y un período CERRADO la rechaza para todos.
+describe("noveltiesService.get (FN6-5)", () => {
+  it("fuera de alcance (o inexistente) → 404, filtrando por el alcance del usuario", async () => {
+    repo.findById.mockResolvedValue(null);
+
+    await expect(noveltiesService.get("novelty-1", cargaUser)).rejects.toMatchObject({ statusCode: 404, code: "NOVELTY_NOT_FOUND" });
+    expect(repo.findById).toHaveBeenCalledWith("novelty-1", expect.objectContaining({ assignments: expect.anything() }));
+  });
+
+  it("devuelve la novedad tal como está guardada (toDate nulo incluido), sin escribir", async () => {
+    repo.findById.mockResolvedValue(novelty({ id: "novelty-1", toDate: null, quantityHours: null, employee: { id: "emp-1", legajo: "100", firstName: "Ana", lastName: "Pérez" } }));
+
+    const result = await noveltiesService.get("novelty-1", rrhhUser);
+
+    expect(result).toMatchObject({ id: "novelty-1", toDate: null, employee: { legajo: "100" } });
+    expect(repo.update).not.toHaveBeenCalled();
+  });
+});
+
 describe("noveltiesService.update", () => {
   const existing = () => novelty({
     employeeId: "emp-1",

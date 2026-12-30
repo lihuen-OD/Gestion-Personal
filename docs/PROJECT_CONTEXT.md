@@ -1,5 +1,12 @@
 # Project Context
 
+> Notificaciones de asistencia agrupadas (`docs/decisions/SMART_ATTENDANCE_NOTIFICATIONS.md`,
+> 2026-12-29): una `SystemNotification` por destinatario, legajo y jornada
+> operativa, con sus hechos en `SystemNotificationIncident`. El orden pasa a
+> `lastActivityAt, createdAt, id DESC`. Migración sin aplicar en bases compartidas.
+> Además, evaluación flexible y diferida por grupo de turnos (§B): todos los
+> grupos en `NORMAL`; activarla o probarla en sombra requiere aprobación.
+
 > Notificaciones por fecha efectiva (`docs/decisions/NOTIFICATIONS_EVENT_ORDER.md`,
 > 2026-10-06): `SystemNotification.eventAt` (fecha del hecho de negocio,
 > persistida e inmutable) es la que la pantalla muestra, ordena y filtra
@@ -620,7 +627,7 @@ The backend has 25 modules under `backend/src/modules`. The following exist and 
 * **shifts** (`shiftTemplate`, `shiftAssignment`, `shiftAlert`) — turnos: plantillas de turno, asignación a empleados, alertas de jornada abierta/vencida. Added 2026-07-23.
 * **work-regimes** (`WorkRegime`, `EmployeeWorkRegime`) — régimen laboral configurable por RRHH (turno obligatorio/flexible/sin turno; rollover automático o alerta crítica ante jornada abierta excedida) y su asignación a empleados con vigencia histórica. Instancias como Cosecha/Riego/Campaña son datos, no código. Added 2026-08-19.
 * **workforce-management** — reglas de horas dobles, cierres mensuales, notificaciones internas del sistema.
-* **finnegans-export** — exportación de novedades (nunca horas/liquidación) al sistema externo Finnegans; preview vs. definitivo con gate de cierre mensual propio (Etapa 15L.3A), selección mensual única por `fromDate` (Etapa 15L.3B.1), historial/versionado/idempotencia de exportaciones definitivas (Etapa 15L.4); desde la etapa 9 del motor de cobertura, los tipos con cobertura exportan desde la cobertura diaria y se dividen por mes, con la configuración congelada en el cierre (`docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §16).
+* **finnegans-export** — exportación de novedades (nunca horas/liquidación) al sistema externo Finnegans; preview vs. definitivo con gate de cierre mensual propio (Etapa 15L.3A; retirado en FN6, `docs/plans/FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md` §24: el cierre `CERRADO` sólo fija la configuración congelada), selección mensual única por `fromDate` (Etapa 15L.3B.1), historial/versionado/idempotencia de exportaciones definitivas (Etapa 15L.4); desde la etapa 9 del motor de cobertura, los tipos con cobertura exportan desde la cobertura diaria y se dividen por mes, con la configuración congelada en el cierre (`docs/decisions/NOVELTY_COVERAGE_ENGINE.md` §16).
 * **audit-parameters** — configuración de qué se audita/notifica/retiene (nota: hoy es solo configuración, no controla aún el pipeline real de auditoría).
 * **salary-categories**, **hour-concepts**, **novelty-types**, **document-categories** — catálogos configurables reales (tablas, no enums) que alimentan Legajos/Novedades/Documentación.
 * **storage** — capa de almacenamiento de archivos (Google Drive/Cloudinary/local) compartida por documentos y evidencia fotográfica del fichador.

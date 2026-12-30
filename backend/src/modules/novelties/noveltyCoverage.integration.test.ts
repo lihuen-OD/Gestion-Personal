@@ -464,6 +464,15 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
 
   // ── Etapa 4: contabilidad con cobertura (febrero de 2027, aislado) ───────
   describe("etapa 4 — contabilidad, grillas, resumen, export y cierre con cobertura", () => {
+    // FN6 (FINNEGANS_NOVELTIES_INTEGRATION_PLAN.md §24): la exportación es de una
+    // selección revisada; acá, todas las novedades exportables del período.
+    async function exportAllCsv(period: string, idempotencyKey = randomUUID()) {
+      const { finnegansExportService } = await import("../finnegans-export/finnegansExport.service");
+      const noveltyIds = (await finnegansExportService.getPreview({ period })).rows.filter((row) => row.exportable).map((row) => row.sourceId!);
+      const review = await finnegansExportService.reviewSelection({ period, format: "CSV", noveltyIds });
+      return finnegansExportService.exportDefinitive({ period, format: "CSV", idempotencyKey, noveltyIds, confirmationFingerprint: review.confirmationFingerprint });
+    }
+
     const worked = (employeeId: string, dateKey: string, hours: number) =>
       holder.timeEntry.create({
         data: {
@@ -624,7 +633,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       const [vacation] = await create("rrhh", { employeeIds: [employees.b], noveltyTypeId: vacacionesFinnegans, fromDate: "2027-04-29", toDate: "2027-05-02" });
       const rowFor = async (period: string) => (await finnegansExportService.getPreview({ period })).rows.find((row) => row.sourceId === vacation!.id);
 
-      expect(await rowFor("2027-04")).toMatchObject({ Novedad: "VACF", "Valor 1": "16", "Fecha Aplicación": "29/04/2027", estado: "CIERRE_PENDIENTE" });
+      expect(await rowFor("2027-04")).toMatchObject({ Novedad: "VACF", "Valor 1": "16", "Fecha Aplicación": "29/04/2027", estado: "LISTO" }); // FN6, D15: sin cierre, igual lista.
       // Mayo: sábado 8 h + domingo 8 h base (nunca 24 h con el ×2).
       expect(await rowFor("2027-05")).toMatchObject({ "Valor 1": "16", "Fecha Aplicación": "01/05/2027" });
 
@@ -637,7 +646,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       // "No cubre este día": la base efectiva de ese día pasa a 0 y abril exporta sólo el 29.
       const zero = m.noveltySchemas.noveltyCoverageResolutionSchema.parse({ resolution: "CONFIRMED_ZERO", note: "Trabajó ese día" });
       await m.novelties.resolveCoverageDay(vacation!.id, "2027-04-30", zero, as("rrhh"));
-      expect(await rowFor("2027-04")).toMatchObject({ "Valor 1": "8", estado: "CIERRE_PENDIENTE" });
+      expect(await rowFor("2027-04")).toMatchObject({ "Valor 1": "8", estado: "LISTO" });
       // Mismos datos, mismo resultado.
       expect(await finnegansExportService.getPreview({ period: "2027-04" })).toEqual(await finnegansExportService.getPreview({ period: "2027-04" }));
     });
@@ -654,7 +663,9 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
         const [closure] = await m.workforce.closeClosures(period, [employees.a], as("sup"));
         return closure!;
       };
-      const visible = (rows: Array<Record<string, unknown>>) => rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, ...cells }) => cells);
+      // FN6: la vista previa agrega, por fila, datos de selección que no son celdas exportadas.
+      const visible = (rows: Array<Record<string, unknown>>) =>
+        rows.map(({ estado: _estado, sourceId: _sourceId, employeeId: _employeeId, noveltyTypeId: _noveltyTypeId, exportable: _exportable, reasonCodes: _reasonCodes, fixes: _fixes, rangeInProgress: _rangeInProgress, exportState: _exportState, ...cells }) => cells);
 
       // Junio: TBF en horas, cierre CERRADO. Después el tipo cambia a NUEVO en días.
       await create("rrhh", { employeeIds: [employees.a], noveltyTypeId: tramiteFinnegans, fromDate: "2027-06-14" });
@@ -667,12 +678,12 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       // Primera exportación de junio, ya con el tipo cambiado: sale con la configuración del cierre.
       const junePreview = await finnegansExportService.getPreview({ period: "2027-06" });
       const idempotencyKey = randomUUID();
-      const first = await finnegansExportService.exportDefinitive({ period: "2027-06", format: "CSV", idempotencyKey });
+      const first = await exportAllCsv("2027-06", idempotencyKey);
       expect(first.rows).toEqual([expect.objectContaining({ Novedad: "TBF", "Valor 1": "4", "Fecha Aplicación": "14/06/2027", detail: "Trámite Finnegans" })]);
       expect(visible(junePreview.rows)).toEqual(visible(first.rows));
 
       // La versión generada no cambia: reintento, historial y vista previa coinciden.
-      const retry = await finnegansExportService.exportDefinitive({ period: "2027-06", format: "CSV", idempotencyKey });
+      const retry = await exportAllCsv("2027-06", idempotencyKey);
       const detail = await finnegansExportService.getHistoryDetail(first.batch.id);
       expect(retry.batch).toMatchObject({ id: first.batch.id, version: 1 });
       expect(visible(retry.rows)).toEqual(visible(first.rows));
@@ -683,7 +694,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       // Julio: el cierre nuevo congela la configuración nueva.
       await create("rrhh", { employeeIds: [employees.a], noveltyTypeId: tramiteFinnegans, fromDate: "2027-07-12" });
       await closePeriod("2027-07");
-      const july = await finnegansExportService.exportDefinitive({ period: "2027-07", format: "CSV", idempotencyKey: randomUUID() });
+      const july = await exportAllCsv("2027-07");
       expect(july.rows).toEqual([expect.objectContaining({ Novedad: "NUEVO", "Valor 1": "1", "Fecha Aplicación": "12/07/2027", detail: "Trámite renombrado" })]);
 
       // Un snapshot histórico sin configuración congelada usa el tipo vigente (comportamiento anterior).
@@ -729,7 +740,10 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       expect(preview.rows.filter((row) => ["VP5", "TP5"].includes(row.Novedad)).map((row) => [row.Novedad, row["Valor 1"], row.estado])).toEqual(
         expect.arrayContaining([["VP5", "", "REVISION_PENDIENTE"], ["TP5", "", "REVISION_PENDIENTE"]]),
       );
-      await expect(finnegansExportService.exportDefinitive({ period: "2027-08", format: "CSV", idempotencyKey: randomUUID() })).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING" });
+      // FN6: elegir las filas en revisión bloquea la exportación (revisión y exportación).
+      const inReview = preview.rows.filter((row) => ["VP5", "TP5"].includes(row.Novedad)).map((row) => row.sourceId!);
+      await expect(finnegansExportService.reviewSelection({ period: "2027-08", format: "CSV", noveltyIds: inReview })).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING" });
+      await expect(finnegansExportService.exportDefinitive({ period: "2027-08", format: "CSV", idempotencyKey: randomUUID(), noveltyIds: inReview, confirmationFingerprint: "0".repeat(64) })).rejects.toMatchObject({ code: "FINNEGANS_EXPORT_COVERAGE_REVIEW_PENDING" });
 
       // No se acepta un total mayor a la jornada: sólo "no cubre este día".
       const setBase = m.noveltySchemas.noveltyCoverageResolutionSchema.parse({ resolution: "SET_BASE_MINUTES", baseMinutes: 60, note: "Aceptar una parte" });
@@ -744,7 +758,7 @@ describe.skipIf(!url)("Cobertura de novedades contra PostgreSQL local", () => {
       expect(after.days["3"]).toMatchObject({ noveltyCoveredMinutes: 480, computableMinutes: 480 });
       expect(after.novelty).toMatchObject({ reviewDays: 0, heldMinutes: 0 });
       await m.workforce.closeClosures("2027-08", [employees.a], as("sup"));
-      const exported = await finnegansExportService.exportDefinitive({ period: "2027-08", format: "CSV", idempotencyKey: randomUUID() });
+      const exported = await exportAllCsv("2027-08");
       expect(exported.rows.filter((row) => row.Legajo === "101").map((row) => [row.Novedad, row["Valor 1"]])).toEqual([["VP5", "16"]]);
     });
   });
