@@ -7,7 +7,7 @@ import { ApiError } from "../../services/api/apiClient";
 import { confirmAction } from "../../services/appDialog";
 
 vi.mock("../../services/appDialog", () => ({ confirmAction: vi.fn().mockResolvedValue(true) }));
-vi.mock("../../services/api/shiftGroupApiService", () => ({ shiftGroupApiService: { list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn() } }));
+vi.mock("../../services/api/shiftGroupApiService", () => ({ shiftGroupApiService: { list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), evaluationHistory: vi.fn(), setEvaluationMode: vi.fn() } }));
 
 const api = vi.mocked(shiftGroupApiService);
 const PLANTA: ShiftGroup = { id: "g-pl", code: "PLANTA", name: "Planta", sortOrder: 20, status: "ACTIVO", templateCount: 2, createdAt: "", updatedAt: "" };
@@ -42,6 +42,36 @@ describe("lista", () => {
     unmount();
     render(<ShiftGroupsPanel groups={null} status="error" canEdit onChanged={vi.fn()} onRetry={vi.fn()} />);
     expect(screen.getByText("No pudimos cargar los grupos de turnos.")).toBeInTheDocument();
+  });
+});
+
+describe("modalidad de evaluación", () => {
+  const GROUPS: ShiftGroup[] = [{ ...PLANTA, evaluation: { mode: "NORMAL", next: { mode: "FLEXIBLE", effectiveFrom: "2027-01-10" } } }, { ...OFICINA, evaluation: { mode: "FLEXIBLE", next: null } }];
+
+  it("muestra la vigente y el cambio programado; sin permisos o sin el dato, no aparece", () => {
+    renderPanel({ groups: GROUPS });
+    const [oficina, planta] = screen.getAllByRole("row").slice(1);
+    expect(within(oficina!).getAllByRole("cell")[4]).toHaveTextContent(/^FLEXIBLE$/);
+    expect(within(planta!).getAllByRole("cell")[4]).toHaveTextContent("NORMALFLEXIBLE desde el 10/01/2027");
+  });
+
+  it.each([["sin permisos", { groups: GROUPS, canEdit: false }], ["sin el dato", {}]])("%s: ni columna ni acción", (_name, props) => {
+    renderPanel(props);
+    expect(screen.queryByRole("columnheader", { name: "Evaluación" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Modalidad/ })).not.toBeInTheDocument();
+  });
+
+  it("guardar un cambio cierra el modal, avisa y vuelve a pedir los grupos", async () => {
+    api.evaluationHistory.mockResolvedValue([]);
+    api.setEvaluationMode.mockResolvedValue([]);
+    const user = userEvent.setup();
+    const { onChanged } = renderPanel({ groups: GROUPS });
+    await user.click(screen.getByRole("button", { name: "Modalidad de evaluación de Planta" }));
+    await user.click(await screen.findByRole("radio", { name: /FLEXIBLE/ }));
+    await user.click(screen.getByRole("button", { name: "Guardar cambio" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("status")).toHaveTextContent(/^Planta: evaluación FLEXIBLE desde el /);
+    expect(onChanged).toHaveBeenCalled();
   });
 });
 

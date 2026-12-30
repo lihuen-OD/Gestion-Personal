@@ -4,13 +4,15 @@
  *
  * Un cambio rige desde mañana o después; lo que ya rigió no se edita ni se
  * borra. Volver a NORMAL es otro cambio con fecha: las evaluaciones y alertas
- * anteriores quedan.
+ * anteriores quedan. Repetir una fecha futura reemplaza el cambio programado; lo
+ * reemplazado queda en la auditoría.
  */
-import type { Prisma } from "@prisma/client";
+import type { AttendanceEvaluationMode, Prisma } from "@prisma/client";
 import { argentinaCalendarDate, calendarDateKey, formatArgentinaDate, todayArgentinaDateKey } from "../../shared/datetime/argentinaTime";
 import { AppError } from "../../shared/errors/AppError";
 import { prisma } from "../../shared/prisma/client";
 import { auditService, type AuditContext } from "../audit/audit.service";
+import { evaluationsOn, loadEvaluationModes } from "./flexibleShiftPolicy";
 import { describeShiftGroup } from "./shiftGroup.service";
 import type { FlexibleEvaluationsQuery, PendingEvaluationsQuery, SetEvaluationModeInput } from "./shiftGroup.schemas";
 
@@ -22,11 +24,28 @@ async function findGroup(id: string) {
   return group;
 }
 
+export type ShiftGroupModeSummary = { mode: AttendanceEvaluationMode; next: { mode: AttendanceEvaluationMode; effectiveFrom: string } | null };
+
 export const shiftGroupEvaluationModeService = {
+  /** Modalidad vigente de cada grupo configurado y su próximo cambio, para el listado. Los ausentes están en NORMAL, sin cambios programados. */
+  async overview(): Promise<Map<string, ShiftGroupModeSummary>> {
+    const today = todayArgentinaDateKey();
+    const rows = await loadEvaluationModes();
+    const current = evaluationsOn(rows, today);
+    const result = new Map<string, ShiftGroupModeSummary>();
+    for (const { shiftGroupId } of rows) result.set(shiftGroupId, { mode: current.get(shiftGroupId)?.mode ?? "NORMAL", next: null });
+    for (const { shiftGroupId, mode, effectiveFrom } of rows) {
+      const summary = result.get(shiftGroupId)!;
+      // Vienen por fecha: el primero futuro que cambia algo (la sombra no se informa).
+      if (calendarDateKey(effectiveFrom) > today && !summary.next && mode !== summary.mode) summary.next = { mode, effectiveFrom: calendarDateKey(effectiveFrom) };
+    }
+    return result;
+  },
+
   async get(groupId: string) {
     await findGroup(groupId);
-    const rows = await prisma.shiftGroupEvaluationMode.findMany({ where: { shiftGroupId: groupId }, orderBy: { effectiveFrom: "desc" }, select: { effectiveFrom: true, mode: true, shadow: true, createdAt: true } });
-    const history = rows.map((row) => ({ ...row, effectiveFrom: calendarDateKey(row.effectiveFrom) }));
+    const rows = await prisma.shiftGroupEvaluationMode.findMany({ where: { shiftGroupId: groupId }, orderBy: { effectiveFrom: "desc" }, select: { effectiveFrom: true, mode: true, shadow: true, createdAt: true, createdBy: { select: { name: true } } } });
+    const history = rows.map(({ createdBy, ...row }) => ({ ...row, effectiveFrom: calendarDateKey(row.effectiveFrom), createdByName: createdBy?.name ?? null }));
     const today = todayArgentinaDateKey();
     return { current: history.find((row) => row.effectiveFrom <= today) ?? { mode: "NORMAL" as const, shadow: false, effectiveFrom: null }, history };
   },
@@ -39,10 +58,15 @@ export const shiftGroupEvaluationModeService = {
     const effectiveFrom = argentinaCalendarDate(input.effectiveFrom);
     const data = { mode: input.mode, shadow: input.shadow, createdByUserId: audit?.userId ?? null };
     await prisma.$transaction(async (tx) => {
-      await tx.shiftGroupEvaluationMode.upsert({ where: { shiftGroupId_effectiveFrom: { shiftGroupId: groupId, effectiveFrom } }, create: { shiftGroupId: groupId, effectiveFrom, ...data }, update: data });
+      // Dos cambios a la vez para la misma fecha: el segundo espera y audita lo que reemplazó.
+      await tx.$executeRaw`SELECT 1 FROM "ShiftGroup" WHERE "id" = ${groupId} FOR NO KEY UPDATE`;
+      const key = { shiftGroupId_effectiveFrom: { shiftGroupId: groupId, effectiveFrom } };
+      const replaced = await tx.shiftGroupEvaluationMode.findUnique({ where: key, select: { mode: true, shadow: true } });
+      await tx.shiftGroupEvaluationMode.upsert({ where: key, create: { shiftGroupId: groupId, effectiveFrom, ...data }, update: { ...data, createdAt: new Date() } });
       await auditService.registerWithin(tx, {
         ...audit, action: "UPDATE", entity: "ShiftGroup", entityId: groupId,
-        description: `Se definió la evaluación ${describeMode(input)} para el grupo de turnos ${describeShiftGroup(group)} desde el ${formatArgentinaDate(input.effectiveFrom)}.`,
+        description: `Se definió la evaluación ${describeMode(input)} para el grupo de turnos ${describeShiftGroup(group)} desde el ${formatArgentinaDate(input.effectiveFrom)}${replaced ? `, en reemplazo de la ${describeMode(replaced)} programada para esa fecha` : ""}.`,
+        ...(replaced ? { before: { ...replaced, effectiveFrom: input.effectiveFrom } as Prisma.InputJsonValue } : {}),
         after: { mode: input.mode, shadow: input.shadow, effectiveFrom: input.effectiveFrom } as Prisma.InputJsonValue,
       });
     });

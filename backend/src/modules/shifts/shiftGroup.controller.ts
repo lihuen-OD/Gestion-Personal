@@ -5,6 +5,7 @@ import { clearShiftTemplatesReadCache } from "../workforce-management/workforce.
 import type { FlexibleEvaluationsQuery, ListShiftGroupsQuery, PendingEvaluationsQuery } from "./shiftGroup.schemas";
 import { shiftGroupEvaluationModeService } from "./shiftGroupEvaluationMode.service";
 import { shiftGroupService } from "./shiftGroup.service";
+import { roles } from "../../shared/security/roles";
 import { requestShiftGroupScope } from "./shiftGroupAccess";
 
 // Sin caché propia (catálogo chico, se lee al abrir la configuración). Toda
@@ -13,7 +14,9 @@ import { requestShiftGroupScope } from "./shiftGroupAccess";
 export const shiftGroupController = {
   list: (async (req, res) => {
     const data = await shiftGroupService.list(req.query as unknown as ListShiftGroupsQuery, await requestShiftGroupScope(req));
-    res.json({ data });
+    // La modalidad de evaluación la administra sólo RRHH: a los demás roles no se les informa.
+    const modes = req.user?.role === roles.rrhh ? await shiftGroupEvaluationModeService.overview() : null;
+    res.json({ data: modes ? data.map((group) => ({ ...group, evaluation: modes.get(group.id) ?? { mode: "NORMAL", next: null } })) : data });
   }) satisfies RequestHandler,
 
   create: (async (req, res) => {
