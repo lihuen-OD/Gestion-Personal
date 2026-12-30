@@ -68,7 +68,7 @@ Para grupos donde es habitual que una persona haga un turno distinto del program
 | `ShiftGroupEvaluationMode` | Modalidad del grupo **con fecha**: `NORMAL` o `FLEXIBLE_DIFERIDO`; `shadow` sólo con `NORMAL`. Sin filas = `NORMAL` |
 | `ShiftTemplateVersion` | Historia de horario, tolerancias, límites, grupo y estado de cada turno |
 | `FlexibleShiftEvaluation` | Resultado por legajo y jornada (único; el de la sombra es otra fila), con copia del turno programado, el detectado, las fichadas y los umbrales usados |
-| `WorkShiftAttendanceDate` | Fecha operativa fijada de cada jornada flexible y la entrada con la que se determinó |
+| `WorkShiftAttendanceDate` | Fecha operativa fijada de cada jornada flexible, la entrada con la que se determinó y el grupo y turno programado con los que empezó |
 | `FlexibleEvaluationRetry` | Evaluaciones sin terminar, por fecha y persona (las de la sombra, aparte). La fila se borra al resolverse |
 
 `ShiftTemplateVersion` la escribe un **trigger** de `ShiftTemplate`, para que ningún camino de escritura (API, importaciones, SQL) la saltee. Un turno nuevo rige desde el día de su alta; un cambio o una baja, desde el día siguiente. La migración carga la versión vigente con fecha del día en que se aplica: no inventa historia anterior.
@@ -95,6 +95,7 @@ Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el mart
 3. **Cada ausencia tiene un solo dueño.** Si la fecha es flexible, o ya se evaluó como tal, sólo la evaluación flexible la crea o la corrige por actividad. Falta de ingreso (intradiario, cola de ayer y fechas transcurridas) e inactividad la excluyen de **todos** sus pasos, no sólo del alta. Francos, novedades, feriados y la revisión de una persona siguen actuando sobre el incidente.
 4. **Una entrada no justifica dos fechas.** La de una jornada fijada en una fecha tampoco es evidencia de ingreso para un turno `NORMAL` de otra, ni actividad del día en el control diario (tampoco su salida ni sus horas).
 5. **Una jornada procesada en `NORMAL` sigue en `NORMAL`.** Si el paso de ingreso terminó y no fijó la fecha, no era flexible: un cambio posterior de asignación, grupo o turno no la vuelve a decidir, y los reingresos de esa fecha siguen con ella. La salida y los chequeos de siempre la controlan como hasta entonces y la evaluación diferida la omite. Regla única: `shiftsProcessedAsNormal`. Si se corrige la hora de entrada, sí se vuelve a decidir.
+   **Y al revés: la que empezó en `FLEXIBLE_DIFERIDO` sigue flexible.** Si después la persona pasa a un grupo `NORMAL` o queda sin turno, la salida no se evalúa en `NORMAL` y la evaluación diferida la resuelve con el grupo y el turno guardados al empezar (`loadStartedShifts`). Si el grupo nuevo también es flexible, rige el nuevo. Un franco o feriado sin convocatoria cargado después sigue eximiendo.
 6. **Una fecha evaluada conserva su obligación.** Al corregirla se usan el turno y el grupo con los que se evaluó, no la asignación actual.
 7. **La sombra no participa.** Lo productivo carga sólo grupos en `FLEXIBLE_DIFERIDO`; uno en sombra es para él un grupo `NORMAL` más (§B.8).
 8. **`NORMAL` y las horas no cambian.** Una jornada `NORMAL` no tiene fecha fijada y usa `workShiftOperationalDateKey`. Francos, horas manuales y liquidaciones usan siempre esa regla, también en jornadas flexibles.
@@ -203,7 +204,7 @@ Fuera de alcance, sin cambios: `ALERT_ONLY` deja la jornada abierta indefinidame
 - Un turno alternativo completo tapa una tardanza real del programado si ambos se superponen. Riesgo aceptado.
 - `JORNADA_EXTENDIDA` usa el máximo del turno adoptado, no el del detectado.
 - Los días con varios bloques no son flexibles.
-- La modalidad y los pendientes se administran por API; no hay pantalla.
+- La modalidad tiene pantalla (B.8); la sombra, los resultados y los pendientes se administran por API.
 - Si falla la carga general de una fecha (no la de una persona), esa fecha espera completa hasta su reintento; las demás continúan.
 - En sombra, las alertas actuales se comparan por tipo, no por minutos.
 - Sólo una ausencia se recalcula sola (7 días). Anular una fichada o completar una salida después de evaluar no rehace el resultado.
@@ -233,6 +234,9 @@ El fichador no cambia. Reversión: frontend y backend. **El esquema se deja**: l
 
 Nada queda activo al desplegar. Los cambios de modalidad rigen desde mañana o después y quedan auditados.
 
+**Pantalla** (sólo RRHH): Configuración → Turnos → Grupos → Modalidad. Ofrece NORMAL y FLEXIBLE (`FLEXIBLE_DIFERIDO`), la fecha desde la que rige y el historial con su autor. Un cambio programado se anula eligiendo su misma fecha y la otra modalidad; la auditoría guarda lo reemplazado. La sombra no se muestra: es una herramienta de validación, por API.
+
+
 1. Verificar en el entorno que los turnos del grupo tienen horario, tolerancias y límites correctos, y que hay una fila de `ShiftTemplateVersion` por turno.
 2. Sombra: `PUT /api/shifts/groups/:id/evaluation-mode` con `{"mode":"NORMAL","shadow":true,"effectiveFrom":"AAAA-MM-DD"}`. No crea alertas ni avisos.
    Compara con las alertas y ausencias de la evaluación de siempre, así que sólo mira fechas que la falta de ingreso **y** la inactividad diaria ya terminaron (sus puntos de control). El resultado de un día aparece al siguiente, desde la 01:00. Si esos procesos están atrasados o fallan, espera; ídem por persona si una fichada no tiene su post-proceso terminado (si se agotó, es un error con reintentos).
@@ -241,10 +245,10 @@ Nada queda activo al desplegar. Los cambios de modalidad rigen desde mañana o d
    - `onlyCurrent`: avisos que dejarían de enviarse; confirmar que eran cambios de turno.
    - `onlyFlexible`: avisos nuevos; confirmar que corresponden.
    - `HORARIO_NO_IDENTIFICADO`: si son muchos, falta un turno o hay que ajustar umbrales.
-4. Con aprobación: mismo `PUT` con `{"mode":"FLEXIBLE_DIFERIDO","shadow":false,…}`.
+4. Con aprobación: FLEXIBLE desde la pantalla, o el mismo `PUT` con `{"mode":"FLEXIBLE_DIFERIDO","shadow":false,…}`.
 5. Al día siguiente, después del último turno, comprobar que hay una evaluación por legajo obligado y que `flexible-evaluations/pending` no tiene filas con `reason: "ERROR"` (en los logs, `FLEXIBLE_SHIFT_EVALUATION_FAILED` y `…_EXHAUSTED`).
 
-Desactivar: `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y alertas anteriores se conservan.
+Desactivar: NORMAL desde la pantalla, o `PUT` con `{"mode":"NORMAL","shadow":false,…}`. Las evaluaciones y alertas anteriores se conservan.
 
 ### B.9 Pruebas
 
@@ -453,8 +457,22 @@ La tercera causa es en parte anterior a esta fase: en `pre-development` los mism
 **Riesgos residuales**
 
 - Un reingreso posterior al cierre de la evaluación no la reabre; sólo una ausencia se corrige sola (B.6).
-- Caso inverso: si la entrada fue flexible y antes de la salida la persona pasa a un grupo `NORMAL`, la salida se evalúa en `NORMAL` y la evaluación diferida no toma la fecha. No hay avisos falsos ni cambia la fecha, pero una llegada tarde de esa jornada no se avisa: estaba diferida. Afecta sólo a esa jornada y a ese cambio puntual; sin corregir, a decisión del responsable.
+- Caso inverso: si la entrada fue flexible y antes de la salida la persona pasa a un grupo `NORMAL`, la salida se evalúa en `NORMAL` y la evaluación diferida no toma la fecha. No hay avisos falsos ni cambia la fecha, pero una llegada tarde de esa jornada no se avisa: estaba diferida. Corregido en §B.21.
 - Los pasos hacen sus lecturas de a una, por la misma conexión, en vez de en paralelo. El límite de 30 s por paso no cambió.
 - La salida, los avisos y los chequeos de siempre no se bloquean entre sí al cambiar una asignación: si el cambio se guarda justo mientras se procesa la entrada, rige lo que ese paso haya leído.
 
 **Verificación.** 15 de las 18 regresiones iniciales fallaban sin la corrección (las otras 3 son resguardos); hay una más para la entrada corregida y devuelta a su hora original. Con una sola conexión pasan entrada, salida, feriado convocado y jornada reemplazada, con todos los grupos en `NORMAL` y con uno flexible. Integración 841/841, unitarias 5396, frontend 2186, sin diferencias de esquema.
+
+### B.21 Cierre funcional: cambio de modalidad y pantalla (2026-12-30)
+
+| Tema | Antes | Ahora |
+|---|---|---|
+| Jornada que empezó flexible y pasa a `NORMAL` antes de evaluarse | La salida se evaluaba en `NORMAL` y la evaluación diferida omitía a la persona: se perdía la llegada tarde y, si el cambio era posterior a la salida, todo el resultado | Conserva modalidad, grupo y turno con los que empezó (B.2, invariante 5) |
+| Configurar la modalidad | Sólo por API | Pantalla para RRHH (B.8) |
+| Reemplazar un cambio programado | La auditoría no decía qué se había reemplazado | Guarda el valor anterior; dos cambios simultáneos se ordenan bloqueando el grupo |
+
+`WorkShiftAttendanceDate` suma `shiftGroupId` y `scheduledShift`. Se editó la migración `20261229130100`, que todavía no se aplicó en ninguna base remota.
+
+**Riesgo residual.** El cambio de grupo de la persona, a diferencia del cambio de modalidad, sí puede tener efecto el mismo día. Las jornadas ya empezadas conservan la suya; una que todavía no empezó usa la asignación nueva.
+
+**Verificación.** 15 pruebas de integración nuevas: 13 de cambio de modalidad o de grupo, en ambas direcciones y con turno nocturno, y 2 de configuración. Las que reproducen el defecto fallaban sin la corrección. Integración 856/856, unitarias 5395, frontend 2200, fichador 606, sin diferencias de esquema. Pantalla revisada de 390 a 1920 px; los niveles 2 y 3 no la ven y la API les responde 403.
