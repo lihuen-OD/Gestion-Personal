@@ -475,4 +475,4 @@ La tercera causa es en parte anterior a esta fase: en `pre-development` los mism
 
 **Riesgo residual.** El cambio de grupo de la persona, a diferencia del cambio de modalidad, sí puede tener efecto el mismo día. Las jornadas ya empezadas conservan la suya; una que todavía no empezó usa la asignación nueva.
 
-**Verificación.** 15 pruebas de integración nuevas: 13 de cambio de modalidad o de grupo, en ambas direcciones y con turno nocturno, y 2 de configuración. Las que reproducen el defecto fallaban sin la corrección. Integración 856/856, unitarias 5395, frontend 2200, fichador 606, sin diferencias de esquema. Pantalla revisada de 390 a 1920 px; los niveles 2 y 3 no la ven y la API les responde 403.
+**Verificación.** 15 pruebas de integración nuevas: 13 de cambio de modalidad o de grupo, en ambas direcciones y con turno nocturno, y 2 de configuración. Las que reproducen el defecto fallaban sin la corrección. Integración 856/856, unitarias 5406, frontend 2200, fichador 606, sin diferencias de esquema. Pantalla revisada de 390 a 1920 px; los niveles 2 y 3 no la ven y la API les responde 403.
