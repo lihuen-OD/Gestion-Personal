@@ -63,6 +63,8 @@ CREATE TABLE "FlexibleShiftEvaluation" (
 CREATE TABLE "WorkShiftAttendanceDate" (
     "workShiftId" TEXT NOT NULL,
     "operationalDate" DATE NOT NULL,
+    "shiftGroupId" TEXT NOT NULL,
+    "scheduledShift" JSONB NOT NULL,
     "entryAt" TIMESTAMPTZ(3) NOT NULL,
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

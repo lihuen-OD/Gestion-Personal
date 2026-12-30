@@ -2224,9 +2224,13 @@ model FlexibleShiftEvaluation {
 /// Fecha operativa de una jornada que gobierna la evaluación flexible
 /// (shifts/workShiftAttendanceDate.ts). La fija el primero que la necesita y
 /// todos los demás la leen. No la usan horas, francos ni liquidaciones.
+/// Guarda también con qué grupo y turno programado empezó: si después cambia la
+/// asignación, la jornada conserva la evaluación con la que empezó.
 model WorkShiftAttendanceDate {
   workShiftId     String   @id
   operationalDate DateTime @db.Date
+  shiftGroupId    String
+  scheduledShift  Json
   // Entrada con la que se determinó: si se corrige, la fecha se vuelve a determinar.
   entryAt         DateTime @db.Timestamptz(3)
   createdAt       DateTime @default(now()) @db.Timestamptz(3)

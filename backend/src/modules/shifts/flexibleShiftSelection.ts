@@ -32,6 +32,10 @@ export type ShiftOccurrence = {
   exitToleranceAfterMinutes: number;
 };
 
+/** Turno tal como queda registrado (JSON) en una evaluación o en una jornada. */
+export const shiftSnapshot = ({ templateId, code, startTime, endTime, startAt, endAt, entryToleranceAfterMinutes, exitToleranceBeforeMinutes, exitToleranceAfterMinutes }: ShiftOccurrence) =>
+  ({ templateId, code, startTime, endTime, startAt: startAt.toISOString(), endAt: endAt.toISOString(), entryToleranceAfterMinutes, exitToleranceBeforeMinutes, exitToleranceAfterMinutes });
+
 /** `endAt` null = sin salida registrada (falta de salida, o abierta más allá de su límite). */
 export type WorkedSession = { id: string; startAt: Date; endAt: Date | null };
 

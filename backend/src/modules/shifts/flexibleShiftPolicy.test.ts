@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ resolve: vi.fn(), versions: vi.fn(), evaluations: vi.fn() }));
-vi.mock("../../shared/prisma/client", () => ({ prisma: { shiftTemplateVersion: { findMany: mocks.versions }, flexibleShiftEvaluation: { findMany: mocks.evaluations } } }));
+vi.mock("../../shared/prisma/client", () => ({ prisma: { shiftTemplateVersion: { findMany: mocks.versions }, flexibleShiftEvaluation: { findMany: mocks.evaluations }, workShift: { findMany: async () => [] } } }));
 vi.mock("./workObligation.service", () => ({ resolveWorkObligationCandidates: mocks.resolve }));
 
 import { staleAbsences } from "./flexibleShiftEvaluation.service";

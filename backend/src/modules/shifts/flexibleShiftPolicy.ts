@@ -18,7 +18,7 @@ import { resolveWorkObligationCandidates, type WorkObligationCandidate, type Wor
 import { ENTRY_EVALUATION_STEP, pinAttendanceDate, pinnedAttendanceDates } from "./workShiftAttendanceDate";
 
 /** Lo que se lee para decidir la modalidad. Dentro de una transacción se pasa la propia: pedir otra conexión desde ahí agota el pool. */
-export type FlexiblePolicyReader = WorkObligationReader & Pick<PrismaTransactionClient, "shiftGroupEvaluationMode" | "flexibleShiftEvaluation">;
+export type FlexiblePolicyReader = WorkObligationReader & Pick<PrismaTransactionClient, "shiftGroupEvaluationMode" | "flexibleShiftEvaluation" | "workShift">;
 
 export type GroupEvaluation = { mode: AttendanceEvaluationMode; shadow: boolean };
 export type ModeRow = GroupEvaluation & { shiftGroupId: string; effectiveFrom: Date };
@@ -93,8 +93,8 @@ export function flexibleObligations(candidates: readonly WorkObligationCandidate
  * Legajos cuya ausencia de `dateKey` decide la evaluación flexible: los chequeos
  * de falta de ingreso e inactividad no la crean NI la resuelven. Si algún turno
  * cambió después de la fecha, decide con las reglas de entonces, igual que la
- * evaluación. Una fecha ya evaluada sigue siendo suya aunque después cambie la
- * asignación. La sombra no cuenta. `withoutSchedule`: obligados que hoy no tienen
+ * evaluación. Una fecha ya evaluada, o con una jornada que empezó flexible, sigue
+ * siendo suya aunque después cambie la asignación. La sombra no cuenta. `withoutSchedule`: obligados que hoy no tienen
  * horario; pudieron tenerlo en la fecha, así que se deciden igual que el resto.
  */
 export async function employeesWithFlexibleDay(candidates: readonly WorkObligationCandidate[], dateKey: string, withoutSchedule: readonly string[] = []): Promise<Set<string>> {
@@ -108,7 +108,8 @@ export async function employeesWithFlexibleDay(candidates: readonly WorkObligati
   const evaluated = await prisma.flexibleShiftEvaluation.findMany({ where: { operationalDate: argentinaCalendarDate(dateKey), shadow: false, employeeId: { in: employeeIds } }, select: { employeeId: true } });
   const flexible = new Set(flexibleObligations(effective, templates.get(dateKey)!).map((item) => item.employeeId));
   for (const employeeId of await employeesKeptNormal([...flexible], dateKey, modes)) flexible.delete(employeeId);
-  return new Set([...flexible, ...evaluated.map((item) => item.employeeId)]);
+  const started = await loadStartedShifts(employeeIds, [dateKey], prisma);
+  return new Set([...flexible, ...evaluated.map((item) => item.employeeId), ...[...started.values()].map((item) => item.employeeId)]);
 }
 
 /** De unas personas cuya fecha hoy sería flexible, las que ya tienen en ella una jornada procesada en NORMAL: la siguen controlando los chequeos de siempre. */
@@ -149,6 +150,8 @@ export const DISCARDED_SHIFT_STATUSES: WorkShiftStatus[] = ["ANULADO", "INVALIDO
 
 export type FlexibleDay = FlexibleObligation & {
   dateKey: string;
+  /** Hoy ya no sería flexible: lo es porque una jornada de la fecha empezó así (`loadStartedShifts`). */
+  startedFlexible?: boolean;
   /** Turnos posibles: los del grupo en la fecha. */
   templates: GroupTemplate[];
 };
@@ -168,6 +171,7 @@ export async function loadEmployeeDays(employeeIds: readonly string[], dateKeys:
   const groupsOn = (dateKey: string) => new Set([...flexibleGroupsOn(modes, dateKey), ...(simulated ? shadowGroupsOn(modes, dateKey) : [])]);
   const templatesByDate = await loadGroupTemplates(new Set(dateKeys.flatMap((dateKey) => [...groupsOn(dateKey)])), dateKeys, db);
   const evaluated = await loadEvaluatedShifts(employeeIds, dateKeys, db);
+  const started = await loadStartedShifts(employeeIds, dateKeys, db);
   for (const dateKey of dateKeys) {
     const groups = groupsOn(dateKey);
     const groupTemplates = templatesByDate.get(dateKey)!;
@@ -176,11 +180,12 @@ export async function loadEmployeeDays(employeeIds: readonly string[], dateKeys:
     const flexible = new Map(flexibleObligations(candidates, groupTemplates.filter((template) => groups.has(template.shiftGroupId))).map((item) => [item.employeeId, item]));
     for (const employeeId of employeeIds) {
       const current = flexible.get(employeeId);
-      const past = evaluatedObligation(employeeId, evaluated.get(`${employeeId}|${dateKey}`), groupTemplates);
-      const own = past && !(current?.scheduled.templateId === past.scheduled.templateId && +current.scheduled.startAt === +past.scheduled.startAt) ? past : current;
+      const past = recordedObligation(employeeId, evaluated.get(`${employeeId}|${dateKey}`), groupTemplates);
+      const kept = past || current ? null : recordedObligation(employeeId, started.get(`${employeeId}|${dateKey}`), groupTemplates);
+      const own = kept ?? (past && !(current?.scheduled.templateId === past.scheduled.templateId && +current.scheduled.startAt === +past.scheduled.startAt) ? past : current);
       result.get(employeeId)!.set(dateKey, {
-        obligations: own && own === past ? [past.candidate] : obligationsOf.get(employeeId) ?? [],
-        flexible: own ? { ...own, dateKey, templates: groupTemplates.filter((template) => template.shiftGroupId === own.shiftGroupId) } : null,
+        obligations: own && own !== current ? [own.candidate] : obligationsOf.get(employeeId) ?? [],
+        flexible: own ? { ...own, dateKey, ...(kept ? { startedFlexible: true } : {}), templates: groupTemplates.filter((template) => template.shiftGroupId === own.shiftGroupId) } : null,
         groupTemplates,
       });
     }
@@ -188,28 +193,61 @@ export async function loadEmployeeDays(employeeIds: readonly string[], dateKeys:
   return result;
 }
 
-type EvaluatedShift = { shiftGroupId: string; templateId: string; startTime: string; endTime: string; startAt: Date; endAt: Date };
+type RecordedShift = { shiftGroupId: string; templateId: string; startTime: string; endTime: string; startAt: Date; endAt: Date };
 
 /** Turno programado con el que ya se evaluó cada persona y fecha ("legajo|fecha"). */
-async function loadEvaluatedShifts(employeeIds: readonly string[], dateKeys: readonly string[], db: FlexiblePolicyReader): Promise<Map<string, EvaluatedShift>> {
+async function loadEvaluatedShifts(employeeIds: readonly string[], dateKeys: readonly string[], db: FlexiblePolicyReader): Promise<Map<string, RecordedShift>> {
   const rows = await db.flexibleShiftEvaluation.findMany({
     where: { employeeId: { in: [...employeeIds] }, operationalDate: { in: dateKeys.map(argentinaCalendarDate) }, shadow: false },
     select: { employeeId: true, operationalDate: true, shiftGroupId: true, scheduledShift: true },
   });
-  return new Map(rows.map(({ employeeId, operationalDate, shiftGroupId, scheduledShift }) => {
-    const { templateId, startTime, endTime, startAt, endAt } = scheduledShift as Record<"templateId" | "startTime" | "endTime" | "startAt" | "endAt", string>;
-    return [`${employeeId}|${calendarDateKey(operationalDate)}`, { shiftGroupId, templateId, startTime, endTime, startAt: new Date(startAt), endAt: new Date(endAt) }];
-  }));
+  return new Map(rows.map((row) => [`${row.employeeId}|${calendarDateKey(row.operationalDate)}`, recordedShift(row)]));
 }
 
-/** Una fecha ya evaluada conserva su obligación: corregirla usa las reglas con las que se evaluó, no la asignación actual. */
-function evaluatedObligation(employeeId: string, evaluated: EvaluatedShift | undefined, templates: readonly GroupTemplate[]): FlexibleObligation | null {
-  const template = evaluated && templates.find((item) => item.templateId === evaluated.templateId && item.shiftGroupId === evaluated.shiftGroupId);
-  if (!evaluated || !template) return null;
-  const scheduled = { ...template, ...evaluated };
+function recordedShift({ shiftGroupId, scheduledShift }: { shiftGroupId: string; scheduledShift: unknown }): RecordedShift {
+  const { templateId, startTime, endTime, startAt, endAt } = scheduledShift as Record<"templateId" | "startTime" | "endTime" | "startAt" | "endAt", string>;
+  return { shiftGroupId, templateId, startTime, endTime, startAt: new Date(startAt), endAt: new Date(endAt) };
+}
+
+/**
+ * Grupo y turno programado con los que empezó la primera jornada flexible de cada
+ * persona y fecha ("legajo|fecha"). Es la regla simétrica de
+ * `shiftsProcessedAsNormal`: lo que empezó flexible difirió sus avisos, así que
+ * pasar después a un grupo NORMAL, o quedar sin turno, no puede dejarlos sin
+ * evaluar. No cuentan una jornada anulada ni una entrada corregida (se vuelve a
+ * decidir).
+ */
+export async function loadStartedShifts(employeeIds: readonly string[] | null, dateKeys: readonly string[], db: Pick<PrismaTransactionClient, "workShift">): Promise<Map<string, RecordedShift & { employeeId: string }>> {
+  const result = new Map<string, RecordedShift & { employeeId: string }>();
+  if (!dateKeys.length || employeeIds?.length === 0) return result;
+  const days = [...dateKeys].sort();
+  const rows = await db.workShift.findMany({
+    where: {
+      ...(employeeIds ? { employeeId: { in: [...employeeIds] } } : {}),
+      // Una jornada empieza el día de su fecha operativa o en uno vecino.
+      startAt: { gte: new Date(+argentinaNoon(days[0]!) - 2 * DAY_MS), lte: new Date(+argentinaNoon(days.at(-1)!) + 2 * DAY_MS) },
+      status: { notIn: DISCARDED_SHIFT_STATUSES },
+      attendanceDate: { operationalDate: { in: days.map(argentinaCalendarDate) } },
+    },
+    select: { employeeId: true, startAt: true, attendanceDate: { select: { operationalDate: true, entryAt: true, shiftGroupId: true, scheduledShift: true } } },
+    orderBy: [{ startAt: "asc" }, { id: "asc" }],
+  });
+  for (const { employeeId, startAt, attendanceDate } of rows) {
+    if (!attendanceDate || +attendanceDate.entryAt !== +startAt) continue;
+    const key = `${employeeId}|${calendarDateKey(attendanceDate.operationalDate)}`;
+    if (!result.has(key)) result.set(key, { employeeId, ...recordedShift(attendanceDate) });
+  }
+  return result;
+}
+
+/** Obligación registrada de una fecha ya evaluada, o con una jornada que empezó flexible: rigen las reglas de entonces, no la asignación actual. */
+function recordedObligation(employeeId: string, recorded: RecordedShift | undefined, templates: readonly GroupTemplate[]): FlexibleObligation | null {
+  const template = recorded && templates.find((item) => item.templateId === recorded.templateId && item.shiftGroupId === recorded.shiftGroupId);
+  if (!recorded || !template) return null;
+  const scheduled = { ...template, ...recorded };
   // Para atribuir fichadas bastan el horario y las tolerancias; los mínimos y avisos del turno no participan.
   const rules = { ...scheduled, id: scheduled.templateId, crossesMidnight: argentinaDateKey(scheduled.endAt) !== argentinaDateKey(scheduled.startAt), minimumMinutesForCompliance: null, maximumInformativeMinutes: null, missingOutAlertAfterMinutes: null };
-  return { employeeId, shiftGroupId: evaluated.shiftGroupId, scheduled, candidate: { employeeId, template: rules, scheduledStartAt: scheduled.startAt } };
+  return { employeeId, shiftGroupId: recorded.shiftGroupId, scheduled, candidate: { employeeId, template: rules, scheduledStartAt: scheduled.startAt } };
 }
 
 type DatedOccurrence = Pick<ShiftOccurrence, "templateId" | "startAt" | "endAt"> & { dateKey: string };
@@ -284,7 +322,7 @@ export function dateKeysToAssign(fromKey: string, toKey: string): string[] {
 }
 
 /** Todo lo que hace falta para atribuir una jornada y fijar su fecha, por una sola conexión. */
-export type AttendanceDateDb = FlexiblePolicyReader & Pick<PrismaTransactionClient, "workShiftAttendanceDate" | "workShift" | "clockPunchPostProcessJob" | "$executeRaw">;
+export type AttendanceDateDb = FlexiblePolicyReader & Pick<PrismaTransactionClient, "workShiftAttendanceDate" | "clockPunchPostProcessJob" | "$executeRaw">;
 type EmployeeShift = { id: string; employeeId: string; startAt: Date };
 
 /**
@@ -317,7 +355,7 @@ async function attributeShifts(all: readonly EmployeeShift[], modes: readonly Mo
     const days = daysOf.get(shift.employeeId)!;
     const flexible = days.get(dateOf.get(shift.id) ?? "")?.flexible;
     if (!flexible || (!pinned.has(shift.id) && staysNormal(shift, `${shift.employeeId}|${flexible.dateKey}`))) continue;
-    const agreed = pinned.has(shift.id) ? flexible : days.get(await pinAttendanceDate(shift, flexible.dateKey, db))?.flexible;
+    const agreed = pinned.has(shift.id) ? flexible : days.get(await pinAttendanceDate(shift, flexible, db))?.flexible;
     if (agreed) result.set(shift.id, agreed);
   }
   return result;
