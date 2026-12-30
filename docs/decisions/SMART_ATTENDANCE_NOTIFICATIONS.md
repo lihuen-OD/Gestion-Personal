@@ -94,9 +94,10 @@ Ejemplo: lunes 23–07 (grupo A) y martes 01–09 (grupo B). Una entrada el mart
 2. **La misma fecha en todos los avisos**: alertas inmediatas, falta de salida, olvido de salida, tardanza, salida anticipada, evaluación diferida, reintentos y evaluaciones agotadas. Quien avisa por `workShiftId` no calcula la fecha: la resuelve `recordAttendanceIncident`.
 3. **Cada ausencia tiene un solo dueño.** Si la fecha es flexible, o ya se evaluó como tal, sólo la evaluación flexible la crea o la corrige por actividad. Falta de ingreso (intradiario, cola de ayer y fechas transcurridas) e inactividad la excluyen de **todos** sus pasos, no sólo del alta. Francos, novedades, feriados y la revisión de una persona siguen actuando sobre el incidente.
 4. **Una entrada no justifica dos fechas.** La de una jornada fijada en una fecha tampoco es evidencia de ingreso para un turno `NORMAL` de otra, ni actividad del día en el control diario (tampoco su salida ni sus horas).
-5. **Una fecha evaluada conserva su obligación.** Al corregirla se usan el turno y el grupo con los que se evaluó, no la asignación actual.
-6. **La sombra no participa.** Lo productivo carga sólo grupos en `FLEXIBLE_DIFERIDO`; uno en sombra es para él un grupo `NORMAL` más (§B.8).
-7. **`NORMAL` y las horas no cambian.** Una jornada `NORMAL` no tiene fecha fijada y usa `workShiftOperationalDateKey`. Francos, horas manuales y liquidaciones usan siempre esa regla, también en jornadas flexibles.
+5. **Una jornada procesada en `NORMAL` sigue en `NORMAL`.** Si el paso de ingreso terminó y no fijó la fecha, no era flexible: un cambio posterior de asignación, grupo o turno no la vuelve a decidir, y los reingresos de esa fecha siguen con ella. La salida y los chequeos de siempre la controlan como hasta entonces y la evaluación diferida la omite. Regla única: `shiftsProcessedAsNormal`. Si se corrige la hora de entrada, sí se vuelve a decidir.
+6. **Una fecha evaluada conserva su obligación.** Al corregirla se usan el turno y el grupo con los que se evaluó, no la asignación actual.
+7. **La sombra no participa.** Lo productivo carga sólo grupos en `FLEXIBLE_DIFERIDO`; uno en sombra es para él un grupo `NORMAL` más (§B.8).
+8. **`NORMAL` y las horas no cambian.** Una jornada `NORMAL` no tiene fecha fijada y usa `workShiftOperationalDateKey`. Francos, horas manuales y liquidaciones usan siempre esa regla, también en jornadas flexibles.
 
 ### B.3 Decisión (`flexibleShiftSelection.ts`)
 
@@ -135,7 +136,7 @@ Umbrales iniciales, **a revisar con los datos de la sombra**: 50 % del turno tra
 
 ### B.4 Cuándo
 
-En el mantenimiento existente, después del fin más tardío de los turnos del grupo + su tolerancia + el margen (en el ejemplo, 07:50 del día siguiente). Si hay una jornada en curso, espera hasta su límite + el margen; después evalúa sin salida (`SALIDA_FALTANTE`), sin afirmar tardanza ni ausencia. Evaluación, alertas y avisos se confirman en una transacción: un reintento o una segunda instancia no duplican. Tras una caída recupera hasta 7 fechas por corrida.
+En el mantenimiento existente, después del fin más tardío de los turnos del grupo + su tolerancia + el margen (en el ejemplo, 07:50 del día siguiente). Si hay una jornada en curso, espera hasta su límite + el margen; después evalúa sin salida (`SALIDA_FALTANTE`), sin afirmar tardanza ni ausencia. Un reingreso que todavía se está guardando y va a ser de esa fecha también la hace esperar, hasta que se confirma o vence su plazo (60 s); el de otra fecha o persona, no. Evaluación, alertas y avisos se confirman en una transacción: un reintento o una segunda instancia no duplican. Tras una caída recupera hasta 7 fechas por corrida.
 
 **Pendientes y reintentos.** El recorrido por fechas nunca espera a una persona. Lo que falla o sigue en curso se anota en `FlexibleEvaluationRetry` **antes** de avanzar el punto de control, así no frena a nadie ni se pierde en un reinicio. Si falla la fecha completa, se anota la fecha (`target = "*"`).
 
@@ -341,7 +342,8 @@ Cumplido el criterio, no se piden más revisiones. La ampliación no vale para o
 | Sexta | Diff completo contra `origin/pre-development` | 2 P1 y 1 P2, corregidos (§B.16) |
 | Séptima | Diff completo contra `origin/pre-development` | 3 P2, corregidos (§B.17) |
 | Octava | Diff completo contra `origin/pre-development` | 2 P2, corregidos (§B.18) |
-| Novena | Diff completo contra `origin/pre-development` | Pendiente |
+| Novena | Diff completo contra `origin/pre-development` | 2 P1 y 1 P2, corregidos (§B.20) |
+| Décima | Diff completo contra `origin/pre-development` | Pendiente |
 
 ### B.15 Quinta revisión: atribución y reintentos (2026-12-29)
 
@@ -435,3 +437,24 @@ Sobre PostgreSQL local descartable y datos sintéticos (50 usuarios, 2.000 legaj
 | Resultado productivo con y sin sombra | Idéntico |
 
 El costo del listado crece con el historial del usuario: casi todo es contar el total. Falta medirlo con el volumen de staging.
+
+### B.20 Novena revisión: reingreso, modalidad histórica y conexiones (2026-12-30)
+
+Los tres hallazgos se reprodujeron con pruebas que fallan sin la corrección.
+
+| Hallazgo | Causa | Corrección |
+|---|---|---|
+| Incidencia definitiva con un reingreso en curso (P1) | Una jornada abierta ya hacía esperar, pero un ingreso todavía sin confirmar sólo frenaba la ausencia | Espera si ese ingreso se atribuiría a la fecha que se evalúa (B.4) |
+| Jornada `NORMAL` tomada como flexible al salir (P1) | La salida volvía a decidir la modalidad con la asignación actual. Sólo la evidencia de ingreso miraba si la entrada ya se había procesado | La comprobación pasó a la regla que comparten entrada, salida, avisos, evaluación y chequeos de siempre (B.2, invariante 5) |
+| Consultas globales dentro de una transacción (P2) | Los pasos del post-proceso pedían una segunda conexión: con tantos pasos simultáneos como conexiones, ninguno terminaba (`P2024`) | Todo lo que leen la evaluación de ingreso y la de salida va por la transacción del paso. El pool no cambió |
+
+La tercera causa es en parte anterior a esta fase: en `pre-development` los mismos pasos ya fallan con una sola conexión. La fase le sumaba una lectura incluso con todos los grupos en `NORMAL`. Se corrigió el recorrido completo, porque arreglar sólo lo nuevo no lo resolvía. Las consultas son las mismas; cambia por qué conexión van.
+
+**Riesgos residuales**
+
+- Un reingreso posterior al cierre de la evaluación no la reabre; sólo una ausencia se corrige sola (B.6).
+- Caso inverso: si la entrada fue flexible y antes de la salida la persona pasa a un grupo `NORMAL`, la salida se evalúa en `NORMAL` y la evaluación diferida no toma la fecha. No hay avisos falsos ni cambia la fecha, pero una llegada tarde de esa jornada no se avisa: estaba diferida. Afecta sólo a esa jornada y a ese cambio puntual; sin corregir, a decisión del responsable.
+- Los pasos hacen sus lecturas de a una, por la misma conexión, en vez de en paralelo. El límite de 30 s por paso no cambió.
+- La salida, los avisos y los chequeos de siempre no se bloquean entre sí al cambiar una asignación: si el cambio se guarda justo mientras se procesa la entrada, rige lo que ese paso haya leído.
+
+**Verificación.** 15 de las 18 regresiones iniciales fallaban sin la corrección (las otras 3 son resguardos); hay una más para la entrada corregida y devuelta a su hora original. Con una sola conexión pasan entrada, salida, feriado convocado y jornada reemplazada, con todos los grupos en `NORMAL` y con uno flexible. Integración 841/841, unitarias 5396, frontend 2186, sin diferencias de esquema.
