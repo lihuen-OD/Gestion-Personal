@@ -1877,6 +1877,273 @@ describe.skipIf(!url)("Evaluación flexible por grupo contra PostgreSQL local", 
     });
   });
 
+  // Novena revisión (SMART_ATTENDANCE_NOTIFICATIONS.md §B.20).
+  describe("reingreso todavía sin confirmar al evaluar (novena revisión)", () => {
+    const attemptAt = (employeeId: string, time: string) => holder.clockPunchAttempt.create({ data: { requestId: randomUUID(), employeeId, punchType: "INGRESO", requestHash: "x", startedAt: at(time) } });
+    const confirmed = (id: string) => holder.clockPunchAttempt.update({ where: { id }, data: { status: "COMPLETED" } });
+    /** El grupo sólo tiene ese turno, así que su fecha se evalúa apenas termina. */
+    const onlyShift = async (code: "M" | "N") => {
+      const others = (["M", "T", "N"] as const).filter((item) => item !== code).map((item) => template[item]);
+      await holder.shiftTemplateVersion.updateMany({ where: { templateId: { in: others } }, data: { status: "INACTIVO" } });
+      await holder.shiftAssignment.updateMany({ where: { employeeId: person.fixed }, data: { shiftTemplateId: template[code] } });
+      await holder.employee.update({ where: { id: person.rotation }, data: { status: "INACTIVO" } });
+    };
+
+    it.each<["M" | "N", string, string[][], string, string, string]>([
+      ["M", "un tramo", [["07:00", "11:00"]], "15:51", "17:00", "17:01"],
+      ["M", "varios tramos", [["07:00", "09:00"], ["10:00", "12:00"]], "15:51", "17:00", "17:01"],
+      ["N", "cruza la medianoche", [["23:00", "+03:00"]], "+07:51", "+09:00", "+09:01"],
+    ])("turno %s, %s: no hay incidencia definitiva hasta que el reingreso termina; después, una sola", async (code, _name, sessions, back, out, later) => {
+      await onlyShift(code);
+      await mode("FLEXIBLE_DIFERIDO");
+      for (const [from, to] of sessions) await work(person.fixed, from!, to!);
+      const attempt = await attemptAt(person.fixed, back);
+      expect(await evaluate(back)).toMatchObject({ evaluated: 0, postponed: 1 });
+      expect(await evaluate(back)).toMatchObject({ evaluated: 0 });
+      // La espera no gasta intentos ni deja nada registrado.
+      expect(await result(person.fixed)).toBeNull();
+      expect(await notices(person.fixed)).toEqual([]);
+      expect(await holder.flexibleEvaluationRetry.findMany({ where: { attemptCount: { gt: 0 } } })).toEqual([]);
+
+      await confirmed(attempt.id);
+      await punch(person.fixed, "IN", at(back));
+      expect(await evaluate(back)).toMatchObject({ evaluated: 0 });
+      expect(await result(person.fixed)).toBeNull(); // ya es una jornada abierta
+      await punch(person.fixed, "OUT", at(out));
+      await evaluate(later);
+      const saved = await result(person.fixed);
+      expect(saved!.sessions).toHaveLength(sessions.length + 1);
+      const [alertsAfter, noticesAfter] = [await alerts(person.fixed), await notices(person.fixed)];
+      // Lo que RRHH decide después no lo cambia otra corrida, ni se duplica nada.
+      await holder.shiftAlert.updateMany({ where: { employeeId: person.fixed }, data: { status: "DESCARTADA", resolutionNote: "Revisada" } });
+      await evaluate(later);
+      expect(await holder.shiftAlert.findMany({ where: { employeeId: person.fixed, NOT: { status: "DESCARTADA", resolutionNote: "Revisada" } } })).toEqual([]);
+      expect(await holder.shiftAlert.count({ where: { employeeId: person.fixed } })).toBe(alertsAfter.length);
+      expect(await notices(person.fixed)).toEqual(noticesAfter);
+      expect(await holder.flexibleShiftEvaluation.count({ where: { employeeId: person.fixed, operationalDate: day(D) } })).toBe(1);
+    });
+
+    it("el reingreso queda sin salida: se evalúa al vencer, sin afirmar una salida", async () => {
+      await onlyShift("M");
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.fixed, "07:00", "11:00");
+      const attempt = await attemptAt(person.fixed, "15:51");
+      await evaluate("15:51");
+      await confirmed(attempt.id);
+      await punch(person.fixed, "IN", at("15:51"));
+      await currentChecks("+11:52");
+      await evaluate("+11:53");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "SALIDA_FALTANTE" });
+    });
+
+    it("ingreso que es de otra fecha, de otra persona, o intento muerto: no frena esta evaluación", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.fixed, "07:00", "15:00");
+      await work(person.rotation, "07:00", "11:00");
+      await attemptAt(person.fixed, "+07:59"); // turno del día siguiente
+      expect(await evaluate()).toMatchObject({ evaluated: 2, postponed: 0 });
+      expect(await result(person.fixed)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+      expect(await result(person.rotation)).toMatchObject({ outcome: "PROGRAMADO_INCOMPLETO" });
+    });
+
+    it("el intento que nunca se confirmó deja de esperarse al vencer su plazo", async () => {
+      await onlyShift("M");
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.fixed, "07:00", "11:00");
+      await attemptAt(person.fixed, "15:51");
+      expect(await evaluate("15:51")).toMatchObject({ postponed: 1 });
+      await evaluate("15:53");
+      expect(await result(person.fixed)).toMatchObject({ outcome: "PROGRAMADO_INCOMPLETO" });
+    });
+  });
+
+  describe("jornada procesada en NORMAL: un cambio posterior no la vuelve flexible (novena revisión)", () => {
+    /** RRHH le cambia el turno desde esa misma fecha: termina la asignación anterior y crea la del grupo flexible. */
+    const toFlexible = async () => {
+      await holder.shiftAssignment.updateMany({ where: { employeeId: person.normal }, data: { effectiveTo: day("2026-11-09") } });
+      await holder.shiftAssignment.create({ data: { employeeId: person.normal, shiftTemplateId: template.M, effectiveFrom: day(D) } });
+    };
+    const snapshot = async () => ({
+      alerts: (await holder.shiftAlert.findMany({ where: { employeeId: person.normal }, orderBy: { type: "asc" } })).map((row) => [row.type, row.status, row.differenceMinutes]),
+      notices: (await notices(person.normal)).sort(),
+      hours: await hours(person.normal),
+      incidents: (await holder.attendanceInactivityIncident.findMany({ where: { employeeId: person.normal }, orderBy: { operationalDate: "asc" } })).map((row) => [row.status, row.operationalDate.toISOString().slice(0, 10)]),
+    });
+    /** El mismo recorrido sin ningún grupo flexible y con uno: tienen que dar exactamente lo mismo. */
+    async function sameAsNormal(run: () => Promise<unknown>, onlyD = false) {
+      const results = [];
+      for (const flexible of [false, true]) {
+        vi.setSystemTime(at("05:00"));
+        await seed();
+        if (flexible) await mode("FLEXIBLE_DIFERIDO");
+        await run();
+        results.push(await snapshot());
+      }
+      if (onlyD) for (const item of results) item.incidents = item.incidents.filter(([, dateKey]) => dateKey === D);
+      // Los ids de las plantillas cambian en cada siembra.
+      for (const item of results) item.hours.shifts = item.hours.shifts.map((row) => row.filter((_, index) => index !== 4)) as typeof item.hours.shifts;
+      expect(results[1]).toEqual(results[0]);
+      return results[1]!;
+    }
+    const notReinterpreted = async () => {
+      expect(await holder.workShiftAttendanceDate.count({ where: { workShift: { employeeId: person.normal } } })).toBe(0);
+      expect(await result(person.normal)).toBeNull();
+    };
+
+    it("entrada tarde, cambio de asignación y salida anticipada: mismas alertas y avisos que NORMAL; la evaluación diferida no la toma", async () => {
+      const after = await sameAsNormal(async () => {
+        await currentChecks("07:11");
+        await punch(person.normal, "IN", at("08:00"));
+        await toFlexible();
+        await currentChecks("08:05");
+        await punch(person.normal, "OUT", at("13:00"));
+        await currentChecks("13:05");
+        await m.inactivity.detectAttendanceInactivity(D);
+        await evaluate();
+      }, true);
+      expect(after.alerts.map(([type]) => type)).toEqual(expect.arrayContaining(["INGRESO_TARDE", "SALIDA_ANTICIPADA"]));
+      await notReinterpreted();
+    });
+
+    it("sale y vuelve a entrar después del cambio: la fecha entera sigue en NORMAL, sin mezclar modalidades", async () => {
+      await sameAsNormal(async () => {
+        await work(person.normal, "07:00", "11:00");
+        await toFlexible();
+        await work(person.normal, "12:00", "15:00");
+        await currentChecks("15:30");
+        await evaluate();
+      }, true);
+      await notReinterpreted();
+    });
+
+    it("falta de salida después del cambio: vence y avisa igual que NORMAL", async () => {
+      await sameAsNormal(async () => {
+        await punch(person.normal, "IN", at("08:00"));
+        await toFlexible();
+        await currentChecks("+04:30");
+        await evaluate();
+      }, true);
+      await notReinterpreted();
+    });
+
+    it("sólo rige para esa jornada: la siguiente, ya con la asignación nueva, es flexible", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.normal, "08:00", "15:00");
+      await toFlexible();
+      await work(person.normal, "+08:00", "+15:00");
+      expect(await holder.shiftAlert.count({ where: { employeeId: person.normal, type: "INGRESO_TARDE" } })).toBe(1);
+      vi.setSystemTime(new Date(+at(DUE) + 86_400_000));
+      await evaluateAt(new Date(+at(DUE) + 86_400_000));
+      expect(await result(person.normal)).toBeNull();
+      expect(await result(person.normal, "2026-11-11")).toMatchObject({ outcome: "PROGRAMADO_INCOMPLETO" });
+    });
+
+    it("si se corrige expresamente la hora de entrada, se vuelve a determinar", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.normal, "08:00", "15:00");
+      await toFlexible();
+      await holder.workShift.updateMany({ where: { employeeId: person.normal }, data: { startAt: at("07:00"), totalMinutes: 480 } });
+      await evaluate();
+      expect(await result(person.normal)).toMatchObject({ outcome: "TURNO_PROGRAMADO" });
+    });
+
+    it("jornada flexible cuya entrada se corrige y se vuelve a la hora original: sigue siendo flexible", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await work(person.fixed, "08:00", "15:00");
+      const { id } = await holder.workShift.findFirstOrThrow({ where: { employeeId: person.fixed } });
+      const moveEntry = async (time: string) => {
+        await holder.workShift.update({ where: { id }, data: { startAt: at(time) } });
+        await m.runner.evaluateShiftExit(person.fixed, id, at("15:00"));
+      };
+      await moveEntry("07:00");
+      await moveEntry("08:00");
+      await evaluate();
+      expect(await result(person.fixed)).toMatchObject({ outcome: "PROGRAMADO_INCOMPLETO" });
+      expect(await alerts(person.fixed)).toEqual([["INGRESO_TARDE", 60]]);
+    });
+
+    it("cambio antes de procesar la entrada: todavía no se evaluó, así que rige la asignación nueva", async () => {
+      await mode("FLEXIBLE_DIFERIDO");
+      await punch(person.normal, "IN", at("08:00"), false);
+      await toFlexible();
+      await punch(person.normal, "OUT", at("15:00"));
+      expect(await alerts(person.normal)).toEqual([]);
+      await evaluate();
+      expect(await result(person.normal)).toMatchObject({ outcome: "PROGRAMADO_INCOMPLETO" });
+    });
+  });
+
+  describe("conexiones: nada pide otra dentro de una transacción (novena revisión)", { timeout: 90_000 }, () => {
+    /** La app con su propio pool, chico. Con una sola conexión, una lectura global dentro de una transacción no puede terminar. */
+    async function withPool<T>(connections: number, run: (small: Awaited<ReturnType<typeof loadModules>>) => Promise<T>): Promise<T> {
+      const reduced = new URL(url!);
+      reduced.searchParams.set("connection_limit", String(connections));
+      reduced.searchParams.set("pool_timeout", "8");
+      const previous = (globalThis as { prisma?: unknown }).prisma;
+      delete (globalThis as { prisma?: unknown }).prisma;
+      process.env.DATABASE_URL = reduced.toString();
+      vi.resetModules();
+      const small = await loadModules();
+      try { return await run(small); } finally {
+        small.worker.stopClockPunchPostProcessWorker();
+        await small.prisma.$disconnect();
+        process.env.DATABASE_URL = url;
+        (globalThis as { prisma?: unknown }).prisma = previous;
+      }
+    }
+    const jobs = async () => (await holder.clockPunchPostProcessJob.findMany({ orderBy: { createdAt: "asc" } })).map((job) => [job.kind, job.status, job.attemptCount]);
+
+    it.each([["NORMAL", 1], ["NORMAL", 2], ["FLEXIBLE_DIFERIDO", 1], ["FLEXIBLE_DIFERIDO", 2]] as const)("grupos en %s, %i conexión(es), varias personas a la vez", async (value, connections) => {
+      if (value !== "NORMAL") await mode(value);
+      const people = [person.fixed, person.rotation, person.normal, person.unscheduled];
+      for (const employeeId of people) await punch(employeeId, "IN", at("08:00"), false);
+      const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        await withPool(connections, async (small) => {
+          const drain = () => Promise.all(people.map((employeeId) => small.worker.drainClockPunchPostProcess({ employeeIds: [employeeId] })));
+          await drain();
+          expect(await jobs()).toEqual(people.map(() => ["ENTRY", "COMPLETED", 1]));
+          for (const employeeId of people) await punch(employeeId, "OUT", at("14:00"), false);
+          await drain();
+          expect((await jobs()).filter(([kind]) => kind === "EXIT")).toEqual(people.map(() => ["EXIT", "COMPLETED", 1]));
+          vi.setSystemTime(at(DUE));
+          await Promise.all([small.evaluation.runFlexibleShiftEvaluations(at(DUE)), small.missing.checkMissingEntriesForElapsedDate(D, at(DUE))]);
+        });
+      } finally { errors.mockRestore(); }
+      const deferred = value === "NORMAL" ? null : { outcome: "PROGRAMADO_INCOMPLETO" };
+      for (const employeeId of [person.fixed, person.rotation]) {
+        if (deferred) expect(await result(employeeId)).toMatchObject(deferred);
+        else expect(await result(employeeId)).toBeNull();
+        expect((await alerts(employeeId)).map(([type]) => type).sort()).toEqual(expect.arrayContaining(["INGRESO_TARDE", "SALIDA_ANTICIPADA"]));
+      }
+      expect((await alerts(person.normal)).map(([type]) => type)).toEqual(["INGRESO_TARDE", "SALIDA_ANTICIPADA"]);
+    });
+
+    it.each(["NORMAL", "FLEXIBLE_DIFERIDO"] as const)("grupos en %s, 1 conexión: feriado convocado, jornada sin salida reemplazada por otra y vencimiento", async (value) => {
+      if (value !== "NORMAL") await mode(value);
+      const rule = await holder.doubleHourRule.create({ data: { name: "Feriado IT", recurrenceType: "FECHA", fromDate: day(D), toDate: day(D), multiplier: 2, kind: "FERIADO", reason: "it" } });
+      await holder.specialHourRuleDate.create({ data: { ruleId: rule.id, date: day(D) } as never });
+      await holder.holidayWorkAssignment.create({ data: { employeeId: person.fixed, date: day(D), shiftTemplateId: template.M } });
+      const people = [person.fixed, person.rotation, person.normal];
+      for (const employeeId of people) await punch(employeeId, "IN", at("08:00"), false);
+      const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        await withPool(1, async (small) => {
+          const drain = () => Promise.all(people.map((employeeId) => small.worker.drainClockPunchPostProcess({ employeeIds: [employeeId] })));
+          await drain();
+          for (const employeeId of people) await punch(employeeId, "IN", at("+07:00"), false);
+          await drain();
+          expect((await jobs()).sort()).toEqual([...people.map(() => ["ENTRY", "COMPLETED", 1]), ...people.map(() => ["ROLLOVER_ENTRY", "COMPLETED", 1])]);
+          vi.setSystemTime(at("+12:00"));
+          await small.evaluation.runFlexibleShiftEvaluations(at("+12:00"));
+        });
+        expect(errors).not.toHaveBeenCalled();
+      } finally { errors.mockRestore(); }
+      for (const employeeId of people) expect((await notices(employeeId)).filter(([title]) => title === "Falta registrar la salida")).toHaveLength(1);
+      expect((await result(person.fixed))?.outcome ?? null).toBe(value === "NORMAL" ? null : "SALIDA_FALTANTE");
+    });
+  });
+
   describe("historia y configuración", () => {
     it("versiones de plantilla: un alta rige ese día, un cambio desde el siguiente y lo irrelevante no crea versión", async () => {
       const [{ today }] = await holder.$queryRawUnsafe<[{ today: string }]>(`SELECT (now() AT TIME ZONE 'America/Argentina/Cordoba')::date::text AS today`);

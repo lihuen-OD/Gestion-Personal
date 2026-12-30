@@ -1,6 +1,6 @@
 import { ACTIVE_DAY_OFF } from "../employee-day-offs/dayOffFilters";
 import type { Prisma } from "@prisma/client";
-import { prisma } from "../../shared/prisma/client";
+import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { argentinaCalendarDate } from "../../shared/datetime/argentinaTime";
 import { workforceService } from "../workforce-management/workforce.service";
 import { resolveActiveWorkRegimesForDate } from "../work-regimes/workRegimes.service";
@@ -9,7 +9,7 @@ import type { ShiftTemplateRef } from "./workShiftEvaluation.service";
 import type { Scheduled } from "./shiftTemplateTime";
 import { toTemplateRef } from "./workShiftEvaluationRunner";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadDefaultConvocationDates, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
-import { resolveRotationObligations, type RotationObligationMap } from "./rotationObligation.service";
+import { resolveRotationObligations, type RotationObligationMap, type RotationObligationReader } from "./rotationObligation.service";
 import { shiftTemplateLikeSelect } from "./shiftTemplateRef.types";
 import { loadTemplatesAsOf, type TemplateAsOf } from "./shiftTemplateAsOf";
 import type { LoadedRotationTemplate } from "./rotationPlan.loader";
@@ -86,6 +86,9 @@ export interface WorkObligationResolution {
  * gana el franco) — falta de ingreso e inactividad lo heredan sin filtros
  * propios.
  */
+/** Lo que se lee para resolver obligaciones: por la transacción del llamador, si la hay. */
+export type WorkObligationReader = RotationObligationReader & Pick<PrismaTransactionClient, "shiftAssignment" | "shiftTemplateVersion">;
+
 type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
 
 /**
@@ -99,16 +102,16 @@ type ObligationTemplate = ShiftTemplateRef & { controlsDailyAbsence: boolean };
  * tolerancias), para interpretar una fecha pasada aunque el turno haya cambiado
  * o se haya desactivado después. Sólo lo usa la evaluación flexible.
  */
-export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap; /** Acota a estos legajos (mismo resultado que filtrar). */ employeeIds?: string[]; asOf?: boolean } = {}): Promise<WorkObligationResolution> {
+export async function resolveWorkObligationCandidates(dateKey: string, options: { rotationPrefetch?: RotationObligationMap; /** Acota a estos legajos (mismo resultado que filtrar). */ employeeIds?: string[]; asOf?: boolean } = {}, db: WorkObligationReader = prisma): Promise<WorkObligationResolution> {
   const referenceDate = argentinaCalendarDate(dateKey);
   const requested = options.employeeIds && new Set(options.employeeIds);
-  const templatesAsOf = options.asOf ? await loadTemplatesAsOf(dateKey) : null;
+  const templatesAsOf = options.asOf ? await loadTemplatesAsOf(dateKey, db) : null;
   const asOf: TemplateAsOf = templatesAsOf ?? ((template) => template);
 
   // Feriado por calendario, sin alcance de la regla (P7 resuelto, §20): para la
   // obligación, todo feriado alcanza a todos. Con convocatoria expresa y sin
   // ningún convocado corta antes de leer asignaciones.
-  const holidayDays = await workforceService.holidayDatesInRange(referenceDate, referenceDate);
+  const holidayDays = await workforceService.holidayDatesInRange(referenceDate, referenceDate, db);
   const isHoliday = holidayDays.length > 0;
   let convokedEmployeeIds: string[] | null = null;
   let convokedByDefault = false;
@@ -117,11 +120,11 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   const convocationTemplates = new Map<string, Prisma.ShiftTemplateGetPayload<object> | null>();
   if (isHoliday) {
     const [rows, defaultDates] = await Promise.all([
-      prisma.holidayWorkAssignment.findMany({
+      db.holidayWorkAssignment.findMany({
         where: { date: referenceDate, status: { in: EFFECTIVE_HOLIDAY_WORK_STATUSES }, employee: { status: "ACTIVO" } },
         select: { employeeId: true, status: true, shiftTemplate: true },
       }),
-      loadDefaultConvocationDates(prisma, [dateKey]),
+      loadDefaultConvocationDates(db, [dateKey]),
     ]);
     convokedByDefault = defaultDates.has(dateKey);
     excludedEmployeeIds.push(...rows.filter((item) => item.status === "EXCLUIDA").map((item) => item.employeeId));
@@ -129,7 +132,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
     for (const item of assignments) convocationTemplates.set(item.employeeId, item.shiftTemplate && asOf(item.shiftTemplate));
     convokedEmployeeIds = assignments.map((item) => item.employeeId);
     // Exclusión general de la regla de feriado: no obliga, salvo convocatoria expresa.
-    const ruleExclusions = convokedByDefault ? await loadHolidayRuleExclusions(prisma, [dateKey]) : new Set<string>();
+    const ruleExclusions = convokedByDefault ? await loadHolidayRuleExclusions(db, [dateKey]) : new Set<string>();
     for (const key of ruleExclusions) {
       const employeeId = key.slice(0, key.indexOf("|"));
       if (!convocationTemplates.has(employeeId)) excludedEmployeeIds.push(employeeId);
@@ -145,7 +148,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   const defaultConvocation = convokedByDefault ? { defaultConvocation: true as const } : {};
   if (requested) convokedEmployeeIds = convokedEmployeeIds?.filter((id) => requested.has(id)) ?? null;
   const onlyEmployeeIds = convokedByDefault ? options.employeeIds ?? null : convokedEmployeeIds ?? options.employeeIds ?? null;
-  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds || templatesAsOf ? undefined : options.rotationPrefetch, templatesAsOf);
+  const { rotation, candidates: rotationCandidates } = await resolveRotationBlockCandidates(dateKey, onlyEmployeeIds ?? undefined, onlyEmployeeIds || templatesAsOf ? undefined : options.rotationPrefetch, templatesAsOf, db);
   // Una continuación nocturna nunca exige un ingreso nuevo: sin turno propio no
   // agrega la obligación de día (sólo en el modelo por defecto).
   const dayConvokedIds = convokedByDefault
@@ -153,7 +156,7 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
     : convokedEmployeeIds;
 
   const excluded = new Set(excludedEmployeeIds);
-  const assignments = await prisma.shiftAssignment.findMany({
+  const assignments = await db.shiftAssignment.findMany({
     where: {
       status: "HABILITADO",
       employee: { status: "ACTIVO" },
@@ -202,11 +205,11 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   // La rotación reemplaza a los turnos fijos: quien tiene plan de rotación ese
   // día no aporta candidatos fijos (defensa de la Opción C, §24.11).
   for (const employeeId of rotation.keys()) applicableByEmployee.delete(employeeId);
-  if (!applicableByEmployee.size) return { isHoliday, candidates: rotationCandidates, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, rotationCandidates), ...defaultConvocation };
+  if (!applicableByEmployee.size) return { isHoliday, candidates: rotationCandidates, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, rotationCandidates, db), ...defaultConvocation };
 
   const [regimes, dayOffs] = await Promise.all([
-    resolveActiveWorkRegimesForDate(referenceDate),
-    prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
+    resolveActiveWorkRegimesForDate(referenceDate, undefined, db),
+    db.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: [...applicableByEmployee.keys()] } }, select: { employeeId: true } }),
   ]);
   const withDayOff = new Set(dayOffs.map((item) => item.employeeId));
   const candidates: WorkObligationCandidate[] = [];
@@ -242,16 +245,16 @@ export async function resolveWorkObligationCandidates(dateKey: string, options: 
   }
 
   const all = [...candidates, ...rotationCandidates];
-  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, all), ...(unscheduledWithDailyControl.length ? { unscheduledWithDailyControl } : {}), ...defaultConvocation };
+  return { isHoliday, candidates: all, convokedWithoutSchedule: await convokedWithoutScheduleIds(referenceDate, dayConvokedIds, all, db), ...(unscheduledWithDailyControl.length ? { unscheduledWithDailyControl } : {}), ...defaultConvocation };
 }
 
 /** Convocados sin ningún candidato con horario y sin franco ACTIVO ese día (una consulta, sólo en feriados con convocados). */
-async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeIds: string[] | null, candidates: WorkObligationCandidate[]): Promise<string[]> {
+async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeIds: string[] | null, candidates: WorkObligationCandidate[], db: WorkObligationReader): Promise<string[]> {
   if (!convokedEmployeeIds?.length) return [];
   const withSchedule = new Set(candidates.map((candidate) => candidate.employeeId));
   const leftover = convokedEmployeeIds.filter((employeeId) => !withSchedule.has(employeeId));
   if (!leftover.length) return [];
-  const dayOffs = await prisma.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: leftover } }, select: { employeeId: true } });
+  const dayOffs = await db.employeeDayOff.findMany({ where: { date: referenceDate, ...ACTIVE_DAY_OFF, employeeId: { in: leftover } }, select: { employeeId: true } });
   const withDayOff = new Set(dayOffs.map((row) => row.employeeId));
   return leftover.filter((employeeId) => !withDayOff.has(employeeId));
 }
@@ -263,12 +266,12 @@ async function convokedWithoutScheduleIds(referenceDate: Date, convokedEmployeeI
  * el mapa de obligaciones: un miembro con plan de rotación (aun REST,
  * MISSING o CONFLICT, sin bloques) NO usa sus asignaciones fijas ese día.
  */
-export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[], prefetch?: RotationObligationMap, templatesAsOf: TemplateAsOf | null = null) {
+export async function resolveRotationBlockCandidates(dateKey: string, employeeIds?: string[], prefetch?: RotationObligationMap, templatesAsOf: TemplateAsOf | null = null, db: WorkObligationReader = prisma) {
   // NT2: con `prefetch` (sólo sin filtro de legajos) se proyecta la fecha en
   // vez de volver a cargar la configuración.
   const rotation = prefetch && !employeeIds
     ? projectRotationObligations(prefetch, dateKey)
-    : await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}), ...(templatesAsOf ? { templatesAsOf } : {}) });
+    : await resolveRotationObligations({ dateKeys: [dateKey], activeEmployeesOnly: true, ...(employeeIds ? { employeeIds } : {}), ...(templatesAsOf ? { templatesAsOf } : {}) }, db);
   const candidates: WorkObligationCandidate[] = [];
   for (const byDate of rotation.values()) {
     const obligation = byDate.get(dateKey);

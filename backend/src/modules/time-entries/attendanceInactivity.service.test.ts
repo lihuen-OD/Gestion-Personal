@@ -377,7 +377,7 @@ function holidayTx(rows: Array<Partial<Incident>>, claimCount = 1) {
   const findMany = vi.fn(async (args: { where: { status?: string } }) => incidents.filter((row) => !args.where.status || (row.status === args.where.status && row.scheduledStartAt)));
   const reader = () => ({ findMany: vi.fn(async (): Promise<unknown[]> => []) });
   const evidence = { attendancePunch: reader(), workShift: reader(), timeEntry: reader(), novelty: reader(), shiftRotationCrewMember: reader(), flexibleShiftEvaluation: reader() };
-  const tx = { ...evidence, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
+  const tx = { ...evidence, shiftGroupEvaluationMode: { findMany: async () => [] }, $executeRaw: vi.fn(), systemNotification: { createMany: notify }, attendanceInactivityIncident: { findMany, createMany, updateMany } };
   mockedPrisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => unknown) => callback(tx));
   const written = (status: string) => updateMany.mock.calls.filter(([args]) => args.data.status === status).map(([args]) => args.where.id);
   return { tx, createMany, notify, reopened: () => written("PENDIENTE"), resolved: () => written("RESUELTA") };

@@ -9,7 +9,7 @@ import { AppError } from "../../shared/errors/AppError";
 import { argentinaCalendarDate, argentinaDateKey, formatArgentinaDate } from "../../shared/datetime/argentinaTime";
 import { mapAssociatedEmployee } from "../../shared/prisma/employeeAssociationQuery";
 import { employeeAccessWhere } from "../employees/employeeAccess";
-import { classifyWorkRegimeVigency, findActiveEmployeeWorkRegime, findActiveEmployeeWorkRegimesForDate, workRegimesRepository } from "./workRegimes.repository";
+import { classifyWorkRegimeVigency, findActiveEmployeeWorkRegime, findActiveEmployeeWorkRegimesForDate, workRegimesRepository, type WorkRegimeReader } from "./workRegimes.repository";
 import type {
   AssignWorkRegimeInput,
   CreateWorkRegimeInput,
@@ -57,9 +57,9 @@ function normalizeShiftAlertPolicy<T extends { kind?: WorkRegimeKind; alertOnOut
 // Argentina del instante dado. Devuelve null si no tiene ningún régimen
 // asignado para esa fecha — en ese caso el llamador debe comportarse
 // exactamente igual que si el módulo de régimen no existiera.
-export async function resolveActiveWorkRegime(employeeId: string, instant: Date): Promise<ActiveWorkRegime | null> {
+export async function resolveActiveWorkRegime(employeeId: string, instant: Date, db?: WorkRegimeReader): Promise<ActiveWorkRegime | null> {
   const referenceDate = argentinaCalendarDate(argentinaDateKey(instant));
-  const assignment = await findActiveEmployeeWorkRegime(employeeId, referenceDate);
+  const assignment = await findActiveEmployeeWorkRegime(employeeId, referenceDate, db);
   if (!assignment) return null;
   return {
     kind: assignment.workRegime.kind,
@@ -74,8 +74,8 @@ export async function resolveActiveWorkRegime(employeeId: string, instant: Date)
 // muchos empleados candidatos por corrida). El orden `effectiveFrom desc` +
 // "el primero que aparece por empleado gana" reproduce el mismo desempate
 // que `findFirst` en la versión de un solo empleado.
-export async function resolveActiveWorkRegimesForDate(referenceDate: Date, employeeIds?: string[]): Promise<Map<string, ActiveWorkRegime>> {
-  const rows = await findActiveEmployeeWorkRegimesForDate(referenceDate, employeeIds);
+export async function resolveActiveWorkRegimesForDate(referenceDate: Date, employeeIds?: string[], db?: WorkRegimeReader): Promise<Map<string, ActiveWorkRegime>> {
+  const rows = await findActiveEmployeeWorkRegimesForDate(referenceDate, employeeIds, db);
   const byEmployee = new Map<string, ActiveWorkRegime>();
   for (const row of rows) {
     if (byEmployee.has(row.employeeId)) continue;

@@ -33,7 +33,7 @@ import { resolveEmployeeNotificationRecipientsBatch } from "../workforce-managem
 import { notifyRrhh } from "../workforce-management/workforce.service";
 import { flexibleEvaluationRetryRepository, isLastAttempt, WHOLE_DATE, type RetryItem } from "./flexibleEvaluationRetry.repository";
 import { evaluateFlexibleDay, FLEXIBLE_THRESHOLDS, type FlexibleDayResult, type FlexibleFinding, type ShiftOccurrence, type WorkedSession } from "./flexibleShiftSelection";
-import { dateKeysToAssign, DISCARDED_SHIFT_STATUSES, flexibleGroupsOn, flexibleObligations, groupByEmployee, loadEmployeeDays, loadEvaluationModes, loadGroupTemplates, sessionDateKeys, shadowGroupsOn, type EmployeeDays, type FlexibleObligation, type ModeRow } from "./flexibleShiftPolicy";
+import { dateKeysToAssign, DISCARDED_SHIFT_STATUSES, flexibleGroupsOn, flexibleObligations, groupByEmployee, loadEmployeeDays, loadEvaluationModes, loadGroupTemplates, sessionDateKeys, shadowGroupsOn, shiftsProcessedAsNormal, type EmployeeDays, type FlexibleObligation, type ModeRow } from "./flexibleShiftPolicy";
 import { EFFECTIVE_HOLIDAY_WORK_STATUSES, loadHolidayRuleExclusions } from "./holidayConvocationPolicy";
 import { resolveWorkObligationCandidates } from "./workObligation.service";
 import { pinAttendanceDate, pinnedAttendanceDates } from "./workShiftAttendanceDate";
@@ -394,7 +394,7 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     const existing = await tx.flexibleShiftEvaluation.findUnique({ where: key, select: { outcome: true } });
     if (existing && (shadow || existing.outcome !== "SIN_FICHADAS")) return "skipped";
 
-    const entryInFlight = (await inFlightEntryAttempts([employeeId], now, tx)).length > 0;
+    const attempts = await inFlightEntryAttempts([employeeId], now, tx);
     const shifts = await tx.workShift.findMany({
       where: { employeeId, status: { notIn: DISCARDED_SHIFT_STATUSES }, startAt: { gte: new Date(+calendarDayEventAt(dateKey) - 2 * DAY_MS), lt: new Date(+calendarDayEventAt(dateKey) + 2 * DAY_MS) } },
       select: SHIFT_SELECT,
@@ -407,15 +407,24 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     const pinned = shadow ? new Map<string, string>() : await pinnedAttendanceDates(shifts, tx);
     const dateOf = sessionDateKeys(days, shifts, pinned);
     const ofDate = shifts.filter((shift) => dateOf.get(shift.id) === dateKey);
+    // Procesada en NORMAL al ingresar: ya la gobernó la evaluación de siempre y no
+    // se vuelve flexible por un cambio posterior (`shiftsProcessedAsNormal`).
+    const normal = shadow ? new Set<string>() : await shiftsProcessedAsNormal(shifts.filter((shift) => !pinned.has(shift.id)), tx);
+    if (!existing && ofDate.some((shift) => normal.has(shift.id)) && !ofDate.some((shift) => pinned.has(shift.id))) return "skipped";
     const around = [previousCalendarDateKey(dateKey), dateKey, nextCalendarDateKey(dateKey)];
     for (const shift of shadow ? [] : shifts) {
       const key = dateOf.get(shift.id);
-      if (!key || pinned.has(shift.id) || !around.includes(key) || !days.get(key)?.flexible) continue;
+      if (!key || pinned.has(shift.id) || normal.has(shift.id) || !around.includes(key) || !days.get(key)?.flexible) continue;
       if ((await pinAttendanceDate(shift, key, tx)) !== key) return "postponed";
     }
     // En curso y dentro de su límite: se espera. Pasado el límite (vencida, o
     // un régimen que sólo alerta) se evalúa sin salida: nunca indefinidamente.
     if (ofDate.some((shift) => isInProgress(shift, now))) return "postponed";
+    // Un reingreso que todavía se está guardando: si va a ser de esta fecha, cambia
+    // el resultado. Al confirmarse será una jornada abierta; si no se confirma, deja
+    // de contar al vencer su plazo. El de otra fecha no frena ésta.
+    const entry = "reingreso en curso";
+    if (attempts.some(({ startedAt }) => sessionDateKeys(days, [...shifts, { id: entry, startAt: startedAt }], pinned).get(entry) === dateKey)) return "postponed";
     // La sombra compara con las alertas de estas fichadas: antes tienen que existir.
     if (shadow && (await hasUnprocessedPunches(tx, ofDate.map((shift) => shift.id)))) return "postponed";
 
@@ -423,7 +432,8 @@ async function evaluateEmployeeDay(employeeId: string, dateKey: string, days: Em
     const result = evaluateFlexibleDay({ scheduled, candidates: templates, sessions });
     let { outcome, findings }: { outcome: string; findings: FlexibleFinding[] } = result;
     if (result.outcome === "SIN_FICHADAS") {
-      if (entryInFlight) return "postponed";
+      // Sin nada registrado, cualquier ingreso en curso alcanza para no afirmar una ausencia.
+      if (attempts.length) return "postponed";
       if (day.candidate.defaultConvocation && (await isExcludedFromHoliday(tx, employeeId, dateKey))) return "skipped";
       const reason = await absenceExemption(tx, employeeId, operationalDate);
       if (reason) [outcome, findings] = [reason, []];

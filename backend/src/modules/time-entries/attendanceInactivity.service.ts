@@ -6,7 +6,7 @@ import { employeeDayOffRepository } from "../employee-day-offs/employeeDayOff.re
 import { argentinaCalendarDate, argentinaDateKey, argentinaDateParts, argentinaDayRange, calendarDateKey, formatArgentinaDate, formatArgentinaTime, nextCalendarDateKey, previousCalendarDateKey } from "../../shared/datetime/argentinaTime";
 import { lockEmployeeCoverage } from "../novelties/noveltyCoverage.service";
 import { noveltyCoversDay } from "../novelties/novelties.dateRange";
-import { DISCARDED_SHIFT_STATUSES, employeesWithFlexibleDay, flexibleAttendanceDates, hasFlexibleDatesAround } from "../shifts/flexibleShiftPolicy";
+import { DISCARDED_SHIFT_STATUSES, employeesWithFlexibleDay, flexibleAttendanceDates, hasFlexibleDatesAround, type AttendanceDateDb } from "../shifts/flexibleShiftPolicy";
 import { resolveWorkObligationCandidates, type WorkObligationCandidate } from "../shifts/workObligation.service";
 import { isStillObligated, loadHolidayObligations, type HolidayObligations } from "../shifts/holidayObligation";
 import { closestOccurrence } from "../shifts/workShiftEvaluation.service";
@@ -45,7 +45,7 @@ export type OperationalDateRanges = ReturnType<typeof operationalDateRanges>;
 
 /** Lo que necesita la evidencia precisa de una obligación de ingreso. */
 type EntryObligation = Pick<WorkObligationCandidate, "employeeId" | "scheduledStartAt"> & { template: Pick<WorkObligationCandidate["template"], "startTime"> };
-type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShift" | "timeEntry" | "clockPunchPostProcessJob" | "workShiftAttendanceDate" | "$executeRaw">;
+type EvidenceReader = AttendanceDateDb & Pick<PrismaTransactionClient, "attendancePunch" | "timeEntry">;
 
 /**
  * Etapa 15M.19B: qué cuenta como "evidencia de actividad" para un conjunto
@@ -64,7 +64,7 @@ type EvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "workShi
 export async function findEmployeeIdsWithActivityEvidence(employeeIds: string[], ranges: OperationalDateRanges, db: EvidenceReader = prisma): Promise<Set<string>> {
   const active = await employeesWithActivity(employeeIds, ranges, [], db);
   const dateKey = calendarDateKey(ranges.operationalDate);
-  if (!active.size || !(await hasFlexibleDatesAround(dateKey))) return active;
+  if (!active.size || !(await hasFlexibleDatesAround(dateKey, db))) return active;
   const shifts = await db.workShift.findMany({
     where: { employeeId: { in: [...active] }, startAt: { gte: new Date(+ranges.localStart - 24 * 60 * 60 * 1000), lt: ranges.localEnd }, status: { notIn: DISCARDED_SHIFT_STATUSES } },
     select: { id: true, employeeId: true, startAt: true },
@@ -91,7 +91,7 @@ async function employeesWithActivity(employeeIds: string[], ranges: OperationalD
 
 const ENTRY_PUNCH_SELECT = { employeeId: true, timestamp: true, startWorkShifts: { select: { id: true, startAt: true } } } as const;
 type EntryPunch = Prisma.AttendancePunchGetPayload<{ select: typeof ENTRY_PUNCH_SELECT }>;
-type EntryEvidenceReader = Pick<PrismaTransactionClient, "attendancePunch" | "clockPunchPostProcessJob" | "workShiftAttendanceDate" | "$executeRaw">;
+type EntryEvidenceReader = AttendanceDateDb & Pick<PrismaTransactionClient, "attendancePunch">;
 
 /**
  * De los ingresos que coinciden con una obligación de `dateKey`, los que la

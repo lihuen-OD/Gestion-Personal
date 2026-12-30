@@ -3,7 +3,7 @@ import type { Express } from "express";
 import { argentinaCalendarDate, calendarDateKey } from "../../shared/datetime/argentinaTime";
 import { prisma, type PrismaTransactionClient } from "../../shared/prisma/client";
 import { employeeAccessWhere } from "../employees/employeeAccess";
-import { flexibleAttendanceDateKey } from "../shifts/flexibleShiftPolicy";
+import { flexibleAttendanceDateKey, type AttendanceDateDb } from "../shifts/flexibleShiftPolicy";
 import { shiftTemplateLikeSelect } from "../shifts/shiftTemplateRef.types";
 import { effectiveShiftTemplate } from "../shifts/templateRulesSnapshot";
 import { workShiftOperationalDateKey } from "../shifts/workShiftEvaluation.service";
@@ -37,7 +37,7 @@ export type AttendanceIncidentInput = {
   reactivated?: boolean;
 };
 
-export type AttendanceNotificationDb = Pick<PrismaTransactionClient, "systemNotification" | "systemNotificationIncident" | "workShift" | "workShiftAttendanceDate" | "$queryRaw" | "$executeRaw">;
+export type AttendanceNotificationDb = AttendanceDateDb & Pick<PrismaTransactionClient, "systemNotification" | "systemNotificationIncident" | "$queryRaw">;
 
 /**
  * Fecha operativa de la jornada: la noche 23:00–07:00 del 29 es del 29 aunque el

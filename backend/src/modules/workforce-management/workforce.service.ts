@@ -1148,8 +1148,8 @@ export const workforceService = {
   // por nombre) — sin pasarlo, comportamiento idéntico al de antes de esta
   // etapa. Es el filtro que consumiría a futuro la pantalla de asignaciones
   // de feriado de Turnos (kind="FERIADO"), sin duplicar este cálculo.
-  async calendarPreview(from: Date, to: Date, kind?: DoubleHourRuleKind) {
-    const rules = await prisma.doubleHourRule.findMany({
+  async calendarPreview(from: Date, to: Date, kind?: DoubleHourRuleKind, db: Pick<PrismaTransactionClient, "doubleHourRule"> = prisma) {
+    const rules = await db.doubleHourRule.findMany({
       where: { status: "ACTIVO", fromDate: { lte: to }, OR: [{ toDate: null }, { toDate: { gte: from } }], ...(kind ? { kind } : {}) },
       include: { employees: { select: { employeeId: true } }, excludedEmployees: { select: { employeeId: true } }, dates: true },
     });
@@ -1183,8 +1183,8 @@ export const workforceService = {
   // respuesta a lo que un consumidor de "expectativa de trabajo" necesita
   // (nunca multiplier/priority/hasOverlap/hasConflict — eso es liquidación,
   // ver docs/decisions/SPECIAL_HOUR_RULE_CLASSIFICATION_12A.md §12).
-  async holidayDatesInRange(from: Date, to: Date) {
-    const days = await workforceService.calendarPreview(from, to, "FERIADO");
+  async holidayDatesInRange(from: Date, to: Date, db?: Pick<PrismaTransactionClient, "doubleHourRule">) {
+    const days = await workforceService.calendarPreview(from, to, "FERIADO", db);
     return days.map((day) => ({ date: day.date, rules: day.rules.map((rule) => ({ id: rule.id, name: rule.name })) }));
   },
   // Eliminar = la regla se creó por error: se borra físicamente, haya o no

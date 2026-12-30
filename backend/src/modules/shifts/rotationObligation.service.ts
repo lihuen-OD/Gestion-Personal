@@ -88,7 +88,7 @@ export async function resolveRotationObligations(
   const from = argentinaCalendarDate(fromKey);
   const to = argentinaCalendarDate(toKey);
   const [holidayDays, dayOffs, convocations, regimeRows] = await Promise.all([
-    workforceService.holidayDatesInRange(from, to),
+    workforceService.holidayDatesInRange(from, to, db),
     // Excepciones individuales (EMPLOYEE_DAY_OFF.md §20): franco o WORKDAY con sus bloques.
     db.employeeDayOff.findMany({
       where: { employeeId: { in: memberIds }, ...ACTIVE_EXCEPTION, date: { gte: from, lte: to } },
